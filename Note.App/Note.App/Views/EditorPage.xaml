@@ -8,6 +8,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -38,47 +39,104 @@
 
             <!-- Mode Toggle -->
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
-                <TextBlock
-                    Text="{x:Bind GetModeText(ViewModel.IsRawMode), Mode=OneWay}"
-                    VerticalAlignment="Center"
-                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                    FontSize="12" />
                 <ToggleSwitch
                     x:Name="ModeToggle"
                     IsOn="{x:Bind ViewModel.IsRawMode, Mode=TwoWay}"
-                    OnContent="Raw"
-                    OffContent="Preview"
+                    OnContent="Markdown"
+                    OffContent="RichText"
                     MinWidth="0" />
             </StackPanel>
         </Grid>
 
+        <!-- Format Toolbar -->
+        <CommandBar
+            Grid.Row="1"
+            DefaultLabelPosition="Collapsed"
+            HorizontalAlignment="Left"
+            Margin="0,0,0,8"
+            Background="Transparent"
+            IsOpen="False">
+
+            <!-- Text Formatting -->
+            <AppBarButton x:Name="BoldButton" Icon="Bold" Label="Bold" ToolTipService.ToolTip="Bold (Ctrl+B)" Click="FormatButton_Click" Tag="Bold" />
+            <AppBarButton x:Name="ItalicButton" Icon="Italic" Label="Italic" ToolTipService.ToolTip="Italic (Ctrl+I)" Click="FormatButton_Click" Tag="Italic" />
+            <AppBarButton x:Name="StrikethroughButton" Label="Strikethrough" ToolTipService.ToolTip="Strikethrough" Click="FormatButton_Click" Tag="Strikethrough">
+                <AppBarButton.Icon>
+                    <FontIcon Glyph="&#xEDE0;" />
+                </AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton x:Name="CodeButton" Label="Code" ToolTipService.ToolTip="Inline Code" Click="FormatButton_Click" Tag="Code">
+                <AppBarButton.Icon>
+                    <FontIcon Glyph="&#xE943;" />
+                </AppBarButton.Icon>
+            </AppBarButton>
+
+            <AppBarSeparator />
+
+            <!-- Headers -->
+            <AppBarButton x:Name="H1Button" Label="Heading 1" ToolTipService.ToolTip="Heading 1" Click="FormatButton_Click" Tag="H1">
+                <AppBarButton.Content>
+                    <TextBlock Text="H1" FontWeight="Bold" FontSize="14" />
+                </AppBarButton.Content>
+            </AppBarButton>
+            <AppBarButton x:Name="H2Button" Label="Heading 2" ToolTipService.ToolTip="Heading 2" Click="FormatButton_Click" Tag="H2">
+                <AppBarButton.Content>
+                    <TextBlock Text="H2" FontWeight="Bold" FontSize="12" />
+                </AppBarButton.Content>
+            </AppBarButton>
+            <AppBarButton x:Name="H3Button" Label="Heading 3" ToolTipService.ToolTip="Heading 3" Click="FormatButton_Click" Tag="H3">
+                <AppBarButton.Content>
+                    <TextBlock Text="H3" FontWeight="Bold" FontSize="10" />
+                </AppBarButton.Content>
+            </AppBarButton>
+
+            <AppBarSeparator />
+
+            <!-- Lists -->
+            <AppBarButton x:Name="BulletListButton" Icon="List" Label="Bullet List" ToolTipService.ToolTip="Bullet List" Click="FormatButton_Click" Tag="BulletList" />
+            <AppBarButton x:Name="NumberedListButton" Label="Numbered List" ToolTipService.ToolTip="Numbered List" Click="FormatButton_Click" Tag="NumberedList">
+                <AppBarButton.Icon>
+                    <FontIcon Glyph="&#xE9D5;" />
+                </AppBarButton.Icon>
+            </AppBarButton>
+            <AppBarButton x:Name="TaskListButton" Label="Task List" ToolTipService.ToolTip="Task List" Click="FormatButton_Click" Tag="TaskList">
+                <AppBarButton.Icon>
+                    <FontIcon Glyph="&#xE73A;" />
+                </AppBarButton.Icon>
+            </AppBarButton>
+
+            <AppBarSeparator />
+
+            <!-- Other -->
+            <AppBarButton x:Name="LinkButton" Icon="Link" Label="Link" ToolTipService.ToolTip="Insert Link (Ctrl+K)" Click="FormatButton_Click" Tag="Link" />
+            <AppBarButton x:Name="QuoteButton" Label="Quote" ToolTipService.ToolTip="Blockquote" Click="FormatButton_Click" Tag="Quote">
+                <AppBarButton.Icon>
+                    <FontIcon Glyph="&#xE9B1;" />
+                </AppBarButton.Icon>
+            </AppBarButton>
+        </CommandBar>
+
         <!-- Divider -->
         <Border
-            Grid.Row="1"
+            Grid.Row="2"
             Height="1"
             Background="{ThemeResource DividerStrokeColorDefaultBrush}"
             Margin="0,0,0,24" />
 
-        <!-- Content Area -->
-        <Grid Grid.Row="2">
-            <!-- Preview Mode (Default) - Using WebView2 for markdown rendering -->
-            <WebView2
-                x:Name="MarkdownPreview"
-                Visibility="{x:Bind GetPreviewVisibility(ViewModel.IsRawMode), Mode=OneWay}"
-                DefaultBackgroundColor="Transparent" />
-
-            <!-- Raw Mode -->
-            <TextBox
-                x:Name="RawEditor"
-                Visibility="{x:Bind GetRawVisibility(ViewModel.IsRawMode), Mode=OneWay}"
-                Text="{x:Bind ViewModel.Content, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                Style="{StaticResource EditorTextBoxStyle}"
-                ScrollViewer.VerticalScrollBarVisibility="Auto" />
-        </Grid>
+        <!-- Content Area - RichEditBox -->
+        <RichEditBox
+            Grid.Row="3"
+            x:Name="Editor"
+            TextWrapping="Wrap"
+            IsSpellCheckEnabled="True"
+            SelectionHighlightColor="{ThemeResource AccentFillColorDefaultBrush}"
+            AcceptsReturn="True"
+            TextChanged="Editor_TextChanged" />
 
         <!-- Loading Overlay -->
         <Grid
-            Grid.RowSpan="3"
+            Grid.Row="0"
+            Grid.RowSpan="4"
             x:Name="LoadingOverlay"
             Visibility="{x:Bind ViewModel.IsLoading, Mode=OneWay}"
             Background="{ThemeResource LayerFillColorDefaultBrush}">

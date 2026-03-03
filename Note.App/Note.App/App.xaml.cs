@@ -5,9 +5,7 @@ using Note.Core.ViewModels;
 using Note.Data;
 using Note.Data.Repositories;
 using System;
-using Microsoft.EntityFrameworkCore;
 using Note.App.Services;
-using Path = System.IO.Path;
 
 // To learn more about WinUI, the WinUI project structure,
 // and more about our project templates, see: http://aka.ms/winui-project-info.
@@ -52,6 +50,7 @@ namespace Note.App
             services.AddTransient<PageTreeViewModel>();
             services.AddSingleton<IPageService, PageService>();
             services.AddSingleton<IMarkdownService, MarkdownService>();
+            services.AddSingleton<IMarkdownFormattingService, MarkdownFormattingService>();
             services.AddSingleton<IPageRepository, PageRepository>();
             services.AddSingleton<IWorkspaceService, WorkspaceService>();
             services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();

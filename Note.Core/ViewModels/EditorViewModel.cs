@@ -5,7 +5,7 @@ using Note.Data.Models;
 
 namespace Note.Core.ViewModels;
 
-public partial class EditorViewModel(IPageService pageService, IMarkdownService markdownService) : ObservableObject
+public partial class EditorViewModel(IPageService pageService) : ObservableObject
 {
     [ObservableProperty]
     private Page? currentPage;
@@ -15,9 +15,6 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
 
     [ObservableProperty]
     private string content = string.Empty;
-
-    [ObservableProperty]
-    private string renderedContent = string.Empty;
 
     [ObservableProperty]
     private bool isRawMode;
@@ -51,7 +48,6 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
                 originalTitle = CurrentPage.Title;
                 originalContent = CurrentPage.Content;
                 HasUnsavedChanges = false;
-                UpdateRenderedContent();
             }
         }
         finally
@@ -65,7 +61,6 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
         CurrentPage = null;
         Title = string.Empty;
         Content = string.Empty;
-        RenderedContent = string.Empty;
         HasUnsavedChanges = false;
         IsRawMode = false;
     }
@@ -73,10 +68,6 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
     partial void OnContentChanged(string value)
     {
         HasUnsavedChanges = value != originalContent || Title != originalTitle;
-        if (!IsRawMode)
-        {
-            UpdateRenderedContent();
-        }
     }
 
     partial void OnTitleChanged(string value)
@@ -86,17 +77,13 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
 
     partial void OnIsRawModeChanged(bool value)
     {
-        if (!value)
+        if (value)
         {
-            // Switching from Raw to Preview - auto-save
-            _ = SaveAsync();
-            UpdateRenderedContent();
-        }
-    }
 
-    private void UpdateRenderedContent()
-    {
-        RenderedContent = markdownService.ToHtml(Content);
+        } else
+        {
+
+        }
     }
 
     [RelayCommand]
