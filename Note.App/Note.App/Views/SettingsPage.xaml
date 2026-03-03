@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Note.App.Views.SettingsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <ScrollViewer Padding="48,24">
+        <StackPanel Spacing="24" MaxWidth="600">
+            <TextBlock Text="Settings" FontSize="28" FontWeight="Bold" />
+
+            <StackPanel Spacing="16">
+                <TextBlock Text="Appearance" FontSize="18" FontWeight="SemiBold" />
+
+                <StackPanel Orientation="Horizontal" Spacing="16">
+                    <TextBlock Text="Theme" VerticalAlignment="Center" />
+                    <ComboBox x:Name="ThemeComboBox" SelectedIndex="0">
+                        <ComboBoxItem Content="System Default" />
+                        <ComboBoxItem Content="Light" />
+                        <ComboBoxItem Content="Dark" />
+                    </ComboBox>
+                </StackPanel>
+            </StackPanel>
+
+            <StackPanel Spacing="16">
+                <TextBlock Text="Editor" FontSize="18" FontWeight="SemiBold" />
+
+                <ToggleSwitch Header="Auto-save when switching modes" IsOn="True" />
+                <ToggleSwitch Header="Show line numbers in raw mode" IsOn="False" />
+            </StackPanel>
+
+            <StackPanel Spacing="16">
+                <TextBlock Text="About" FontSize="18" FontWeight="SemiBold" />
+                <TextBlock Text="Note App v1.0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock Text="A simple Notion-like note-taking application" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

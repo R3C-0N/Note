@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Note.App.Controls.PageTreeView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:models="using:Note.Core.Models">
+
+    <TreeView
+        x:Name="Tree"
+        SelectionMode="Single"
+        ItemInvoked="Tree_ItemInvoked">
+        <TreeView.ItemTemplate>
+            <DataTemplate x:DataType="models:PageNode">
+                <TreeViewItem
+                    ItemsSource="{x:Bind Children, Mode=OneWay}"
+                    IsExpanded="{x:Bind IsExpanded, Mode=TwoWay}">
+                    <StackPanel Orientation="Horizontal" Padding="2,4">
+                        <FontIcon Glyph="{x:Bind Icon, Mode=OneWay}" FontSize="16" Margin="0,0,8,0" />
+                        <TextBlock Text="{x:Bind Title, Mode=OneWay}" VerticalAlignment="Center" />
+                        <FontIcon
+                            Glyph="&#xE735;"
+                            FontSize="12"
+                            Foreground="{ThemeResource SystemAccentColor}"
+                            Margin="8,0,0,0"
+                            Visibility="{x:Bind IsFavorite, Mode=OneWay}" />
+                    </StackPanel>
+                </TreeViewItem>
+            </DataTemplate>
+        </TreeView.ItemTemplate>
+    </TreeView>
+</UserControl>

@@ -1,0 +1,129 @@
+using Note.Core.Models;
+using Note.Data.Models;
+using Note.Data.Repositories;
+
+namespace Note.Core.Services;
+
+public class PageService(IPageRepository pageRepository) : IPageService
+{
+    public async Task<Page?> GetPageAsync(Guid id)
+    {
+        return await pageRepository.GetByIdAsync(id);
+    }
+
+    public async Task<IEnumerable<PageNode>> GetRootPagesAsync(Guid workspaceId)
+    {
+        var pages = await pageRepository.GetRootPagesAsync(workspaceId);
+        return pages.Select(MapToNode).ToList();
+    }
+
+    public async Task<IEnumerable<PageNode>> GetFavoritePagesAsync(Guid workspaceId)
+    {
+        var pages = await pageRepository.GetFavoritesAsync(workspaceId);
+        return pages.Select(p => new PageNode
+        {
+            Id = p.Id,
+            Title = p.Title,
+            Icon = p.Icon,
+            IsFavorite = true,
+            ParentId = p.ParentId
+        }).ToList();
+    }
+
+    public async Task<IEnumerable<PageNode>> SearchPagesAsync(Guid workspaceId, string searchTerm)
+    {
+        if (string.IsNullOrWhiteSpace(searchTerm))
+            return Enumerable.Empty<PageNode>();
+
+        var pages = await pageRepository.SearchAsync(workspaceId, searchTerm);
+        return pages.Select(p => new PageNode
+        {
+            Id = p.Id,
+            Title = p.Title,
+            Icon = p.Icon,
+            IsFavorite = p.IsFavorite,
+            ParentId = p.ParentId
+        }).ToList();
+    }
+
+    public async Task<Page> CreatePageAsync(Guid workspaceId, string title, Guid? parentId = null)
+    {
+        var sortOrder = await pageRepository.GetNextSortOrderAsync(workspaceId, parentId);
+
+        var page = new Page
+        {
+            Title = title,
+            Content = string.Empty,
+            WorkspaceId = workspaceId,
+            ParentId = parentId,
+            SortOrder = sortOrder
+        };
+
+        return await pageRepository.AddAsync(page);
+    }
+
+    public async Task UpdatePageContentAsync(Guid id, string content)
+    {
+        var page = await pageRepository.GetByIdAsync(id);
+        if (page != null)
+        {
+            page.Content = content;
+            await pageRepository.UpdateAsync(page);
+        }
+    }
+
+    public async Task UpdatePageTitleAsync(Guid id, string title)
+    {
+        var page = await pageRepository.GetByIdAsync(id);
+        if (page != null)
+        {
+            page.Title = title;
+            await pageRepository.UpdateAsync(page);
+        }
+    }
+
+    public async Task ToggleFavoriteAsync(Guid id)
+    {
+        var page = await pageRepository.GetByIdAsync(id);
+        if (page != null)
+        {
+            page.IsFavorite = !page.IsFavorite;
+            await pageRepository.UpdateAsync(page);
+        }
+    }
+
+    public async Task DeletePageAsync(Guid id)
+    {
+        await pageRepository.DeleteAsync(id);
+    }
+
+    public async Task MovePageAsync(Guid pageId, Guid? newParentId, int newSortOrder)
+    {
+        var page = await pageRepository.GetByIdAsync(pageId);
+        if (page != null)
+        {
+            page.ParentId = newParentId;
+            page.SortOrder = newSortOrder;
+            await pageRepository.UpdateAsync(page);
+        }
+    }
+
+    private static PageNode MapToNode(Page page)
+    {
+        var node = new PageNode
+        {
+            Id = page.Id,
+            Title = page.Title,
+            Icon = page.Icon,
+            IsFavorite = page.IsFavorite,
+            ParentId = page.ParentId
+        };
+
+        foreach (var child in page.Children.OrderBy(c => c.SortOrder))
+        {
+            node.Children.Add(MapToNode(child));
+        }
+
+        return node;
+    }
+}

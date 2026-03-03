@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Note.App.Views.EditorPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid Padding="48,24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Title Bar with Mode Toggle -->
+        <Grid Grid.Row="0" Margin="0,0,0,16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Page Icon -->
+            <FontIcon
+                Grid.Column="0"
+                Glyph="&#xE8A5;"
+                FontSize="24"
+                VerticalAlignment="Center"
+                Margin="0,0,12,0" />
+
+            <!-- Page Title -->
+            <TextBox
+                Grid.Column="1"
+                x:Name="TitleTextBox"
+                Text="{x:Bind ViewModel.Title, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                Style="{StaticResource PageTitleStyle}"
+                PlaceholderText="Untitled"
+                VerticalAlignment="Center" />
+
+            <!-- Mode Toggle -->
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+                <TextBlock
+                    Text="{x:Bind GetModeText(ViewModel.IsRawMode), Mode=OneWay}"
+                    VerticalAlignment="Center"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    FontSize="12" />
+                <ToggleSwitch
+                    x:Name="ModeToggle"
+                    IsOn="{x:Bind ViewModel.IsRawMode, Mode=TwoWay}"
+                    OnContent="Raw"
+                    OffContent="Preview"
+                    MinWidth="0" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Divider -->
+        <Border
+            Grid.Row="1"
+            Height="1"
+            Background="{ThemeResource DividerStrokeColorDefaultBrush}"
+            Margin="0,0,0,24" />
+
+        <!-- Content Area -->
+        <Grid Grid.Row="2">
+            <!-- Preview Mode (Default) - Using WebView2 for markdown rendering -->
+            <WebView2
+                x:Name="MarkdownPreview"
+                Visibility="{x:Bind GetPreviewVisibility(ViewModel.IsRawMode), Mode=OneWay}"
+                DefaultBackgroundColor="Transparent" />
+
+            <!-- Raw Mode -->
+            <TextBox
+                x:Name="RawEditor"
+                Visibility="{x:Bind GetRawVisibility(ViewModel.IsRawMode), Mode=OneWay}"
+                Text="{x:Bind ViewModel.Content, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                Style="{StaticResource EditorTextBoxStyle}"
+                ScrollViewer.VerticalScrollBarVisibility="Auto" />
+        </Grid>
+
+        <!-- Loading Overlay -->
+        <Grid
+            Grid.RowSpan="3"
+            x:Name="LoadingOverlay"
+            Visibility="{x:Bind ViewModel.IsLoading, Mode=OneWay}"
+            Background="{ThemeResource LayerFillColorDefaultBrush}">
+            <ProgressRing IsActive="{x:Bind ViewModel.IsLoading, Mode=OneWay}" />
+        </Grid>
+    </Grid>
+</Page>

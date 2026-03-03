@@ -1,0 +1,63 @@
+﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.UI.Xaml;
+using Note.Core.Services;
+using Note.Core.ViewModels;
+using Note.Data;
+using Note.Data.Repositories;
+using System;
+using Microsoft.EntityFrameworkCore;
+using Note.App.Services;
+using Path = System.IO.Path;
+
+// To learn more about WinUI, the WinUI project structure,
+// and more about our project templates, see: http://aka.ms/winui-project-info.
+
+namespace Note.App
+{
+    /// <summary>
+    /// Provides application-specific behavior to supplement the default Application class.
+    /// </summary>
+    public partial class App
+    {
+        private Window? window;
+        public IServiceProvider Services { get; }
+        public new static App Current => (App)Application.Current;
+
+        /// <summary>
+        /// Initializes the singleton application object.  This is the first line of authored code
+        /// executed, and as such is the logical equivalent of main() or WinMain().
+        /// </summary>
+        public App()
+        {
+            Services = ConfigureServices();
+            InitializeComponent();
+        }
+
+        /// <summary>
+        /// Invoked when the application is launched.
+        /// </summary>
+        /// <param name="args">Details about the launch request and process.</param>
+        protected override void OnLaunched(LaunchActivatedEventArgs args)
+        {
+            window = new MainWindow();
+            window.Activate();
+        }
+
+        private static IServiceProvider ConfigureServices()
+        {
+            var services = new ServiceCollection();
+
+            services.AddTransient<ShellViewModel>();
+            services.AddTransient<EditorViewModel>();
+            services.AddTransient<PageTreeViewModel>();
+            services.AddSingleton<IPageService, PageService>();
+            services.AddSingleton<IMarkdownService, MarkdownService>();
+            services.AddSingleton<IPageRepository, PageRepository>();
+            services.AddSingleton<IWorkspaceService, WorkspaceService>();
+            services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
+            services.AddTransient<NoteDbContext>(DbContextFactory.Create);
+
+            return services.BuildServiceProvider();
+        }
+    }
+}
