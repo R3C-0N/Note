@@ -6,12 +6,13 @@
   </Configurations>
   <Folder Name="/Assembly/">
     <Project Path="Note.Core/Note.Core.csproj" />
-    <Project Path="Note.Data/Note.Data.csproj">
+    <Project Path="Note.Data/Note.Data.csproj" />
+    <Project Path="Note.Migrations/Note.Migrations.csproj" />
+    <Project Path="Note.Views/Note.Views.csproj">
       <Platform Solution="*|ARM64" Project="ARM64" />
       <Platform Solution="*|x64" Project="x64" />
       <Platform Solution="*|x86" Project="x86" />
     </Project>
-    <Project Path="Note.Migrations/Note.Migrations.csproj" />
   </Folder>
   <Folder Name="/Scripts/">
     <File Path="MigrationManager/Menu.ps1" />

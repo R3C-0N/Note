@@ -27,6 +27,7 @@
     <ProjectReference Include="..\..\Note.Core\Note.Core.csproj" />
     <ProjectReference Include="..\..\Note.Data\Note.Data.csproj" />
     <ProjectReference Include="..\..\Note.Migrations\Note.Migrations.csproj" />
+    <ProjectReference Include="..\..\Note.Views\Note.Views.csproj" />
   </ItemGroup>
 
     <!-- Publish Properties -->
