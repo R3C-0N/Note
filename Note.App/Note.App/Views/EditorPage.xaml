@@ -2,11 +2,11 @@
 <Page
     x:Class="Note.App.Views.EditorPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:components="using:Note.Views.Components">
 
     <Grid Padding="48,24">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -48,95 +48,25 @@
             </StackPanel>
         </Grid>
 
-        <!-- Format Toolbar -->
-        <CommandBar
-            Grid.Row="1"
-            DefaultLabelPosition="Collapsed"
-            HorizontalAlignment="Left"
-            Margin="0,0,0,8"
-            Background="Transparent"
-            IsOpen="False">
-
-            <!-- Text Formatting -->
-            <AppBarButton x:Name="BoldButton" Icon="Bold" Label="Bold" ToolTipService.ToolTip="Bold (Ctrl+B)" Click="FormatButton_Click" Tag="Bold" />
-            <AppBarButton x:Name="ItalicButton" Icon="Italic" Label="Italic" ToolTipService.ToolTip="Italic (Ctrl+I)" Click="FormatButton_Click" Tag="Italic" />
-            <AppBarButton x:Name="StrikethroughButton" Label="Strikethrough" ToolTipService.ToolTip="Strikethrough" Click="FormatButton_Click" Tag="Strikethrough">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xEDE0;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-            <AppBarButton x:Name="CodeButton" Label="Code" ToolTipService.ToolTip="Inline Code" Click="FormatButton_Click" Tag="Code">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xE943;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-
-            <AppBarSeparator />
-
-            <!-- Headers -->
-            <AppBarButton x:Name="H1Button" Label="Heading 1" ToolTipService.ToolTip="Heading 1" Click="FormatButton_Click" Tag="H1">
-                <AppBarButton.Content>
-                    <TextBlock Text="H1" FontWeight="Bold" FontSize="14" />
-                </AppBarButton.Content>
-            </AppBarButton>
-            <AppBarButton x:Name="H2Button" Label="Heading 2" ToolTipService.ToolTip="Heading 2" Click="FormatButton_Click" Tag="H2">
-                <AppBarButton.Content>
-                    <TextBlock Text="H2" FontWeight="Bold" FontSize="12" />
-                </AppBarButton.Content>
-            </AppBarButton>
-            <AppBarButton x:Name="H3Button" Label="Heading 3" ToolTipService.ToolTip="Heading 3" Click="FormatButton_Click" Tag="H3">
-                <AppBarButton.Content>
-                    <TextBlock Text="H3" FontWeight="Bold" FontSize="10" />
-                </AppBarButton.Content>
-            </AppBarButton>
-
-            <AppBarSeparator />
-
-            <!-- Lists -->
-            <AppBarButton x:Name="BulletListButton" Icon="List" Label="Bullet List" ToolTipService.ToolTip="Bullet List" Click="FormatButton_Click" Tag="BulletList" />
-            <AppBarButton x:Name="NumberedListButton" Label="Numbered List" ToolTipService.ToolTip="Numbered List" Click="FormatButton_Click" Tag="NumberedList">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xE9D5;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-            <AppBarButton x:Name="TaskListButton" Label="Task List" ToolTipService.ToolTip="Task List" Click="FormatButton_Click" Tag="TaskList">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xE73A;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-
-            <AppBarSeparator />
-
-            <!-- Other -->
-            <AppBarButton x:Name="LinkButton" Icon="Link" Label="Link" ToolTipService.ToolTip="Insert Link (Ctrl+K)" Click="FormatButton_Click" Tag="Link" />
-            <AppBarButton x:Name="QuoteButton" Label="Quote" ToolTipService.ToolTip="Blockquote" Click="FormatButton_Click" Tag="Quote">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xE9B1;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-        </CommandBar>
-
         <!-- Divider -->
         <Border
-            Grid.Row="2"
+            Grid.Row="1"
             Height="1"
             Background="{ThemeResource DividerStrokeColorDefaultBrush}"
             Margin="0,0,0,24" />
 
-        <!-- Content Area - RichEditBox -->
-        <RichEditBox
-            Grid.Row="3"
+        <!-- RichMarkdownBox replaces CommandBar + RichEditBox -->
+        <components:RichMarkdownBox
+            Grid.Row="2"
             x:Name="Editor"
-            TextWrapping="Wrap"
-            IsSpellCheckEnabled="True"
-            SelectionHighlightColor="{ThemeResource AccentFillColorDefaultBrush}"
-            AcceptsReturn="True"
-            TextChanged="Editor_TextChanged" />
+            Markdown="{x:Bind ViewModel.Content, Mode=TwoWay}"
+            IsRawMode="{x:Bind ViewModel.IsRawMode, Mode=OneWay}"
+            ContentChanged="Editor_ContentChanged" />
 
         <!-- Loading Overlay -->
         <Grid
             Grid.Row="0"
-            Grid.RowSpan="4"
+            Grid.RowSpan="3"
             x:Name="LoadingOverlay"
             Visibility="{x:Bind ViewModel.IsLoading, Mode=OneWay}"
             Background="{ThemeResource LayerFillColorDefaultBrush}">
