@@ -20,19 +20,19 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
     {
         if (editor?.Document == null) return;
 
-        var document = editor.Document;
+        RichEditTextDocument? document = editor.Document;
         document.SetText(TextSetOptions.None, "");
 
         if (string.IsNullOrEmpty(markdown))
             return;
 
-        var lines = markdown.Split('\n');
-        var selection = document.GetRange(0, 0);
+        string[] lines = markdown.Split('\n');
+        ITextRange? selection = document.GetRange(0, 0);
 
         for (int i = 0; i < lines.Length; i++)
         {
-            var line = lines[i];
-            var isLastLine = i == lines.Length - 1;
+            string line = lines[i];
+            bool isLastLine = i == lines.Length - 1;
 
             ProcessLine(document, selection, line, isLastLine);
         }
@@ -40,8 +40,8 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
 
     private void ProcessLine(RichEditTextDocument document, ITextRange selection, string line, bool isLastLine)
     {
-        var lineContent = line;
-        var suffix = isLastLine ? "" : "\r";
+        string lineContent = line;
+        string suffix = isLastLine ? "" : "\r";
 
         // Check for headers
         if (line.StartsWith("### "))
@@ -74,7 +74,7 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
         // Check for task list
         if (line.StartsWith("- [ ] ") || line.StartsWith("- [x] ") || line.StartsWith("- [X] "))
         {
-            var isChecked = line.StartsWith("- [x] ") || line.StartsWith("- [X] ");
+            bool isChecked = line.StartsWith("- [x] ") || line.StartsWith("- [X] ");
             lineContent = line[6..];
             AppendTaskListItem(selection, lineContent, isChecked, suffix);
             return;
@@ -89,10 +89,10 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
         }
 
         // Check for numbered list
-        var numberedMatch = NumberedListRegex().Match(line);
+        Match numberedMatch = NumberedListRegex().Match(line);
         if (numberedMatch.Success)
         {
-            var number = numberedMatch.Groups[1].Value;
+            string number = numberedMatch.Groups[1].Value;
             lineContent = line[(numberedMatch.Length)..];
             AppendNumberedListItem(selection, number, lineContent, suffix);
             return;
@@ -104,14 +104,14 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
 
     private void AppendFormattedLine(ITextRange selection, string text, string suffix, float fontSize, bool bold = false, bool italic = false)
     {
-        var startPos = selection.EndPosition;
+        int startPos = selection.EndPosition;
         selection.EndOf(TextRangeUnit.Story, false);
 
         // Process inline formatting within the line
         AppendLineWithInlineFormatting(selection, text + suffix);
 
         // Apply line-level formatting
-        var lineRange = selection.GetClone();
+        ITextRange? lineRange = selection.GetClone();
         lineRange.SetRange(startPos, selection.EndPosition);
         lineRange.CharacterFormat.Size = fontSize;
         if (bold)
@@ -122,12 +122,12 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
 
     private void AppendBlockquote(ITextRange selection, string text, string suffix)
     {
-        var startPos = selection.EndPosition;
+        int startPos = selection.EndPosition;
         selection.EndOf(TextRangeUnit.Story, false);
 
         // Add indent marker
         selection.SetText(TextSetOptions.None, "\u2502 ");
-        var markerRange = selection.GetClone();
+        ITextRange? markerRange = selection.GetClone();
         markerRange.SetRange(startPos, startPos + 2);
         markerRange.CharacterFormat.ForegroundColor = Colors.Gray;
 
@@ -135,7 +135,7 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
         AppendLineWithInlineFormatting(selection, text + suffix);
 
         // Apply italic to the quote content
-        var contentRange = selection.GetClone();
+        ITextRange? contentRange = selection.GetClone();
         contentRange.SetRange(startPos + 2, selection.EndPosition);
         contentRange.CharacterFormat.Italic = FormatEffect.On;
     }
@@ -144,15 +144,15 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
     {
         selection.EndOf(TextRangeUnit.Story, false);
 
-        var checkbox = isChecked ? "\u2611 " : "\u2610 ";
-        var startPos = selection.EndPosition;
+        string checkbox = isChecked ? "\u2611 " : "\u2610 ";
+        int startPos = selection.EndPosition;
         selection.SetText(TextSetOptions.None, checkbox);
 
         AppendLineWithInlineFormatting(selection, text + suffix);
 
         if (isChecked)
         {
-            var textRange = selection.GetClone();
+            ITextRange? textRange = selection.GetClone();
             textRange.SetRange(startPos + 2, selection.EndPosition);
             textRange.CharacterFormat.Strikethrough = FormatEffect.On;
             textRange.CharacterFormat.ForegroundColor = Colors.Gray;
@@ -175,9 +175,9 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
 
     private void AppendLineWithInlineFormatting(ITextRange selection, string text)
     {
-        var segments = ParseInlineFormatting(text);
+        List<FormattedSegment> segments = ParseInlineFormatting(text);
 
-        foreach (var segment in segments)
+        foreach (FormattedSegment segment in segments)
         {
             selection.EndOf(TextRangeUnit.Story, false);
 
@@ -190,13 +190,13 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
             selection.CharacterFormat.Size = DefaultFontSize;
             selection.CharacterFormat.Name = DefaultFontFamily;
 
-            var startPos = selection.EndPosition;
+            int startPos = selection.EndPosition;
             selection.SetText(TextSetOptions.None, segment.Text);
 
             // Apply segment-specific formatting
             if (segment.IsBold || segment.IsItalic || segment.IsStrikethrough || segment.IsCode || segment.IsLink)
             {
-                var range = selection.GetClone();
+                ITextRange? range = selection.GetClone();
                 range.SetRange(startPos, selection.EndPosition);
 
                 if (segment.IsBold)
@@ -222,17 +222,17 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
 
     private List<FormattedSegment> ParseInlineFormatting(string text)
     {
-        var segments = new List<FormattedSegment>();
-        var currentPos = 0;
+        List<FormattedSegment> segments = new List<FormattedSegment>();
+        int currentPos = 0;
 
         while (currentPos < text.Length)
         {
             // Try to match inline patterns
-            var match = InlinePatternRegex().Match(text, currentPos);
+            Match match = InlinePatternRegex().Match(text, currentPos);
 
             if (match.Success && match.Index == currentPos)
             {
-                var segment = new FormattedSegment();
+                FormattedSegment segment = new FormattedSegment();
 
                 if (match.Groups["bold"].Success)
                 {
@@ -267,8 +267,8 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
             else
             {
                 // Find next match or end of string
-                var nextMatch = InlinePatternRegex().Match(text, currentPos);
-                var endPos = nextMatch.Success ? nextMatch.Index : text.Length;
+                Match nextMatch = InlinePatternRegex().Match(text, currentPos);
+                int endPos = nextMatch.Success ? nextMatch.Index : text.Length;
 
                 if (endPos > currentPos)
                 {
@@ -291,20 +291,20 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
     {
         if (editor?.Document == null) return string.Empty;
 
-        var document = editor.Document;
-        document.GetText(TextGetOptions.None, out var plainText);
+        RichEditTextDocument? document = editor.Document;
+        document.GetText(TextGetOptions.None, out string? plainText);
         if (string.IsNullOrEmpty(plainText))
             return string.Empty;
 
-        var result = new StringBuilder();
-        var lines = plainText.Split('\r');
+        StringBuilder result = new StringBuilder();
+        string[] lines = plainText.Split('\r');
 
         for (int lineIndex = 0; lineIndex < lines.Length; lineIndex++)
         {
-            var line = lines[lineIndex];
-            var lineStartPos = GetLineStartPosition(plainText, lineIndex);
+            string line = lines[lineIndex];
+            int lineStartPos = GetLineStartPosition(plainText, lineIndex);
 
-            var lineMarkdown = ExtractLineMarkdown(document, line, lineStartPos);
+            string lineMarkdown = ExtractLineMarkdown(document, line, lineStartPos);
             result.Append(lineMarkdown);
 
             if (lineIndex < lines.Length - 1)
@@ -316,10 +316,10 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
 
     private int GetLineStartPosition(string text, int lineIndex)
     {
-        var pos = 0;
+        int pos = 0;
         for (int i = 0; i < lineIndex; i++)
         {
-            var nextLineEnd = text.IndexOf('\r', pos);
+            int nextLineEnd = text.IndexOf('\r', pos);
             if (nextLineEnd == -1) break;
             pos = nextLineEnd + 1;
         }
@@ -331,17 +331,17 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
         if (string.IsNullOrEmpty(lineText))
             return string.Empty;
 
-        var result = new StringBuilder();
+        StringBuilder result = new StringBuilder();
 
         // Check for special line prefixes (bullets, checkboxes, etc.)
-        var (prefix, contentStart) = DetectLinePrefix(lineText);
+        (string prefix, int contentStart) = DetectLinePrefix(lineText);
 
         // Get formatting at start of content to detect headers
-        var contentStartPos = lineStartPos + contentStart;
-        var range = document.GetRange(contentStartPos, contentStartPos + 1);
+        int contentStartPos = lineStartPos + contentStart;
+        ITextRange? range = document.GetRange(contentStartPos, contentStartPos + 1);
 
         // Check if line is a header
-        var headerPrefix = DetectHeader(range);
+        string headerPrefix = DetectHeader(range);
         if (!string.IsNullOrEmpty(headerPrefix))
         {
             result.Append(headerPrefix);
@@ -380,7 +380,7 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
         }
 
         // Handle numbered list (already in plain form)
-        var numberedMatch = ExtractNumberedListRegex().Match(lineText);
+        Match numberedMatch = ExtractNumberedListRegex().Match(lineText);
         if (numberedMatch.Success)
         {
             result.Append(numberedMatch.Value);
@@ -400,7 +400,7 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
         if (lineText.StartsWith("\u2610 ")) return ("- [ ] ", 2);
         if (lineText.StartsWith("\u2502 ")) return ("> ", 2);
 
-        var numbered = ExtractNumberedListRegex().Match(lineText);
+        Match numbered = ExtractNumberedListRegex().Match(lineText);
         if (numbered.Success) return (numbered.Value, numbered.Length);
 
         return ("", 0);
@@ -408,8 +408,8 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
 
     private string DetectHeader(ITextRange range)
     {
-        var size = range.CharacterFormat.Size;
-        var bold = range.CharacterFormat.Bold;
+        float size = range.CharacterFormat.Size;
+        FormatEffect bold = range.CharacterFormat.Bold;
 
         if (bold == FormatEffect.On)
         {
@@ -426,26 +426,26 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
         if (string.IsNullOrEmpty(text))
             return string.Empty;
 
-        var result = new StringBuilder();
-        var i = 0;
+        StringBuilder result = new StringBuilder();
+        int i = 0;
 
         while (i < text.Length)
         {
-            var range = document.GetRange(startPos + i, startPos + i + 1);
-            var format = range.CharacterFormat;
+            ITextRange? range = document.GetRange(startPos + i, startPos + i + 1);
+            ITextCharacterFormat? format = range.CharacterFormat;
 
             // Find span with same formatting
-            var spanEnd = i + 1;
+            int spanEnd = i + 1;
             while (spanEnd < text.Length)
             {
-                var nextRange = document.GetRange(startPos + spanEnd, startPos + spanEnd + 1);
+                ITextRange? nextRange = document.GetRange(startPos + spanEnd, startPos + spanEnd + 1);
                 if (!FormatMatches(format, nextRange.CharacterFormat))
                     break;
                 spanEnd++;
             }
 
-            var spanText = text[i..spanEnd];
-            var formattedSpan = ApplyMarkdownFormatting(spanText, format);
+            string spanText = text[i..spanEnd];
+            string formattedSpan = ApplyMarkdownFormatting(spanText, format);
             result.Append(formattedSpan);
 
             i = spanEnd;
@@ -465,7 +465,7 @@ public partial class MarkdownFormattingService : IMarkdownFormattingService
 
     private string ApplyMarkdownFormatting(string text, ITextCharacterFormat format)
     {
-        var result = text;
+        string result = text;
 
         // Check for code (monospace font)
         if (format.Name?.Contains("Consolas") == true ||

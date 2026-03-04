@@ -38,14 +38,14 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         RootPages.Clear();
         FavoritePages.Clear();
 
-        var rootPages = await pageService.GetRootPagesAsync(CurrentWorkspace.Id);
-        foreach (var page in rootPages)
+        IEnumerable<PageNode> rootPages = await pageService.GetRootPagesAsync(CurrentWorkspace.Id);
+        foreach (PageNode page in rootPages)
         {
             RootPages.Add(page);
         }
 
-        var favorites = await pageService.GetFavoritePagesAsync(CurrentWorkspace.Id);
-        foreach (var favorite in favorites)
+        IEnumerable<PageNode> favorites = await pageService.GetFavoritePagesAsync(CurrentWorkspace.Id);
+        foreach (PageNode favorite in favorites)
         {
             FavoritePages.Add(favorite);
         }
@@ -56,8 +56,8 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
     {
         if (CurrentWorkspace == null) return;
 
-        var page = await pageService.CreatePageAsync(CurrentWorkspace.Id, "Untitled");
-        var node = new PageNode
+        Page page = await pageService.CreatePageAsync(CurrentWorkspace.Id, "Untitled");
+        PageNode node = new PageNode
         {
             Id = page.Id,
             Title = page.Title,
@@ -72,8 +72,8 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
     {
         if (CurrentWorkspace == null || parentNode == null) return;
 
-        var page = await pageService.CreatePageAsync(CurrentWorkspace.Id, "Untitled", parentNode.Id);
-        var node = new PageNode
+        Page page = await pageService.CreatePageAsync(CurrentWorkspace.Id, "Untitled", parentNode.Id);
+        PageNode node = new PageNode
         {
             Id = page.Id,
             Title = page.Title,
@@ -95,7 +95,7 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         // Remove from parent or root
         if (node.ParentId.HasValue)
         {
-            var parent = FindNode(RootPages, node.ParentId.Value);
+            PageNode? parent = FindNode(RootPages, node.ParentId.Value);
             parent?.Children.Remove(node);
         }
         else
@@ -104,7 +104,7 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         }
 
         // Also remove from favorites if applicable
-        var favoriteNode = FavoritePages.FirstOrDefault(f => f.Id == node.Id);
+        PageNode? favoriteNode = FavoritePages.FirstOrDefault(f => f.Id == node.Id);
         if (favoriteNode != null)
         {
             FavoritePages.Remove(favoriteNode);
@@ -139,7 +139,7 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         }
         else
         {
-            var favoriteNode = FavoritePages.FirstOrDefault(f => f.Id == node.Id);
+            PageNode? favoriteNode = FavoritePages.FirstOrDefault(f => f.Id == node.Id);
             if (favoriteNode != null)
             {
                 FavoritePages.Remove(favoriteNode);
@@ -166,8 +166,8 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         IsSearching = true;
         SearchResults.Clear();
 
-        var results = await pageService.SearchPagesAsync(CurrentWorkspace.Id, searchTerm);
-        foreach (var result in results)
+        IEnumerable<PageNode> results = await pageService.SearchPagesAsync(CurrentWorkspace.Id, searchTerm);
+        foreach (PageNode result in results)
         {
             SearchResults.Add(result);
         }
@@ -185,10 +185,10 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
 
     private static PageNode? FindNode(IEnumerable<PageNode> nodes, Guid id)
     {
-        foreach (var node in nodes)
+        foreach (PageNode node in nodes)
         {
             if (node.Id == id) return node;
-            var found = FindNode(node.Children, id);
+            PageNode? found = FindNode(node.Children, id);
             if (found != null) return found;
         }
         return null;

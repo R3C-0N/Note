@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Input;
 using Note.App.Services;
 using Note.Core.ViewModels;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace Note.App.Views;
 
@@ -102,12 +103,12 @@ public sealed partial class EditorPage : Page
         // Extract markdown from the editor
         if (ViewModel.IsRawMode)
         {
-            Editor.Document.GetText(TextGetOptions.None, out var text);
+            Editor.Document.GetText(TextGetOptions.None, out string? text);
             ViewModel.Content = text?.TrimEnd('\r') ?? string.Empty;
         }
         else
         {
-            var markdown = FormattingService.ExtractMarkdown(Editor);
+            string markdown = FormattingService.ExtractMarkdown(Editor);
             ViewModel.Content = markdown;
         }
     }
@@ -117,7 +118,7 @@ public sealed partial class EditorPage : Page
         if (sender is not AppBarButton button || button.Tag is not string format)
             return;
 
-        var selection = Editor.Document.Selection;
+        ITextSelection? selection = Editor.Document.Selection;
 
         switch (format)
         {
@@ -175,7 +176,7 @@ public sealed partial class EditorPage : Page
         if (selection.Length == 0)
         {
             // No selection - toggle format for new text at cursor
-            var format = selection.CharacterFormat;
+            ITextCharacterFormat? format = selection.CharacterFormat;
 
             switch (formatType)
             {
@@ -207,7 +208,7 @@ public sealed partial class EditorPage : Page
         }
 
         // Has selection - apply format to selection
-        var selFormat = selection.CharacterFormat;
+        ITextCharacterFormat? selFormat = selection.CharacterFormat;
 
         switch (formatType)
         {
@@ -239,8 +240,8 @@ public sealed partial class EditorPage : Page
         // If in raw mode, also update the underlying markdown
         if (ViewModel.IsRawMode)
         {
-            selection.GetText(TextGetOptions.None, out var selectedText);
-            var wrappedText = formatType switch
+            selection.GetText(TextGetOptions.None, out string? selectedText);
+            string? wrappedText = formatType switch
             {
                 FormatType.Bold => $"**{selectedText}**",
                 FormatType.Italic => $"_{selectedText}_",
@@ -259,9 +260,9 @@ public sealed partial class EditorPage : Page
 
         // Select the paragraph
         selection.EndOf(TextRangeUnit.Paragraph, true);
-        selection.GetText(TextGetOptions.None, out var lineText);
+        selection.GetText(TextGetOptions.None, out string? lineText);
 
-        var fontSize = level switch
+        float fontSize = level switch
         {
             1 => H1FontSize,
             2 => H2FontSize,
@@ -269,7 +270,7 @@ public sealed partial class EditorPage : Page
             _ => DefaultFontSize
         };
 
-        var format = selection.CharacterFormat;
+        ITextCharacterFormat? format = selection.CharacterFormat;
         format.Bold = FormatEffect.On;
         format.Size = fontSize;
         selection.CharacterFormat = format;
@@ -277,8 +278,8 @@ public sealed partial class EditorPage : Page
         // In raw mode, add markdown prefix
         if (ViewModel.IsRawMode)
         {
-            var prefix = new string('#', level) + " ";
-            var cleanLine = lineText?.TrimStart('#', ' ') ?? "";
+            string prefix = new string('#', level) + " ";
+            string cleanLine = lineText?.TrimStart('#', ' ') ?? "";
             selection.SetText(TextSetOptions.None, prefix + cleanLine);
         }
     }
@@ -287,7 +288,7 @@ public sealed partial class EditorPage : Page
     {
         // Move to start of line
         selection.StartOf(TextRangeUnit.Paragraph, false);
-        var insertPos = selection.StartPosition;
+        int insertPos = selection.StartPosition;
 
         if (ViewModel.IsRawMode)
         {
@@ -307,13 +308,13 @@ public sealed partial class EditorPage : Page
         if (selection.Length == 0)
         {
             // No selection - insert placeholder
-            var insertPos = selection.StartPosition;
+            int insertPos = selection.StartPosition;
             selection.SetText(TextSetOptions.None, ViewModel.IsRawMode ? "[link text](url)" : "link text");
 
             if (!ViewModel.IsRawMode)
             {
                 // Format as link
-                var range = Editor.Document.GetRange(insertPos, insertPos + 9);
+                ITextRange? range = Editor.Document.GetRange(insertPos, insertPos + 9);
                 range.CharacterFormat.Underline = UnderlineType.Single;
                 range.CharacterFormat.ForegroundColor = Colors.Blue;
                 range.Link = "\"url\"";
@@ -322,7 +323,7 @@ public sealed partial class EditorPage : Page
         else
         {
             // Has selection - wrap it
-            selection.GetText(TextGetOptions.None, out var selectedText);
+            selection.GetText(TextGetOptions.None, out string? selectedText);
 
             if (ViewModel.IsRawMode)
             {
@@ -340,12 +341,12 @@ public sealed partial class EditorPage : Page
 
     private async void EditorPage_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        var ctrlState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control);
-        var isCtrlDown = ctrlState.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        CoreVirtualKeyStates ctrlState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control);
+        bool isCtrlDown = ctrlState.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
 
         if (!isCtrlDown) return;
 
-        var selection = Editor.Document.Selection;
+        ITextSelection? selection = Editor.Document.Selection;
 
         switch (e.Key)
         {

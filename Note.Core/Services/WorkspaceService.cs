@@ -12,7 +12,7 @@ public class WorkspaceService(IWorkspaceRepository workspaceRepository) : IWorks
 
     public async Task<Workspace> GetOrCreateDefaultWorkspaceAsync()
     {
-        var workspace = await workspaceRepository.GetDefaultWorkspaceAsync();
+        Workspace? workspace = await workspaceRepository.GetDefaultWorkspaceAsync();
         if (workspace == null)
         {
             workspace = await workspaceRepository.AddAsync(new Workspace
@@ -35,7 +35,7 @@ public class WorkspaceService(IWorkspaceRepository workspaceRepository) : IWorks
 
     public async Task UpdateWorkspaceAsync(Guid id, string name)
     {
-        var workspace = await workspaceRepository.GetByIdAsync(id);
+        Workspace? workspace = await workspaceRepository.GetByIdAsync(id);
         if (workspace != null)
         {
             workspace.Name = name;

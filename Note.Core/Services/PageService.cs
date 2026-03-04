@@ -13,13 +13,13 @@ public class PageService(IPageRepository pageRepository) : IPageService
 
     public async Task<IEnumerable<PageNode>> GetRootPagesAsync(Guid workspaceId)
     {
-        var pages = await pageRepository.GetRootPagesAsync(workspaceId);
+        IEnumerable<Page> pages = await pageRepository.GetRootPagesAsync(workspaceId);
         return pages.Select(MapToNode).ToList();
     }
 
     public async Task<IEnumerable<PageNode>> GetFavoritePagesAsync(Guid workspaceId)
     {
-        var pages = await pageRepository.GetFavoritesAsync(workspaceId);
+        IEnumerable<Page> pages = await pageRepository.GetFavoritesAsync(workspaceId);
         return pages.Select(p => new PageNode
         {
             Id = p.Id,
@@ -35,7 +35,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
         if (string.IsNullOrWhiteSpace(searchTerm))
             return Enumerable.Empty<PageNode>();
 
-        var pages = await pageRepository.SearchAsync(workspaceId, searchTerm);
+        IEnumerable<Page> pages = await pageRepository.SearchAsync(workspaceId, searchTerm);
         return pages.Select(p => new PageNode
         {
             Id = p.Id,
@@ -48,9 +48,9 @@ public class PageService(IPageRepository pageRepository) : IPageService
 
     public async Task<Page> CreatePageAsync(Guid workspaceId, string title, Guid? parentId = null)
     {
-        var sortOrder = await pageRepository.GetNextSortOrderAsync(workspaceId, parentId);
+        int sortOrder = await pageRepository.GetNextSortOrderAsync(workspaceId, parentId);
 
-        var page = new Page
+        Page page = new Page
         {
             Title = title,
             Content = string.Empty,
@@ -64,7 +64,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
 
     public async Task UpdatePageContentAsync(Guid id, string content)
     {
-        var page = await pageRepository.GetByIdAsync(id);
+        Page? page = await pageRepository.GetByIdAsync(id);
         if (page != null)
         {
             page.Content = content;
@@ -74,7 +74,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
 
     public async Task UpdatePageTitleAsync(Guid id, string title)
     {
-        var page = await pageRepository.GetByIdAsync(id);
+        Page? page = await pageRepository.GetByIdAsync(id);
         if (page != null)
         {
             page.Title = title;
@@ -84,7 +84,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
 
     public async Task ToggleFavoriteAsync(Guid id)
     {
-        var page = await pageRepository.GetByIdAsync(id);
+        Page? page = await pageRepository.GetByIdAsync(id);
         if (page != null)
         {
             page.IsFavorite = !page.IsFavorite;
@@ -99,7 +99,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
 
     public async Task MovePageAsync(Guid pageId, Guid? newParentId, int newSortOrder)
     {
-        var page = await pageRepository.GetByIdAsync(pageId);
+        Page? page = await pageRepository.GetByIdAsync(pageId);
         if (page != null)
         {
             page.ParentId = newParentId;
@@ -110,7 +110,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
 
     private static PageNode MapToNode(Page page)
     {
-        var node = new PageNode
+        PageNode node = new PageNode
         {
             Id = page.Id,
             Title = page.Title,
@@ -119,7 +119,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
             ParentId = page.ParentId
         };
 
-        foreach (var child in page.Children.OrderBy(c => c.SortOrder))
+        foreach (Page child in page.Children.OrderBy(c => c.SortOrder))
         {
             node.Children.Add(MapToNode(child));
         }

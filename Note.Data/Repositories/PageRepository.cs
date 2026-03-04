@@ -46,7 +46,7 @@ public class PageRepository(NoteDbContext context) : IPageRepository
 
     public async Task<IEnumerable<Page>> SearchAsync(Guid workspaceId, string searchTerm)
     {
-        var term = searchTerm.ToLowerInvariant();
+        string term = searchTerm.ToLowerInvariant();
         return await context.Pages
             .Where(p => p.WorkspaceId == workspaceId &&
                        (p.Title.ToLower().Contains(term) ||
@@ -76,7 +76,7 @@ public class PageRepository(NoteDbContext context) : IPageRepository
 
     public async Task DeleteAsync(Guid id)
     {
-        var page = await context.Pages
+        Page? page = await context.Pages
             .Include(p => p.Children)
             .FirstOrDefaultAsync(p => p.Id == id);
 
@@ -91,9 +91,9 @@ public class PageRepository(NoteDbContext context) : IPageRepository
 
     private async Task DeleteChildrenRecursive(IEnumerable<Page> children)
     {
-        foreach (var child in children)
+        foreach (Page child in children)
         {
-            var childWithChildren = await context.Pages
+            Page? childWithChildren = await context.Pages
                 .Include(p => p.Children)
                 .FirstOrDefaultAsync(p => p.Id == child.Id);
 
@@ -107,7 +107,7 @@ public class PageRepository(NoteDbContext context) : IPageRepository
 
     public async Task<int> GetNextSortOrderAsync(Guid workspaceId, Guid? parentId)
     {
-        var maxSortOrder = await context.Pages
+        int maxSortOrder = await context.Pages
             .Where(p => p.WorkspaceId == workspaceId && p.ParentId == parentId)
             .MaxAsync(p => (int?)p.SortOrder) ?? -1;
         return maxSortOrder + 1;

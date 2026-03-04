@@ -43,7 +43,7 @@ namespace Note.App
 
         private static IServiceProvider ConfigureServices()
         {
-            var services = new ServiceCollection();
+            ServiceCollection services = new ServiceCollection();
 
             services.AddTransient<ShellViewModel>();
             services.AddTransient<EditorViewModel>();
