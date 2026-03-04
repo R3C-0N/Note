@@ -8,74 +8,14 @@
     mc:Ignorable="d">
 
     <Grid>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
+        <!-- Loading indicator -->
+        <ProgressRing x:Name="LoadingIndicator"
+            IsActive="True"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center" />
 
-        <!-- Toolbar (visibility controlled by Options) -->
-        <CommandBar x:Name="Toolbar" Grid.Row="0"
-            DefaultLabelPosition="Collapsed"
-            Background="Transparent"
-            IsOpen="False">
-
-            <!-- Inline formatting buttons -->
-            <AppBarButton x:Name="BoldButton" Icon="Bold" ToolTipService.ToolTip="Bold (Ctrl+B)" Click="OnFormatButtonClick" Tag="Bold" />
-            <AppBarButton x:Name="ItalicButton" Icon="Italic" ToolTipService.ToolTip="Italic (Ctrl+I)" Click="OnFormatButtonClick" Tag="Italic" />
-            <AppBarButton x:Name="StrikethroughButton" ToolTipService.ToolTip="Strikethrough" Click="OnFormatButtonClick" Tag="Strikethrough">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xEDE0;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-            <AppBarButton x:Name="CodeButton" ToolTipService.ToolTip="Code" Click="OnFormatButtonClick" Tag="Code">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xE943;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-
-            <AppBarSeparator x:Name="InlineSeparator" />
-
-            <!-- Header buttons -->
-            <AppBarButton x:Name="H1Button" ToolTipService.ToolTip="Heading 1" Click="OnFormatButtonClick" Tag="H1">
-                <TextBlock Text="H1" FontWeight="Bold" FontSize="14" />
-            </AppBarButton>
-            <AppBarButton x:Name="H2Button" ToolTipService.ToolTip="Heading 2" Click="OnFormatButtonClick" Tag="H2">
-                <TextBlock Text="H2" FontWeight="Bold" FontSize="14" />
-            </AppBarButton>
-            <AppBarButton x:Name="H3Button" ToolTipService.ToolTip="Heading 3" Click="OnFormatButtonClick" Tag="H3">
-                <TextBlock Text="H3" FontWeight="Bold" FontSize="14" />
-            </AppBarButton>
-
-            <AppBarSeparator x:Name="HeaderSeparator" />
-
-            <!-- List buttons -->
-            <AppBarButton x:Name="BulletListButton" Icon="List" ToolTipService.ToolTip="Bullet List" Click="OnFormatButtonClick" Tag="BulletList" />
-            <AppBarButton x:Name="NumberedListButton" ToolTipService.ToolTip="Numbered List" Click="OnFormatButtonClick" Tag="NumberedList">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xE9D5;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-            <AppBarButton x:Name="TaskListButton" ToolTipService.ToolTip="Task List" Click="OnFormatButtonClick" Tag="TaskList">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xE73A;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-
-            <AppBarSeparator x:Name="ListSeparator" />
-
-            <!-- Other buttons -->
-            <AppBarButton x:Name="LinkButton" Icon="Link" ToolTipService.ToolTip="Link" Click="OnFormatButtonClick" Tag="Link" />
-            <AppBarButton x:Name="QuoteButton" ToolTipService.ToolTip="Quote" Click="OnFormatButtonClick" Tag="Quote">
-                <AppBarButton.Icon>
-                    <FontIcon Glyph="&#xE9B1;" />
-                </AppBarButton.Icon>
-            </AppBarButton>
-        </CommandBar>
-
-        <!-- Editor -->
-        <RichEditBox x:Name="Editor" Grid.Row="1"
-            TextWrapping="Wrap"
-            AcceptsReturn="True"
-            TextChanged="OnTextChanged" />
+        <!-- WebView2 Editor -->
+        <WebView2 x:Name="EditorWebView"
+            Visibility="Collapsed" />
     </Grid>
 </UserControl>
