@@ -11,9 +11,6 @@
     <WinUISDKReferences>false</WinUISDKReferences>
     <Nullable>enable</Nullable>
   </PropertyGroup>
-  <ItemGroup>
-    <None Remove="Views\Components\RichMarkdownEditor.xaml" />
-  </ItemGroup>
 
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
@@ -30,12 +27,6 @@
     <ProjectReference Include="..\..\Note.Core\Note.Core.csproj" />
     <ProjectReference Include="..\..\Note.Data\Note.Data.csproj" />
     <ProjectReference Include="..\..\Note.Migrations\Note.Migrations.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Page Update="Views\Components\RichMarkdownEditor.xaml">
-      <Generator>MSBuild:Compile</Generator>
-    </Page>
   </ItemGroup>
 
     <!-- Publish Properties -->
