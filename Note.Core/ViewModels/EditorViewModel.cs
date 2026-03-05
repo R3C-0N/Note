@@ -31,6 +31,8 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
 
     public PageNode? CurrentNode { get; set; }
     public event Action<PageNode>? OnFavoriteToggle;
+    public event Action<(string newTitle, string originalTitle)>? OnTitleChange;
+
     private string originalContent = string.Empty;
     private string originalTitle = string.Empty;
 
@@ -80,6 +82,7 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
     partial void OnTitleChanged(string value)
     {
         HasUnsavedChanges = Content != originalContent || value != originalTitle;
+        OnTitleChange?.Invoke((Title, originalTitle));
     }
 
     partial void OnIsRawModeChanged(bool value)
@@ -117,6 +120,7 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
             await pageService.UpdatePageTitleAsync(CurrentPage.Id, Title);
             CurrentPage.Title = Title;
             originalTitle = Title;
+            if (CurrentNode != null) CurrentNode.Title = Title;
         }
 
         if (Content != originalContent)
