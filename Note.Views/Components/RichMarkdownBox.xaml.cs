@@ -366,10 +366,10 @@ public sealed partial class RichMarkdownBox : UserControl
 
                 editor.on('change', () => {{
                     if (isReady) {{
-                        window.chrome.webview.postMessage(JSON.stringify({{
+                        window.chrome.webview.postMessage({{
                             type: 'contentChanged',
                             markdown: editor.getMarkdown()
-                        }}));
+                        }});
                     }}
                 }});
 
@@ -428,7 +428,7 @@ public sealed partial class RichMarkdownBox : UserControl
                 }};
 
                 isReady = true;
-                window.chrome.webview.postMessage(JSON.stringify({{ type: 'ready' }}));
+                window.chrome.webview.postMessage({{ type: 'ready' }});
             }} catch (e) {{
                 console.error('Editor initialization failed:', e);
             }}
