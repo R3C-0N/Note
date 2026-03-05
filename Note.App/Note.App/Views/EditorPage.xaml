@@ -37,8 +37,15 @@
                 PlaceholderText="Untitled"
                 VerticalAlignment="Center" />
 
-            <!-- Mode Toggle -->
+            <!-- Toolbar -->
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+                <ToggleButton
+                    IsChecked="{x:Bind ViewModel.IsFavorite, Mode=OneWay}"
+                    Command="{x:Bind ViewModel.ToggleFavoriteCommand}"
+                    ToolTipService.ToolTip="Toggle Favorite"
+                    VerticalAlignment="Center">
+                    <FontIcon Glyph="{x:Bind GetFavoriteGlyph(ViewModel.IsFavorite), Mode=OneWay}" FontSize="16" />
+                </ToggleButton>
                 <ToggleSwitch
                     x:Name="ModeToggle"
                     IsOn="{x:Bind ViewModel.IsRawMode, Mode=TwoWay}"

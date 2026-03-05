@@ -82,4 +82,7 @@ public sealed partial class EditorPage : Page
 
     public string GetModeText(bool isRawMode) =>
         isRawMode ? "Editing" : "Viewing";
+
+    public string GetFavoriteGlyph(bool isFavorite) =>
+        isFavorite ? "\uE735" : "\uE734";
 }

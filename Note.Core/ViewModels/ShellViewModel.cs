@@ -128,13 +128,7 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         {
             if (!FavoritePages.Any(f => f.Id == node.Id))
             {
-                FavoritePages.Add(new PageNode
-                {
-                    Id = node.Id,
-                    Title = node.Title,
-                    Icon = node.Icon,
-                    IsFavorite = true
-                });
+                FavoritePages.Add(node);
             }
         }
         else

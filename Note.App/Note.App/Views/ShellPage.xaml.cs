@@ -51,6 +51,7 @@ public sealed partial class ShellPage
         if (editorPage == null)
         {
             editorPage = new EditorPage();
+            editorPage.ViewModel.OnFavoriteToggle += pageNode => ViewModel.ToggleFavoriteCommand.Execute(pageNode);
             ContentFrame.Content = editorPage;
         }
 

@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Note.Core.Models;
 using Note.Core.Services;
 using Note.Data.Models;
 
@@ -25,6 +26,11 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
     [ObservableProperty]
     private bool isLoading;
 
+    [ObservableProperty]
+    private bool isFavorite;
+
+    public PageNode? CurrentNode { get; set; }
+    public event Action<PageNode>? OnFavoriteToggle;
     private string originalContent = string.Empty;
     private string originalTitle = string.Empty;
 
@@ -40,6 +46,7 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
                 await SaveAsync();
             }
 
+            IsFavorite = CurrentNode?.IsFavorite ?? false;
             CurrentPage = await pageService.GetPageAsync(pageId);
             if (CurrentPage != null)
             {
@@ -84,6 +91,14 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
         {
 
         }
+    }
+
+    [RelayCommand]
+    private void ToggleFavorite()
+    {
+        if (CurrentNode == null) return;
+        IsFavorite = !IsFavorite;
+        OnFavoriteToggle?.Invoke(CurrentNode);
     }
 
     [RelayCommand]
