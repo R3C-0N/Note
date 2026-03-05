@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
@@ -122,7 +124,7 @@ public sealed partial class RichMarkdownBox : UserControl
             EditorWebView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
             EditorWebView.NavigationCompleted += OnNavigationCompleted;
 
-            string html = BuildEditorHtml();
+            string html = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "editor.html"));
             EditorWebView.NavigateToString(html);
         }
         catch (Exception)
@@ -144,13 +146,26 @@ public sealed partial class RichMarkdownBox : UserControl
         _isInitializing = false;
     }
 
-    private void OnNavigationCompleted(WebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
+    private async void OnNavigationCompleted(WebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
     {
         if (!args.IsSuccess)
         {
             _isInitializing = false;
             LoadingIndicator.IsActive = false;
+            return;
         }
+
+        RichMarkdownBoxOptions options = Options ?? new RichMarkdownBoxOptions();
+        var config = new
+        {
+            initialMode = IsRawMode ? "markdown" : "wysiwyg",
+            initialMarkdown = Markdown ?? string.Empty,
+            toolbarItems = BuildToolbarItems(options),
+            showToolbar = options.ShowToolbar,
+            placeholder = options.PlaceholderText
+        };
+        string configJson = JsonSerializer.Serialize(config);
+        await EditorWebView.ExecuteScriptAsync($"window.initEditor({configJson})");
     }
 
     private void OnWebMessageReceived(CoreWebView2 sender, CoreWebView2WebMessageReceivedEventArgs args)
@@ -185,7 +200,7 @@ public sealed partial class RichMarkdownBox : UserControl
 
     private static void OnOptionsChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        // Options are applied at initialization time via BuildEditorHtml
+        // Options are applied at initialization time via window.initEditor(config)
         // Runtime changes would require re-initializing the editor
     }
 
@@ -310,177 +325,37 @@ public sealed partial class RichMarkdownBox : UserControl
         }
     }
 
-    private string BuildEditorHtml()
+    private static List<List<string>> BuildToolbarItems(RichMarkdownBoxOptions options)
     {
-        RichMarkdownBoxOptions options = Options ?? new RichMarkdownBoxOptions();
-        string toolbarItems = BuildToolbarItems(options);
-        string initialMode = IsRawMode ? "markdown" : "wysiwyg";
-        string initialMarkdown = JsonSerializer.Serialize(Markdown ?? string.Empty);
-
-        return $@"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset=""utf-8"">
-    <meta name=""viewport"" content=""width=device-width, initial-scale=1"">
-    <link rel=""stylesheet"" href=""https://uicdn.toast.com/editor/latest/toastui-editor.min.css"" />
-    <style>
-        * {{
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }}
-        html, body {{
-            height: 100%;
-            overflow: hidden;
-        }}
-        #editor {{
-            height: 100%;
-        }}
-        .toastui-editor-defaultUI {{
-            height: 100% !important;
-        }}
-        .toastui-editor-defaultUI-toolbar {{
-            display: {(options.ShowToolbar ? "block" : "none")};
-        }}
-    </style>
-</head>
-<body>
-    <div id=""editor""></div>
-    <script src=""https://uicdn.toast.com/editor/latest/toastui-editor-all.min.js""></script>
-    <script>
-        let editor;
-        let isReady = false;
-
-        function initEditor() {{
-            try {{
-                editor = new toastui.Editor({{
-                    el: document.querySelector('#editor'),
-                    height: '100%',
-                    initialEditType: '{initialMode}',
-                    initialValue: {initialMarkdown},
-                    previewStyle: 'tab',
-                    usageStatistics: false,
-                    toolbarItems: {toolbarItems},
-                    placeholder: {JsonSerializer.Serialize(options.PlaceholderText)}
-                }});
-
-                editor.on('change', () => {{
-                    if (isReady) {{
-                        window.chrome.webview.postMessage({{
-                            type: 'contentChanged',
-                            markdown: editor.getMarkdown()
-                        }});
-                    }}
-                }});
-
-                window.setMarkdown = (md) => {{
-                    if (editor) {{
-                        editor.setMarkdown(md, false);
-                    }}
-                }};
-
-                window.setMode = (isRaw) => {{
-                    if (editor) {{
-                        editor.changeMode(isRaw ? 'markdown' : 'wysiwyg');
-                    }}
-                }};
-
-                window.applyFormat = (type) => {{
-                    if (!editor) return;
-                    switch (type) {{
-                        case 'Bold':
-                            editor.exec('bold');
-                            break;
-                        case 'Italic':
-                            editor.exec('italic');
-                            break;
-                        case 'Strikethrough':
-                            editor.exec('strike');
-                            break;
-                        case 'Code':
-                            editor.exec('code');
-                            break;
-                        case 'Link':
-                            editor.exec('addLink', {{ linkUrl: 'url', linkText: 'link text' }});
-                            break;
-                        case 'H1':
-                            editor.exec('heading', {{ level: 1 }});
-                            break;
-                        case 'H2':
-                            editor.exec('heading', {{ level: 2 }});
-                            break;
-                        case 'H3':
-                            editor.exec('heading', {{ level: 3 }});
-                            break;
-                        case 'BulletList':
-                            editor.exec('bulletList');
-                            break;
-                        case 'NumberedList':
-                            editor.exec('orderedList');
-                            break;
-                        case 'TaskList':
-                            editor.exec('taskList');
-                            break;
-                        case 'Quote':
-                            editor.exec('blockQuote');
-                            break;
-                    }}
-                }};
-
-                isReady = true;
-                window.chrome.webview.postMessage({{ type: 'ready' }});
-            }} catch (e) {{
-                console.error('Editor initialization failed:', e);
-            }}
-        }}
-
-        // Wait for DOM and script to be ready
-        if (typeof toastui !== 'undefined') {{
-            initEditor();
-        }} else {{
-            window.addEventListener('load', initEditor);
-        }}
-    </script>
-</body>
-</html>";
-    }
-
-    private static string BuildToolbarItems(RichMarkdownBoxOptions options)
-    {
-        var groups = new System.Collections.Generic.List<string>();
+        var groups = new List<List<string>>();
 
         // Inline formatting group
-        var inlineItems = new System.Collections.Generic.List<string>();
-        if (options.ShowBold) inlineItems.Add("'bold'");
-        if (options.ShowItalic) inlineItems.Add("'italic'");
-        if (options.ShowStrikethrough) inlineItems.Add("'strike'");
-        if (options.ShowCode) inlineItems.Add("'code'");
-        if (inlineItems.Count > 0)
-            groups.Add($"[{string.Join(", ", inlineItems)}]");
+        var inlineItems = new List<string>();
+        if (options.ShowBold) inlineItems.Add("bold");
+        if (options.ShowItalic) inlineItems.Add("italic");
+        if (options.ShowStrikethrough) inlineItems.Add("strike");
+        if (options.ShowCode) inlineItems.Add("code");
+        if (inlineItems.Count > 0) groups.Add(inlineItems);
 
         // Header group
-        var headerItems = new System.Collections.Generic.List<string>();
-        if (options.ShowH1 || options.ShowH2 || options.ShowH3)
-            headerItems.Add("'heading'");
-        if (headerItems.Count > 0)
-            groups.Add($"[{string.Join(", ", headerItems)}]");
+        var headerItems = new List<string>();
+        if (options.ShowH1 || options.ShowH2 || options.ShowH3) headerItems.Add("heading");
+        if (headerItems.Count > 0) groups.Add(headerItems);
 
         // List group
-        var listItems = new System.Collections.Generic.List<string>();
-        if (options.ShowBulletList) listItems.Add("'ul'");
-        if (options.ShowNumberedList) listItems.Add("'ol'");
-        if (options.ShowTaskList) listItems.Add("'task'");
-        if (listItems.Count > 0)
-            groups.Add($"[{string.Join(", ", listItems)}]");
+        var listItems = new List<string>();
+        if (options.ShowBulletList) listItems.Add("ul");
+        if (options.ShowNumberedList) listItems.Add("ol");
+        if (options.ShowTaskList) listItems.Add("task");
+        if (listItems.Count > 0) groups.Add(listItems);
 
         // Other group
-        var otherItems = new System.Collections.Generic.List<string>();
-        if (options.ShowLink) otherItems.Add("'link'");
-        if (options.ShowQuote) otherItems.Add("'quote'");
-        if (otherItems.Count > 0)
-            groups.Add($"[{string.Join(", ", otherItems)}]");
+        var otherItems = new List<string>();
+        if (options.ShowLink) otherItems.Add("link");
+        if (options.ShowQuote) otherItems.Add("quote");
+        if (otherItems.Count > 0) groups.Add(otherItems);
 
-        return $"[{string.Join(", ", groups)}]";
+        return groups;
     }
 
     #endregion
