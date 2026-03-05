@@ -10,7 +10,7 @@ using Microsoft.Web.WebView2.Core;
 
 namespace Note.Views.Components;
 
-public sealed partial class RichMarkdownBox : UserControl
+public sealed partial class RichMarkdownBox : UserControl, IDisposable
 {
     private bool _isInitializing;
     private bool _isWebViewReady;
@@ -136,18 +136,23 @@ public sealed partial class RichMarkdownBox : UserControl
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
-        if (EditorWebView.CoreWebView2 != null)
-        {
-            EditorWebView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
-        }
-        EditorWebView.NavigationCompleted -= OnNavigationCompleted;
-
         _isWebViewReady = false;
         _isInitializing = false;
+
+        try
+        {
+            if (EditorWebView.CoreWebView2 != null)
+                EditorWebView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
+            EditorWebView.NavigationCompleted -= OnNavigationCompleted;
+        }
+        catch { }
     }
 
     private async void OnNavigationCompleted(WebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
     {
+        if (!IsLoaded || !_isInitializing)
+            return;
+
         if (!args.IsSuccess)
         {
             _isInitializing = false;
@@ -165,11 +170,18 @@ public sealed partial class RichMarkdownBox : UserControl
             placeholder = options.PlaceholderText
         };
         string configJson = JsonSerializer.Serialize(config);
-        await EditorWebView.ExecuteScriptAsync($"window.initEditor({configJson})");
+        try
+        {
+            await EditorWebView.ExecuteScriptAsync($"window.initEditor({configJson})");
+        }
+        catch { }
     }
 
     private void OnWebMessageReceived(CoreWebView2 sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
+        if (!IsLoaded)
+            return;
+
         try
         {
             string message = args.WebMessageAsJson;
@@ -226,6 +238,9 @@ public sealed partial class RichMarkdownBox : UserControl
 
     private async Task HandleEditorReadyAsync()
     {
+        if (!IsLoaded)
+            return;
+
         _isWebViewReady = true;
         _isInitializing = false;
 
@@ -359,4 +374,10 @@ public sealed partial class RichMarkdownBox : UserControl
     }
 
     #endregion
+
+    public void Dispose()
+    {
+        EditorWebView.Dispatcher.StopProcessEvents();
+        EditorWebView.Close();
+    }
 }
