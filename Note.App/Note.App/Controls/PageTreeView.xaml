@@ -9,20 +9,36 @@
         x:Name="Tree"
         SelectionMode="Single"
         ItemInvoked="Tree_ItemInvoked">
+        <TreeView.Resources>
+            <Thickness x:Key="TreeViewItemMargin">0</Thickness>
+            <Thickness x:Key="TreeViewItemPresenterPadding">0</Thickness>
+            <x:Double x:Key="TreeViewItemHeight">10</x:Double>
+        </TreeView.Resources>
+        <TreeView.ItemContainerStyle>
+            <Style TargetType="TreeViewItem">
+                <Setter Property="Height" Value="24"/>
+                <Setter Property="MinHeight" Value="20"/>
+                <Setter Property="Margin" Value="0"/>
+                <Setter Property="Padding" Value="0"/>
+            </Style>
+        </TreeView.ItemContainerStyle>
         <TreeView.ItemTemplate>
             <DataTemplate x:DataType="models:PageNode">
                 <TreeViewItem
+                    MinHeight="8"
+                    Padding="0"
+                    Margin="0"
+                    
                     ItemsSource="{x:Bind Children, Mode=OneWay}"
                     IsExpanded="{x:Bind IsExpanded, Mode=TwoWay}">
                     <StackPanel
                         Orientation="Horizontal"
-                        Padding="0,2"
                         Tag="{x:Bind}"
                         RightTapped="Item_RightTapped">
                         <Button
                             Tag="{x:Bind}"
                             Click="IconButton_Click"
-                            Padding="2"
+                            Padding="0"
                             MinWidth="0"
                             MinHeight="0"
                             VerticalAlignment="Center"
@@ -37,13 +53,12 @@
                         </Button>
                         <TextBlock
                             Text="{x:Bind Title, Mode=OneWay}"
-                            FontSize="13"
+                            FontSize="14"
                             VerticalAlignment="Center" />
                         <FontIcon
                             Glyph="&#xE735;"
                             FontSize="10"
                             Foreground="{ThemeResource SystemAccentColor}"
-                            Margin="6,0,0,0"
                             Visibility="{x:Bind IsFavorite, Mode=OneWay}" />
                     </StackPanel>
                 </TreeViewItem>

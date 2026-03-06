@@ -119,7 +119,6 @@
             <!-- Tab View (always in the tree so WebView2 gets real layout bounds) -->
             <TabView
                 VerticalAlignment="Stretch"
-                Padding="0,0,0,100px"
                 x:Name="PageTabView"
                 IsAddTabButtonVisible="False"
                 TabCloseRequested="TabView_TabCloseRequested" />
