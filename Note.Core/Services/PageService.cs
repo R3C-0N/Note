@@ -26,6 +26,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
             Title = p.Title,
             Icon = p.Icon,
             IsFavorite = true,
+            IsFolder = p.IsFolder,
             ParentId = p.ParentId
         }).ToList();
     }
@@ -42,6 +43,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
             Title = p.Title,
             Icon = p.Icon,
             IsFavorite = p.IsFavorite,
+            IsFolder = p.IsFolder,
             ParentId = p.ParentId
         }).ToList();
     }
@@ -60,6 +62,34 @@ public class PageService(IPageRepository pageRepository) : IPageService
         };
 
         return await pageRepository.AddAsync(page);
+    }
+
+    public async Task<Page> CreateFolderAsync(Guid workspaceId, string title, Guid? parentId = null)
+    {
+        int sortOrder = await pageRepository.GetNextSortOrderAsync(workspaceId, parentId);
+
+        Page page = new Page
+        {
+            Title = title,
+            Content = string.Empty,
+            Icon = "\U0001F4C1",
+            IsFolder = true,
+            WorkspaceId = workspaceId,
+            ParentId = parentId,
+            SortOrder = sortOrder
+        };
+
+        return await pageRepository.AddAsync(page);
+    }
+
+    public async Task UpdateIconAsync(Guid id, string icon)
+    {
+        Page? page = await pageRepository.GetByIdAsync(id);
+        if (page != null)
+        {
+            page.Icon = icon;
+            await pageRepository.UpdateAsync(page);
+        }
     }
 
     public async Task UpdatePageContentAsync(Guid id, string content)
@@ -116,6 +146,7 @@ public class PageService(IPageRepository pageRepository) : IPageService
             Title = page.Title,
             Icon = page.Icon,
             IsFavorite = page.IsFavorite,
+            IsFolder = page.IsFolder,
             ParentId = page.ParentId
         };
 

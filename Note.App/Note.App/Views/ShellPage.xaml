@@ -12,6 +12,7 @@
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
+
         <!-- Sidebar -->
         <Grid Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,1,0">
             <Grid.RowDefinitions>
@@ -23,9 +24,9 @@
             </Grid.RowDefinitions>
 
             <!-- App Title -->
-            <StackPanel Grid.Row="0" Orientation="Horizontal" Padding="16,12">
-                <FontIcon Glyph="&#xE8F1;" FontSize="20" Margin="0,0,8,0" />
-                <TextBlock Text="Note" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <StackPanel Grid.Row="0" Orientation="Horizontal" Padding="16,10" Spacing="8">
+                <FontIcon Glyph="&#xE8F1;" FontSize="18" VerticalAlignment="Center" />
+                <TextBlock Text="Note" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
             </StackPanel>
 
             <!-- Search Box -->
@@ -45,12 +46,18 @@
                     ItemsSource="{x:Bind ViewModel.FavoritePages, Mode=OneWay}"
                     SelectionMode="Single"
                     SelectionChanged="FavoritesList_SelectionChanged"
+                    ItemContainerStyle="{StaticResource SidebarListItemStyle}"
                     Padding="8,0">
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="models:PageNode">
-                            <StackPanel Orientation="Horizontal" Padding="4,6">
-                                <FontIcon Glyph="{x:Bind Icon, Mode=OneWay}" FontSize="16" Margin="0,0,8,0" />
-                                <TextBlock Text="{x:Bind Title, Mode=OneWay}" VerticalAlignment="Center" />
+                            <StackPanel Orientation="Horizontal" Padding="4,4">
+                                <TextBlock
+                                    Text="{x:Bind Icon, Mode=OneWay}"
+                                    FontFamily="Segoe UI Emoji, Segoe MDL2 Assets"
+                                    FontSize="14"
+                                    VerticalAlignment="Center"
+                                    Margin="0,0,8,0" />
+                                <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" />
                             </StackPanel>
                         </DataTemplate>
                     </ListView.ItemTemplate>
@@ -76,43 +83,88 @@
                 ItemsSource="{x:Bind ViewModel.SearchResults, Mode=OneWay}"
                 SelectionMode="Single"
                 SelectionChanged="SearchResultsList_SelectionChanged"
+                ItemContainerStyle="{StaticResource SidebarListItemStyle}"
                 Padding="8,0">
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="models:PageNode">
-                        <StackPanel Orientation="Horizontal" Padding="4,6">
-                            <FontIcon Glyph="{x:Bind Icon, Mode=OneWay}" FontSize="16" Margin="0,0,8,0" />
-                            <TextBlock Text="{x:Bind Title, Mode=OneWay}" VerticalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" Padding="4,4">
+                            <TextBlock
+                                Text="{x:Bind Icon, Mode=OneWay}"
+                                FontFamily="Segoe UI Emoji, Segoe MDL2 Assets"
+                                FontSize="14"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+                            <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" />
                         </StackPanel>
                     </DataTemplate>
                 </ListView.ItemTemplate>
             </ListView>
 
-            <!-- New Page Button -->
-            <Button
-                Grid.Row="4"
-                Content="+ New Page"
-                HorizontalAlignment="Stretch"
-                Margin="12"
-                Command="{x:Bind ViewModel.CreatePageCommand}" />
+            <!-- New Button + Settings Button -->
+            <Grid Grid.Row="4" Margin="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <SplitButton
+                    Grid.Column="0"
+                    Content="+ New"
+                    HorizontalAlignment="Stretch"
+                    Click="SplitButton_Click">
+                    <SplitButton.Flyout>
+                        <MenuFlyout>
+                            <MenuFlyoutItem Text="New Page" Click="NewPage_Click" />
+                            <MenuFlyoutItem Text="New Folder" Click="NewFolder_Click" />
+                        </MenuFlyout>
+                    </SplitButton.Flyout>
+                </SplitButton>
+
+                <Button
+                    Grid.Column="1"
+                    x:Name="SettingsButton"
+                    Click="SettingsButton_Click"
+                    ToolTipService.ToolTip="Settings"
+                    Padding="8"
+                    MinWidth="0"
+                    VerticalAlignment="Stretch"
+                    Margin="8,0,0,0">
+                    <FontIcon Glyph="&#xE713;" FontSize="16" />
+                </Button>
+            </Grid>
         </Grid>
 
         <!-- Content Area -->
         <Grid Grid.Column="1">
-            <!-- Editor Page -->
-            <Frame x:Name="ContentFrame" />
+            <!-- Tab View (always in the tree so WebView2 gets real layout bounds) -->
+            <TabView
+                VerticalAlignment="Stretch"
+                x:Name="PageTabView"
+                IsAddTabButtonVisible="False"
+                TabCloseRequested="TabView_TabCloseRequested" />
 
-            <!-- Empty State -->
+            <!-- Empty State overlay (sits on top when no tabs are open) -->
             <StackPanel
                 x:Name="EmptyState"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
-                Visibility="Visible">
-                <FontIcon Glyph="&#xE8A5;" FontSize="64" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <TextBlock
-                    Text="Select a page or create a new one"
-                    FontSize="16"
-                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                    Margin="0,16,0,0" />
+                Visibility="Visible"
+                Canvas.ZIndex="1"
+                Spacing="8"
+                Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+                <Border Width="88" Height="88" CornerRadius="44"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        HorizontalAlignment="Center" Margin="0,0,0,8">
+                    <FontIcon Glyph="&#xE8A5;" FontSize="36"
+                              Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                              VerticalAlignment="Center" HorizontalAlignment="Center" />
+                </Border>
+                <TextBlock Text="No page open" FontSize="17" FontWeight="SemiBold"
+                           HorizontalAlignment="Center" />
+                <TextBlock Text="Select a page from the sidebar&#x0a;or create a new one with + New"
+                           FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           HorizontalAlignment="Center" TextAlignment="Center"
+                           TextWrapping="Wrap" MaxWidth="260" />
             </StackPanel>
         </Grid>
     </Grid>

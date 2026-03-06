@@ -21,6 +21,9 @@ public partial class PageNode : ObservableObject
     private bool isFavorite;
 
     [ObservableProperty]
+    private bool isFolder;
+
+    [ObservableProperty]
     private bool isExpanded;
 
     [ObservableProperty]

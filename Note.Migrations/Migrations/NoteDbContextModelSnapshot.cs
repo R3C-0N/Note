@@ -34,6 +34,9 @@ namespace Note.Data.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("IsFolder")
+                        .HasColumnType("INTEGER");
+
                     b.Property<bool>("IsFavorite")
                         .HasColumnType("INTEGER");
 

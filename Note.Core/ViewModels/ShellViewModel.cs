@@ -68,6 +68,55 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
     }
 
     [RelayCommand]
+    private async Task CreateFolderAsync()
+    {
+        if (CurrentWorkspace == null) return;
+
+        Page page = await pageService.CreateFolderAsync(CurrentWorkspace.Id, "New Folder");
+        PageNode node = new PageNode
+        {
+            Id = page.Id,
+            Title = page.Title,
+            Icon = page.Icon,
+            IsFolder = true
+        };
+        RootPages.Add(node);
+        SelectedPage = node;
+    }
+
+    [RelayCommand]
+    private async Task CreateSubFolderAsync(PageNode? parentNode)
+    {
+        if (CurrentWorkspace == null || parentNode == null) return;
+
+        Page page = await pageService.CreateFolderAsync(CurrentWorkspace.Id, "New Folder", parentNode.Id);
+        PageNode node = new PageNode
+        {
+            Id = page.Id,
+            Title = page.Title,
+            Icon = page.Icon,
+            IsFolder = true,
+            ParentId = parentNode.Id
+        };
+        parentNode.Children.Add(node);
+        parentNode.IsExpanded = true;
+        SelectedPage = node;
+    }
+
+    [RelayCommand]
+    private async Task UpdateIconAsync((PageNode Node, string Icon) args)
+    {
+        await pageService.UpdateIconAsync(args.Node.Id, args.Icon);
+        args.Node.Icon = args.Icon;
+
+        PageNode? favoriteNode = FavoritePages.FirstOrDefault(f => f.Id == args.Node.Id);
+        if (favoriteNode != null)
+        {
+            favoriteNode.Icon = args.Icon;
+        }
+    }
+
+    [RelayCommand]
     private async Task CreateSubPageAsync(PageNode? parentNode)
     {
         if (CurrentWorkspace == null || parentNode == null) return;

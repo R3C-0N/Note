@@ -28,11 +28,16 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
 
     [ObservableProperty]
     private bool isFavorite;
+
+    [ObservableProperty]
+    private string icon = "\uE8A5";
+
     public Guid Id { get; set; }
 
     public PageNode? CurrentNode { get; set; }
     public event Action<PageNode>? OnFavoriteToggle;
-    public event Action<(string newTitle, string originalTitle)>? OnTitleChange;
+    public event Action<(string newTitle, string originalTitle, Guid pageId)>? OnTitleChange;
+    public event Action<string>? OnIconChange;
 
     private string originalContent = string.Empty;
     private string originalTitle = string.Empty;
@@ -53,6 +58,7 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
             {
                 Title = CurrentPage.Title;
                 Content = CurrentPage.Content;
+                Icon = CurrentPage.Icon;
                 originalTitle = CurrentPage.Title;
                 originalContent = CurrentPage.Content;
                 Id = CurrentPage.Id;
@@ -98,6 +104,17 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
     }
 
     [RelayCommand]
+    private async Task UpdateIconAsync(string icon)
+    {
+        if (CurrentPage == null || CurrentNode == null) return;
+        await pageService.UpdateIconAsync(CurrentPage.Id, icon);
+        Icon = icon;
+        CurrentPage.Icon = icon;
+        CurrentNode.Icon = icon;
+        OnIconChange?.Invoke(icon);
+    }
+
+    [RelayCommand]
     private void ToggleFavorite()
     {
         if (CurrentNode == null) return;
@@ -134,7 +151,7 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
         if (CurrentPage == null || !HasUnsavedChanges) return;
         await pageService.UpdatePageTitleAsync(CurrentPage.Id, Title);
         CurrentPage.Title = Title;
-        OnTitleChange?.Invoke((Title, originalTitle));
+        OnTitleChange?.Invoke((Title, originalTitle, CurrentPage.Id));
         originalTitle = Title;
         if (CurrentNode != null) CurrentNode.Title = Title;
     }

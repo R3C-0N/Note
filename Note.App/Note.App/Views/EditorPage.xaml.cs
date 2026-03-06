@@ -2,8 +2,10 @@ using System;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Input;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Note.App.Controls;
 using Note.Core.ViewModels;
 using Note.Views.Components;
 using Windows.System;
@@ -40,6 +42,13 @@ public sealed partial class EditorPage : Page
             isLoadingContent = false;
             suppressContentChanged = false;
         }
+    }
+
+    private void IconButton_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new EmojiPickerFlyout();
+        picker.EmojiSelected += (s, emoji) => ViewModel.UpdateIconCommand.Execute(emoji);
+        picker.ShowAt(IconButton);
     }
 
     private void Editor_ContentChanged(object sender, MarkdownContentChangedEventArgs e)
