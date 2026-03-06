@@ -48,9 +48,14 @@
                     Padding="8,0">
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="models:PageNode">
-                            <StackPanel Orientation="Horizontal" Padding="4,6">
-                                <FontIcon Glyph="{x:Bind Icon, Mode=OneWay}" FontSize="16" Margin="0,0,8,0" />
-                                <TextBlock Text="{x:Bind Title, Mode=OneWay}" VerticalAlignment="Center" />
+                            <StackPanel Orientation="Horizontal" Padding="4,4">
+                                <TextBlock
+                                    Text="{x:Bind Icon, Mode=OneWay}"
+                                    FontFamily="Segoe UI Emoji, Segoe MDL2 Assets"
+                                    FontSize="14"
+                                    VerticalAlignment="Center"
+                                    Margin="0,0,8,0" />
+                                <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" />
                             </StackPanel>
                         </DataTemplate>
                     </ListView.ItemTemplate>
@@ -79,21 +84,33 @@
                 Padding="8,0">
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="models:PageNode">
-                        <StackPanel Orientation="Horizontal" Padding="4,6">
-                            <FontIcon Glyph="{x:Bind Icon, Mode=OneWay}" FontSize="16" Margin="0,0,8,0" />
-                            <TextBlock Text="{x:Bind Title, Mode=OneWay}" VerticalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" Padding="4,4">
+                            <TextBlock
+                                Text="{x:Bind Icon, Mode=OneWay}"
+                                FontFamily="Segoe UI Emoji, Segoe MDL2 Assets"
+                                FontSize="14"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+                            <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" />
                         </StackPanel>
                     </DataTemplate>
                 </ListView.ItemTemplate>
             </ListView>
 
-            <!-- New Page Button -->
-            <Button
+            <!-- New Button (SplitButton) -->
+            <SplitButton
                 Grid.Row="4"
-                Content="+ New Page"
+                Content="+ New"
                 HorizontalAlignment="Stretch"
                 Margin="12"
-                Command="{x:Bind ViewModel.CreatePageCommand}" />
+                Click="SplitButton_Click">
+                <SplitButton.Flyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem Text="New Page" Click="NewPage_Click" />
+                        <MenuFlyoutItem Text="New Folder" Click="NewFolder_Click" />
+                    </MenuFlyout>
+                </SplitButton.Flyout>
+            </SplitButton>
         </Grid>
 
         <!-- Content Area -->

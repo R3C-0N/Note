@@ -1,7 +1,11 @@
+using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
+using Note.App.Controls;
 using Note.Core.Models;
 using Note.Core.ViewModels;
 
@@ -16,6 +20,13 @@ public sealed partial class ShellPage
     public ShellPage()
     {
         InitializeComponent();
+
+        PageTree.CreateSubPageRequested += (s, node) => ViewModel.CreateSubPageCommand.Execute(node);
+        PageTree.CreateSubFolderRequested += (s, node) => ViewModel.CreateSubFolderCommand.Execute(node);
+        PageTree.DeleteRequested += (s, node) => ViewModel.DeletePageCommand.Execute(node);
+        PageTree.FavoriteToggleRequested += (s, node) => ViewModel.ToggleFavoriteCommand.Execute(node);
+        PageTree.IconChangeRequested += PageTree_IconChangeRequested;
+
         Loaded += (sender, args) => _ = ShellPage_Loaded(sender, args);
     }
 
@@ -74,6 +85,28 @@ public sealed partial class ShellPage
         NavigateToPage(node);
     }
 
+    private void PageTree_IconChangeRequested(object? sender, (PageNode Node, FrameworkElement Target) args)
+    {
+        var picker = new EmojiPickerFlyout();
+        picker.EmojiSelected += (s, emoji) => ViewModel.UpdateIconCommand.Execute((args.Node, emoji));
+        picker.ShowAt(args.Target);
+    }
+
+    private void SplitButton_Click(SplitButton sender, SplitButtonClickEventArgs args)
+    {
+        ViewModel.CreatePageCommand.Execute(null);
+    }
+
+    private void NewPage_Click(object sender, RoutedEventArgs e)
+    {
+        ViewModel.CreatePageCommand.Execute(null);
+    }
+
+    private void NewFolder_Click(object sender, RoutedEventArgs e)
+    {
+        ViewModel.CreateFolderCommand.Execute(null);
+    }
+
     private void NavigateToPage(PageNode node)
     {
         ViewModel.SelectPage(node);
@@ -84,6 +117,7 @@ public sealed partial class ShellPage
             editorPage = new EditorPage();
             editorPage.ViewModel.OnTitleChange += UpdateTitle;
             editorPage.ViewModel.OnFavoriteToggle += pageNode => ViewModel.ToggleFavoriteCommand.Execute(pageNode);
+            editorPage.ViewModel.OnIconChange += UpdateIcon;
             ContentFrame.Content = editorPage;
         }
 
@@ -91,29 +125,23 @@ public sealed partial class ShellPage
         _ = editorPage.LoadPageAsync(node.Id);
     }
 
-    private void UpdateTitle((string newTitle, string originalTitle) args)
+    private void UpdateTitle((string newTitle, string originalTitle, Guid pageId) args)
     {
-        foreach (var result in ViewModel.SearchResults)
-        {
-            if (result.Title == args.originalTitle)
-            {
-                result.Title = args.newTitle;
-            }
-        }
-        foreach (var result in ViewModel.FavoritePages)
-        {
-            if (result.Title == args.originalTitle)
-            {
-                result.Title = args.newTitle;
-            }
-        }
-        foreach (var node in ViewModel.RootPages)
-        {
-            if (node.Title == args.originalTitle)
-            {
-                node.Title = args.newTitle;
-            }
-        }
+        var page = ViewModel.SearchResults
+                                                  .Concat(ViewModel.FavoritePages)
+                                                  .Concat(ViewModel.RootPages)
+                                                  .FirstOrDefault(p => p.Id == args.pageId);
+        page?.Title = args.newTitle;
+    }
+
+    private void UpdateIcon(string newIcon)
+    {
+        if (editorPage?.ViewModel.CurrentNode is not { } node) return;
+        var favNode = ViewModel.SearchResults
+            .Concat(ViewModel.FavoritePages)
+            .Concat(ViewModel.RootPages)
+            .FirstOrDefault(p => p.Id == node.Id);
+        favNode?.Icon = newIcon;
     }
 
     private void UpdateFavoritesVisibility()

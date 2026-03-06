@@ -14,14 +14,36 @@
                 <TreeViewItem
                     ItemsSource="{x:Bind Children, Mode=OneWay}"
                     IsExpanded="{x:Bind IsExpanded, Mode=TwoWay}">
-                    <StackPanel Orientation="Horizontal" Padding="2,4">
-                        <FontIcon Glyph="{x:Bind Icon, Mode=OneWay}" FontSize="16" Margin="0,0,8,0" />
-                        <TextBlock Text="{x:Bind Title, Mode=OneWay}" VerticalAlignment="Center" />
+                    <StackPanel
+                        Orientation="Horizontal"
+                        Padding="0,2"
+                        Tag="{x:Bind}"
+                        RightTapped="Item_RightTapped">
+                        <Button
+                            Tag="{x:Bind}"
+                            Click="IconButton_Click"
+                            Padding="2"
+                            MinWidth="0"
+                            MinHeight="0"
+                            VerticalAlignment="Center"
+                            Margin="0,0,4,0"
+                            Background="Transparent"
+                            BorderThickness="0">
+                            <TextBlock
+                                Text="{x:Bind Icon, Mode=OneWay}"
+                                FontFamily="Segoe UI Emoji, Segoe MDL2 Assets"
+                                FontSize="14"
+                                VerticalAlignment="Center" />
+                        </Button>
+                        <TextBlock
+                            Text="{x:Bind Title, Mode=OneWay}"
+                            FontSize="13"
+                            VerticalAlignment="Center" />
                         <FontIcon
                             Glyph="&#xE735;"
-                            FontSize="12"
+                            FontSize="10"
                             Foreground="{ThemeResource SystemAccentColor}"
-                            Margin="8,0,0,0"
+                            Margin="6,0,0,0"
                             Visibility="{x:Bind IsFavorite, Mode=OneWay}" />
                     </StackPanel>
                 </TreeViewItem>
