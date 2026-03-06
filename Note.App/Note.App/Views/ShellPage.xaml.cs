@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Data;
+using Microsoft.UI.Xaml.Media;
 using Note.App.Controls;
 using Note.Core.Models;
 using Note.Core.ViewModels;
@@ -15,7 +18,7 @@ public sealed partial class ShellPage
 {
     public ShellViewModel? Vm;
     public ShellViewModel ViewModel => Vm ??= App.Current.Services.GetService<ShellViewModel>()!;
-    private EditorPage? editorPage;
+    private readonly Dictionary<Guid, (TabViewItem Tab, EditorPage Editor)> _tabs = new();
 
     public ShellPage()
     {
@@ -110,38 +113,85 @@ public sealed partial class ShellPage
     private void NavigateToPage(PageNode node)
     {
         ViewModel.SelectPage(node);
-        EmptyState.Visibility = Visibility.Collapsed;
 
-        if (editorPage == null)
+        if (_tabs.TryGetValue(node.Id, out var existing))
         {
-            editorPage = new EditorPage();
-            editorPage.ViewModel.OnTitleChange += UpdateTitle;
-            editorPage.ViewModel.OnFavoriteToggle += pageNode => ViewModel.ToggleFavoriteCommand.Execute(pageNode);
-            editorPage.ViewModel.OnIconChange += UpdateIcon;
-            ContentFrame.Content = editorPage;
+            PageTabView.SelectedItem = existing.Tab;
+            return;
         }
 
-        editorPage.ViewModel.CurrentNode = node;
-        _ = editorPage.LoadPageAsync(node.Id);
+        var editor = new EditorPage();
+        editor.ViewModel.OnTitleChange += UpdateTitle;
+        editor.ViewModel.OnFavoriteToggle += pageNode => ViewModel.ToggleFavoriteCommand.Execute(pageNode);
+        var capturedId = node.Id;
+        editor.ViewModel.OnIconChange += icon => UpdateIconForPage(capturedId, icon);
+
+        var iconBlock = new TextBlock
+        {
+            FontFamily = new FontFamily("Segoe UI Emoji, Segoe MDL2 Assets"),
+            FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 6, 0)
+        };
+        iconBlock.SetBinding(TextBlock.TextProperty,
+            new Binding { Source = node, Path = new PropertyPath("Icon"), Mode = BindingMode.OneWay });
+
+        var titleBlock = new TextBlock
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            MaxWidth = 160,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        titleBlock.SetBinding(TextBlock.TextProperty,
+            new Binding { Source = node, Path = new PropertyPath("Title"), Mode = BindingMode.OneWay });
+
+        var header = new StackPanel { Orientation = Orientation.Horizontal };
+        header.Children.Add(iconBlock);
+        header.Children.Add(titleBlock);
+
+        var tabItem = new TabViewItem { Header = header, Content = editor, Tag = node };
+        PageTabView.TabItems.Add(tabItem);
+        _tabs[node.Id] = (tabItem, editor);
+
+        EmptyState.Visibility = Visibility.Collapsed;
+        PageTabView.SelectedItem = tabItem;
+
+        editor.ViewModel.CurrentNode = node;
+        _ = editor.LoadPageAsync(node.Id);
+    }
+
+    private async void TabView_TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
+    {
+        if (args.Item is not TabViewItem item || item.Tag is not PageNode node) return;
+
+        if (_tabs.TryGetValue(node.Id, out var entry) && entry.Editor.ViewModel.HasUnsavedChanges)
+            await entry.Editor.ViewModel.SaveAsync();
+
+        _tabs.Remove(node.Id);
+        sender.TabItems.Remove(item);
+
+        if (PageTabView.TabItems.Count == 0)
+        {
+            EmptyState.Visibility = Visibility.Visible;
+        }
     }
 
     private void UpdateTitle((string newTitle, string originalTitle, Guid pageId) args)
     {
         var page = ViewModel.SearchResults
-                                                  .Concat(ViewModel.FavoritePages)
-                                                  .Concat(ViewModel.RootPages)
-                                                  .FirstOrDefault(p => p.Id == args.pageId);
+            .Concat(ViewModel.FavoritePages)
+            .Concat(ViewModel.RootPages)
+            .FirstOrDefault(p => p.Id == args.pageId);
         page?.Title = args.newTitle;
     }
 
-    private void UpdateIcon(string newIcon)
+    private void UpdateIconForPage(Guid pageId, string newIcon)
     {
-        if (editorPage?.ViewModel.CurrentNode is not { } node) return;
-        var favNode = ViewModel.SearchResults
+        var node = ViewModel.SearchResults
             .Concat(ViewModel.FavoritePages)
             .Concat(ViewModel.RootPages)
-            .FirstOrDefault(p => p.Id == node.Id);
-        favNode?.Icon = newIcon;
+            .FirstOrDefault(p => p.Id == pageId);
+        if (node != null) node.Icon = newIcon;
     }
 
     private void UpdateFavoritesVisibility()

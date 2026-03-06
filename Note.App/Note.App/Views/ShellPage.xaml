@@ -12,6 +12,7 @@
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
+
         <!-- Sidebar -->
         <Grid Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,1,0">
             <Grid.RowDefinitions>
@@ -115,15 +116,22 @@
 
         <!-- Content Area -->
         <Grid Grid.Column="1">
-            <!-- Editor Page -->
-            <Frame x:Name="ContentFrame" />
+            <!-- Tab View (always in the tree so WebView2 gets real layout bounds) -->
+            <TabView
+                VerticalAlignment="Stretch"
+                Padding="0,0,0,100px"
+                x:Name="PageTabView"
+                IsAddTabButtonVisible="False"
+                TabCloseRequested="TabView_TabCloseRequested" />
 
-            <!-- Empty State -->
+            <!-- Empty State overlay (sits on top when no tabs are open) -->
             <StackPanel
                 x:Name="EmptyState"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
-                Visibility="Visible">
+                Visibility="Visible"
+                Canvas.ZIndex="1"
+                Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
                 <FontIcon Glyph="&#xE8A5;" FontSize="64" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 <TextBlock
                     Text="Select a page or create a new one"
