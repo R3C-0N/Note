@@ -24,9 +24,9 @@
             </Grid.RowDefinitions>
 
             <!-- App Title -->
-            <StackPanel Grid.Row="0" Orientation="Horizontal" Padding="16,12">
-                <FontIcon Glyph="&#xE8F1;" FontSize="20" Margin="0,0,8,0" />
-                <TextBlock Text="Note" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <StackPanel Grid.Row="0" Orientation="Horizontal" Padding="16,10" Spacing="8">
+                <FontIcon Glyph="&#xE8F1;" FontSize="18" VerticalAlignment="Center" />
+                <TextBlock Text="Note" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
             </StackPanel>
 
             <!-- Search Box -->
@@ -46,6 +46,7 @@
                     ItemsSource="{x:Bind ViewModel.FavoritePages, Mode=OneWay}"
                     SelectionMode="Single"
                     SelectionChanged="FavoritesList_SelectionChanged"
+                    ItemContainerStyle="{StaticResource SidebarListItemStyle}"
                     Padding="8,0">
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="models:PageNode">
@@ -82,6 +83,7 @@
                 ItemsSource="{x:Bind ViewModel.SearchResults, Mode=OneWay}"
                 SelectionMode="Single"
                 SelectionChanged="SearchResultsList_SelectionChanged"
+                ItemContainerStyle="{StaticResource SidebarListItemStyle}"
                 Padding="8,0">
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="models:PageNode">
@@ -98,20 +100,38 @@
                 </ListView.ItemTemplate>
             </ListView>
 
-            <!-- New Button (SplitButton) -->
-            <SplitButton
-                Grid.Row="4"
-                Content="+ New"
-                HorizontalAlignment="Stretch"
-                Margin="12"
-                Click="SplitButton_Click">
-                <SplitButton.Flyout>
-                    <MenuFlyout>
-                        <MenuFlyoutItem Text="New Page" Click="NewPage_Click" />
-                        <MenuFlyoutItem Text="New Folder" Click="NewFolder_Click" />
-                    </MenuFlyout>
-                </SplitButton.Flyout>
-            </SplitButton>
+            <!-- New Button + Settings Button -->
+            <Grid Grid.Row="4" Margin="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <SplitButton
+                    Grid.Column="0"
+                    Content="+ New"
+                    HorizontalAlignment="Stretch"
+                    Click="SplitButton_Click">
+                    <SplitButton.Flyout>
+                        <MenuFlyout>
+                            <MenuFlyoutItem Text="New Page" Click="NewPage_Click" />
+                            <MenuFlyoutItem Text="New Folder" Click="NewFolder_Click" />
+                        </MenuFlyout>
+                    </SplitButton.Flyout>
+                </SplitButton>
+
+                <Button
+                    Grid.Column="1"
+                    x:Name="SettingsButton"
+                    Click="SettingsButton_Click"
+                    ToolTipService.ToolTip="Settings"
+                    Padding="8"
+                    MinWidth="0"
+                    VerticalAlignment="Stretch"
+                    Margin="8,0,0,0">
+                    <FontIcon Glyph="&#xE713;" FontSize="16" />
+                </Button>
+            </Grid>
         </Grid>
 
         <!-- Content Area -->
@@ -130,13 +150,21 @@
                 VerticalAlignment="Center"
                 Visibility="Visible"
                 Canvas.ZIndex="1"
+                Spacing="8"
                 Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
-                <FontIcon Glyph="&#xE8A5;" FontSize="64" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                <TextBlock
-                    Text="Select a page or create a new one"
-                    FontSize="16"
-                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                    Margin="0,16,0,0" />
+                <Border Width="88" Height="88" CornerRadius="44"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        HorizontalAlignment="Center" Margin="0,0,0,8">
+                    <FontIcon Glyph="&#xE8A5;" FontSize="36"
+                              Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                              VerticalAlignment="Center" HorizontalAlignment="Center" />
+                </Border>
+                <TextBlock Text="No page open" FontSize="17" FontWeight="SemiBold"
+                           HorizontalAlignment="Center" />
+                <TextBlock Text="Select a page from the sidebar&#x0a;or create a new one with + New"
+                           FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           HorizontalAlignment="Center" TextAlignment="Center"
+                           TextWrapping="Wrap" MaxWidth="260" />
             </StackPanel>
         </Grid>
     </Grid>

@@ -18,6 +18,7 @@ public sealed partial class ShellPage
     public ShellViewModel? Vm;
     public ShellViewModel ViewModel => Vm ??= App.Current.Services.GetService<ShellViewModel>()!;
     private readonly Dictionary<Guid, (TabViewItem Tab, EditorPage Editor)> _tabs = new();
+    private TabViewItem? _settingsTab;
 
     public ShellPage()
     {
@@ -109,6 +110,41 @@ public sealed partial class ShellPage
         ViewModel.CreateFolderCommand.Execute(null);
     }
 
+    private void SettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenSettingsTab();
+    }
+
+    private void OpenSettingsTab()
+    {
+        if (_settingsTab != null && PageTabView.TabItems.Contains(_settingsTab))
+        {
+            PageTabView.SelectedItem = _settingsTab;
+            return;
+        }
+
+        var settingsPage = new SettingsPage();
+
+        var header = new StackPanel { Orientation = Orientation.Horizontal };
+        header.Children.Add(new FontIcon
+        {
+            Glyph = "\uE713",
+            FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 6, 0)
+        });
+        header.Children.Add(new TextBlock
+        {
+            Text = "Settings",
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        _settingsTab = new TabViewItem { Header = header, Content = settingsPage };
+        PageTabView.TabItems.Add(_settingsTab);
+        EmptyState.Visibility = Visibility.Collapsed;
+        PageTabView.SelectedItem = _settingsTab;
+    }
+
     private void NavigateToPage(PageNode node)
     {
         ViewModel.SelectPage(node);
@@ -161,18 +197,23 @@ public sealed partial class ShellPage
 
     private async void TabView_TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
     {
-        if (args.Item is not TabViewItem item || item.Tag is not PageNode node) return;
+        if (args.Item is not TabViewItem item) return;
 
-        if (_tabs.TryGetValue(node.Id, out var entry) && entry.Editor.ViewModel.HasUnsavedChanges)
-            await entry.Editor.ViewModel.SaveAsync();
-
-        _tabs.Remove(node.Id);
-        sender.TabItems.Remove(item);
+        if (item == _settingsTab)
+        {
+            _settingsTab = null;
+            sender.TabItems.Remove(item);
+        }
+        else if (item.Tag is PageNode node)
+        {
+            if (_tabs.TryGetValue(node.Id, out var entry) && entry.Editor.ViewModel.HasUnsavedChanges)
+                await entry.Editor.ViewModel.SaveAsync();
+            _tabs.Remove(node.Id);
+            sender.TabItems.Remove(item);
+        }
 
         if (PageTabView.TabItems.Count == 0)
-        {
             EmptyState.Visibility = Visibility.Visible;
-        }
     }
 
     private void UpdateTitle((string newTitle, string originalTitle, Guid pageId) args)
