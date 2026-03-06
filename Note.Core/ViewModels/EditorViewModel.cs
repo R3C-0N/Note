@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Note.Core.Models;
 using Note.Core.Services;
 using Note.Data.Models;
 
@@ -25,6 +26,14 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
     [ObservableProperty]
     private bool isLoading;
 
+    [ObservableProperty]
+    private bool isFavorite;
+    public Guid Id { get; set; }
+
+    public PageNode? CurrentNode { get; set; }
+    public event Action<PageNode>? OnFavoriteToggle;
+    public event Action<(string newTitle, string originalTitle)>? OnTitleChange;
+
     private string originalContent = string.Empty;
     private string originalTitle = string.Empty;
 
@@ -36,10 +45,9 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
         {
             // Save any unsaved changes before loading new page
             if (HasUnsavedChanges)
-            {
                 await SaveAsync();
-            }
 
+            IsFavorite = CurrentNode?.IsFavorite ?? false;
             CurrentPage = await pageService.GetPageAsync(pageId);
             if (CurrentPage != null)
             {
@@ -47,6 +55,7 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
                 Content = CurrentPage.Content;
                 originalTitle = CurrentPage.Title;
                 originalContent = CurrentPage.Content;
+                Id = CurrentPage.Id;
                 HasUnsavedChanges = false;
             }
         }
@@ -73,6 +82,8 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
     partial void OnTitleChanged(string value)
     {
         HasUnsavedChanges = Content != originalContent || value != originalTitle;
+        if (CurrentPage?.Id == Id)
+            _ = UpdateTitle();
     }
 
     partial void OnIsRawModeChanged(bool value)
@@ -87,6 +98,14 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
     }
 
     [RelayCommand]
+    private void ToggleFavorite()
+    {
+        if (CurrentNode == null) return;
+        IsFavorite = !IsFavorite;
+        OnFavoriteToggle?.Invoke(CurrentNode);
+    }
+
+    [RelayCommand]
     private void ToggleMode()
     {
         IsRawMode = !IsRawMode;
@@ -98,11 +117,7 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
         if (CurrentPage == null || !HasUnsavedChanges) return;
 
         if (Title != originalTitle)
-        {
-            await pageService.UpdatePageTitleAsync(CurrentPage.Id, Title);
-            CurrentPage.Title = Title;
-            originalTitle = Title;
-        }
+            await UpdateTitle();
 
         if (Content != originalContent)
         {
@@ -112,5 +127,15 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
         }
 
         HasUnsavedChanges = false;
+    }
+
+    private async Task UpdateTitle()
+    {
+        if (CurrentPage == null || !HasUnsavedChanges) return;
+        await pageService.UpdatePageTitleAsync(CurrentPage.Id, Title);
+        CurrentPage.Title = Title;
+        OnTitleChange?.Invoke((Title, originalTitle));
+        originalTitle = Title;
+        if (CurrentNode != null) CurrentNode.Title = Title;
     }
 }

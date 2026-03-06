@@ -58,7 +58,7 @@
             </StackPanel>
 
             <!-- Pages Tree -->
-            <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
+            <ScrollViewer x:Name="PagesTreeScroller" Grid.Row="3" VerticalScrollBarVisibility="Auto">
                 <StackPanel>
                     <TextBlock Text="WORKSPACE" Style="{StaticResource SectionHeaderStyle}" />
                     <controls:PageTreeView
@@ -67,6 +67,25 @@
                         PageSelected="PageTree_PageSelected" />
                 </StackPanel>
             </ScrollViewer>
+
+            <!-- Search Results -->
+            <ListView
+                x:Name="SearchResultsList"
+                Grid.Row="3"
+                Visibility="Collapsed"
+                ItemsSource="{x:Bind ViewModel.SearchResults, Mode=OneWay}"
+                SelectionMode="Single"
+                SelectionChanged="SearchResultsList_SelectionChanged"
+                Padding="8,0">
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="models:PageNode">
+                        <StackPanel Orientation="Horizontal" Padding="4,6">
+                            <FontIcon Glyph="{x:Bind Icon, Mode=OneWay}" FontSize="16" Margin="0,0,8,0" />
+                            <TextBlock Text="{x:Bind Title, Mode=OneWay}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
 
             <!-- New Page Button -->
             <Button

@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" href="https://uicdn.toast.com/editor/latest/toastui-editor.min.css" />
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        html, body {
+            height: 100%;
+            overflow: hidden;
+        }
+        #editor {
+            height: 100%;
+        }
+        .toastui-editor-defaultUI {
+            height: 100% !important;
+        }
+        .toastui-editor-defaultUI-toolbar {
+            display: flex;
+        }
+        .toastui-editor-md-tab-container {
+            display: none !important;
+        }
+        .toastui-editor-mode-switch {
+            display: none !important;
+        }
+    </style>
+</head>
+<body>
+    <div id="editor"></div>
+    <script src="https://uicdn.toast.com/editor/latest/toastui-editor-all.min.js"></script>
+    <script>
+        let editor;
+        let isReady = false;
+        let _pendingConfig = null;
+
+        function setupEditor(config) {
+            try {
+                editor = new toastui.Editor({
+                    el: document.querySelector('#editor'),
+                    height: '100%',
+                    initialEditType: config.initialMode,
+                    initialValue: config.initialMarkdown,
+                    previewStyle: 'tab',
+                    usageStatistics: false,
+                    toolbarItems: config.toolbarItems,
+                    placeholder: config.placeholder
+                });
+
+                const toolbar = document.querySelector('.toastui-editor-defaultUI-toolbar');
+                if (toolbar) {
+                    toolbar.style.display = config.showToolbar ? 'flex' : 'none';
+                }
+
+                editor.on('change', () => {
+                    if (isReady) {
+                        window.chrome.webview.postMessage({
+                            type: 'contentChanged',
+                            markdown: editor.getMarkdown()
+                        });
+                    }
+                });
+
+                window.setMarkdown = (md) => {
+                    if (editor) {
+                        editor.setMarkdown(md, false);
+                    }
+                };
+
+                window.setMode = (isRaw) => {
+                    if (editor) {
+                        editor.changeMode(isRaw ? 'markdown' : 'wysiwyg');
+                    }
+                };
+
+                window.applyFormat = (type) => {
+                    if (!editor) return;
+                    switch (type) {
+                        case 'Bold': editor.exec('bold'); break;
+                        case 'Italic': editor.exec('italic'); break;
+                        case 'Strikethrough': editor.exec('strike'); break;
+                        case 'Code': editor.exec('code'); break;
+                        case 'Link': editor.exec('addLink', { linkUrl: 'url', linkText: 'link text' }); break;
+                        case 'H1': editor.exec('heading', { level: 1 }); break;
+                        case 'H2': editor.exec('heading', { level: 2 }); break;
+                        case 'H3': editor.exec('heading', { level: 3 }); break;
+                        case 'BulletList': editor.exec('bulletList'); break;
+                        case 'NumberedList': editor.exec('orderedList'); break;
+                        case 'TaskList': editor.exec('taskList'); break;
+                        case 'Quote': editor.exec('blockQuote'); break;
+                    }
+                };
+
+                isReady = true;
+                window.chrome.webview.postMessage({ type: 'ready' });
+            } catch (e) {
+                console.error('Editor initialization failed:', e);
+            }
+        }
+
+        window.initEditor = function(config) {
+            if (typeof toastui !== 'undefined') {
+                setupEditor(config);
+            } else {
+                _pendingConfig = config;
+            }
+        };
+
+        window.addEventListener('load', function() {
+            if (_pendingConfig) {
+                setupEditor(_pendingConfig);
+                _pendingConfig = null;
+            }
+        });
+    </script>
+</body>
+</html>

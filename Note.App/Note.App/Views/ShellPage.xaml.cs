@@ -23,6 +23,29 @@ public sealed partial class ShellPage
     {
         await ViewModel.InitializeAsync();
         UpdateFavoritesVisibility();
+        ViewModel.PropertyChanged += (s, e) =>
+        {
+            if (e.PropertyName == nameof(ViewModel.IsSearching))
+            {
+                UpdateSearchVisibility();
+            }
+        };
+    }
+
+    private void UpdateSearchVisibility()
+    {
+        if (ViewModel.IsSearching)
+        {
+            SearchResultsList.Visibility = Visibility.Visible;
+            PagesTreeScroller.Visibility = Visibility.Collapsed;
+            FavoritesSection.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            SearchResultsList.Visibility = Visibility.Collapsed;
+            PagesTreeScroller.Visibility = Visibility.Visible;
+            UpdateFavoritesVisibility();
+        }
     }
 
     private void SearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
@@ -33,6 +56,14 @@ public sealed partial class ShellPage
     private void FavoritesList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (FavoritesList.SelectedItem is PageNode node)
+        {
+            NavigateToPage(node);
+        }
+    }
+
+    private void SearchResultsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (SearchResultsList.SelectedItem is PageNode node)
         {
             NavigateToPage(node);
         }
@@ -51,10 +82,38 @@ public sealed partial class ShellPage
         if (editorPage == null)
         {
             editorPage = new EditorPage();
+            editorPage.ViewModel.OnTitleChange += UpdateTitle;
+            editorPage.ViewModel.OnFavoriteToggle += pageNode => ViewModel.ToggleFavoriteCommand.Execute(pageNode);
             ContentFrame.Content = editorPage;
         }
 
+        editorPage.ViewModel.CurrentNode = node;
         _ = editorPage.LoadPageAsync(node.Id);
+    }
+
+    private void UpdateTitle((string newTitle, string originalTitle) args)
+    {
+        foreach (var result in ViewModel.SearchResults)
+        {
+            if (result.Title == args.originalTitle)
+            {
+                result.Title = args.newTitle;
+            }
+        }
+        foreach (var result in ViewModel.FavoritePages)
+        {
+            if (result.Title == args.originalTitle)
+            {
+                result.Title = args.newTitle;
+            }
+        }
+        foreach (var node in ViewModel.RootPages)
+        {
+            if (node.Title == args.originalTitle)
+            {
+                node.Title = args.newTitle;
+            }
+        }
     }
 
     private void UpdateFavoritesVisibility()
