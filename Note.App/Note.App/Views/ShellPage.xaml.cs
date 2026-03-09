@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
@@ -11,6 +12,7 @@ using Note.App.Controls;
 using Note.Core.Models;
 using Note.Core.Services;
 using Note.Core.ViewModels;
+using Note.Data.Repositories;
 
 namespace Note.App.Views;
 
@@ -33,14 +35,16 @@ public sealed partial class ShellPage
         PageTree.DeleteRequested += async (s, node) => await HandleDeleteAsync(node);
         PageTree.FavoriteToggleRequested += (s, node) => ViewModel.ToggleFavoriteCommand.Execute(node);
         PageTree.IconChangeRequested += PageTree_IconChangeRequested;
+        PageTree.PageMoved += (s, args) => ViewModel.MovePageCommand.Execute(args);
 
         _settings.SettingChanged += OnSettingChanged;
 
-        Loaded += (sender, args) => _ = ShellPage_Loaded(sender, args);
+        Loaded += async (sender, args) => await ShellPage_Loaded(sender, args);
     }
 
     private async Task ShellPage_Loaded(object sender, RoutedEventArgs e)
     {
+        await HandleFirstLaunchAsync();
         await ViewModel.InitializeAsync();
         ApplyAllSettings();
         UpdateFavoritesVisibility();
@@ -51,6 +55,69 @@ public sealed partial class ShellPage
                 UpdateSearchVisibility();
             }
         };
+    }
+
+    private async Task HandleFirstLaunchAsync()
+    {
+        var pathProvider = App.Current.Services.GetService<IWorkspacePathProvider>();
+        if (pathProvider == null) return;
+
+        string? activePath = pathProvider.GetActiveWorkspaceFolderPath();
+        bool needsSetup = activePath == null || !Directory.Exists(activePath);
+
+        if (needsSetup)
+        {
+            await ShowAddWorkspaceDialogAsync();
+        }
+    }
+
+    private async Task ShowAddWorkspaceDialogAsync()
+    {
+        var pathProvider = App.Current.Services.GetService<IWorkspacePathProvider>();
+        var workspaceRepo = App.Current.Services.GetService<IWorkspaceRepository>();
+        if (pathProvider == null || workspaceRepo == null) return;
+
+        nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.Current.MainWindow);
+
+        var dialog = new WorkspacePickerDialog
+        {
+            XamlRoot = XamlRoot,
+            WindowHandle = hwnd
+        };
+
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary && dialog.SelectedFolderPath != null)
+        {
+            var id = Guid.NewGuid();
+            await pathProvider.RegisterWorkspaceAsync(id, dialog.SelectedFolderPath);
+            await pathProvider.SetActiveWorkspaceAsync(id);
+
+            var workspace = new Note.Data.Models.Workspace
+            {
+                Id = id,
+                Name = string.IsNullOrWhiteSpace(dialog.WorkspaceName) ? "My Notes" : dialog.WorkspaceName,
+                Icon = "\uE821",
+                CreatedAt = DateTime.UtcNow,
+                UpdatedAt = DateTime.UtcNow
+            };
+            await workspaceRepo.AddAsync(workspace);
+        }
+    }
+
+    private async void WorkspaceSwitcher_WorkspaceSwitched(object sender, Guid workspaceId)
+    {
+        await ViewModel.InitializeAsync();
+        ApplyAllSettings();
+        UpdateFavoritesVisibility();
+    }
+
+    private async void WorkspaceSwitcher_AddWorkspaceRequested(object sender, EventArgs e)
+    {
+        await ShowAddWorkspaceDialogAsync();
+        await WorkspaceSwitcher.RefreshAsync();
+        await ViewModel.InitializeAsync();
+        ApplyAllSettings();
+        UpdateFavoritesVisibility();
     }
 
     private void ApplyAllSettings()
@@ -177,6 +244,30 @@ public sealed partial class ShellPage
     private void NewFolder_Click(object sender, RoutedEventArgs e)
     {
         ViewModel.CreateFolderCommand.Execute(null);
+    }
+
+    private async void ImportFiles_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new Windows.Storage.Pickers.FileOpenPicker();
+        picker.FileTypeFilter.Add(".txt");
+        picker.FileTypeFilter.Add(".md");
+        picker.SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary;
+
+        nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.Current.MainWindow);
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+
+        var files = await picker.PickMultipleFilesAsync();
+        if (files == null || files.Count == 0) return;
+
+        var imports = new List<(string Title, string Content)>();
+        foreach (var file in files)
+        {
+            string content = await Windows.Storage.FileIO.ReadTextAsync(file);
+            string title = System.IO.Path.GetFileNameWithoutExtension(file.Name);
+            imports.Add((title, content));
+        }
+
+        await ViewModel.ImportPagesCommand.ExecuteAsync(imports);
     }
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e)

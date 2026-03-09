@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ContentDialog
+    x:Class="Note.App.Views.WorkspacePickerDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Choose Workspace Folder"
+    PrimaryButtonText="Create"
+    CloseButtonText="Cancel"
+    DefaultButton="Primary">
+
+    <StackPanel Spacing="12" MinWidth="360">
+        <StackPanel Spacing="4">
+            <TextBlock Text="Workspace name" FontWeight="SemiBold" />
+            <TextBox x:Name="WorkspaceNameBox" PlaceholderText="My Notes" />
+        </StackPanel>
+        <StackPanel Spacing="4">
+            <TextBlock Text="Folder" FontWeight="SemiBold" />
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="FolderPathBox" IsReadOnly="True" PlaceholderText="No folder selected" />
+                <Button Grid.Column="1" Content="Browse…" Click="Browse_Click" Margin="8,0,0,0" />
+            </Grid>
+        </StackPanel>
+    </StackPanel>
+</ContentDialog>

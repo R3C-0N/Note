@@ -1,9 +1,10 @@
-using System;
-using System.IO;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Note.Core.Services;
 using Note.Core.ViewModels;
+using Note.Data.Repositories;
+using System;
 using Windows.System;
 
 namespace Note.App.Views;
@@ -23,7 +24,7 @@ public sealed partial class SettingsPage : Page
         ThemeComboBox.SelectedIndex = ViewModel.Theme;
         DefaultModeComboBox.SelectedIndex = ViewModel.DefaultEditorModeIsMarkdown ? 1 : 0;
         AutoSaveIntervalComboBox.SelectedIndex = ViewModel.AutoSaveIntervalIndex;
-        DatabasePathText.Text = ViewModel.DatabasePath;
+        ActiveWorkspacePathText.Text = ViewModel.ActiveWorkspacePath ?? "(no workspace selected)";
     }
 
     private void ThemeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -50,55 +51,45 @@ public sealed partial class SettingsPage : Page
         ViewModel.AutoSaveIntervalIndex = AutoSaveIntervalComboBox.SelectedIndex;
     }
 
-    private async void OpenFolder_Click(object sender, RoutedEventArgs e)
+    private async void OpenWorkspaceFolder_Click(object sender, RoutedEventArgs e)
     {
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        await Launcher.LaunchFolderPathAsync(localAppData);
+        var path = ViewModel.ActiveWorkspacePath;
+        if (!string.IsNullOrEmpty(path) && System.IO.Directory.Exists(path))
+            await Launcher.LaunchFolderPathAsync(path);
     }
 
-    private async void BackupDatabase_Click(object sender, RoutedEventArgs e)
+    private async void AddWorkspace_Click(object sender, RoutedEventArgs e)
     {
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string sourceDb = Path.Combine(localAppData, "note.db");
-        string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-        string backupPath = Path.Combine(localAppData, $"note_backup_{timestamp}.db");
+        var pathProvider = App.Current.Services.GetService<IWorkspacePathProvider>();
+        var workspaceRepo = App.Current.Services.GetService<IWorkspaceRepository>();
+        if (pathProvider == null || workspaceRepo == null) return;
 
-        try
+        nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.Current.MainWindow);
+
+        var dialog = new WorkspacePickerDialog
         {
-            if (File.Exists(sourceDb))
-            {
-                File.Copy(sourceDb, backupPath);
-                var dialog = new ContentDialog
-                {
-                    Title = "Backup Created",
-                    Content = $"Backup saved to:\n{backupPath}",
-                    CloseButtonText = "OK",
-                    XamlRoot = XamlRoot
-                };
-                await dialog.ShowAsync();
-            }
-            else
-            {
-                var dialog = new ContentDialog
-                {
-                    Title = "Backup Failed",
-                    Content = "Database file not found.",
-                    CloseButtonText = "OK",
-                    XamlRoot = XamlRoot
-                };
-                await dialog.ShowAsync();
-            }
-        }
-        catch (Exception ex)
+            XamlRoot = XamlRoot,
+            WindowHandle = hwnd
+        };
+
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary && dialog.SelectedFolderPath != null)
         {
-            var dialog = new ContentDialog
+            var id = Guid.NewGuid();
+            await pathProvider.RegisterWorkspaceAsync(id, dialog.SelectedFolderPath);
+            await pathProvider.SetActiveWorkspaceAsync(id);
+
+            var workspace = new Note.Data.Models.Workspace
             {
-                Title = "Backup Failed",
-                Content = ex.Message,
-                CloseButtonText = "OK",
-                XamlRoot = XamlRoot
+                Id = id,
+                Name = string.IsNullOrWhiteSpace(dialog.WorkspaceName) ? "My Notes" : dialog.WorkspaceName,
+                Icon = "\uE821",
+                CreatedAt = DateTime.UtcNow,
+                UpdatedAt = DateTime.UtcNow
             };
-            await dialog.ShowAsync();
+            await workspaceRepo.AddAsync(workspace);
+
+            ActiveWorkspacePathText.Text = ViewModel.ActiveWorkspacePath ?? "(no workspace selected)";
         }
     }
 

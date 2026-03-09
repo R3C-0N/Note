@@ -1,5 +1,3 @@
-using System;
-using System.IO;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Note.Core.Services;
 
@@ -8,6 +6,7 @@ namespace Note.Core.ViewModels;
 public partial class SettingsViewModel : ObservableObject
 {
     private readonly ISettingsService _settingsService;
+    private readonly IWorkspacePathProvider _workspacePathProvider;
 
     [ObservableProperty] private int theme;
     [ObservableProperty] private bool showFavoritesSection;
@@ -21,12 +20,12 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private bool confirmBeforeDelete;
     [ObservableProperty] private bool showPageCreationDate;
 
-    public string DatabasePath { get; } =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "note.db");
+    public string? ActiveWorkspacePath => _workspacePathProvider.GetActiveWorkspaceFolderPath();
 
-    public SettingsViewModel(ISettingsService settingsService)
+    public SettingsViewModel(ISettingsService settingsService, IWorkspacePathProvider workspacePathProvider)
     {
         _settingsService = settingsService;
+        _workspacePathProvider = workspacePathProvider;
         theme = settingsService.Theme;
         showFavoritesSection = settingsService.ShowFavoritesSection;
         showPageIconsInSidebar = settingsService.ShowPageIconsInSidebar;

@@ -88,7 +88,10 @@
     <TreeView
         x:Name="Tree"
         SelectionMode="Single"
-        ItemInvoked="Tree_ItemInvoked">
+        CanReorderItems="True"
+        AllowDrop="True"
+        ItemInvoked="Tree_ItemInvoked"
+        DragItemsCompleted="Tree_DragItemsCompleted">
         <TreeView.Resources>
             <Thickness x:Key="TreeViewItemMargin">0</Thickness>
             <Thickness x:Key="TreeViewItemPresenterPadding">0</Thickness>

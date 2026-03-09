@@ -88,8 +88,9 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
     partial void OnTitleChanged(string value)
     {
         HasUnsavedChanges = Content != originalContent || value != originalTitle;
-        if (CurrentPage?.Id == Id)
-            _ = UpdateTitle();
+        // Real-time sidebar update (no file rename yet — debounce in EditorPage handles that)
+        if (CurrentNode != null) CurrentNode.Title = value;
+        OnTitleChange?.Invoke((value, originalTitle, Id));
     }
 
     partial void OnIsRawModeChanged(bool value)
@@ -148,11 +149,9 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
 
     private async Task UpdateTitle()
     {
-        if (CurrentPage == null || !HasUnsavedChanges) return;
+        if (CurrentPage == null) return;
         await pageService.UpdatePageTitleAsync(CurrentPage.Id, Title);
         CurrentPage.Title = Title;
-        OnTitleChange?.Invoke((Title, originalTitle, CurrentPage.Id));
         originalTitle = Title;
-        if (CurrentNode != null) CurrentNode.Title = Title;
     }
 }

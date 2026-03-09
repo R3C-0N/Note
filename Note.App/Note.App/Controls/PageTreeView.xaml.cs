@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Note.Core.Models;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace Note.App.Controls;
 
@@ -34,6 +35,7 @@ public sealed partial class PageTreeView : UserControl
     }
 
     public event EventHandler<PageNode>? PageSelected;
+    public event EventHandler<(PageNode Node, Guid? NewParentId, int NewSortOrder)>? PageMoved;
     public event EventHandler<PageNode>? CreateSubPageRequested;
     public event EventHandler<PageNode>? CreateSubFolderRequested;
     public event EventHandler<PageNode>? DeleteRequested;
@@ -49,6 +51,37 @@ public sealed partial class PageTreeView : UserControl
     public PageTreeView()
     {
         InitializeComponent();
+    }
+
+    private void Tree_DragItemsCompleted(TreeView sender, TreeViewDragItemsCompletedEventArgs args)
+    {
+        if (args.DropResult == DataPackageOperation.None) return;
+
+        var roots = Tree.ItemsSource as ObservableCollection<PageNode>;
+        foreach (var item in args.Items)
+        {
+            if (item is not PageNode node) continue;
+            if (TryFindPosition(roots, node, null, out var newParentId, out int sortOrder))
+                PageMoved?.Invoke(this, (node, newParentId, sortOrder));
+        }
+    }
+
+    private static bool TryFindPosition(ObservableCollection<PageNode>? collection, PageNode target,
+        Guid? parentId, out Guid? foundParentId, out int foundSortOrder)
+    {
+        if (collection == null) { foundParentId = null; foundSortOrder = -1; return false; }
+
+        int idx = collection.IndexOf(target);
+        if (idx >= 0) { foundParentId = parentId; foundSortOrder = idx; return true; }
+
+        foreach (var node in collection)
+        {
+            if (TryFindPosition(node.Children, target, node.Id, out foundParentId, out foundSortOrder))
+                return true;
+        }
+
+        foundParentId = null; foundSortOrder = -1;
+        return false;
     }
 
     private void Tree_ItemInvoked(TreeView sender, TreeViewItemInvokedEventArgs args)

@@ -50,14 +50,14 @@ public class PageService(IPageRepository pageRepository) : IPageService
         }).ToList();
     }
 
-    public async Task<Page> CreatePageAsync(Guid workspaceId, string title, Guid? parentId = null)
+    public async Task<Page> CreatePageAsync(Guid workspaceId, string title, Guid? parentId = null, string content = "")
     {
         int sortOrder = await pageRepository.GetNextSortOrderAsync(workspaceId, parentId);
 
         Page page = new Page
         {
             Title = title,
-            Content = string.Empty,
+            Content = content,
             WorkspaceId = workspaceId,
             ParentId = parentId,
             SortOrder = sortOrder

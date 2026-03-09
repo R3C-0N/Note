@@ -7,6 +7,7 @@
   <Folder Name="/Assembly/">
     <Project Path="Note.Core/Note.Core.csproj" />
     <Project Path="Note.Data/Note.Data.csproj" />
+    <Project Path="Note.FileSystem/Note.FileSystem.csproj" />
     <Project Path="Note.Migrations/Note.Migrations.csproj" />
     <Project Path="Note.Views/Note.Views.csproj">
       <Platform Solution="*|ARM64" Project="ARM64" />

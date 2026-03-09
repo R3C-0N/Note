@@ -1,11 +1,11 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
+using Note.App.Services;
 using Note.Core.Services;
 using Note.Core.ViewModels;
-using Note.Data;
 using Note.Data.Repositories;
+using Note.FileSystem.Repositories;
 using System;
-using Note.App.Services;
 
 // To learn more about WinUI, the WinUI project structure,
 // and more about our project templates, see: http://aka.ms/winui-project-info.
@@ -20,6 +20,11 @@ namespace Note.App
         private Window? window;
         public IServiceProvider Services { get; }
         public new static App Current => (App)Application.Current;
+
+        /// <summary>
+        /// Exposes the main window so dialogs and controls can obtain the HWND.
+        /// </summary>
+        public Window? MainWindow => window;
 
         /// <summary>
         /// Initializes the singleton application object.  This is the first line of authored code
@@ -63,10 +68,10 @@ namespace Note.App
             services.AddSingleton<IPageService, PageService>();
             services.AddSingleton<IMarkdownService, MarkdownService>();
             services.AddSingleton<IMarkdownFormattingService, MarkdownFormattingService>();
-            services.AddSingleton<IPageRepository, PageRepository>();
+            services.AddSingleton<IWorkspacePathProvider, LocalWorkspacePathProvider>();
+            services.AddSingleton<IPageRepository, FilePageRepository>();
             services.AddSingleton<IWorkspaceService, WorkspaceService>();
-            services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
-            services.AddTransient<NoteDbContext>(DbContextFactory.Create);
+            services.AddSingleton<IWorkspaceRepository, FileWorkspaceRepository>();
             services.AddSingleton<ISettingsService, LocalSettingsService>();
             services.AddSingleton<SettingsViewModel>();
 

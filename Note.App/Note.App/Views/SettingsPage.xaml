@@ -218,9 +218,9 @@
                 </Grid>
             </StackPanel>
 
-            <!-- Storage -->
+            <!-- Workspaces -->
             <StackPanel Spacing="0">
-                <TextBlock Text="Storage" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12" />
+                <TextBlock Text="Workspaces" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,12" />
 
                 <Grid Style="{StaticResource SettingRowStyle}">
                     <Grid.ColumnDefinitions>
@@ -228,14 +228,14 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
-                        <TextBlock Text="Database location" Style="{StaticResource SettingLabelStyle}" />
-                        <TextBlock x:Name="DatabasePathText"
+                        <TextBlock Text="Active workspace folder" Style="{StaticResource SettingLabelStyle}" />
+                        <TextBlock x:Name="ActiveWorkspacePathText"
                                    Style="{StaticResource SettingSubtextStyle}"
                                    TextWrapping="Wrap" />
                     </StackPanel>
                     <Button Grid.Column="1" Content="Open Folder"
                             VerticalAlignment="Center"
-                            Click="OpenFolder_Click" />
+                            Click="OpenWorkspaceFolder_Click" />
                 </Grid>
 
                 <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
@@ -246,12 +246,12 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock Text="Backup database" Style="{StaticResource SettingLabelStyle}" />
-                        <TextBlock Text="Create a timestamped backup in the same folder" Style="{StaticResource SettingSubtextStyle}" />
+                        <TextBlock Text="Add workspace" Style="{StaticResource SettingLabelStyle}" />
+                        <TextBlock Text="Register a new folder as a workspace" Style="{StaticResource SettingSubtextStyle}" />
                     </StackPanel>
-                    <Button Grid.Column="1" Content="Backup Now"
+                    <Button Grid.Column="1" Content="Add Workspace…"
                             VerticalAlignment="Center"
-                            Click="BackupDatabase_Click" />
+                            Click="AddWorkspace_Click" />
                 </Grid>
             </StackPanel>
 

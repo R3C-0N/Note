@@ -32,20 +32,24 @@ public sealed partial class EditorPage : Page
         _settings = App.Current.Services.GetService<ISettingsService>()!;
         KeyDown += EditorPage_KeyDown;
         Unloaded += (s, e) => _autoSaveTimer?.Stop();
-        InitAutoSaveTimer();
+        InitDebounceTimer();
+        TitleTextBox.TextChanged += (s, e) => { if (!isLoadingContent) RestartDebounce(); };
     }
 
-    private void InitAutoSaveTimer()
+    private void InitDebounceTimer()
     {
-        int intervalSeconds = _settings.AutoSaveIntervalSeconds;
-        if (intervalSeconds <= 0) return;
-
-        _autoSaveTimer = new DispatcherTimer
+        _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _autoSaveTimer.Tick += async (s, e) =>
         {
-            Interval = TimeSpan.FromSeconds(intervalSeconds)
+            _autoSaveTimer!.Stop();
+            await ViewModel.SaveAsync();
         };
-        _autoSaveTimer.Tick += async (s, e) => await ViewModel.SaveAsync();
-        _autoSaveTimer.Start();
+    }
+
+    private void RestartDebounce()
+    {
+        _autoSaveTimer?.Stop();
+        _autoSaveTimer?.Start();
     }
 
     public async Task LoadPageAsync(Guid pageId)
@@ -86,6 +90,7 @@ public sealed partial class EditorPage : Page
     {
         if (suppressContentChanged || isLoadingContent) return;
         ViewModel.Content = e.Markdown;
+        RestartDebounce();
     }
 
     private async void ModeToggle_Toggled(object sender, RoutedEventArgs e)
@@ -105,6 +110,7 @@ public sealed partial class EditorPage : Page
         switch (e.Key)
         {
             case VirtualKey.S:
+                _autoSaveTimer?.Stop();
                 await ViewModel.SaveAsync();
                 e.Handled = true;
                 break;

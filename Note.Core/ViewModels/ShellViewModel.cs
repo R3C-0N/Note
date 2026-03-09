@@ -19,6 +19,12 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
     private bool isSearching;
 
     [ObservableProperty]
+    private bool isIndexing;
+
+    [ObservableProperty]
+    private string indexingStatus = "";
+
+    [ObservableProperty]
     private PageNode? selectedPage;
 
     public ObservableCollection<PageNode> RootPages { get; } = new();
@@ -28,7 +34,10 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
     public async Task InitializeAsync()
     {
         CurrentWorkspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
-        await RefreshPagesAsync();
+        IsIndexing = true;
+        IndexingStatus = "Loading workspace...";
+        try { await RefreshPagesAsync(); }
+        finally { IsIndexing = false; IndexingStatus = ""; }
     }
 
     public async Task RefreshPagesAsync()
@@ -65,6 +74,19 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         };
         RootPages.Add(node);
         SelectedPage = node;
+    }
+
+    [RelayCommand]
+    private async Task ImportPagesAsync(IEnumerable<(string Title, string Content)> files)
+    {
+        if (CurrentWorkspace == null) return;
+
+        foreach (var (title, content) in files)
+        {
+            Page page = await pageService.CreatePageAsync(CurrentWorkspace.Id, title, content: content);
+            PageNode node = new PageNode { Id = page.Id, Title = page.Title, Icon = page.Icon };
+            RootPages.Add(node);
+        }
     }
 
     [RelayCommand]
@@ -163,6 +185,34 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         {
             SelectedPage = null;
         }
+    }
+
+    [RelayCommand]
+    private async Task MovePageAsync((PageNode Node, Guid? NewParentId, int NewSortOrder) args)
+    {
+        var (node, newParentId, newSortOrder) = args;
+
+        Guid? oldParentId = node.ParentId;
+
+        // Re-index the source collection (siblings left behind)
+        if (oldParentId != newParentId)
+        {
+            var oldCollection = oldParentId == null
+                ? RootPages
+                : FindNode(RootPages, oldParentId.Value)?.Children;
+            if (oldCollection != null)
+                for (int i = 0; i < oldCollection.Count; i++)
+                    await pageService.MovePageAsync(oldCollection[i].Id, oldParentId, i);
+        }
+
+        // Update the node's parent, then re-index all siblings in the destination
+        node.ParentId = newParentId;
+        var newCollection = newParentId == null
+            ? RootPages
+            : FindNode(RootPages, newParentId.Value)?.Children;
+        if (newCollection != null)
+            for (int i = 0; i < newCollection.Count; i++)
+                await pageService.MovePageAsync(newCollection[i].Id, newParentId, i);
     }
 
     [RelayCommand]
