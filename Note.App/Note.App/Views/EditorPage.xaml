@@ -60,7 +60,8 @@
                 </ToggleButton>
                 <ToggleSwitch
                     x:Name="ModeToggle"
-                    IsOn="{x:Bind ViewModel.IsRawMode, Mode=TwoWay}"
+                    IsOn="{x:Bind ViewModel.IsRawMode, Mode=OneWay}"
+                    Toggled="ModeToggle_Toggled"
                     OnContent="Markdown"
                     OffContent="RichText"
                     MinWidth="0" />
@@ -80,6 +81,7 @@
             x:Name="Editor"
             Markdown="{x:Bind ViewModel.Content, Mode=TwoWay}"
             IsRawMode="{x:Bind ViewModel.IsRawMode, Mode=OneWay}"
+            Options="{x:Bind GetEditorOptions(), Mode=OneTime}"
             ContentChanged="Editor_ContentChanged" />
 
         <!-- Loading Overlay -->

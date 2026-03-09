@@ -1,11 +1,13 @@
 using System;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Note.App.Controls;
+using Note.Core.Services;
 using Note.Core.ViewModels;
 using Note.Views.Components;
 using Windows.System;
@@ -18,13 +20,32 @@ public sealed partial class EditorPage : Page
     private EditorViewModel? vm;
     public EditorViewModel ViewModel => vm ??= App.Current.Services.GetService<EditorViewModel>()!;
 
+    private readonly ISettingsService _settings;
+    private DispatcherTimer? _autoSaveTimer;
+
     private bool suppressContentChanged;
     private bool isLoadingContent;
 
     public EditorPage()
     {
         InitializeComponent();
+        _settings = App.Current.Services.GetService<ISettingsService>()!;
         KeyDown += EditorPage_KeyDown;
+        Unloaded += (s, e) => _autoSaveTimer?.Stop();
+        InitAutoSaveTimer();
+    }
+
+    private void InitAutoSaveTimer()
+    {
+        int intervalSeconds = _settings.AutoSaveIntervalSeconds;
+        if (intervalSeconds <= 0) return;
+
+        _autoSaveTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(intervalSeconds)
+        };
+        _autoSaveTimer.Tick += async (s, e) => await ViewModel.SaveAsync();
+        _autoSaveTimer.Start();
     }
 
     public async Task LoadPageAsync(Guid pageId)
@@ -36,6 +57,9 @@ public sealed partial class EditorPage : Page
         {
             await ViewModel.LoadPageAsync(pageId);
             Editor.Markdown = ViewModel.Content;
+
+            if (_settings.DefaultEditorModeIsMarkdown)
+                ViewModel.IsRawMode = true;
         }
         finally
         {
@@ -43,6 +67,13 @@ public sealed partial class EditorPage : Page
             suppressContentChanged = false;
         }
     }
+
+    public RichMarkdownBoxOptions GetEditorOptions() => new RichMarkdownBoxOptions
+    {
+        IsSpellCheckEnabled = _settings.SpellCheckEnabled,
+        ShowToolbar = _settings.ShowEditorToolbar,
+        IsToolbarCompact = _settings.CompactToolbar
+    };
 
     private void IconButton_Click(object sender, RoutedEventArgs e)
     {
@@ -55,6 +86,13 @@ public sealed partial class EditorPage : Page
     {
         if (suppressContentChanged || isLoadingContent) return;
         ViewModel.Content = e.Markdown;
+    }
+
+    private async void ModeToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_settings.AutoSaveOnModeSwitch && ViewModel.HasUnsavedChanges)
+            await ViewModel.SaveAsync();
+        ViewModel.IsRawMode = ModeToggle.IsOn;
     }
 
     private async void EditorPage_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -71,6 +109,8 @@ public sealed partial class EditorPage : Page
                 e.Handled = true;
                 break;
             case VirtualKey.E:
+                if (_settings.AutoSaveOnModeSwitch && ViewModel.HasUnsavedChanges)
+                    await ViewModel.SaveAsync();
                 ViewModel.ToggleModeCommand.Execute(null);
                 e.Handled = true;
                 break;

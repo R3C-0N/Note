@@ -39,6 +39,18 @@ namespace Note.App
         {
             window = new MainWindow();
             window.Activate();
+
+            // Apply saved theme
+            var settings = Services.GetService<ISettingsService>()!;
+            if (window.Content is FrameworkElement root)
+            {
+                root.RequestedTheme = settings.Theme switch
+                {
+                    1 => ElementTheme.Light,
+                    2 => ElementTheme.Dark,
+                    _ => ElementTheme.Default
+                };
+            }
         }
 
         private static IServiceProvider ConfigureServices()
@@ -55,6 +67,8 @@ namespace Note.App
             services.AddSingleton<IWorkspaceService, WorkspaceService>();
             services.AddSingleton<IWorkspaceRepository, WorkspaceRepository>();
             services.AddTransient<NoteDbContext>(DbContextFactory.Create);
+            services.AddSingleton<ISettingsService, LocalSettingsService>();
+            services.AddSingleton<SettingsViewModel>();
 
             return services.BuildServiceProvider();
         }

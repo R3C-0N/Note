@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
 using Note.App.Controls;
 using Note.Core.Models;
+using Note.Core.Services;
 using Note.Core.ViewModels;
 
 namespace Note.App.Views;
@@ -19,16 +20,21 @@ public sealed partial class ShellPage
     public ShellViewModel ViewModel => Vm ??= App.Current.Services.GetService<ShellViewModel>()!;
     private readonly Dictionary<Guid, (TabViewItem Tab, EditorPage Editor)> _tabs = new();
     private TabViewItem? _settingsTab;
+    private ISettingsService _settings = null!;
 
     public ShellPage()
     {
         InitializeComponent();
 
+        _settings = App.Current.Services.GetService<ISettingsService>()!;
+
         PageTree.CreateSubPageRequested += (s, node) => ViewModel.CreateSubPageCommand.Execute(node);
         PageTree.CreateSubFolderRequested += (s, node) => ViewModel.CreateSubFolderCommand.Execute(node);
-        PageTree.DeleteRequested += (s, node) => ViewModel.DeletePageCommand.Execute(node);
+        PageTree.DeleteRequested += async (s, node) => await HandleDeleteAsync(node);
         PageTree.FavoriteToggleRequested += (s, node) => ViewModel.ToggleFavoriteCommand.Execute(node);
         PageTree.IconChangeRequested += PageTree_IconChangeRequested;
+
+        _settings.SettingChanged += OnSettingChanged;
 
         Loaded += (sender, args) => _ = ShellPage_Loaded(sender, args);
     }
@@ -36,6 +42,7 @@ public sealed partial class ShellPage
     private async Task ShellPage_Loaded(object sender, RoutedEventArgs e)
     {
         await ViewModel.InitializeAsync();
+        ApplyAllSettings();
         UpdateFavoritesVisibility();
         ViewModel.PropertyChanged += (s, e) =>
         {
@@ -44,6 +51,68 @@ public sealed partial class ShellPage
                 UpdateSearchVisibility();
             }
         };
+    }
+
+    private void ApplyAllSettings()
+    {
+        PageTree.ShowIcons = _settings.ShowPageIconsInSidebar;
+        UpdateCreationDateVisibility(_settings.ShowPageCreationDate);
+    }
+
+    private void OnSettingChanged(object? sender, string key)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            switch (key)
+            {
+                case "ShowFavoritesSection":
+                    UpdateFavoritesVisibility();
+                    break;
+                case "ShowPageIconsInSidebar":
+                    PageTree.ShowIcons = _settings.ShowPageIconsInSidebar;
+                    break;
+                case "ShowPageCreationDate":
+                    UpdateCreationDateVisibility(_settings.ShowPageCreationDate);
+                    break;
+            }
+        });
+    }
+
+    private async Task HandleDeleteAsync(PageNode? node)
+    {
+        if (node == null) return;
+
+        if (_settings.ConfirmBeforeDelete)
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Delete page",
+                Content = $"Are you sure you want to delete \"{node.Title}\"? This cannot be undone.",
+                PrimaryButtonText = "Delete",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = XamlRoot
+            };
+            var result = await dialog.ShowAsync();
+            if (result != ContentDialogResult.Primary) return;
+        }
+
+        ViewModel.DeletePageCommand.Execute(node);
+    }
+
+    private void UpdateCreationDateVisibility(bool visible)
+    {
+        foreach (var node in ViewModel.RootPages.Concat(ViewModel.FavoritePages).Concat(ViewModel.SearchResults))
+        {
+            SetCreationDateVisibilityRecursive(node, visible);
+        }
+    }
+
+    private static void SetCreationDateVisibilityRecursive(PageNode node, bool visible)
+    {
+        node.IsCreationDateVisible = visible;
+        foreach (var child in node.Children)
+            SetCreationDateVisibilityRecursive(child, visible);
     }
 
     private void UpdateSearchVisibility()
@@ -191,6 +260,8 @@ public sealed partial class ShellPage
         EmptyState.Visibility = Visibility.Collapsed;
         PageTabView.SelectedItem = tabItem;
 
+        node.IsCreationDateVisible = _settings.ShowPageCreationDate;
+
         editor.ViewModel.CurrentNode = node;
         _ = editor.LoadPageAsync(node.Id);
     }
@@ -236,13 +307,13 @@ public sealed partial class ShellPage
 
     private void UpdateFavoritesVisibility()
     {
-        FavoritesSection.Visibility = ViewModel.FavoritePages.Count > 0
+        FavoritesSection.Visibility = _settings.ShowFavoritesSection && ViewModel.FavoritePages.Count > 0
             ? Visibility.Visible
             : Visibility.Collapsed;
 
         ViewModel.FavoritePages.CollectionChanged += (s, e) =>
         {
-            FavoritesSection.Visibility = ViewModel.FavoritePages.Count > 0
+            FavoritesSection.Visibility = _settings.ShowFavoritesSection && ViewModel.FavoritePages.Count > 0
                 ? Visibility.Visible
                 : Visibility.Collapsed;
         };

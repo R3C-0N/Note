@@ -27,7 +27,8 @@ public class PageService(IPageRepository pageRepository) : IPageService
             Icon = p.Icon,
             IsFavorite = true,
             IsFolder = p.IsFolder,
-            ParentId = p.ParentId
+            ParentId = p.ParentId,
+            CreatedAt = p.CreatedAt
         }).ToList();
     }
 
@@ -44,7 +45,8 @@ public class PageService(IPageRepository pageRepository) : IPageService
             Icon = p.Icon,
             IsFavorite = p.IsFavorite,
             IsFolder = p.IsFolder,
-            ParentId = p.ParentId
+            ParentId = p.ParentId,
+            CreatedAt = p.CreatedAt
         }).ToList();
     }
 
@@ -147,7 +149,8 @@ public class PageService(IPageRepository pageRepository) : IPageService
             Icon = page.Icon,
             IsFavorite = page.IsFavorite,
             IsFolder = page.IsFolder,
-            ParentId = page.ParentId
+            ParentId = page.ParentId,
+            CreatedAt = page.CreatedAt
         };
 
         foreach (Page child in page.Children.OrderBy(c => c.SortOrder))

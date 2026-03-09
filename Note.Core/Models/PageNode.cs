@@ -1,3 +1,4 @@
+using System;
 using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 
@@ -31,6 +32,16 @@ public partial class PageNode : ObservableObject
 
     [ObservableProperty]
     private Guid? parentId;
+
+    [ObservableProperty]
+    private DateTime createdAt;
+
+    [ObservableProperty]
+    private bool isCreationDateVisible;
+
+    public string CreatedAtFormatted => CreatedAt == default ? "" : CreatedAt.ToString("MMM d, yyyy");
+
+    partial void OnCreatedAtChanged(DateTime value) => OnPropertyChanged(nameof(CreatedAtFormatted));
 
     public ObservableCollection<PageNode> Children { get; } = new();
 }

@@ -50,14 +50,21 @@
                     Padding="8,0">
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="models:PageNode">
-                            <StackPanel Orientation="Horizontal" Padding="4,4">
+                            <StackPanel Orientation="Horizontal" Padding="4,2">
                                 <TextBlock
                                     Text="{x:Bind Icon, Mode=OneWay}"
                                     FontFamily="Segoe UI Emoji, Segoe MDL2 Assets"
                                     FontSize="14"
                                     VerticalAlignment="Center"
                                     Margin="0,0,8,0" />
-                                <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" />
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="13" />
+                                    <TextBlock
+                                        Text="{x:Bind CreatedAtFormatted, Mode=OneWay}"
+                                        FontSize="11"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                        Visibility="{x:Bind IsCreationDateVisible, Mode=OneWay}" />
+                                </StackPanel>
                             </StackPanel>
                         </DataTemplate>
                     </ListView.ItemTemplate>
@@ -87,14 +94,21 @@
                 Padding="8,0">
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="models:PageNode">
-                        <StackPanel Orientation="Horizontal" Padding="4,4">
+                        <StackPanel Orientation="Horizontal" Padding="4,2">
                             <TextBlock
                                 Text="{x:Bind Icon, Mode=OneWay}"
                                 FontFamily="Segoe UI Emoji, Segoe MDL2 Assets"
                                 FontSize="14"
                                 VerticalAlignment="Center"
                                 Margin="0,0,8,0" />
-                            <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="13" VerticalAlignment="Center" />
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="{x:Bind Title, Mode=OneWay}" FontSize="13" />
+                                <TextBlock
+                                    Text="{x:Bind CreatedAtFormatted, Mode=OneWay}"
+                                    FontSize="11"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Visibility="{x:Bind IsCreationDateVisible, Mode=OneWay}" />
+                            </StackPanel>
                         </StackPanel>
                     </DataTemplate>
                 </ListView.ItemTemplate>

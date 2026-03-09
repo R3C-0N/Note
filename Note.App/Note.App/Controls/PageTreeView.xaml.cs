@@ -9,6 +9,30 @@ namespace Note.App.Controls;
 
 public sealed partial class PageTreeView : UserControl
 {
+    public static readonly DependencyProperty ShowIconsProperty =
+        DependencyProperty.Register(nameof(ShowIcons), typeof(bool), typeof(PageTreeView),
+            new PropertyMetadata(true, OnShowIconsChanged));
+
+    public bool ShowIcons
+    {
+        get => (bool)GetValue(ShowIconsProperty);
+        set => SetValue(ShowIconsProperty, value);
+    }
+
+    private static void OnShowIconsChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        var control = (PageTreeView)d;
+        var template = (bool)e.NewValue
+            ? (DataTemplate)control.Resources["WithIconsTemplate"]
+            : (DataTemplate)control.Resources["WithoutIconsTemplate"];
+
+        // Swap template and refresh items to apply the new template
+        var source = control.Tree.ItemsSource;
+        control.Tree.ItemsSource = null;
+        control.Tree.ItemTemplate = template;
+        control.Tree.ItemsSource = source;
+    }
+
     public event EventHandler<PageNode>? PageSelected;
     public event EventHandler<PageNode>? CreateSubPageRequested;
     public event EventHandler<PageNode>? CreateSubFolderRequested;
