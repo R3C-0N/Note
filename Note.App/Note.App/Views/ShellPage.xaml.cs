@@ -8,7 +8,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
-using Note.App.Controls;
+using Note.App.Controls.EmojiPicker;
 using Note.Core.Models;
 using Note.Core.Services;
 using Note.Core.ViewModels;

@@ -31,6 +31,10 @@
     <ProjectReference Include="..\..\Note.Views\Note.Views.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Folder Include="Controls\EmojiPicker\" />
+  </ItemGroup>
+
     <!-- Publish Properties -->
   <PropertyGroup>
     <PublishReadyToRun Condition="'$(Configuration)' == 'Debug'">False</PublishReadyToRun>

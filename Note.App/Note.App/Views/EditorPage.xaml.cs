@@ -1,12 +1,11 @@
 using System;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
-using Note.App.Controls;
+using Note.App.Controls.EmojiPicker;
 using Note.Core.Services;
 using Note.Core.ViewModels;
 using Note.Views.Components;
@@ -81,7 +80,7 @@ public sealed partial class EditorPage : Page
 
     private void IconButton_Click(object sender, RoutedEventArgs e)
     {
-        EmojiPickerFlyout.Instance.ShowAt(IconButton, (s, emoji) => ViewModel.UpdateIconCommand.Execute(emoji));
+        EmojiPickerFlyout.Instance.ShowAt(IconButton, (_, emoji) => ViewModel.UpdateIconCommand.Execute(emoji));
     }
 
     private void Editor_ContentChanged(object sender, MarkdownContentChangedEventArgs e)
