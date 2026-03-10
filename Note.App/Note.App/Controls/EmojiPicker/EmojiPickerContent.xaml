@@ -7,53 +7,58 @@
     Width="292"
     Padding="4">
 
+    <UserControl.Resources>
+        <DataTemplate x:Key="HeaderTemplate" x:DataType="local:EmojiHeader">
+            <TextBlock
+                Text="{x:Bind Name}"
+                FontSize="11"
+                Opacity="0.6"
+                Margin="2,8,0,2" />
+        </DataTemplate>
+
+
+        <DataTemplate x:Key="RowTemplate" x:DataType="local:EmojiRow">
+            <ItemsRepeater ItemsSource="{x:Bind Emojis}">
+                <ItemsRepeater.Layout>
+                    <StackLayout Orientation="Horizontal" Spacing="0" />
+                </ItemsRepeater.Layout>
+                <ItemsRepeater.ItemTemplate>
+                    <DataTemplate x:DataType="x:String">
+                        <TextBlock
+                            Text="{x:Bind}"
+                            Tapped="Emoji_Tapped"
+                            FontSize="18"
+                            Width="34" Height="34"
+                            TextAlignment="Center"
+                            VerticalAlignment="Center"
+                            IsTextSelectionEnabled="False" />
+                    </DataTemplate>
+                </ItemsRepeater.ItemTemplate>
+            </ItemsRepeater>
+        </DataTemplate>
+
+        <local:EmojiTemplateSelector
+            x:Key="EmojiSelector"
+            HeaderTemplate="{StaticResource HeaderTemplate}"
+            RowTemplate="{StaticResource RowTemplate}" />
+    </UserControl.Resources>
+
     <ScrollViewer
         MaxHeight="340"
         VerticalScrollBarVisibility="Auto"
         HorizontalScrollBarVisibility="Disabled">
 
         <Grid>
-            <ProgressRing x:Name="Loader" IsActive="True"
-                Width="24" Height="24" Margin="0,16,0,16" />
-            <ItemsRepeater x:Name="CategoryRepeater" Visibility="Collapsed">
+            <ItemsRepeater
+                x:Name="FlatRepeater"
+                Visibility="Collapsed"
+                ItemTemplate="{StaticResource EmojiSelector}">
                 <ItemsRepeater.Layout>
                     <StackLayout Spacing="0" />
                 </ItemsRepeater.Layout>
-                <ItemsRepeater.ItemTemplate>
-                    <DataTemplate x:DataType="local:EmojiCategory">
-                        <StackPanel>
-                            <TextBlock
-                                Text="{x:Bind Name}"
-                                FontSize="11"
-                                Opacity="0.6"
-                                Margin="2,8,0,2" />
-                            <ItemsRepeater ItemsSource="{x:Bind Emojis}" Width="280">
-                                <ItemsRepeater.Layout>
-                                    <UniformGridLayout
-                                        MinItemWidth="34"
-                                        MinItemHeight="34"
-                                        MinColumnSpacing="0"
-                                        MinRowSpacing="0"
-                                        MaximumRowsOrColumns="8" />
-                                </ItemsRepeater.Layout>
-                                <ItemsRepeater.ItemTemplate>
-                                    <DataTemplate>
-                                        <Button
-                                            Content="{Binding}"
-                                            Click="EmojiButton_Click"
-                                            FontSize="18"
-                                            Width="34"
-                                            Height="34"
-                                            Padding="0"
-                                            MinWidth="0"
-                                            MinHeight="0" />
-                                    </DataTemplate>
-                                </ItemsRepeater.ItemTemplate>
-                            </ItemsRepeater>
-                        </StackPanel>
-                    </DataTemplate>
-                </ItemsRepeater.ItemTemplate>
             </ItemsRepeater>
+            <ProgressRing x:Name="Loader" IsActive="True"
+                          Width="24" Height="24" Margin="0,16,0,16" />
         </Grid>
 
     </ScrollViewer>
