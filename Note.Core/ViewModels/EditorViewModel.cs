@@ -65,6 +65,10 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
                 HasUnsavedChanges = false;
             }
         }
+        catch
+        {
+            CurrentPage = null;
+        }
         finally
         {
             IsLoading = false;
@@ -91,17 +95,6 @@ public partial class EditorViewModel(IPageService pageService) : ObservableObjec
         // Real-time sidebar update (no file rename yet — debounce in EditorPage handles that)
         if (CurrentNode != null) CurrentNode.Title = value;
         OnTitleChange?.Invoke((value, originalTitle, Id));
-    }
-
-    partial void OnIsRawModeChanged(bool value)
-    {
-        if (value)
-        {
-
-        } else
-        {
-
-        }
     }
 
     [RelayCommand]

@@ -76,33 +76,29 @@ public class PageRepository(NoteDbContext context) : IPageRepository
 
     public async Task DeleteAsync(Guid id)
     {
-        Page? page = await context.Pages
-            .Include(p => p.Children)
-            .FirstOrDefaultAsync(p => p.Id == id);
+        Page? page = await context.Pages.FirstOrDefaultAsync(p => p.Id == id);
+        if (page == null) return;
 
-        if (page != null)
+        // Collect all descendant IDs level by level (one query per tree depth)
+        var allIds = new List<Guid> { id };
+        var currentLevelIds = new List<Guid> { id };
+
+        while (currentLevelIds.Count > 0)
         {
-            // Recursively delete children
-            await DeleteChildrenRecursive(page.Children.ToList());
-            context.Pages.Remove(page);
-            await context.SaveChangesAsync();
+            List<Guid> childIds = await context.Pages
+                .Where(p => p.ParentId != null && currentLevelIds.Contains(p.ParentId.Value))
+                .Select(p => p.Id)
+                .ToListAsync();
+            allIds.AddRange(childIds);
+            currentLevelIds = childIds;
         }
-    }
 
-    private async Task DeleteChildrenRecursive(IEnumerable<Page> children)
-    {
-        foreach (Page child in children)
-        {
-            Page? childWithChildren = await context.Pages
-                .Include(p => p.Children)
-                .FirstOrDefaultAsync(p => p.Id == child.Id);
-
-            if (childWithChildren != null)
-            {
-                await DeleteChildrenRecursive(childWithChildren.Children.ToList());
-                context.Pages.Remove(childWithChildren);
-            }
-        }
+        // Batch delete all pages
+        List<Page> pagesToDelete = await context.Pages
+            .Where(p => allIds.Contains(p.Id))
+            .ToListAsync();
+        context.Pages.RemoveRange(pagesToDelete);
+        await context.SaveChangesAsync();
     }
 
     public async Task<int> GetNextSortOrderAsync(Guid workspaceId, Guid? parentId)

@@ -39,6 +39,18 @@ public sealed partial class ShellPage
 
         _settings.SettingChanged += OnSettingChanged;
 
+        ViewModel.FavoritePages.CollectionChanged += (s, e) =>
+        {
+            FavoritesSection.Visibility = _settings.ShowFavoritesSection && ViewModel.FavoritePages.Count > 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        };
+        ViewModel.PropertyChanged += (s, e) =>
+        {
+            if (e.PropertyName == nameof(ViewModel.IsSearching))
+                UpdateSearchVisibility();
+        };
+
         Loaded += async (sender, args) => await ShellPage_Loaded(sender, args);
     }
 
@@ -48,13 +60,6 @@ public sealed partial class ShellPage
         await ViewModel.InitializeAsync();
         ApplyAllSettings();
         UpdateFavoritesVisibility();
-        ViewModel.PropertyChanged += (s, e) =>
-        {
-            if (e.PropertyName == nameof(ViewModel.IsSearching))
-            {
-                UpdateSearchVisibility();
-            }
-        };
     }
 
     private async Task HandleFirstLaunchAsync()
@@ -226,9 +231,7 @@ public sealed partial class ShellPage
 
     private void PageTree_IconChangeRequested(object? sender, (PageNode Node, FrameworkElement Target) args)
     {
-        var picker = new EmojiPickerFlyout();
-        picker.EmojiSelected += (s, emoji) => ViewModel.UpdateIconCommand.Execute((args.Node, emoji));
-        picker.ShowAt(args.Target);
+        EmojiPickerFlyout.Instance.ShowAt(args.Target, (s, emoji) => ViewModel.UpdateIconCommand.Execute((args.Node, emoji)));
     }
 
     private void SplitButton_Click(SplitButton sender, SplitButtonClickEventArgs args)
@@ -248,26 +251,40 @@ public sealed partial class ShellPage
 
     private async void ImportFiles_Click(object sender, RoutedEventArgs e)
     {
-        var picker = new Windows.Storage.Pickers.FileOpenPicker();
-        picker.FileTypeFilter.Add(".txt");
-        picker.FileTypeFilter.Add(".md");
-        picker.SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary;
-
-        nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.Current.MainWindow);
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
-
-        var files = await picker.PickMultipleFilesAsync();
-        if (files == null || files.Count == 0) return;
-
-        var imports = new List<(string Title, string Content)>();
-        foreach (var file in files)
+        try
         {
-            string content = await Windows.Storage.FileIO.ReadTextAsync(file);
-            string title = System.IO.Path.GetFileNameWithoutExtension(file.Name);
-            imports.Add((title, content));
-        }
+            var picker = new Windows.Storage.Pickers.FileOpenPicker();
+            picker.FileTypeFilter.Add(".txt");
+            picker.FileTypeFilter.Add(".md");
+            picker.SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary;
 
-        await ViewModel.ImportPagesCommand.ExecuteAsync(imports);
+            nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(App.Current.MainWindow);
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+
+            var files = await picker.PickMultipleFilesAsync();
+            if (files == null || files.Count == 0) return;
+
+            var imports = new List<(string Title, string Content)>();
+            foreach (var file in files)
+            {
+                string content = await Windows.Storage.FileIO.ReadTextAsync(file);
+                string title = System.IO.Path.GetFileNameWithoutExtension(file.Name);
+                imports.Add((title, content));
+            }
+
+            await ViewModel.ImportPagesCommand.ExecuteAsync(imports);
+        }
+        catch (Exception ex)
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Import failed",
+                Content = $"Could not import files: {ex.Message}",
+                CloseButtonText = "OK",
+                XamlRoot = XamlRoot
+            };
+            await dialog.ShowAsync();
+        }
     }
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
@@ -401,12 +418,5 @@ public sealed partial class ShellPage
         FavoritesSection.Visibility = _settings.ShowFavoritesSection && ViewModel.FavoritePages.Count > 0
             ? Visibility.Visible
             : Visibility.Collapsed;
-
-        ViewModel.FavoritePages.CollectionChanged += (s, e) =>
-        {
-            FavoritesSection.Visibility = _settings.ShowFavoritesSection && ViewModel.FavoritePages.Count > 0
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-        };
     }
 }

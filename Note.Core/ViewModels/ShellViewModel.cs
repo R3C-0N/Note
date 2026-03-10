@@ -27,6 +27,8 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
     [ObservableProperty]
     private PageNode? selectedPage;
 
+    private CancellationTokenSource? _searchCts;
+
     public ObservableCollection<PageNode> RootPages { get; } = new();
     public ObservableCollection<PageNode> FavoritePages { get; } = new();
     public ObservableCollection<PageNode> SearchResults { get; } = new();
@@ -242,10 +244,12 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
 
     partial void OnSearchTextChanged(string value)
     {
-        _ = SearchAsync(value);
+        _searchCts?.Cancel();
+        _searchCts = new CancellationTokenSource();
+        _ = SearchAsync(value, _searchCts.Token);
     }
 
-    private async Task SearchAsync(string searchTerm)
+    private async Task SearchAsync(string searchTerm, CancellationToken cancellationToken)
     {
         if (CurrentWorkspace == null) return;
 
@@ -259,10 +263,18 @@ public partial class ShellViewModel(IPageService pageService, IWorkspaceService 
         IsSearching = true;
         SearchResults.Clear();
 
-        IEnumerable<PageNode> results = await pageService.SearchPagesAsync(CurrentWorkspace.Id, searchTerm);
-        foreach (PageNode result in results)
+        try
         {
-            SearchResults.Add(result);
+            IEnumerable<PageNode> results = await pageService.SearchPagesAsync(CurrentWorkspace.Id, searchTerm);
+            if (cancellationToken.IsCancellationRequested) return;
+            foreach (PageNode result in results)
+            {
+                SearchResults.Add(result);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Search was cancelled by a newer search
         }
     }
 

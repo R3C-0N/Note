@@ -81,9 +81,7 @@ public sealed partial class EditorPage : Page
 
     private void IconButton_Click(object sender, RoutedEventArgs e)
     {
-        var picker = new EmojiPickerFlyout();
-        picker.EmojiSelected += (s, emoji) => ViewModel.UpdateIconCommand.Execute(emoji);
-        picker.ShowAt(IconButton);
+        EmojiPickerFlyout.Instance.ShowAt(IconButton, (s, emoji) => ViewModel.UpdateIconCommand.Execute(emoji));
     }
 
     private void Editor_ContentChanged(object sender, MarkdownContentChangedEventArgs e)
