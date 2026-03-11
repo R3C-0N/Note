@@ -1,11 +1,13 @@
+using Microsoft.UI.Xaml.Data;
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Linq;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
 using Windows.Foundation;
-using Microsoft.UI.Xaml.Data;
 
 namespace Note.App.Controls.EmojiPicker;
 
@@ -70,32 +72,16 @@ public static class EmojiData
         }
     }
 
-    public class EmojiCategories(Dictionary<string, string[]> data) : IReadOnlyList<EmojiItem>, ISupportIncrementalLoading
+    public class EmojiCategories : ObservableCollection<EmojiItem>, ISupportIncrementalLoading
     {
         private int lastLoadedIndex = -1;
-        private readonly Dictionary<string, string[]> datas = data;
-        private readonly List<EmojiItem> list = new();
+        private readonly Dictionary<string, string[]> datas;
+        //private readonly ObservableCollection<EmojiItem> list = new();
 
-        IEnumerator<EmojiItem> IEnumerable<EmojiItem>.GetEnumerator()
+        public EmojiCategories(Dictionary<string, string[]> data)
         {
-            return list.GetEnumerator();
-        }
-
-        public IEnumerator GetEnumerator()
-        {
-            return ((IEnumerable)list).GetEnumerator();
-        }
-
-        public int Count => datas.Values.Sum(e => e.Length);
-
-        public EmojiItem this[int index]
-        {
-            get
-            {
-                if (index < 0 || index >= list.Count)
-                    throw new IndexOutOfRangeException();
-                return list[index];
-            }
+            datas = data;
+            _ = LoadMoreItemsAsync(1);
         }
 
         public IAsyncOperation<LoadMoreItemsResult> LoadMoreItemsAsync(uint count)
@@ -118,10 +104,10 @@ public static class EmojiData
                 {
                     lastLoadedIndex++;
                     var category = datas.ElementAt(lastLoadedIndex);
-                    list.Add(new EmojiHeader(category.Key));
+                    Add(new EmojiHeader(category.Key));
                     foreach (string[] row in category.Value.Chunk(Columns))
                     {
-                        list.Add(new EmojiRow(row));
+                        Add(new EmojiRow(row));
                     }
                     itemsLoaded++;
                 }

@@ -46,7 +46,8 @@
     <ScrollViewer
         MaxHeight="340"
         VerticalScrollBarVisibility="Auto"
-        HorizontalScrollBarVisibility="Disabled">
+        HorizontalScrollBarVisibility="Disabled"
+        ViewChanged="ScrollViewer_ViewChanged">
 
         <Grid>
             <ItemsRepeater
