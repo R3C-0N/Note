@@ -74,6 +74,7 @@ public sealed partial class RichMarkdownBox : UserControl, IDisposable
         Options = new RichMarkdownBoxOptions();
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
+        ActualThemeChanged += OnActualThemeChanged;
     }
 
     #region Public Methods
@@ -146,6 +147,12 @@ public sealed partial class RichMarkdownBox : UserControl, IDisposable
             EditorWebView.NavigationCompleted -= OnNavigationCompleted;
         }
         catch { }
+    }
+
+    private async void OnActualThemeChanged(FrameworkElement sender, object args)
+    {
+        if (_isWebViewReady)
+            await PushThemeAsync();
     }
 
     private async void OnNavigationCompleted(WebView2 sender, CoreWebView2NavigationCompletedEventArgs args)
@@ -244,6 +251,9 @@ public sealed partial class RichMarkdownBox : UserControl, IDisposable
         _isWebViewReady = true;
         _isInitializing = false;
 
+        // Push current theme before showing editor
+        await PushThemeAsync();
+
         // Hide loading indicator and show editor
         LoadingIndicator.IsActive = false;
         EditorWebView.Visibility = Visibility.Visible;
@@ -338,6 +348,17 @@ public sealed partial class RichMarkdownBox : UserControl, IDisposable
         {
             // Ignore errors if WebView is not ready
         }
+    }
+
+    private async Task PushThemeAsync()
+    {
+        bool isDark = ActualTheme == ElementTheme.Dark;
+        string arg = isDark ? "true" : "false";
+        try
+        {
+            await EditorWebView.ExecuteScriptAsync($"window.setTheme({arg})");
+        }
+        catch { }
     }
 
     private static List<List<string>> BuildToolbarItems(RichMarkdownBoxOptions options)
