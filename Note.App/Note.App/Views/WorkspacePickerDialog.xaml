@@ -4,7 +4,6 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="Choose Workspace Folder"
-    PrimaryButtonText="Create"
     CloseButtonText="Cancel"
     DefaultButton="Primary">
 
@@ -20,9 +19,15 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="FolderPathBox" PlaceholderText="No folder selected" />
+                <TextBox x:Name="FolderPathBox" PlaceholderText="No folder selected" TextChanged="FolderPathBox_TextChanged" />
                 <Button Grid.Column="1" Content="Browse…" Click="Browse_Click" Margin="8,0,0,0" />
             </Grid>
+            <TextBlock x:Name="LoadStatusText"
+                       Text="Existing workspace detected — will load without overwriting files."
+                       FontSize="12"
+                       Opacity="0.75"
+                       TextWrapping="Wrap"
+                       Visibility="Collapsed" />
         </StackPanel>
     </StackPanel>
 </ContentDialog>
