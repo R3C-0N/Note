@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls;
 using Note.Core.Services;
 using Note.Data.Repositories;
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace Note.App.Controls;
@@ -33,7 +34,7 @@ public sealed partial class WorkspaceSwitcherControl : UserControl
         await RefreshAsync();
     }
 
-    private async void OnActiveWorkspaceChanged(object? sender, Guid id)
+    private void OnActiveWorkspaceChanged(object? sender, Guid id)
     {
         DispatcherQueue.TryEnqueue(async () => await RefreshAsync());
     }
@@ -43,14 +44,34 @@ public sealed partial class WorkspaceSwitcherControl : UserControl
         if (_pathProvider == null || _workspaceRepository == null) return;
 
         var activeId = _pathProvider.GetActiveWorkspaceId();
+
+        string? activeName = null;
+        string? activeIcon = null;
         if (activeId != null)
         {
-            var ws = await _workspaceRepository.GetByIdAsync(activeId.Value);
-            if (ws != null)
+            var activeWs = await _workspaceRepository.GetByIdAsync(activeId.Value);
+            if (activeWs != null)
             {
-                WorkspaceNameBlock.Text = ws.Name;
-                WorkspaceIcon.Glyph = ws.Icon;
+                activeName = activeWs.Name;
+                activeIcon = activeWs.Icon;
             }
+        }
+
+        var allPaths = _pathProvider.GetAllWorkspacePaths();
+        var resolved = new List<(Guid Id, string Name)>(allPaths.Count);
+        foreach (var (id, folderPath) in allPaths)
+        {
+            var ws = await _workspaceRepository.GetByIdAsync(id);
+            string name = ws?.Name ?? System.IO.Path.GetFileName(folderPath);
+            resolved.Add((id, name));
+        }
+
+        // All awaits done — mutate UI atomically so concurrent RefreshAsync calls
+        // can't interleave between Clear() and the final Add and produce duplicates.
+        if (activeName != null)
+        {
+            WorkspaceNameBlock.Text = activeName;
+            WorkspaceIcon.Glyph = activeIcon ?? "\uE821";
         }
         else
         {
@@ -58,16 +79,11 @@ public sealed partial class WorkspaceSwitcherControl : UserControl
             WorkspaceIcon.Glyph = "\uE821";
         }
 
-        // Rebuild flyout items
         WorkspaceFlyout.Items.Clear();
 
-        var allPaths = _pathProvider.GetAllWorkspacePaths();
-        foreach (var (id, folderPath) in allPaths)
+        foreach (var (id, name) in resolved)
         {
-            var ws = await _workspaceRepository.GetByIdAsync(id);
-            string name = ws?.Name ?? System.IO.Path.GetFileName(folderPath);
             bool isActive = id == activeId;
-
             var item = new MenuFlyoutItem
             {
                 Text = name,
@@ -84,7 +100,7 @@ public sealed partial class WorkspaceSwitcherControl : UserControl
             WorkspaceFlyout.Items.Add(item);
         }
 
-        if (allPaths.Count > 0)
+        if (resolved.Count > 0)
             WorkspaceFlyout.Items.Add(new MenuFlyoutSeparator());
 
         var addItem = new MenuFlyoutItem { Text = "Add Workspace…", Icon = new FontIcon { Glyph = "\uE710" } };

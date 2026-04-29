@@ -75,19 +75,27 @@ public sealed partial class SettingsPage : Page
         var result = await dialog.ShowAsync();
         if (result == ContentDialogResult.Primary && dialog.SelectedFolderPath != null)
         {
-            var id = Guid.NewGuid();
-            await pathProvider.RegisterWorkspaceAsync(id, dialog.SelectedFolderPath);
-            await pathProvider.SetActiveWorkspaceAsync(id);
-
-            var workspace = new Note.Data.Models.Workspace
+            if (dialog.IsLoadMode && dialog.ExistingWorkspaceId is Guid existingId)
             {
-                Id = id,
-                Name = string.IsNullOrWhiteSpace(dialog.WorkspaceName) ? "My Notes" : dialog.WorkspaceName,
-                Icon = "\uE821",
-                CreatedAt = DateTime.UtcNow,
-                UpdatedAt = DateTime.UtcNow
-            };
-            await workspaceRepo.AddAsync(workspace);
+                await pathProvider.RegisterWorkspaceAsync(existingId, dialog.SelectedFolderPath);
+                await pathProvider.SetActiveWorkspaceAsync(existingId);
+            }
+            else
+            {
+                var id = Guid.NewGuid();
+                await pathProvider.RegisterWorkspaceAsync(id, dialog.SelectedFolderPath);
+                await pathProvider.SetActiveWorkspaceAsync(id);
+
+                var workspace = new Note.Data.Models.Workspace
+                {
+                    Id = id,
+                    Name = string.IsNullOrWhiteSpace(dialog.WorkspaceName) ? "My Notes" : dialog.WorkspaceName,
+                    Icon = "\uE821",
+                    CreatedAt = DateTime.UtcNow,
+                    UpdatedAt = DateTime.UtcNow
+                };
+                await workspaceRepo.AddAsync(workspace);
+            }
 
             ActiveWorkspacePathText.Text = ViewModel.ActiveWorkspacePath ?? "(no workspace selected)";
         }
