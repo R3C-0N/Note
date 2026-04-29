@@ -81,39 +81,31 @@ public static class EmojiData
         public EmojiCategories(Dictionary<string, string[]> data)
         {
             datas = data;
-            _ = LoadMoreItemsAsync(1);
+            _ = LoadMoreItemsAsync(3);
         }
 
+        // Fully synchronous: AsyncInfo.Run + await Task.Yield() previously hopped
+        // off the UI thread, mutating the ObservableCollection from the thread pool
+        // and corrupting ItemsRepeater's binding state — the cause of the CFG
+        // indirect-call-guard violation during scroll-triggered loads. The data
+        // is in-memory and microseconds to build; doing it synchronously and
+        // returning a pre-completed IAsyncOperation keeps the public API the same
+        // while eliminating the thread hop entirely.
         public IAsyncOperation<LoadMoreItemsResult> LoadMoreItemsAsync(uint count)
         {
             Busy = true;
-            if (count == 0) {
-                return AsyncInfo.Run(async cancellationToken =>
-                {
-                    await Task.Yield();
-                    Busy = false;
-                    return new LoadMoreItemsResult { Count = 0 };
-                });
-            }
-
-            return AsyncInfo.Run(async cancellationToken =>
+            int itemsLoaded = 0;
+            while (itemsLoaded < count && lastLoadedIndex < datas.Count - 1)
             {
-                await Task.Yield(); // Ensure asynchronous behavior
-                int itemsLoaded = 0;
-                while (itemsLoaded < count && lastLoadedIndex < datas.Count - 1)
-                {
-                    lastLoadedIndex++;
-                    var category = datas.ElementAt(lastLoadedIndex);
-                    Add(new EmojiHeader(category.Key));
-                    foreach (string[] row in category.Value.Chunk(Columns))
-                    {
-                        Add(new EmojiRow(row));
-                    }
-                    itemsLoaded++;
-                }
-                Busy = false;
-                return new LoadMoreItemsResult { Count = (uint)itemsLoaded };
-            });
+                lastLoadedIndex++;
+                var category = datas.ElementAt(lastLoadedIndex);
+                Add(new EmojiHeader(category.Key));
+                foreach (string[] row in category.Value.Chunk(Columns))
+                    Add(new EmojiRow(row));
+                itemsLoaded++;
+            }
+            Busy = false;
+            return Task.FromResult(new LoadMoreItemsResult { Count = (uint)itemsLoaded }).AsAsyncOperation();
         }
 
         public bool HasMoreItems => lastLoadedIndex < datas.Count - 1;

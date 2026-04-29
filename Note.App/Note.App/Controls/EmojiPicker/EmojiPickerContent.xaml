@@ -52,7 +52,7 @@
         <Grid>
             <ItemsRepeater
                 x:Name="FlatRepeater"
-                Visibility="Collapsed"
+                x:Load="False"
                 ItemTemplate="{StaticResource EmojiSelector}">
                 <ItemsRepeater.Layout>
                     <StackLayout Spacing="0" />

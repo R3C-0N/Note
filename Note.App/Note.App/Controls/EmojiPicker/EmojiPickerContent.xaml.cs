@@ -21,31 +21,27 @@ public sealed partial class EmojiPickerContent : UserControl
 
 
     EmojiCategories? categories;
-    public async Task LoadDataAsync()
+    public Task LoadDataAsync()
     {
-        if (_dataLoaded) return;
+        if (_dataLoaded) return Task.CompletedTask;
         _dataLoaded = true;
 
         Loader.Visibility = Visibility.Visible;
 
-        await Task.Delay(10); // Simulate loading delay
+        // Stay on the UI thread end-to-end. The data is in-memory and fast; jumping
+        // to the thread pool only created races with ItemsRepeater's binding.
+        categories = Categories;
 
-        FlatRepeater.Visibility = Visibility.Collapsed;
-
-        // Build / fetch data off the UI thread
-        categories = await Task.Run(() => Categories);
-
-        categories?.CollectionChanged += (s, e) =>
+        if (this.FindName("FlatRepeater") is ItemsRepeater repeater)
         {
-            // Force refresh on collection changes (e.g. when loading more items)
-            FlatRepeater.ItemsSource = null;
-            FlatRepeater.ItemsSource = categories;
-        };
+            // ItemsRepeater observes ObservableCollection natively. Resetting
+            // ItemsSource on every CollectionChanged event re-entered the binding
+            // system mid-mutation and was a likely contributor to the CFG crash.
+            repeater.ItemsSource = categories;
+        }
 
-
-        FlatRepeater.ItemsSource = (ObservableCollection<EmojiItem>)categories;
-        FlatRepeater.Visibility = Visibility.Visible;
         Loader.Visibility = Visibility.Collapsed;
+        return Task.CompletedTask;
     }
 
     private async void ScrollViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
