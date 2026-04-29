@@ -24,6 +24,9 @@ public sealed partial class WorkspacePickerDialog : ContentDialog
     private void OnPrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
         if (string.IsNullOrWhiteSpace(SelectedFolderPath))
+            SelectedFolderPath = FolderPathBox.Text?.Trim();
+
+        if (string.IsNullOrWhiteSpace(SelectedFolderPath) || !System.IO.Directory.Exists(SelectedFolderPath))
         {
             args.Cancel = true;
             return;
