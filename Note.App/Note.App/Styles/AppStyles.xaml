@@ -3,9 +3,6 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <!-- Sidebar Width -->
-    <GridLength x:Key="SidebarWidth">280</GridLength>
-
     <!-- Tree Item Style -->
     <Style x:Key="PageTreeItemStyle" TargetType="TreeViewItem">
         <Setter Property="Padding" Value="8,6" />

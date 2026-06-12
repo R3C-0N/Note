@@ -6,15 +6,45 @@
     xmlns:controls="using:Note.App.Controls"
     xmlns:models="using:Note.Core.Models">
 
+    <Page.Resources>
+        <Storyboard x:Name="CollapseStoryboard">
+            <DoubleAnimation
+                Storyboard.TargetName="Sidebar"
+                Storyboard.TargetProperty="Width"
+                To="40"
+                Duration="0:0:0.18"
+                EnableDependentAnimation="True">
+                <DoubleAnimation.EasingFunction>
+                    <CircleEase EasingMode="EaseOut" />
+                </DoubleAnimation.EasingFunction>
+            </DoubleAnimation>
+        </Storyboard>
+        <Storyboard x:Name="ExpandStoryboard">
+            <DoubleAnimation
+                Storyboard.TargetName="Sidebar"
+                Storyboard.TargetProperty="Width"
+                To="280"
+                Duration="0:0:0.18"
+                EnableDependentAnimation="True">
+                <DoubleAnimation.EasingFunction>
+                    <CircleEase EasingMode="EaseOut" />
+                </DoubleAnimation.EasingFunction>
+            </DoubleAnimation>
+        </Storyboard>
+    </Page.Resources>
+
     <Grid>
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="{StaticResource SidebarWidth}" />
+            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="B" Modifiers="Control" Invoked="ToggleSidebarAccelerator_Invoked" />
+        </Grid.KeyboardAccelerators>
 
         <!-- Sidebar -->
-        <Grid Grid.Column="0" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,1,0">
+        <Grid x:Name="Sidebar" Grid.Column="0" Width="280" Background="{ThemeResource LayerFillColorDefaultBrush}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,1,0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
@@ -34,10 +64,28 @@
                 AddWorkspaceRequested="WorkspaceSwitcher_AddWorkspaceRequested" />
 
             <!-- App Title -->
-            <StackPanel Grid.Row="1" Orientation="Horizontal" Padding="16,10" Spacing="8">
-                <FontIcon Glyph="&#xE8F1;" FontSize="18" VerticalAlignment="Center" />
-                <TextBlock Text="Note" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
-            </StackPanel>
+            <Grid Grid.Row="1" Padding="16,10,8,10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
+                    <FontIcon Glyph="&#xE8F1;" FontSize="18" VerticalAlignment="Center" />
+                    <TextBlock Text="Note" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                </StackPanel>
+                <Button
+                    Grid.Column="1"
+                    x:Name="CollapseSidebarButton"
+                    Click="CollapseSidebarButton_Click"
+                    ToolTipService.ToolTip="Collapse sidebar (Ctrl+B)"
+                    Padding="6"
+                    MinWidth="0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE76B;" FontSize="12" />
+                </Button>
+            </Grid>
 
             <!-- Search Box -->
             <AutoSuggestBox
@@ -166,6 +214,31 @@
                     <FontIcon Glyph="&#xE713;" FontSize="16" />
                 </Button>
             </Grid>
+        </Grid>
+
+        <!-- Collapsed Sidebar Rail -->
+        <Grid
+            x:Name="CollapsedRail"
+            Grid.Column="0"
+            Width="40"
+            Visibility="Collapsed"
+            Background="{ThemeResource LayerFillColorDefaultBrush}"
+            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+            BorderThickness="0,0,1,0">
+            <StackPanel VerticalAlignment="Top" HorizontalAlignment="Center" Margin="0,10" Spacing="8">
+                <FontIcon Glyph="&#xE8F1;" FontSize="18" HorizontalAlignment="Center" />
+                <Button
+                    x:Name="ExpandSidebarButton"
+                    Click="ExpandSidebarButton_Click"
+                    ToolTipService.ToolTip="Expand sidebar (Ctrl+B)"
+                    HorizontalAlignment="Center"
+                    Padding="6"
+                    MinWidth="0"
+                    Background="Transparent"
+                    BorderThickness="0">
+                    <FontIcon Glyph="&#xE76C;" FontSize="12" />
+                </Button>
+            </StackPanel>
         </Grid>
 
         <!-- Content Area -->

@@ -23,6 +23,7 @@ public sealed partial class ShellPage
     private readonly Dictionary<Guid, (TabViewItem Tab, EditorPage Editor)> _tabs = new();
     private TabViewItem? _settingsTab;
     private ISettingsService _settings = null!;
+    private bool _isSidebarCollapsed;
 
     public ShellPage()
     {
@@ -38,6 +39,13 @@ public sealed partial class ShellPage
         PageTree.PageMoved += (s, args) => ViewModel.MovePageCommand.Execute(args);
 
         _settings.SettingChanged += OnSettingChanged;
+
+        CollapseStoryboard.Completed += (s, e) =>
+        {
+            if (!_isSidebarCollapsed) return;
+            Sidebar.Visibility = Visibility.Collapsed;
+            CollapsedRail.Visibility = Visibility.Visible;
+        };
 
         ViewModel.FavoritePages.CollectionChanged += (s, e) =>
         {
@@ -298,6 +306,37 @@ public sealed partial class ShellPage
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
         OpenSettingsTab();
+    }
+
+    private void ToggleSidebar()
+    {
+        _isSidebarCollapsed = !_isSidebarCollapsed;
+        if (_isSidebarCollapsed)
+        {
+            CollapseStoryboard.Begin();
+        }
+        else
+        {
+            CollapsedRail.Visibility = Visibility.Collapsed;
+            Sidebar.Visibility = Visibility.Visible;
+            ExpandStoryboard.Begin();
+        }
+    }
+
+    private void CollapseSidebarButton_Click(object sender, RoutedEventArgs e)
+    {
+        ToggleSidebar();
+    }
+
+    private void ExpandSidebarButton_Click(object sender, RoutedEventArgs e)
+    {
+        ToggleSidebar();
+    }
+
+    private void ToggleSidebarAccelerator_Invoked(Microsoft.UI.Xaml.Input.KeyboardAccelerator sender, Microsoft.UI.Xaml.Input.KeyboardAcceleratorInvokedEventArgs args)
+    {
+        ToggleSidebar();
+        args.Handled = true;
     }
 
     private void OpenSettingsTab()
