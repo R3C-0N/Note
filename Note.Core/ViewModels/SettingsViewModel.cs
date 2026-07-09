@@ -15,6 +15,7 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private bool autoSaveOnModeSwitch;
     [ObservableProperty] private int autoSaveIntervalIndex;  // 0=Off, 1=30s, 2=1min, 3=5min
     [ObservableProperty] private bool spellCheckEnabled;
+    [ObservableProperty] private int spellCheckLanguage;  // 0=English, 1=French
     [ObservableProperty] private bool showEditorToolbar;
     [ObservableProperty] private bool compactToolbar;
     [ObservableProperty] private bool confirmBeforeDelete;
@@ -33,6 +34,7 @@ public partial class SettingsViewModel : ObservableObject
         autoSaveOnModeSwitch = settingsService.AutoSaveOnModeSwitch;
         autoSaveIntervalIndex = SecondsToIndex(settingsService.AutoSaveIntervalSeconds);
         spellCheckEnabled = settingsService.SpellCheckEnabled;
+        spellCheckLanguage = settingsService.SpellCheckLanguage;
         showEditorToolbar = settingsService.ShowEditorToolbar;
         compactToolbar = settingsService.CompactToolbar;
         confirmBeforeDelete = settingsService.ConfirmBeforeDelete;
@@ -46,6 +48,7 @@ public partial class SettingsViewModel : ObservableObject
     partial void OnAutoSaveOnModeSwitchChanged(bool value) => _settingsService.AutoSaveOnModeSwitch = value;
     partial void OnAutoSaveIntervalIndexChanged(int value) => _settingsService.AutoSaveIntervalSeconds = IndexToSeconds(value);
     partial void OnSpellCheckEnabledChanged(bool value) => _settingsService.SpellCheckEnabled = value;
+    partial void OnSpellCheckLanguageChanged(int value) => _settingsService.SpellCheckLanguage = value;
     partial void OnShowEditorToolbarChanged(bool value) => _settingsService.ShowEditorToolbar = value;
     partial void OnCompactToolbarChanged(bool value) => _settingsService.CompactToolbar = value;
     partial void OnConfirmBeforeDeleteChanged(bool value) => _settingsService.ConfirmBeforeDelete = value;

@@ -155,6 +155,26 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center"
+                                Opacity="{x:Bind GetSettingOpacity(ViewModel.SpellCheckEnabled), Mode=OneWay}">
+                        <TextBlock Text="Spell check language" Style="{StaticResource SettingLabelStyle}" />
+                        <TextBlock Text="Language used to check spelling" Style="{StaticResource SettingSubtextStyle}" />
+                    </StackPanel>
+                    <ComboBox x:Name="SpellCheckLanguageComboBox" Grid.Column="1" VerticalAlignment="Center"
+                              IsEnabled="{x:Bind ViewModel.SpellCheckEnabled, Mode=OneWay}"
+                              SelectionChanged="SpellCheckLanguageComboBox_SelectionChanged">
+                        <ComboBoxItem Content="English" />
+                        <ComboBoxItem Content="French" />
+                    </ComboBox>
+                </Grid>
+
+                <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                <Grid Style="{StaticResource SettingRowStyle}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center">
                         <TextBlock Text="Show editor toolbar" Style="{StaticResource SettingLabelStyle}" />
                         <TextBlock Text="Display the formatting toolbar above the editor" Style="{StaticResource SettingSubtextStyle}" />

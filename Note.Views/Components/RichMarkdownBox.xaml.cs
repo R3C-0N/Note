@@ -174,7 +174,9 @@ public sealed partial class RichMarkdownBox : UserControl, IDisposable
             initialMarkdown = Markdown ?? string.Empty,
             toolbarItems = BuildToolbarItems(options),
             showToolbar = options.ShowToolbar,
-            placeholder = options.PlaceholderText
+            placeholder = options.PlaceholderText,
+            spellCheckEnabled = options.IsSpellCheckEnabled,
+            spellCheckLanguage = options.SpellCheckLanguage
         };
         string configJson = JsonSerializer.Serialize(config);
         try
@@ -357,6 +359,18 @@ public sealed partial class RichMarkdownBox : UserControl, IDisposable
         try
         {
             await EditorWebView.ExecuteScriptAsync($"window.setTheme({arg})");
+        }
+        catch { }
+    }
+
+    public async void SetSpellCheck(bool enabled, string lang)
+    {
+        if (!_isWebViewReady) return; // initial state already comes from the init config
+        string enabledArg = enabled ? "true" : "false";
+        string langArg = JsonSerializer.Serialize(lang);
+        try
+        {
+            await EditorWebView.ExecuteScriptAsync($"window.setSpellCheck({enabledArg}, {langArg})");
         }
         catch { }
     }

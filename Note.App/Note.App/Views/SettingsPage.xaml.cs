@@ -24,6 +24,7 @@ public sealed partial class SettingsPage : Page
         ThemeComboBox.SelectedIndex = ViewModel.Theme;
         DefaultModeComboBox.SelectedIndex = ViewModel.DefaultEditorModeIsMarkdown ? 1 : 0;
         AutoSaveIntervalComboBox.SelectedIndex = ViewModel.AutoSaveIntervalIndex;
+        SpellCheckLanguageComboBox.SelectedIndex = ViewModel.SpellCheckLanguage;
         ActiveWorkspacePathText.Text = ViewModel.ActiveWorkspacePath ?? "(no workspace selected)";
     }
 
@@ -49,6 +50,11 @@ public sealed partial class SettingsPage : Page
     private void AutoSaveIntervalComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         ViewModel.AutoSaveIntervalIndex = AutoSaveIntervalComboBox.SelectedIndex;
+    }
+
+    private void SpellCheckLanguageComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        ViewModel.SpellCheckLanguage = SpellCheckLanguageComboBox.SelectedIndex;
     }
 
     private async void OpenWorkspaceFolder_Click(object sender, RoutedEventArgs e)
@@ -102,4 +108,6 @@ public sealed partial class SettingsPage : Page
     }
 
     public double GetToolbarOpacity(bool showToolbar) => showToolbar ? 1.0 : 0.4;
+
+    public double GetSettingOpacity(bool enabled) => enabled ? 1.0 : 0.4;
 }

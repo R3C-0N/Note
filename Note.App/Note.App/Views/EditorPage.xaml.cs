@@ -29,8 +29,13 @@ public sealed partial class EditorPage : Page
     {
         InitializeComponent();
         _settings = App.Current.Services.GetService<ISettingsService>()!;
+        _settings.SettingChanged += OnSettingChanged;
         KeyDown += EditorPage_KeyDown;
-        Unloaded += (s, e) => _autoSaveTimer?.Stop();
+        Unloaded += (s, e) =>
+        {
+            _autoSaveTimer?.Stop();
+            _settings.SettingChanged -= OnSettingChanged;
+        };
         InitDebounceTimer();
         TitleTextBox.TextChanged += (s, e) => { if (!isLoadingContent) RestartDebounce(); };
     }
@@ -74,9 +79,26 @@ public sealed partial class EditorPage : Page
     public RichMarkdownBoxOptions GetEditorOptions() => new RichMarkdownBoxOptions
     {
         IsSpellCheckEnabled = _settings.SpellCheckEnabled,
+        SpellCheckLanguage = SpellCheckLanguageCode(_settings.SpellCheckLanguage),
         ShowToolbar = _settings.ShowEditorToolbar,
         IsToolbarCompact = _settings.CompactToolbar
     };
+
+    private static string SpellCheckLanguageCode(int index) => index switch
+    {
+        1 => "fr-FR",
+        _ => "en-US"
+    };
+
+    private void OnSettingChanged(object? sender, string key)
+    {
+        if (key != nameof(ISettingsService.SpellCheckEnabled) &&
+            key != nameof(ISettingsService.SpellCheckLanguage))
+            return;
+
+        DispatcherQueue.TryEnqueue(() =>
+            Editor.SetSpellCheck(_settings.SpellCheckEnabled, SpellCheckLanguageCode(_settings.SpellCheckLanguage)));
+    }
 
     private void IconButton_Click(object sender, RoutedEventArgs e)
     {

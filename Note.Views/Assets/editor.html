@@ -133,6 +133,15 @@
         let isReady = false;
         let _pendingConfig = null;
 
+        function applySpellCheck(enabled, lang) {
+            const root = document.querySelector('#editor');
+            if (root) root.setAttribute('spellcheck', enabled ? 'true' : 'false');
+            if (lang) {
+                if (root) root.setAttribute('lang', lang);
+                document.documentElement.setAttribute('lang', lang);
+            }
+        }
+
         function setupEditor(config) {
             try {
                 editor = new toastui.Editor({
@@ -150,6 +159,8 @@
                 if (toolbar) {
                     toolbar.style.display = config.showToolbar ? 'flex' : 'none';
                 }
+
+                applySpellCheck(config.spellCheckEnabled, config.spellCheckLanguage);
 
                 editor.on('change', () => {
                     if (isReady) {
@@ -174,6 +185,10 @@
 
                 window.setTheme = (isDark) => {
                     document.documentElement.classList.toggle('dark-theme', isDark);
+                };
+
+                window.setSpellCheck = (enabled, lang) => {
+                    applySpellCheck(enabled, lang);
                 };
 
                 window.applyFormat = (type) => {

@@ -65,6 +65,12 @@ public class LocalSettingsService : ISettingsService
         set => Set("SpellCheckEnabled", value);
     }
 
+    public int SpellCheckLanguage
+    {
+        get => Get("SpellCheckLanguage", 0);
+        set => Set("SpellCheckLanguage", value);
+    }
+
     public bool ShowEditorToolbar
     {
         get => Get("ShowEditorToolbar", true);

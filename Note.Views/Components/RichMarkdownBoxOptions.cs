@@ -28,5 +28,6 @@ public class RichMarkdownBoxOptions
 
     // Editor settings
     public bool IsSpellCheckEnabled { get; set; } = true;
+    public string SpellCheckLanguage { get; set; } = "en-US";
     public string PlaceholderText { get; set; } = "";
 }
