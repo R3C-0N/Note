@@ -5,9 +5,12 @@ using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Note.App.Controls.EmojiPicker;
 using Note.Core.Services;
 using Note.Core.ViewModels;
+using Note.Views.Components;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace Note.App.Views;
 
@@ -16,166 +19,144 @@ public sealed partial class EditorPage : Page
     private EditorViewModel? vm;
     public EditorViewModel ViewModel => vm ??= App.Current.Services.GetService<EditorViewModel>()!;
 
-    private IMarkdownService? ms;
-    public IMarkdownService MarkdownService => ms ??= App.Current.Services.GetService<IMarkdownService>()!;
-    private bool webViewInitialized;
+    private readonly ISettingsService _settings;
+    private DispatcherTimer? _autoSaveTimer;
+
+    private bool suppressContentChanged;
+    private bool isLoadingContent;
 
     public EditorPage()
     {
         InitializeComponent();
-
-        // Handle keyboard shortcuts
+        _settings = App.Current.Services.GetService<ISettingsService>()!;
+        _settings.SettingChanged += OnSettingChanged;
         KeyDown += EditorPage_KeyDown;
-        ViewModel.PropertyChanged += ViewModel_PropertyChanged;
-
-        // Initialize WebView
-        InitializeWebViewAsync();
-    }
-
-    private async void InitializeWebViewAsync()
-    {
-        try
+        Unloaded += (s, e) =>
         {
-            await MarkdownPreview.EnsureCoreWebView2Async();
-            webViewInitialized = true;
-            UpdatePreview();
-        }
-        catch
+            _autoSaveTimer?.Stop();
+            _settings.SettingChanged -= OnSettingChanged;
+        };
+        InitDebounceTimer();
+        TitleTextBox.TextChanged += (s, e) => { if (!isLoadingContent) RestartDebounce(); };
+    }
+
+    private void InitDebounceTimer()
+    {
+        _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _autoSaveTimer.Tick += async (s, e) =>
         {
-            // WebView2 not available - fallback silently
-        }
+            _autoSaveTimer!.Stop();
+            await ViewModel.SaveAsync();
+        };
     }
 
-    private void ViewModel_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    private void RestartDebounce()
     {
-        if (e.PropertyName == nameof(ViewModel.Content) || e.PropertyName == nameof(ViewModel.IsRawMode))
-        {
-            if (!ViewModel.IsRawMode)
-            {
-                UpdatePreview();
-            }
-        }
-    }
-
-    private void UpdatePreview()
-    {
-        if (!webViewInitialized) return;
-
-        var html = MarkdownService.ToHtml(ViewModel.Content);
-        var fullHtml = WrapInHtmlDocument(html);
-        MarkdownPreview.NavigateToString(fullHtml);
-    }
-
-    private static string WrapInHtmlDocument(string bodyContent)
-    {
-        return $@"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset=""utf-8"">
-    <style>
-        body {{
-            font-family: 'Segoe UI', sans-serif;
-            font-size: 14px;
-            line-height: 1.6;
-            color: #1a1a1a;
-            padding: 0;
-            margin: 0;
-            background: transparent;
-        }}
-        @media (prefers-color-scheme: dark) {{
-            body {{ color: #e0e0e0; }}
-            a {{ color: #6bb3f0; }}
-            code {{ background: #2d2d2d; }}
-            pre {{ background: #2d2d2d; }}
-            blockquote {{ border-color: #555; }}
-        }}
-        h1 {{ font-size: 2em; margin: 0.67em 0; }}
-        h2 {{ font-size: 1.5em; margin: 0.75em 0; }}
-        h3 {{ font-size: 1.17em; margin: 0.83em 0; }}
-        code {{
-            font-family: 'Cascadia Code', 'Consolas', monospace;
-            background: #f5f5f5;
-            padding: 2px 6px;
-            border-radius: 4px;
-        }}
-        pre {{
-            background: #f5f5f5;
-            padding: 16px;
-            border-radius: 8px;
-            overflow-x: auto;
-        }}
-        pre code {{
-            background: none;
-            padding: 0;
-        }}
-        blockquote {{
-            border-left: 4px solid #ddd;
-            margin: 0;
-            padding-left: 16px;
-            color: #666;
-        }}
-        ul, ol {{
-            padding-left: 24px;
-        }}
-        a {{
-            color: #0066cc;
-        }}
-        img {{
-            max-width: 100%;
-        }}
-        table {{
-            border-collapse: collapse;
-            width: 100%;
-        }}
-        th, td {{
-            border: 1px solid #ddd;
-            padding: 8px;
-            text-align: left;
-        }}
-        th {{
-            background: #f5f5f5;
-        }}
-    </style>
-</head>
-<body>{bodyContent}</body>
-</html>";
+        _autoSaveTimer?.Stop();
+        _autoSaveTimer?.Start();
     }
 
     public async Task LoadPageAsync(Guid pageId)
     {
-        await ViewModel.LoadPageAsync(pageId);
-        if (!ViewModel.IsRawMode)
+        isLoadingContent = true;
+        suppressContentChanged = true;
+
+        try
         {
-            UpdatePreview();
+            await ViewModel.LoadPageAsync(pageId);
+            Editor.Markdown = ViewModel.Content;
+
+            if (_settings.DefaultEditorModeIsMarkdown)
+                ViewModel.IsRawMode = true;
         }
+        finally
+        {
+            isLoadingContent = false;
+            suppressContentChanged = false;
+        }
+    }
+
+    public RichMarkdownBoxOptions GetEditorOptions() => new RichMarkdownBoxOptions
+    {
+        IsSpellCheckEnabled = _settings.SpellCheckEnabled,
+        SpellCheckLanguage = SpellCheckLanguageCode(_settings.SpellCheckLanguage),
+        ShowToolbar = _settings.ShowEditorToolbar,
+        IsToolbarCompact = _settings.CompactToolbar
+    };
+
+    private static string SpellCheckLanguageCode(int index) => index switch
+    {
+        1 => "fr-FR",
+        _ => "en-US"
+    };
+
+    private void OnSettingChanged(object? sender, string key)
+    {
+        if (key != nameof(ISettingsService.SpellCheckEnabled) &&
+            key != nameof(ISettingsService.SpellCheckLanguage))
+            return;
+
+        DispatcherQueue.TryEnqueue(() =>
+            Editor.SetSpellCheck(_settings.SpellCheckEnabled, SpellCheckLanguageCode(_settings.SpellCheckLanguage)));
+    }
+
+    private void IconButton_Click(object sender, RoutedEventArgs e)
+    {
+        EmojiPickerFlyout.Instance.ShowAt(IconButton, (_, emoji) => ViewModel.UpdateIconCommand.Execute(emoji));
+    }
+
+    private void Editor_ContentChanged(object sender, MarkdownContentChangedEventArgs e)
+    {
+        if (suppressContentChanged || isLoadingContent) return;
+        ViewModel.Content = e.Markdown;
+        RestartDebounce();
+    }
+
+    private async void ModeToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_settings.AutoSaveOnModeSwitch && ViewModel.HasUnsavedChanges)
+            await ViewModel.SaveAsync();
+        ViewModel.IsRawMode = ModeToggle.IsOn;
     }
 
     private async void EditorPage_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        var ctrlState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control);
-        var isCtrlDown = ctrlState.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        CoreVirtualKeyStates ctrlState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control);
+        bool isCtrlDown = ctrlState.HasFlag(CoreVirtualKeyStates.Down);
 
-        // Ctrl+S to save
-        if (e.Key == VirtualKey.S && isCtrlDown)
+        if (!isCtrlDown) return;
+
+        switch (e.Key)
         {
-            await ViewModel.SaveAsync();
-            e.Handled = true;
-        }
-        // Ctrl+E to toggle edit mode
-        else if (e.Key == VirtualKey.E && isCtrlDown)
-        {
-            ViewModel.ToggleModeCommand.Execute(null);
-            e.Handled = true;
+            case VirtualKey.S:
+                _autoSaveTimer?.Stop();
+                await ViewModel.SaveAsync();
+                e.Handled = true;
+                break;
+            case VirtualKey.E:
+                if (_settings.AutoSaveOnModeSwitch && ViewModel.HasUnsavedChanges)
+                    await ViewModel.SaveAsync();
+                ViewModel.ToggleModeCommand.Execute(null);
+                e.Handled = true;
+                break;
+            case VirtualKey.B:
+                Editor.ApplyFormat("Bold");
+                e.Handled = true;
+                break;
+            case VirtualKey.I:
+                Editor.ApplyFormat("Italic");
+                e.Handled = true;
+                break;
+            case VirtualKey.K:
+                Editor.ApplyFormat("Link");
+                e.Handled = true;
+                break;
         }
     }
 
-    // Helper methods for visibility binding
-    public Visibility GetPreviewVisibility(bool isRawMode) =>
-        isRawMode ? Visibility.Collapsed : Visibility.Visible;
-
-    public Visibility GetRawVisibility(bool isRawMode) =>
-        isRawMode ? Visibility.Visible : Visibility.Collapsed;
-
     public string GetModeText(bool isRawMode) =>
         isRawMode ? "Editing" : "Viewing";
+
+    public string GetFavoriteGlyph(bool isFavorite) =>
+        isFavorite ? "\uE735" : "\uE734";
 }

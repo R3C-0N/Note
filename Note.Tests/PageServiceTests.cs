@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
+using Note.Core.Models;
 using Note.Core.Services;
 using Note.Data;
+using Note.Data.Models;
 using Note.Data.Repositories;
 using Xunit;
 
@@ -14,13 +16,13 @@ public class PageServiceTests : IDisposable
 
     public PageServiceTests()
     {
-        var options = new DbContextOptionsBuilder<NoteDbContext>()
+        DbContextOptions<NoteDbContext> options = new DbContextOptionsBuilder<NoteDbContext>()
             .UseInMemoryDatabase(databaseName: Guid.NewGuid().ToString())
             .Options;
 
         context = new NoteDbContext(options);
-        var pageRepository = new PageRepository(context);
-        var workspaceRepository = new WorkspaceRepository(context);
+        PageRepository pageRepository = new PageRepository(context);
+        WorkspaceRepository workspaceRepository = new WorkspaceRepository(context);
         pageService = new PageService(pageRepository);
         workspaceService = new WorkspaceService(workspaceRepository);
     }
@@ -29,10 +31,10 @@ public class PageServiceTests : IDisposable
     public async Task CreatePage_ShouldCreatePageWithCorrectProperties()
     {
         // Arrange
-        var workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
+        Workspace workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
 
         // Act
-        var page = await pageService.CreatePageAsync(workspace.Id, "Test Page");
+        Page page = await pageService.CreatePageAsync(workspace.Id, "Test Page");
 
         // Assert
         Assert.NotEqual(Guid.Empty, page.Id);
@@ -45,11 +47,11 @@ public class PageServiceTests : IDisposable
     public async Task CreateSubPage_ShouldSetParentId()
     {
         // Arrange
-        var workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
-        var parentPage = await pageService.CreatePageAsync(workspace.Id, "Parent");
+        Workspace workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
+        Page parentPage = await pageService.CreatePageAsync(workspace.Id, "Parent");
 
         // Act
-        var childPage = await pageService.CreatePageAsync(workspace.Id, "Child", parentPage.Id);
+        Page childPage = await pageService.CreatePageAsync(workspace.Id, "Child", parentPage.Id);
 
         // Assert
         Assert.Equal(parentPage.Id, childPage.ParentId);
@@ -59,13 +61,13 @@ public class PageServiceTests : IDisposable
     public async Task UpdatePageContent_ShouldUpdateContent()
     {
         // Arrange
-        var workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
-        var page = await pageService.CreatePageAsync(workspace.Id, "Test Page");
-        var newContent = "# Hello World\n\nThis is **markdown** content.";
+        Workspace workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
+        Page page = await pageService.CreatePageAsync(workspace.Id, "Test Page");
+        string newContent = "# Hello World\n\nThis is **markdown** content.";
 
         // Act
         await pageService.UpdatePageContentAsync(page.Id, newContent);
-        var updatedPage = await pageService.GetPageAsync(page.Id);
+        Page? updatedPage = await pageService.GetPageAsync(page.Id);
 
         // Assert
         Assert.Equal(newContent, updatedPage?.Content);
@@ -75,13 +77,13 @@ public class PageServiceTests : IDisposable
     public async Task ToggleFavorite_ShouldToggleFavoriteStatus()
     {
         // Arrange
-        var workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
-        var page = await pageService.CreatePageAsync(workspace.Id, "Test Page");
+        Workspace workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
+        Page page = await pageService.CreatePageAsync(workspace.Id, "Test Page");
         Assert.False(page.IsFavorite);
 
         // Act
         await pageService.ToggleFavoriteAsync(page.Id);
-        var toggledPage = await pageService.GetPageAsync(page.Id);
+        Page? toggledPage = await pageService.GetPageAsync(page.Id);
 
         // Assert
         Assert.True(toggledPage?.IsFavorite);
@@ -91,12 +93,12 @@ public class PageServiceTests : IDisposable
     public async Task DeletePage_ShouldRemovePage()
     {
         // Arrange
-        var workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
-        var page = await pageService.CreatePageAsync(workspace.Id, "Test Page");
+        Workspace workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
+        Page page = await pageService.CreatePageAsync(workspace.Id, "Test Page");
 
         // Act
         await pageService.DeletePageAsync(page.Id);
-        var deletedPage = await pageService.GetPageAsync(page.Id);
+        Page? deletedPage = await pageService.GetPageAsync(page.Id);
 
         // Assert
         Assert.Null(deletedPage);
@@ -106,13 +108,13 @@ public class PageServiceTests : IDisposable
     public async Task SearchPages_ShouldFindMatchingPages()
     {
         // Arrange
-        var workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
+        Workspace workspace = await workspaceService.GetOrCreateDefaultWorkspaceAsync();
         await pageService.CreatePageAsync(workspace.Id, "Meeting Notes");
         await pageService.CreatePageAsync(workspace.Id, "Project Ideas");
         await pageService.CreatePageAsync(workspace.Id, "Daily Notes");
 
         // Act
-        var results = await pageService.SearchPagesAsync(workspace.Id, "Notes");
+        IEnumerable<PageNode> results = await pageService.SearchPagesAsync(workspace.Id, "Notes");
 
         // Assert
         Assert.Equal(2, results.Count());

@@ -1,11 +1,12 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Note.Core.Models;
 using Note.Core.Services;
 using Note.Data.Models;
 
 namespace Note.Core.ViewModels;
 
-public partial class EditorViewModel(IPageService pageService, IMarkdownService markdownService) : ObservableObject
+public partial class EditorViewModel(IPageService pageService) : ObservableObject
 {
     [ObservableProperty]
     private Page? currentPage;
@@ -17,9 +18,6 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
     private string content = string.Empty;
 
     [ObservableProperty]
-    private string renderedContent = string.Empty;
-
-    [ObservableProperty]
     private bool isRawMode;
 
     [ObservableProperty]
@@ -27,6 +25,19 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
 
     [ObservableProperty]
     private bool isLoading;
+
+    [ObservableProperty]
+    private bool isFavorite;
+
+    [ObservableProperty]
+    private string icon = "\uE8A5";
+
+    public Guid Id { get; set; }
+
+    public PageNode? CurrentNode { get; set; }
+    public event Action<PageNode>? OnFavoriteToggle;
+    public event Action<(string newTitle, string originalTitle, Guid pageId)>? OnTitleChange;
+    public event Action<string>? OnIconChange;
 
     private string originalContent = string.Empty;
     private string originalTitle = string.Empty;
@@ -39,20 +50,24 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
         {
             // Save any unsaved changes before loading new page
             if (HasUnsavedChanges)
-            {
                 await SaveAsync();
-            }
 
+            IsFavorite = CurrentNode?.IsFavorite ?? false;
             CurrentPage = await pageService.GetPageAsync(pageId);
             if (CurrentPage != null)
             {
                 Title = CurrentPage.Title;
                 Content = CurrentPage.Content;
+                Icon = CurrentPage.Icon;
                 originalTitle = CurrentPage.Title;
                 originalContent = CurrentPage.Content;
+                Id = CurrentPage.Id;
                 HasUnsavedChanges = false;
-                UpdateRenderedContent();
             }
+        }
+        catch
+        {
+            CurrentPage = null;
         }
         finally
         {
@@ -65,7 +80,6 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
         CurrentPage = null;
         Title = string.Empty;
         Content = string.Empty;
-        RenderedContent = string.Empty;
         HasUnsavedChanges = false;
         IsRawMode = false;
     }
@@ -73,30 +87,33 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
     partial void OnContentChanged(string value)
     {
         HasUnsavedChanges = value != originalContent || Title != originalTitle;
-        if (!IsRawMode)
-        {
-            UpdateRenderedContent();
-        }
     }
 
     partial void OnTitleChanged(string value)
     {
         HasUnsavedChanges = Content != originalContent || value != originalTitle;
+        // Real-time sidebar update (no file rename yet — debounce in EditorPage handles that)
+        if (CurrentNode != null) CurrentNode.Title = value;
+        OnTitleChange?.Invoke((value, originalTitle, Id));
     }
 
-    partial void OnIsRawModeChanged(bool value)
+    [RelayCommand]
+    private async Task UpdateIconAsync(string icon)
     {
-        if (!value)
-        {
-            // Switching from Raw to Preview - auto-save
-            _ = SaveAsync();
-            UpdateRenderedContent();
-        }
+        if (CurrentPage == null || CurrentNode == null) return;
+        await pageService.UpdateIconAsync(CurrentPage.Id, icon);
+        Icon = icon;
+        CurrentPage.Icon = icon;
+        CurrentNode.Icon = icon;
+        OnIconChange?.Invoke(icon);
     }
 
-    private void UpdateRenderedContent()
+    [RelayCommand]
+    private void ToggleFavorite()
     {
-        RenderedContent = markdownService.ToHtml(Content);
+        if (CurrentNode == null) return;
+        IsFavorite = !IsFavorite;
+        OnFavoriteToggle?.Invoke(CurrentNode);
     }
 
     [RelayCommand]
@@ -111,11 +128,7 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
         if (CurrentPage == null || !HasUnsavedChanges) return;
 
         if (Title != originalTitle)
-        {
-            await pageService.UpdatePageTitleAsync(CurrentPage.Id, Title);
-            CurrentPage.Title = Title;
-            originalTitle = Title;
-        }
+            await UpdateTitle();
 
         if (Content != originalContent)
         {
@@ -125,5 +138,13 @@ public partial class EditorViewModel(IPageService pageService, IMarkdownService 
         }
 
         HasUnsavedChanges = false;
+    }
+
+    private async Task UpdateTitle()
+    {
+        if (CurrentPage == null) return;
+        await pageService.UpdatePageTitleAsync(CurrentPage.Id, Title);
+        CurrentPage.Title = Title;
+        originalTitle = Title;
     }
 }

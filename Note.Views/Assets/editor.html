@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" href="https://uicdn.toast.com/editor/latest/toastui-editor.min.css" />
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        html, body {
+            height: 100%;
+            overflow: hidden;
+        }
+        #editor {
+            height: 100%;
+        }
+        .toastui-editor-defaultUI {
+            height: 100% !important;
+        }
+        .toastui-editor-defaultUI-toolbar {
+            display: flex;
+        }
+        .toastui-editor-md-tab-container {
+            display: none !important;
+        }
+        .toastui-editor-mode-switch {
+            display: none !important;
+        }
+
+        /* Typography */
+        .toastui-editor-contents {
+            font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+            font-size: 15px;
+            line-height: 1.75;
+        }
+
+        /* Heading hierarchy */
+        .toastui-editor-contents h1 {
+            font-size: 1.9em; font-weight: 700;
+            border-bottom: 1px solid rgba(0,0,0,0.08);
+            padding-bottom: 0.25em; margin: 1.2em 0 0.5em;
+        }
+        .toastui-editor-contents h2 { font-size: 1.45em; font-weight: 600; margin: 1em 0 0.4em; }
+        .toastui-editor-contents h3 { font-size: 1.15em; font-weight: 600; margin: 0.8em 0 0.3em; }
+
+        /* Code */
+        .toastui-editor-contents code {
+            font-family: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+            font-size: 0.875em;
+            background: rgba(0,0,0,0.055);
+            border-radius: 4px; padding: 0.1em 0.4em;
+        }
+        .toastui-editor-contents pre {
+            background: rgba(0,0,0,0.04);
+            border: 1px solid rgba(0,0,0,0.07);
+            border-radius: 8px; padding: 16px;
+        }
+        .toastui-editor-contents pre code { background: none; padding: 0; }
+
+        /* Blockquote */
+        .toastui-editor-contents blockquote {
+            border-left: 3px solid #0078d4;
+            margin: 0; padding: 0.4em 1em;
+            color: inherit; opacity: 0.75;
+            background: rgba(0,120,212,0.05);
+            border-radius: 0 6px 6px 0;
+        }
+
+        /* Toolbar */
+        .toastui-editor-defaultUI-toolbar {
+            border-bottom: 1px solid rgba(0,0,0,0.07) !important;
+            background: transparent !important;
+            padding: 2px 6px;
+        }
+
+        /* Thin scrollbar */
+        ::-webkit-scrollbar { width: 5px; height: 5px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(0,0,0,0.18); border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(0,0,0,0.3); }
+
+        /* Dark mode (class-based, driven by C# via setTheme) */
+        html.dark-theme body { background: transparent; color: #e0e0e0; }
+
+        html.dark-theme .toastui-editor-defaultUI { background: transparent; border-color: rgba(255,255,255,0.1); }
+        html.dark-theme .toastui-editor-defaultUI-toolbar { border-color: rgba(255,255,255,0.1) !important; }
+        html.dark-theme .toastui-editor-toolbar-icons { filter: invert(1); }
+
+        html.dark-theme .toastui-editor-ww-container,
+        html.dark-theme .toastui-editor-ww-container .toastui-editor-contents,
+        html.dark-theme .toastui-editor-ww-container .ProseMirror { background: transparent; }
+        html.dark-theme .toastui-editor-md-container { background: transparent; }
+
+        html.dark-theme .toastui-editor-contents { color: #e0e0e0; }
+        html.dark-theme .toastui-editor-contents h1,
+        html.dark-theme .toastui-editor-contents h2,
+        html.dark-theme .toastui-editor-contents h3,
+        html.dark-theme .toastui-editor-contents h4 { color: #f0f0f0; }
+        html.dark-theme .toastui-editor-contents h1 { border-color: rgba(255,255,255,0.1); }
+        html.dark-theme .toastui-editor-contents a { color: #6cb6ff; }
+        html.dark-theme .toastui-editor-contents p { color: #e0e0e0; }
+
+        html.dark-theme .toastui-editor-contents code { color: #e0e0e0; background: rgba(255,255,255,0.1); }
+        html.dark-theme .toastui-editor-contents pre {
+            background: rgba(255,255,255,0.05);
+            border-color: rgba(255,255,255,0.08);
+            color: #e0e0e0;
+        }
+
+        html.dark-theme .toastui-editor-contents blockquote { background: rgba(0,120,212,0.12); }
+
+        html.dark-theme .toastui-editor-contents table th,
+        html.dark-theme .toastui-editor-contents table td { border-color: rgba(255,255,255,0.15); }
+        html.dark-theme .toastui-editor-contents table th { background: rgba(255,255,255,0.06); }
+
+        html.dark-theme .toastui-editor-md-container,
+        html.dark-theme .toastui-editor-md-container .toastui-editor-md-preview .toastui-editor-contents { color: #e0e0e0; }
+        html.dark-theme .ProseMirror { color: #e0e0e0; }
+        html.dark-theme .toastui-editor-md-splitter { background-color: rgba(255,255,255,0.1); }
+
+        html.dark-theme ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); }
+        html.dark-theme ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.35); }
+    </style>
+</head>
+<body>
+    <div id="editor"></div>
+    <script src="https://uicdn.toast.com/editor/latest/toastui-editor-all.min.js"></script>
+    <script>
+        let editor;
+        let isReady = false;
+        let _pendingConfig = null;
+
+        function applySpellCheck(enabled, lang) {
+            const root = document.querySelector('#editor');
+            if (root) root.setAttribute('spellcheck', enabled ? 'true' : 'false');
+            if (lang) {
+                if (root) root.setAttribute('lang', lang);
+                document.documentElement.setAttribute('lang', lang);
+            }
+        }
+
+        function setupEditor(config) {
+            try {
+                editor = new toastui.Editor({
+                    el: document.querySelector('#editor'),
+                    height: '100%',
+                    initialEditType: config.initialMode,
+                    initialValue: config.initialMarkdown,
+                    previewStyle: 'tab',
+                    usageStatistics: false,
+                    toolbarItems: config.toolbarItems,
+                    placeholder: config.placeholder
+                });
+
+                const toolbar = document.querySelector('.toastui-editor-defaultUI-toolbar');
+                if (toolbar) {
+                    toolbar.style.display = config.showToolbar ? 'flex' : 'none';
+                }
+
+                applySpellCheck(config.spellCheckEnabled, config.spellCheckLanguage);
+
+                editor.on('change', () => {
+                    if (isReady) {
+                        window.chrome.webview.postMessage({
+                            type: 'contentChanged',
+                            markdown: editor.getMarkdown()
+                        });
+                    }
+                });
+
+                window.setMarkdown = (md) => {
+                    if (editor) {
+                        editor.setMarkdown(md, false);
+                    }
+                };
+
+                window.setMode = (isRaw) => {
+                    if (editor) {
+                        editor.changeMode(isRaw ? 'markdown' : 'wysiwyg');
+                    }
+                };
+
+                window.setTheme = (isDark) => {
+                    document.documentElement.classList.toggle('dark-theme', isDark);
+                };
+
+                window.setSpellCheck = (enabled, lang) => {
+                    applySpellCheck(enabled, lang);
+                };
+
+                window.applyFormat = (type) => {
+                    if (!editor) return;
+                    switch (type) {
+                        case 'Bold': editor.exec('bold'); break;
+                        case 'Italic': editor.exec('italic'); break;
+                        case 'Strikethrough': editor.exec('strike'); break;
+                        case 'Code': editor.exec('code'); break;
+                        case 'Link': editor.exec('addLink', { linkUrl: 'url', linkText: 'link text' }); break;
+                        case 'H1': editor.exec('heading', { level: 1 }); break;
+                        case 'H2': editor.exec('heading', { level: 2 }); break;
+                        case 'H3': editor.exec('heading', { level: 3 }); break;
+                        case 'BulletList': editor.exec('bulletList'); break;
+                        case 'NumberedList': editor.exec('orderedList'); break;
+                        case 'TaskList': editor.exec('taskList'); break;
+                        case 'Quote': editor.exec('blockQuote'); break;
+                    }
+                };
+
+                isReady = true;
+                window.chrome.webview.postMessage({ type: 'ready' });
+            } catch (e) {
+                console.error('Editor initialization failed:', e);
+            }
+        }
+
+        window.initEditor = function(config) {
+            if (typeof toastui !== 'undefined') {
+                setupEditor(config);
+            } else {
+                _pendingConfig = config;
+            }
+        };
+
+        window.addEventListener('load', function() {
+            if (_pendingConfig) {
+                setupEditor(_pendingConfig);
+                _pendingConfig = null;
+            }
+        });
+    </script>
+</body>
+</html>

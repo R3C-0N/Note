@@ -11,7 +11,7 @@ internal class DbContextFactory
 {
     public static NoteDbContext Create(IServiceProvider arg)
     {
-        var context = new NoteDbContext(new DbContextOptionsBuilder<NoteDbContext>()
+        NoteDbContext context = new NoteDbContext(new DbContextOptionsBuilder<NoteDbContext>()
             .UseSqlite($"Data Source={Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "note.db")}", SqliteOptionsAction)
             .Options);
 

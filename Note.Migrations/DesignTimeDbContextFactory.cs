@@ -8,11 +8,11 @@ public class DesignTimeDbContextFactory : IDesignTimeDbContextFactory<NoteDbCont
 {
     public NoteDbContext CreateDbContext(string[] args)
     {
-        var dbPath = Path.Combine(
+        string dbPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "note.db");
 
-        var optionsBuilder = new DbContextOptionsBuilder<NoteDbContext>();
+        DbContextOptionsBuilder<NoteDbContext> optionsBuilder = new DbContextOptionsBuilder<NoteDbContext>();
         optionsBuilder.UseSqlite(
             $"Data Source={dbPath}", 
             builder => builder.MigrationsAssembly(typeof(DesignTimeDbContextFactory).Assembly)

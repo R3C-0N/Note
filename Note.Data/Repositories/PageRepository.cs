@@ -46,7 +46,7 @@ public class PageRepository(NoteDbContext context) : IPageRepository
 
     public async Task<IEnumerable<Page>> SearchAsync(Guid workspaceId, string searchTerm)
     {
-        var term = searchTerm.ToLowerInvariant();
+        string term = searchTerm.ToLowerInvariant();
         return await context.Pages
             .Where(p => p.WorkspaceId == workspaceId &&
                        (p.Title.ToLower().Contains(term) ||
@@ -76,38 +76,34 @@ public class PageRepository(NoteDbContext context) : IPageRepository
 
     public async Task DeleteAsync(Guid id)
     {
-        var page = await context.Pages
-            .Include(p => p.Children)
-            .FirstOrDefaultAsync(p => p.Id == id);
+        Page? page = await context.Pages.FirstOrDefaultAsync(p => p.Id == id);
+        if (page == null) return;
 
-        if (page != null)
+        // Collect all descendant IDs level by level (one query per tree depth)
+        var allIds = new List<Guid> { id };
+        var currentLevelIds = new List<Guid> { id };
+
+        while (currentLevelIds.Count > 0)
         {
-            // Recursively delete children
-            await DeleteChildrenRecursive(page.Children.ToList());
-            context.Pages.Remove(page);
-            await context.SaveChangesAsync();
+            List<Guid> childIds = await context.Pages
+                .Where(p => p.ParentId != null && currentLevelIds.Contains(p.ParentId.Value))
+                .Select(p => p.Id)
+                .ToListAsync();
+            allIds.AddRange(childIds);
+            currentLevelIds = childIds;
         }
-    }
 
-    private async Task DeleteChildrenRecursive(IEnumerable<Page> children)
-    {
-        foreach (var child in children)
-        {
-            var childWithChildren = await context.Pages
-                .Include(p => p.Children)
-                .FirstOrDefaultAsync(p => p.Id == child.Id);
-
-            if (childWithChildren != null)
-            {
-                await DeleteChildrenRecursive(childWithChildren.Children.ToList());
-                context.Pages.Remove(childWithChildren);
-            }
-        }
+        // Batch delete all pages
+        List<Page> pagesToDelete = await context.Pages
+            .Where(p => allIds.Contains(p.Id))
+            .ToListAsync();
+        context.Pages.RemoveRange(pagesToDelete);
+        await context.SaveChangesAsync();
     }
 
     public async Task<int> GetNextSortOrderAsync(Guid workspaceId, Guid? parentId)
     {
-        var maxSortOrder = await context.Pages
+        int maxSortOrder = await context.Pages
             .Where(p => p.WorkspaceId == workspaceId && p.ParentId == parentId)
             .MaxAsync(p => (int?)p.SortOrder) ?? -1;
         return maxSortOrder + 1;

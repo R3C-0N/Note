@@ -23,8 +23,8 @@ public partial class PageTreeViewModel(IPageService pageService) : ObservableObj
         WorkspaceId = workspaceId;
         Nodes.Clear();
 
-        var pages = await pageService.GetRootPagesAsync(workspaceId);
-        foreach (var page in pages)
+        IEnumerable<PageNode> pages = await pageService.GetRootPagesAsync(workspaceId);
+        foreach (PageNode page in pages)
         {
             Nodes.Add(page);
         }
@@ -61,10 +61,10 @@ public partial class PageTreeViewModel(IPageService pageService) : ObservableObj
 
     private static PageNode? FindNodeRecursive(IEnumerable<PageNode> nodes, Guid id)
     {
-        foreach (var node in nodes)
+        foreach (PageNode node in nodes)
         {
             if (node.Id == id) return node;
-            var found = FindNodeRecursive(node.Children, id);
+            PageNode? found = FindNodeRecursive(node.Children, id);
             if (found != null) return found;
         }
         return null;
@@ -74,7 +74,7 @@ public partial class PageTreeViewModel(IPageService pageService) : ObservableObj
     {
         if (parentId.HasValue)
         {
-            var parent = FindNode(parentId.Value);
+            PageNode? parent = FindNode(parentId.Value);
             if (parent != null)
             {
                 parent.Children.Add(node);
@@ -94,14 +94,14 @@ public partial class PageTreeViewModel(IPageService pageService) : ObservableObj
 
     private static bool RemoveNodeRecursive(ObservableCollection<PageNode> nodes, Guid id)
     {
-        var node = nodes.FirstOrDefault(n => n.Id == id);
+        PageNode? node = nodes.FirstOrDefault(n => n.Id == id);
         if (node != null)
         {
             nodes.Remove(node);
             return true;
         }
 
-        foreach (var parent in nodes)
+        foreach (PageNode parent in nodes)
         {
             if (RemoveNodeRecursive(parent.Children, id))
             {

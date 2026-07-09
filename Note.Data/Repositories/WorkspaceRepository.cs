@@ -40,7 +40,7 @@ public class WorkspaceRepository(NoteDbContext context) : IWorkspaceRepository
 
     public async Task DeleteAsync(Guid id)
     {
-        var workspace = await context.Workspaces.FindAsync(id);
+        Workspace? workspace = await context.Workspaces.FindAsync(id);
         if (workspace != null)
         {
             context.Workspaces.Remove(workspace);

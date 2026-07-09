@@ -25,6 +25,5 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Note.Core\Note.Core.csproj" />
-    <ProjectReference Include="..\Note.Data\Note.Data.csproj" />
   </ItemGroup>
 </Project>
