@@ -132,13 +132,46 @@
         let editor;
         let isReady = false;
         let _pendingConfig = null;
+        let _spellCheckEnabled = true;
+        let _spellCheckLang = 'en-US';
+        let _spellCheckObserver = null;
+
+        // Selector for the elements Chromium actually spell-checks:
+        // .ProseMirror is the WYSIWYG contenteditable, .cm-content is the
+        // markdown-mode (CodeMirror) contenteditable. Setting spellcheck/lang
+        // on the #editor root does NOT reliably cascade to these, so target
+        // them directly.
+        const EDITABLE_SELECTOR = '#editor [contenteditable="true"], #editor .ProseMirror, #editor .cm-content';
+
+        function applyToEditables() {
+            document.querySelectorAll(EDITABLE_SELECTOR).forEach(function (el) {
+                el.setAttribute('spellcheck', _spellCheckEnabled ? 'true' : 'false');
+                if (_spellCheckLang) el.setAttribute('lang', _spellCheckLang);
+            });
+        }
 
         function applySpellCheck(enabled, lang) {
-            const root = document.querySelector('#editor');
-            if (root) root.setAttribute('spellcheck', enabled ? 'true' : 'false');
-            if (lang) {
-                if (root) root.setAttribute('lang', lang);
-                document.documentElement.setAttribute('lang', lang);
+            _spellCheckEnabled = !!enabled;
+            if (lang) _spellCheckLang = lang;
+
+            document.documentElement.setAttribute('lang', _spellCheckLang);
+            applyToEditables();
+
+            // Force Chromium to re-evaluate spelling immediately on the focused
+            // editor (attribute changes alone don't re-trigger a spell pass).
+            const active = document.activeElement;
+            if (active && active.isContentEditable) {
+                active.blur();
+                active.focus();
+            }
+
+            // Keep attributes applied as Toast UI re-creates nodes (mode switch).
+            if (!_spellCheckObserver) {
+                const container = document.querySelector('#editor');
+                if (container) {
+                    _spellCheckObserver = new MutationObserver(applyToEditables);
+                    _spellCheckObserver.observe(container, { childList: true, subtree: true });
+                }
             }
         }
 

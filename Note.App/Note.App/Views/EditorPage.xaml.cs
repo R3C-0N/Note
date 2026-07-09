@@ -68,6 +68,8 @@ public sealed partial class EditorPage : Page
 
             if (_settings.DefaultEditorModeIsMarkdown)
                 ViewModel.IsRawMode = true;
+
+            Editor.SetSpellCheck(_settings.SpellCheckEnabled, SpellCheckLanguageCode(_settings.SpellCheckLanguage));
         }
         finally
         {
