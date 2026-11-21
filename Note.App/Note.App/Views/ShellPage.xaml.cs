@@ -323,7 +323,7 @@ public sealed partial class ShellPage
         }
     }
 
-    private void CollapseSidebarButton_Click(object sender, RoutedEventArgs e)
+    private void WorkspaceSwitcher_CollapseRequested(object? sender, EventArgs e)
     {
         ToggleSidebar();
     }
@@ -419,6 +419,19 @@ public sealed partial class ShellPage
 
         editor.ViewModel.CurrentNode = node;
         _ = editor.LoadPageAsync(node.Id);
+
+        UpdateActivePaperCorner();
+    }
+
+    private void PageTabView_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        => UpdateActivePaperCorner();
+
+    // Squares the visible paper's top-left corner when its tab is first in the strip,
+    // so tab and paper fuse; otherwise keeps it rounded.
+    private void UpdateActivePaperCorner()
+    {
+        if (PageTabView.SelectedItem is TabViewItem { Content: EditorPage editor } selected)
+            editor.SetIsFirstTab(PageTabView.TabItems.IndexOf(selected) == 0);
     }
 
     private async void TabView_TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
@@ -440,6 +453,8 @@ public sealed partial class ShellPage
 
         if (PageTabView.TabItems.Count == 0)
             EmptyState.Visibility = Visibility.Visible;
+        else
+            UpdateActivePaperCorner(); // indices shifted after removal
     }
 
     private void UpdateTitle((string newTitle, string originalTitle, Guid pageId) args)

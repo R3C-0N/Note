@@ -21,19 +21,19 @@ public sealed partial class SettingsPage : Page
 
     private void SettingsPage_Loaded(object sender, RoutedEventArgs e)
     {
-        ThemeComboBox.SelectedIndex = ViewModel.Theme;
-        DefaultModeComboBox.SelectedIndex = ViewModel.DefaultEditorModeIsMarkdown ? 1 : 0;
+        ThemeSegment.SelectedIndex = ViewModel.Theme;
+        DefaultModeSegment.SelectedIndex = ViewModel.DefaultEditorModeIsMarkdown ? 1 : 0;
         AutoSaveIntervalComboBox.SelectedIndex = ViewModel.AutoSaveIntervalIndex;
         SpellCheckLanguageComboBox.SelectedIndex = ViewModel.SpellCheckLanguage;
         ActiveWorkspacePathText.Text = ViewModel.ActiveWorkspacePath ?? "(no workspace selected)";
     }
 
-    private void ThemeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void ThemeSegment_SelectionChanged(object sender, int index)
     {
-        ViewModel.Theme = ThemeComboBox.SelectedIndex;
+        ViewModel.Theme = index;
         if (XamlRoot?.Content is FrameworkElement root)
         {
-            root.RequestedTheme = ThemeComboBox.SelectedIndex switch
+            root.RequestedTheme = index switch
             {
                 1 => ElementTheme.Light,
                 2 => ElementTheme.Dark,
@@ -42,9 +42,9 @@ public sealed partial class SettingsPage : Page
         }
     }
 
-    private void DefaultModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void DefaultModeSegment_SelectionChanged(object sender, int index)
     {
-        ViewModel.DefaultEditorModeIsMarkdown = DefaultModeComboBox.SelectedIndex == 1;
+        ViewModel.DefaultEditorModeIsMarkdown = index == 1;
     }
 
     private void AutoSaveIntervalComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)

@@ -4,14 +4,56 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <Button x:Name="SwitcherButton" HorizontalAlignment="Stretch" Padding="8,6" Background="Transparent" BorderThickness="0">
-        <StackPanel Orientation="Horizontal" Spacing="6">
-            <FontIcon x:Name="WorkspaceIcon" Glyph="&#xE821;" FontSize="14" VerticalAlignment="Center" />
-            <TextBlock x:Name="WorkspaceNameBlock" Text="No workspace" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center" />
-            <FontIcon Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" />
-        </StackPanel>
-        <Button.Flyout>
-            <MenuFlyout x:Name="WorkspaceFlyout" />
-        </Button.Flyout>
-    </Button>
+    <Border CornerRadius="13"
+            Background="{ThemeResource GelSurfaceBrush}"
+            BorderBrush="{ThemeResource HairlineBrush}"
+            BorderThickness="1">
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Name / icon: opens the workspace menu -->
+            <Button Grid.Column="0" x:Name="SwitcherButton"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch"
+                    Padding="10,9"
+                    CornerRadius="13"
+                    Background="Transparent"
+                    BorderThickness="0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Width="26" Height="26" CornerRadius="8"
+                            Background="{ThemeResource AccentBrush}" Margin="0,0,11,0"
+                            VerticalAlignment="Center">
+                        <FontIcon x:Name="WorkspaceIcon" Glyph="&#xE821;" FontSize="13"
+                                  Foreground="White" VerticalAlignment="Center" HorizontalAlignment="Center" />
+                    </Border>
+                    <TextBlock Grid.Column="1" x:Name="WorkspaceNameBlock" Text="No workspace"
+                               FontSize="14" FontWeight="Bold" VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis" />
+                </Grid>
+                <Button.Flyout>
+                    <MenuFlyout x:Name="WorkspaceFlyout" />
+                </Button.Flyout>
+            </Button>
+
+            <!-- Chevron: collapses the sidebar -->
+            <Button Grid.Column="1" x:Name="CollapseButton"
+                    Click="CollapseButton_Click"
+                    Padding="8"
+                    MinWidth="0"
+                    CornerRadius="13"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    VerticalAlignment="Stretch">
+                <FontIcon Glyph="&#xE76B;" FontSize="12"
+                          Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+            </Button>
+        </Grid>
+    </Border>
 </UserControl>

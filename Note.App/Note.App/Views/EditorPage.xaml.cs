@@ -24,20 +24,49 @@ public sealed partial class EditorPage : Page
 
     private bool suppressContentChanged;
     private bool isLoadingContent;
+    private bool suppressModeSync;
 
     public EditorPage()
     {
         InitializeComponent();
         _settings = App.Current.Services.GetService<ISettingsService>()!;
         _settings.SettingChanged += OnSettingChanged;
+        ViewModel.PropertyChanged += OnViewModelPropertyChanged;
         KeyDown += EditorPage_KeyDown;
         Unloaded += (s, e) =>
         {
             _autoSaveTimer?.Stop();
             _settings.SettingChanged -= OnSettingChanged;
+            ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         };
         InitDebounceTimer();
         TitleTextBox.TextChanged += (s, e) => { if (!isLoadingContent) RestartDebounce(); };
+        SyncModeSegment();
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(EditorViewModel.IsRawMode))
+            SyncModeSegment();
+    }
+
+    // Reflect the view model's mode onto the segmented control without re-triggering the handler.
+    private void SyncModeSegment()
+    {
+        suppressModeSync = true;
+        ModeSegment.SelectedIndex = ViewModel.IsRawMode ? 1 : 0;
+        suppressModeSync = false;
+    }
+
+    // The paper's default corner radius; kept in sync with PaperCard.CornerRadius in XAML.
+    private const double PaperRadius = 20;
+
+    // Squares the paper's top-left corner when this page's tab is the first in the strip,
+    // so the tab and paper fuse cleanly; otherwise the corner stays rounded.
+    public void SetIsFirstTab(bool isFirst)
+    {
+        PaperCard.CornerRadius = new CornerRadius(
+            isFirst ? 0 : PaperRadius, PaperRadius, PaperRadius, PaperRadius);
     }
 
     private void InitDebounceTimer()
@@ -114,11 +143,14 @@ public sealed partial class EditorPage : Page
         RestartDebounce();
     }
 
-    private async void ModeToggle_Toggled(object sender, RoutedEventArgs e)
+    private async void ModeSegment_SelectionChanged(object sender, int index)
     {
+        if (suppressModeSync) return;
+        var raw = index == 1;
+        if (raw == ViewModel.IsRawMode) return;
         if (_settings.AutoSaveOnModeSwitch && ViewModel.HasUnsavedChanges)
             await ViewModel.SaveAsync();
-        ViewModel.IsRawMode = ModeToggle.IsOn;
+        ViewModel.IsRawMode = raw;
     }
 
     private async void EditorPage_KeyDown(object sender, KeyRoutedEventArgs e)

@@ -16,12 +16,16 @@ public sealed partial class WorkspaceSwitcherControl : UserControl
 
     public event EventHandler<Guid>? WorkspaceSwitched;
     public event EventHandler? AddWorkspaceRequested;
+    public event EventHandler? CollapseRequested;
 
     public WorkspaceSwitcherControl()
     {
         InitializeComponent();
         Loaded += OnLoaded;
     }
+
+    private void CollapseButton_Click(object sender, RoutedEventArgs e)
+        => CollapseRequested?.Invoke(this, EventArgs.Empty);
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
