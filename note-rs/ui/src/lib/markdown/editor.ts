@@ -1,13 +1,13 @@
 // Éditeur Markdown (CodeMirror 6). Le document est toujours le texte exact du
 // fichier : les modes « Riche » et « Markdown » ne diffèrent que par l'affichage.
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
-import { Annotation, Compartment, EditorState, type Extension, Transaction } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { type InlineFormat, type LineFormat, isWrapped, toggleInline, toggleLine, toggleTaskAt } from "./format";
-import { type CommentRange, commentField, richPreview, setCommentRanges } from "./livePreview";
+import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, richPreview, setCommentRanges } from "./livePreview";
 import { Highlight, WikiLink } from "./syntax";
 
 export type EditorMode = "rich" | "markdown";
@@ -33,6 +33,12 @@ export interface EditorOptions {
   onOpenLink: (raw: string, kind: "wiki" | "markdown", newTab: boolean) => void;
   onSelection: (info: SelectionInfo | null) => void;
   onCommentClick: (threadId: string) => void;
+  /**
+   * Aperçu des images en mode « Riche » : URL d'après la destination brute du
+   * lien (ex. `(d) => attachmentUrl(W, page.relativePath, d)`), `null` : pas
+   * affichée. Absent : aucune image affichée.
+   */
+  imageUrl?: ImageUrlResolver | null;
 }
 
 const External = Annotation.define<boolean>();
@@ -59,6 +65,7 @@ export class MarkdownEditor {
   private readonly modeC = new Compartment();
   private readonly attrC = new Compartment();
   private readonly roC = new Compartment();
+  private readonly imgC = new Compartment();
   /** Fin de ligne du fichier : CodeMirror travaille en LF, on rétablit CRLF à l'envoi (C1). */
   private eol: Eol = LF;
   private opts: EditorOptions;
@@ -80,6 +87,8 @@ export class MarkdownEditor {
       EditorView.lineWrapping,
       placeholder("Commencez à écrire…"),
       commentField,
+      trackedPositions,
+      this.imgC.of(imageUrlFacet.of(opts.imageUrl ?? null)),
       this.modeC.of(this.modeExt(opts.mode)),
       this.attrC.of(this.attrExt(opts.spellcheck, opts.lang)),
       this.roC.of(this.roExt(!!opts.readOnly)),
@@ -165,6 +174,7 @@ export class MarkdownEditor {
     if (prev.mode !== opts.mode) effects.push(this.modeC.reconfigure(this.modeExt(opts.mode)));
     if (prev.spellcheck !== opts.spellcheck || prev.lang !== opts.lang) effects.push(this.attrC.reconfigure(this.attrExt(opts.spellcheck, opts.lang)));
     if (!!prev.readOnly !== !!opts.readOnly) effects.push(this.roC.reconfigure(this.roExt(!!opts.readOnly)));
+    if ((prev.imageUrl ?? null) !== (opts.imageUrl ?? null)) effects.push(this.imgC.reconfigure(imageUrlFacet.of(opts.imageUrl ?? null)));
     if (effects.length) this.view.dispatch({ effects });
   }
 
@@ -214,6 +224,21 @@ export class MarkdownEditor {
     return { from: r.from, to: r.to };
   }
 
+  /** Position du dépôt (voir `dropPos`). */
+  dropPos(e: { clientX: number; clientY: number }): number {
+    return dropPos(this.view, e);
+  }
+
+  /** Suit une position jusqu'à l'insertion (voir `trackPos`). */
+  trackPos(pos: number): TrackedPos {
+    return trackPos(this.view, pos);
+  }
+
+  /** Insère les liens d'un dépôt (voir `insertLinks` ; position suivie périmée ⇒ `false`). */
+  insertLinks(at: number | TrackedPos, links: readonly string[]): boolean {
+    return insertLinks(this.view, at, links);
+  }
+
   setComments(ranges: CommentRange[]) {
     this.view.dispatch({ effects: setCommentRanges.of(ranges) });
   }
@@ -225,6 +250,155 @@ export class MarkdownEditor {
   destroy() {
     this.view.destroy();
   }
+}
+
+// ------------------------------------------------------- dépôt de fichiers
+
+/**
+ * Position CodeMirror du point de dépôt (`posAtCoords` de l'événement `drop`) ;
+ * repli : curseur courant (hors du texte, ou sans mise en page, ex. jsdom).
+ */
+export function dropPos(view: EditorView, e: { clientX: number; clientY: number }): number {
+  let pos: number | null = null;
+  try {
+    pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
+  } catch {
+    pos = null;
+  }
+  return pos ?? view.state.selection.main.head;
+}
+
+/** Position suivie dans le document, remappée à chaque modification. */
+export interface TrackedPos {
+  /** Position courante (bornée au document). */
+  readonly pos: number;
+  /**
+   * `true` : la position ne désigne plus le point de dépôt — document remplacé
+   * entre-temps (`setText` : rechargement disque ou autre page dans le même
+   * éditeur ; transaction qui remplace tout le texte), ou suivi relâché.
+   * `insertLinks` refuse alors d'insérer.
+   */
+  readonly stale: boolean;
+  /** Arrête le suivi (à appeler après l'insertion, ou si le dépôt échoue). */
+  release(): void;
+}
+
+const addTracked = StateEffect.define<{ id: number; pos: number }>();
+const removeTracked = StateEffect.define<number>();
+
+interface Tracked {
+  readonly pos: number;
+  readonly stale: boolean;
+}
+
+/** Transaction qui remplace le document entier (`setText`, marquée `External`, ou tout le texte remplacé). */
+function replacesDocument(tr: Transaction): boolean {
+  if (tr.annotation(External)) return true;
+  const len = tr.startState.doc.length;
+  if (!tr.docChanged || len === 0) return false;
+  let all = false;
+  tr.changes.iterChangedRanges((fromA, toA) => {
+    if (fromA === 0 && toA === len) all = true;
+  });
+  return all;
+}
+
+/**
+ * Positions suivies pendant l'import (copie asynchrone) : remappées par les
+ * modifications du document (`mapPos`, côté gauche : du texte tapé exactement
+ * au point de dépôt reste après les liens ; une suppression qui englobe le
+ * point le ramène à son début) ; périmées (`stale`) si le document est
+ * remplacé (voir `replacesDocument`). Installé par `MarkdownEditor` ; ajouté
+ * à la volée par `trackPos` sur une autre vue.
+ */
+export const trackedPositions = StateField.define<ReadonlyMap<number, Tracked>>({
+  create: () => new Map(),
+  update(map, tr) {
+    let next = map;
+    if (map.size) {
+      const wipe = replacesDocument(tr);
+      if (tr.docChanged || wipe) {
+        const m = new Map<number, Tracked>();
+        for (const [id, t] of map) m.set(id, { pos: tr.changes.mapPos(t.pos, -1), stale: t.stale || wipe });
+        next = m;
+      }
+    }
+    for (const e of tr.effects) {
+      if (e.is(addTracked)) {
+        if (next === map) next = new Map(map);
+        (next as Map<number, Tracked>).set(e.value.id, { pos: Math.max(0, Math.min(e.value.pos, tr.state.doc.length)), stale: false });
+      } else if (e.is(removeTracked) && next.has(e.value)) {
+        if (next === map) next = new Map(map);
+        (next as Map<number, Tracked>).delete(e.value);
+      }
+    }
+    return next;
+  },
+});
+
+let trackSeq = 0;
+
+/**
+ * Suit `pos` jusqu'à l'insertion des liens (la copie prend du temps, l'utilisateur
+ * peut taper entre-temps). Aucune modification du document : pas d'autosave.
+ */
+export function trackPos(view: EditorView, pos: number): TrackedPos {
+  const id = ++trackSeq;
+  // Champ absent (vue hors `MarkdownEditor`) : l'installer d'abord. Un champ
+  // ajouté par `appendConfig` est créé par `create()` sans voir les effets de
+  // la même transaction : `addTracked` doit partir dans une transaction suivante.
+  if (!view.state.field(trackedPositions, false)) view.dispatch({ effects: StateEffect.appendConfig.of(trackedPositions) });
+  view.dispatch({ effects: addTracked.of({ id, pos }) });
+  let last = Math.max(0, Math.min(pos, view.state.doc.length));
+  let released = false;
+  const entry = () => (released ? undefined : view.state.field(trackedPositions, false)?.get(id));
+  return {
+    get pos() {
+      const t = entry();
+      if (t) last = t.pos;
+      return Math.min(last, view.state.doc.length);
+    },
+    get stale() {
+      const t = entry();
+      return !t || t.stale;
+    },
+    release() {
+      if (released) return;
+      last = this.pos;
+      released = true;
+      view.dispatch({ effects: removeTracked.of(id) });
+    },
+  };
+}
+
+/**
+ * Insère les liens d'un dépôt à `at` (position, ou position suivie par
+ * `trackPos`), un par ligne, dans l'ordre : UNE transaction (un Ctrl+Z les
+ * retire tous, historique isolé des frappes voisines), non marquée `External`
+ * (l'autosave part). Saut de ligne ajouté avant s'il y a du texte avant la
+ * position sur sa ligne, après s'il y en a après. Curseur placé à la fin du
+ * dernier lien. `false` : rien à insérer, lecture seule, ou position suivie
+ * périmée (`TrackedPos.stale` : document remplacé, suivi relâché).
+ */
+export function insertLinks(view: EditorView, at: number | TrackedPos, links: readonly string[]): boolean {
+  if (typeof at !== "number" && at.stale) return false;
+  const pos = typeof at === "number" ? at : at.pos;
+  const list = links.filter((l) => l.length > 0);
+  if (!list.length || view.state.readOnly) return false;
+  const doc = view.state.doc;
+  const where = Math.max(0, Math.min(pos, doc.length));
+  const line = doc.lineAt(where);
+  const before = where > line.from ? "\n" : "";
+  const after = where < line.to ? "\n" : "";
+  const body = list.join("\n");
+  view.dispatch({
+    changes: { from: where, insert: before + body + after },
+    selection: { anchor: where + before.length + body.length },
+    scrollIntoView: true,
+    userEvent: "input.drop",
+    annotations: isolateHistory.of("full"),
+  });
+  return true;
 }
 
 export type Eol = "\n" | "\r\n";

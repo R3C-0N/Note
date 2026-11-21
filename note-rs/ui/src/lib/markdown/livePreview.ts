@@ -3,7 +3,7 @@
 // segment où se trouve le curseur, et affichent cases à cocher, puces, liens.
 // Rien n'est réécrit tant que l'utilisateur ne tape pas : fidélité à l'octet.
 import { syntaxTree } from "@codemirror/language";
-import { type EditorState, type Range, StateEffect, StateField, RangeSetBuilder } from "@codemirror/state";
+import { type EditorState, Facet, type Range, StateEffect, StateField, RangeSetBuilder } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
 
 // ---------------------------------------------------------------- widgets
@@ -48,6 +48,39 @@ class RuleWidget extends WidgetType {
     const s = document.createElement("span");
     s.className = "cm-hr-widget";
     return s;
+  }
+}
+
+/**
+ * URL d'aperçu d'une image d'après la destination brute du lien (`![…](dest)`,
+ * avec ou sans `<…>`), ou `null` (pas affichée). Réglée par les options de
+ * l'éditeur (`EditorOptions.imageUrl`) ; non réglée : aucune image affichée.
+ */
+export type ImageUrlResolver = (dest: string) => string | null;
+
+export const imageUrlFacet = Facet.define<ImageUrlResolver | null, ImageUrlResolver | null>({
+  combine: (values) => values.find((v) => v !== null) ?? null,
+});
+
+class ImageWidget extends WidgetType {
+  constructor(readonly src: string, readonly alt: string) {
+    super();
+  }
+  eq(o: ImageWidget) {
+    return o.src === this.src && o.alt === this.alt;
+  }
+  /** Hauteur estimée avant chargement (mesure du défilement) : ~ moitié du `max-height` CSS. */
+  get estimatedHeight() {
+    return 240;
+  }
+  toDOM() {
+    const img = document.createElement("img");
+    img.className = "cm-md-img";
+    img.src = this.src;
+    img.alt = this.alt;
+    img.draggable = false;
+    img.addEventListener("error", () => img.classList.add("cm-md-img-broken"));
+    return img;
   }
 }
 
@@ -133,6 +166,22 @@ export function buildRichDecorations(view: EditorView): DecorationSet {
           }
           return false;
         }
+        if (name === "Image") {
+          // Remplacée par l'image (protocole `noteatt`) hors du curseur ; la syntaxe
+          // reste visible quand le curseur la touche, ou si l'URL est refusée.
+          const resolve = state.facet(imageUrlFacet);
+          // Pas de widget : comportement d'avant (descente dans les enfants).
+          if (!resolve || touches(state, focused, node.from, node.to)) return;
+          if (doc.lineAt(node.from).number !== doc.lineAt(node.to).number) return; // un plugin ne remplace pas un saut de ligne
+          const url = node.node.getChild("URL");
+          const marks = node.node.getChildren("LinkMark");
+          if (!url || marks.length < 2) return;
+          const src = resolve(doc.sliceString(url.from, url.to));
+          if (!src) return;
+          const alt = doc.sliceString(marks[0].to, marks[1].from);
+          out.push(Decoration.replace({ widget: new ImageWidget(src, alt) }).range(node.from, node.to));
+          return false;
+        }
         if (name === "Link") {
           const url = node.node.getChild("URL");
           const marks = node.node.getChildren("LinkMark");
@@ -207,7 +256,14 @@ export const richPreview = ViewPlugin.fromClass(
       this.decorations = buildRichDecorations(view);
     }
     update(u: ViewUpdate) {
-      if (u.docChanged || u.viewportChanged || u.selectionSet || u.focusChanged || syntaxTree(u.startState) !== syntaxTree(u.state)) {
+      if (
+        u.docChanged ||
+        u.viewportChanged ||
+        u.selectionSet ||
+        u.focusChanged ||
+        syntaxTree(u.startState) !== syntaxTree(u.state) ||
+        u.startState.facet(imageUrlFacet) !== u.state.facet(imageUrlFacet)
+      ) {
         this.decorations = buildRichDecorations(u.view);
       }
     }

@@ -195,3 +195,157 @@ describe("TreeDrag", () => {
     expect(fake.app.applyDrop).not.toHaveBeenCalled();
   });
 });
+
+describe("TreeDrag : fichiers de l'Explorateur (mode « cible seule »)", () => {
+  /** jsdom n'a pas de DragEvent : un MouseEvent porteur d'un faux `dataTransfer`. */
+  const de = (type: string, x: number, y: number, types: string[] = ["Files"], init: MouseEventInit = {}) => {
+    const e = new MouseEvent(type, { clientX: x, clientY: y, bubbles: true, cancelable: true, ...init });
+    Object.defineProperty(e, "dataTransfer", { value: { types, files: [], dropEffect: "none" } });
+    return e as unknown as DragEvent;
+  };
+
+  it("survol d'une ligne ⇒ indication sans glisser interne ; dépôt ⇒ emplacement + W, état nettoyé, rien d'envoyé", () => {
+    under = rows.B;
+    drag.externalOver(de("dragover", 10, 80)); // bas de B ⇒ après B
+    expect(drag.externalActive).toBe(true);
+    expect(drag.active).toBe(false);
+    expect(drag.hintFor("B")).toBe("after");
+    expect(document.documentElement.classList.contains("dragging")).toBe(false);
+    under = rows.A;
+    const t = drag.externalDrop(de("drop", 10, 5)); // haut de A ⇒ avant A
+    expect(t).toEqual({ parentId: null, index: 0, W: "W" });
+    expect(drag.externalActive).toBe(false);
+    expect(drag.hint).toBeNull();
+    expect(fake.app.applyDrop).not.toHaveBeenCalled();
+  });
+
+  it("dedans un dossier replié : dépliage à 400 ms, puis dépôt en dernier dans ce dossier", () => {
+    under = rows.F;
+    drag.externalOver(de("dragover", 10, 45)); // milieu de F ⇒ dedans
+    expect(drag.hintFor("F")).toBe("inside");
+    vi.advanceTimersByTime(399);
+    expect(fake.app.expandFolder).not.toHaveBeenCalled();
+    drag.externalOver(de("dragover", 10, 45)); // dragover répété au même endroit : la minuterie continue
+    vi.advanceTimersByTime(2);
+    expect(fake.app.expandFolder).toHaveBeenCalledWith("F");
+    expect(drag.externalDrop(de("drop", 10, 45))).toEqual({ parentId: "F", index: 1, W: "W" });
+  });
+
+  it("dépliage annulé si le survol quitte le dossier avant 400 ms", () => {
+    under = rows.F;
+    drag.externalOver(de("dragover", 10, 45));
+    vi.advanceTimersByTime(300);
+    under = rows.B;
+    drag.externalOver(de("dragover", 10, 70));
+    vi.advanceTimersByTime(500);
+    expect(fake.app.expandFolder).not.toHaveBeenCalled();
+  });
+
+  it("sortie de la zone ⇒ nettoyé ; passage d'un enfant à l'autre de la zone ⇒ rien", () => {
+    const zone = document.body.appendChild(document.createElement("div"));
+    const a = zone.appendChild(document.createElement("div"));
+    const b = zone.appendChild(document.createElement("div"));
+    zone.addEventListener("dragleave", (e) => drag.externalLeave(e as DragEvent));
+    under = rows.F;
+    drag.externalOver(de("dragover", 10, 45));
+    a.dispatchEvent(de("dragleave", 10, 45, ["Files"], { relatedTarget: b }));
+    expect(drag.externalActive).toBe(true);
+    zone.dispatchEvent(de("dragleave", 10, 45, ["Files"], { relatedTarget: null }));
+    expect(drag.externalActive).toBe(false);
+    expect(drag.hint).toBeNull();
+    vi.advanceTimersByTime(500); // minuterie de dépliage annulée par le nettoyage
+    expect(fake.app.expandFolder).not.toHaveBeenCalled();
+  });
+
+  it("dragleave sans relatedTarget (WebView2, enfant → enfant) : pointeur dans la zone ⇒ rien ; hors zone ⇒ nettoyé", () => {
+    const zone = document.body.appendChild(document.createElement("div"));
+    zone.getBoundingClientRect = () => ({ top: 0, bottom: 90, left: 0, right: 200, height: 90, width: 200, x: 0, y: 0, toJSON() {} }) as DOMRect;
+    const a = zone.appendChild(document.createElement("div"));
+    zone.addEventListener("dragleave", (e) => drag.externalLeave(e as DragEvent));
+    under = rows.F;
+    drag.externalOver(de("dragover", 10, 45)); // dedans F : minuterie de dépliage armée
+    a.dispatchEvent(de("dragleave", 10, 45, ["Files"], { relatedTarget: null }));
+    expect(drag.externalActive).toBe(true);
+    expect(drag.hintFor("F")).toBe("inside");
+    vi.advanceTimersByTime(401); // minuterie conservée
+    expect(fake.app.expandFolder).toHaveBeenCalledWith("F");
+    a.dispatchEvent(de("dragleave", 250, 45, ["Files"], { relatedTarget: null })); // à droite de la zone
+    expect(drag.externalActive).toBe(false);
+    expect(drag.hint).toBeNull();
+  });
+
+  it("dragleave sans relatedTarget, pointeur hors zone ⇒ minuterie de dépliage annulée", () => {
+    const zone = document.body.appendChild(document.createElement("div"));
+    zone.getBoundingClientRect = () => ({ top: 0, bottom: 90, left: 0, right: 200, height: 90, width: 200, x: 0, y: 0, toJSON() {} }) as DOMRect;
+    zone.addEventListener("dragleave", (e) => drag.externalLeave(e as DragEvent));
+    under = rows.F;
+    drag.externalOver(de("dragover", 10, 45));
+    zone.dispatchEvent(de("dragleave", 10, 95, ["Files"], { relatedTarget: null })); // sous la zone
+    expect(drag.externalActive).toBe(false);
+    vi.advanceTimersByTime(500);
+    expect(fake.app.expandFolder).not.toHaveBeenCalled();
+  });
+
+  it("fin de racine et aucune cible", () => {
+    const end = document.body.appendChild(document.createElement("div"));
+    end.dataset.dropEnd = "";
+    under = end;
+    drag.externalOver(de("dragover", 10, 120));
+    expect(drag.hintFor(null)).toBe("after");
+    expect(drag.externalDrop(de("drop", 10, 120))).toEqual({ parentId: null, index: 3, W: "W" });
+    under = null;
+    drag.externalOver(de("dragover", 10, 300));
+    expect(drag.hint).toBeNull();
+    expect(drag.externalDrop(de("drop", 10, 300))).toBeNull();
+  });
+
+  it("sans fichiers (texte, lien) ⇒ ignoré", () => {
+    under = rows.B;
+    drag.externalOver(de("dragover", 10, 80, ["text/uri-list"]));
+    expect(drag.externalActive).toBe(false);
+    expect(drag.externalDrop(de("drop", 10, 80, ["text/plain"]))).toBeNull();
+  });
+
+  it("bascule de workspace pendant le survol ⇒ nettoyé, dépôt refusé", () => {
+    under = rows.B;
+    drag.externalOver(de("dragover", 10, 80));
+    fake.app.W = "W2";
+    expect(drag.externalDrop(de("drop", 10, 80))).toBeNull();
+    expect(drag.externalActive).toBe(false);
+    fake.app.W = "W";
+    drag.externalOver(de("dragover", 10, 80));
+    drag.workspaceChanged("W2");
+    expect(drag.externalActive).toBe(false);
+  });
+
+  it("un glisser interne juste après un dépôt externe reste correct (seuil, plan, Échap, nettoyage)", () => {
+    under = rows.F;
+    drag.externalOver(de("dragover", 10, 45));
+    drag.externalDrop(de("drop", 10, 45));
+    // Glisser interne normal.
+    press("A", 10, 15);
+    move(12, 17);
+    expect(drag.active).toBe(false);
+    under = rows.B;
+    move(10, 80);
+    expect(drag.active).toBe(true);
+    expect(drag.hintFor("B")).toBe("after");
+    up(10, 80);
+    expect(fake.app.applyDrop).toHaveBeenCalledWith(expect.objectContaining({ kind: "reorder", orderedIds: ["F", "B", "A"], W: "W" }));
+    // Puis un autre, annulé par Échap.
+    press("B", 10, 75);
+    under = rows.A;
+    move(10, 5);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(drag.active).toBe(false);
+    expect(drag.hint).toBeNull();
+    expect(fake.app.applyDrop).toHaveBeenCalledTimes(1);
+  });
+
+  it("survol externe ignoré pendant un appui interne", () => {
+    press("A", 10, 15);
+    under = rows.B;
+    drag.externalOver(de("dragover", 10, 80));
+    expect(drag.externalActive).toBe(false);
+  });
+});

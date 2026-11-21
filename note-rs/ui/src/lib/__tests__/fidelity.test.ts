@@ -167,3 +167,42 @@ describe("fidélité du Markdown (éditeur réel, jsdom)", () => {
     ed.destroy();
   });
 });
+
+describe("fidélité avec images (aperçu en mode Riche)", () => {
+  const IMG = [
+    "# Galerie",
+    "",
+    "![Schéma](<img/Mon schéma.png>)",
+    "Texte ![inline](a%20b.jpg \"titre\") suite.",
+    "![](<../hors.png>)",
+    "![distante](https://exemple.fr/x.png)",
+    "![ **gras** ](c.svg)",
+    "",
+    "fin\r\nCRLF mêlé",
+  ].join("\r\n");
+
+  it("un document avec images reste identique à l'octet (Riche ⇄ Markdown, résolveur réglé puis retiré)", async () => {
+    const { attachmentUrl } = await import("../attachments");
+    const parent = document.createElement("div");
+    document.body.appendChild(parent);
+    const changes: string[] = [];
+    const opts: EditorOptions = {
+      doc: IMG, mode: "rich", spellcheck: true, lang: "fr-FR",
+      imageUrl: (d) => attachmentUrl("w1", "Notes/Page.md", d),
+      onChange: (t) => void changes.push(t), onOpenLink: () => {}, onSelection: () => {}, onCommentClick: () => {},
+    };
+    const ed = new MarkdownEditor(parent, opts);
+    expect(ed.view.dom.querySelectorAll("img.cm-md-img").length).toBeGreaterThan(0);
+    expect(ed.text).toBe(IMG);
+    ed.setOptions({ ...opts, mode: "markdown" });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).toBeNull();
+    expect(ed.text).toBe(IMG);
+    ed.setOptions({ ...opts, mode: "rich", imageUrl: null });
+    expect(ed.text).toBe(IMG);
+    ed.setOptions({ ...opts });
+    ed.setText(IMG);
+    expect(ed.text).toBe(IMG);
+    expect(changes).toEqual([]);
+    ed.destroy();
+  });
+});

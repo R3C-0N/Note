@@ -1,0 +1,296 @@
+// @vitest-environment jsdom
+// Éditeur réel sous jsdom : insertion des liens d'un dépôt de fichiers
+// (dropPos / trackPos / insertLinks) et aperçu des images en mode « Riche ».
+import { undo } from "@codemirror/commands";
+import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type EditorOptions, MarkdownEditor, dropPos, insertLinks, trackPos } from "../markdown/editor";
+import { buildRichDecorations } from "../markdown/livePreview";
+
+const editors: MarkdownEditor[] = [];
+afterEach(() => {
+  editors.splice(0).forEach((e) => e.destroy());
+  document.body.innerHTML = "";
+});
+
+function make(doc: string, extra: Partial<EditorOptions> = {}) {
+  const parent = document.body.appendChild(document.createElement("div"));
+  const changes: string[] = [];
+  const opts: EditorOptions = {
+    doc,
+    mode: "rich",
+    spellcheck: true,
+    lang: "fr-FR",
+    defaultEol: "\n",
+    onChange: (t) => void changes.push(t),
+    onOpenLink: () => {},
+    onSelection: () => {},
+    onCommentClick: () => {},
+    ...extra,
+  };
+  const ed = new MarkdownEditor(parent, opts);
+  editors.push(ed);
+  return { ed, changes, opts };
+}
+
+const L1 = "![a](<a.png>)";
+const L2 = "[b](<doc b.pdf>)";
+
+describe("insertLinks", () => {
+  it("une seule transaction, un lien par ligne, autosave déclenché une fois", () => {
+    const { ed, changes } = make("");
+    let tx = 0;
+    const before = ed.view.state;
+    expect(insertLinks(ed.view, 0, [L1, L2])).toBe(true);
+    if (ed.view.state !== before) tx++;
+    expect(ed.text).toBe(`${L1}\n${L2}`);
+    expect(changes).toEqual([`${L1}\n${L2}`]);
+    expect(tx).toBe(1);
+    expect(ed.view.state.selection.main.head).toBe(`${L1}\n${L2}`.length);
+  });
+
+  it("milieu de ligne ⇒ saut de ligne avant et après ; début / fin de ligne ⇒ un seul côté", () => {
+    const mid = make("avant après").ed;
+    insertLinks(mid.view, "avant".length, [L1]);
+    expect(mid.text).toBe(`avant\n${L1}\n après`);
+    const start = make("texte").ed;
+    insertLinks(start.view, 0, [L1]);
+    expect(start.text).toBe(`${L1}\ntexte`);
+    const end = make("texte").ed;
+    insertLinks(end.view, 5, [L1]);
+    expect(end.text).toBe(`texte\n${L1}`);
+    const empty = make("a\n\nb").ed;
+    insertLinks(empty.view, 2, [L1, L2]);
+    expect(empty.text).toBe(`a\n${L1}\n${L2}\nb`);
+  });
+
+  it("un seul Ctrl+Z retire tous les liens (même juste après une frappe)", () => {
+    const { ed } = make("abc");
+    ed.view.dispatch({ changes: { from: 3, insert: "d" }, userEvent: "input.type" });
+    insertLinks(ed.view, 4, [L1, L2]);
+    expect(ed.text).toBe(`abcd\n${L1}\n${L2}`);
+    undo(ed.view);
+    expect(ed.text).toBe("abcd");
+    undo(ed.view);
+    expect(ed.text).toBe("abc");
+  });
+
+  it("CRLF conservé à l'envoi", () => {
+    const { ed, changes } = make("un\r\ndeux\r\n");
+    insertLinks(ed.view, 3, [L1, L2]);
+    expect(changes).toEqual([`un\r\n${L1}\r\n${L2}\r\ndeux\r\n`]);
+  });
+
+  it("rien à insérer ou lecture seule ⇒ false, document intact", () => {
+    const { ed, changes } = make("x");
+    expect(insertLinks(ed.view, 0, [])).toBe(false);
+    const ro = make("x", { readOnly: true });
+    expect(insertLinks(ro.ed.view, 0, [L1])).toBe(false);
+    expect(ro.ed.text).toBe("x");
+    expect(changes).toEqual([]);
+  });
+
+  it("position hors bornes ⇒ ramenée au document", () => {
+    const { ed } = make("ab");
+    insertLinks(ed.view, 99, [L1]);
+    expect(ed.text).toBe(`ab\n${L1}`);
+  });
+});
+
+describe("trackPos / dropPos", () => {
+  it("position suivie après une frappe avant elle, puis insertion au bon endroit", () => {
+    const { ed, changes } = make("début fin");
+    const t = trackPos(ed.view, "début ".length);
+    expect(changes).toEqual([]); // suivre ne modifie pas le document
+    ed.view.dispatch({ changes: { from: 0, insert: "Mon " } });
+    expect(t.pos).toBe("Mon début ".length);
+    ed.view.dispatch({ changes: { from: ed.lfText.length, insert: " !" } }); // après : sans effet
+    expect(t.pos).toBe("Mon début ".length);
+    insertLinks(ed.view, t.pos, [L1]);
+    t.release();
+    expect(ed.text).toBe(`Mon début \n${L1}\nfin !`);
+  });
+
+  it("texte supprimé autour de la position ⇒ ramenée au début de la suppression ; release fige la valeur", () => {
+    const { ed } = make("0123456789");
+    const t = ed.trackPos(5);
+    ed.view.dispatch({ changes: { from: 3, to: 8 } });
+    expect(t.pos).toBe(3);
+    t.release();
+    ed.view.dispatch({ changes: { from: 0, insert: "xx" } });
+    expect(t.pos).toBe(3);
+  });
+
+  it("frappe exactement au point de dépôt : le texte tapé reste après les liens", () => {
+    const { ed } = make("ab");
+    const t = trackPos(ed.view, 1);
+    ed.view.dispatch({ changes: { from: 1, insert: "Z" } });
+    ed.insertLinks(t.pos, [L1]);
+    t.release();
+    expect(ed.text).toBe(`a\n${L1}\nZb`);
+  });
+
+  it("plusieurs suivis indépendants", () => {
+    const { ed } = make("abcdef");
+    const a = trackPos(ed.view, 1);
+    const b = trackPos(ed.view, 4);
+    ed.view.dispatch({ changes: { from: 2, insert: "--" } });
+    expect([a.pos, b.pos]).toEqual([1, 6]);
+    a.release();
+    b.release();
+  });
+
+  it("vue sans le champ installé : installé puis suivi (la position suit les frappes)", () => {
+    const parent = document.body.appendChild(document.createElement("div"));
+    const view = new EditorView({ parent, state: EditorState.create({ doc: "début fin" }) });
+    try {
+      const t = trackPos(view, "début ".length);
+      expect(t.stale).toBe(false);
+      view.dispatch({ changes: { from: 0, insert: "Mon " } });
+      expect(t.pos).toBe("Mon début ".length);
+      const u = trackPos(view, 2); // champ déjà présent : pas réinstallé
+      view.dispatch({ changes: { from: 0, insert: "x" } });
+      expect([t.pos, u.pos]).toEqual(["xMon début ".length, 3]);
+      expect(insertLinks(view, t, [L1])).toBe(true);
+      expect(view.state.doc.toString()).toBe(`xMon début \n${L1}\nfin`);
+      t.release();
+      u.release();
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("frappe normale pendant le suivi ⇒ toujours valide, insertion acceptée", () => {
+    const { ed } = make("abc def");
+    const t = ed.trackPos(4);
+    ed.view.dispatch({ changes: { from: 0, insert: "X" }, userEvent: "input.type" });
+    ed.view.dispatch({ changes: { from: 0, to: 1 }, userEvent: "delete.backward" });
+    ed.view.dispatch({ changes: { from: ed.lfText.length, insert: "!" }, userEvent: "input.type" });
+    expect(t.stale).toBe(false);
+    expect(ed.insertLinks(t, [L1])).toBe(true);
+    t.release();
+    expect(ed.text).toBe(`abc \n${L1}\ndef!`);
+  });
+
+  it("setText (autre page dans le même éditeur, rechargement) pendant le suivi ⇒ périmé, insertion refusée", () => {
+    const { ed, changes } = make("page A : texte");
+    const t = ed.trackPos(9);
+    ed.setText("page B, toute autre");
+    expect(t.stale).toBe(true);
+    expect(ed.insertLinks(t, [L1])).toBe(false);
+    expect(insertLinks(ed.view, t, [L1])).toBe(false);
+    expect(ed.text).toBe("page B, toute autre");
+    expect(changes).toEqual([]);
+    // Même après une frappe, la position reste périmée.
+    ed.view.dispatch({ changes: { from: 0, insert: "x" } });
+    expect(t.stale).toBe(true);
+    t.release();
+  });
+
+  it("tout le texte remplacé (sélection totale + frappe) ⇒ périmé", () => {
+    const { ed } = make("abcdef");
+    const t = ed.trackPos(3);
+    ed.view.dispatch({ changes: { from: 0, to: ed.lfText.length, insert: "z" }, userEvent: "input.type" });
+    expect(t.stale).toBe(true);
+    expect(ed.insertLinks(t, [L1])).toBe(false);
+    t.release();
+  });
+
+  it("suivi relâché ⇒ périmé (insertion refusée), position figée", () => {
+    const { ed } = make("abcdef");
+    const t = ed.trackPos(3);
+    t.release();
+    expect(t.stale).toBe(true);
+    expect(t.pos).toBe(3);
+    expect(ed.insertLinks(t, [L1])).toBe(false);
+    expect(ed.text).toBe("abcdef");
+  });
+
+  it("dropPos : posAtCoords du point de dépôt ; null ou exception ⇒ repli sur le curseur", () => {
+    const { ed } = make("abcdef");
+    ed.view.dispatch({ selection: { anchor: 4 } });
+    const spy = vi.spyOn(ed.view, "posAtCoords");
+    spy.mockReturnValueOnce(2);
+    expect(dropPos(ed.view, { clientX: 30, clientY: 8 })).toBe(2);
+    expect(spy).toHaveBeenLastCalledWith({ x: 30, y: 8 });
+    spy.mockReturnValueOnce(null);
+    expect(ed.dropPos({ clientX: -10, clientY: -10 })).toBe(4);
+    spy.mockImplementationOnce(() => {
+      throw new Error("pas de mise en page");
+    });
+    expect(dropPos(ed.view, { clientX: 1, clientY: 1 })).toBe(4);
+  });
+});
+
+describe("aperçu des images (mode Riche)", () => {
+  const DOC = "Avant\n\n![Schéma](<img/a b.png>)\n\n![distante](https://x/y.png)\n\nAprès\n";
+  const resolver = (d: string) => (d.startsWith("http") ? null : `http://noteatt.localhost/w1/${encodeURIComponent(d)}`);
+
+  it("Riche + facette réglée ⇒ <img> à la place de la syntaxe (URL refusée : syntaxe gardée)", () => {
+    const { ed } = make(DOC, { imageUrl: resolver });
+    const imgs = ed.view.dom.querySelectorAll<HTMLImageElement>("img.cm-md-img");
+    expect(imgs.length).toBe(1);
+    expect(imgs[0].getAttribute("src")).toBe(`http://noteatt.localhost/w1/${encodeURIComponent("<img/a b.png>")}`);
+    expect(imgs[0].alt).toBe("Schéma");
+    expect(ed.view.contentDOM.textContent).not.toContain("![Schéma]");
+    expect(ed.view.contentDOM.textContent).toContain("![distante](https://x/y.png)");
+    expect(ed.text).toBe(DOC);
+  });
+
+  it("mode Markdown ⇒ aucune image, syntaxe visible ; retour en Riche ⇒ image", () => {
+    const { ed, opts } = make(DOC, { mode: "markdown", imageUrl: resolver });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).toBeNull();
+    expect(ed.view.contentDOM.textContent).toContain("![Schéma](<img/a b.png>)");
+    ed.setOptions({ ...opts, mode: "rich" });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).not.toBeNull();
+  });
+
+  it("sans facette réglée ⇒ aucune image (comportement d'avant) ; réglée ensuite par setOptions", () => {
+    const { ed, opts } = make(DOC);
+    expect(ed.view.dom.querySelector("img.cm-md-img")).toBeNull();
+    ed.setOptions({ ...opts, imageUrl: resolver });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).not.toBeNull();
+    ed.setOptions({ ...opts, imageUrl: null });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).toBeNull();
+  });
+
+  it("image dans un bloc de code ⇒ aucun widget, syntaxe visible", () => {
+    const doc = "```\n![code](a.png)\n```\n\n    ![indenté](b.png)\n";
+    const { ed } = make(doc, { imageUrl: resolver });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).toBeNull();
+    expect(ed.view.contentDOM.textContent).toContain("![code](a.png)");
+    expect(ed.view.contentDOM.textContent).toContain("![indenté](b.png)");
+    expect(ed.text).toBe(doc);
+  });
+
+  it("image dans un lien [![a](b.png)](c) ⇒ pas de plantage, syntaxe de l'image visible", () => {
+    const doc = "Avant [![a](b.png)](c) après\n";
+    const { ed } = make(doc, { imageUrl: resolver });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).toBeNull();
+    expect(ed.view.contentDOM.textContent).toContain("![a](b.png)");
+    expect(ed.view.dom.querySelector(".cm-link")).not.toBeNull();
+    expect(ed.text).toBe(doc);
+  });
+
+  it("le widget image annonce une hauteur estimée", () => {
+    const { ed } = make(DOC, { imageUrl: resolver });
+    const heights: number[] = [];
+    buildRichDecorations(ed.view).between(0, ed.view.state.doc.length, (_f, _t, d) => {
+      const w = d.spec.widget as { estimatedHeight: number } | undefined;
+      if (w && w.constructor.name === "ImageWidget") heights.push(w.estimatedHeight);
+    });
+    expect(heights).toEqual([240]);
+  });
+
+  it("curseur sur l'image (éditeur focalisé) ⇒ syntaxe montrée", () => {
+    const { ed } = make(DOC, { imageUrl: resolver });
+    ed.view.focus();
+    expect(ed.view.hasFocus).toBe(true);
+    ed.view.dispatch({ selection: { anchor: DOC.indexOf("![Schéma]") + 3 } });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).toBeNull();
+    expect(ed.view.contentDOM.textContent).toContain("![Schéma](<img/a b.png>)");
+    ed.view.dispatch({ selection: { anchor: 0 } });
+    expect(ed.view.dom.querySelector("img.cm-md-img")).not.toBeNull();
+  });
+});

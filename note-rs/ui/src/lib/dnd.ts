@@ -42,20 +42,30 @@ export function zoneOf(isFolder: boolean, fracY: number): Zone {
   return "inside";
 }
 
-export interface PlanInput {
+/** Arbre affiché et ligne visée : ce qu'il faut pour calculer un emplacement. */
+export interface TargetInput {
   /** Arbre affiché (`get_tree`) : racines puis orphelines rattachées à la racine. */
   tree: DndNode[];
   /** Index id → nœud de cet arbre. */
   index: Map<string, DndNode>;
-  /** Page déplacée. */
-  dragId: string;
   target: DropTarget;
   /** Dossier déplié dans l'arbre ? */
   isExpanded: (id: string) => boolean;
 }
 
+export interface PlanInput extends TargetInput {
+  /** Page déplacée. */
+  dragId: string;
+}
+
+/** Emplacement d'arrivée : parent visé et index parmi ses enfants. */
+export interface DropSlot {
+  parentId: string | null;
+  index: number;
+}
+
 /** Enfants de `parentId` dans l'ordre du backend. À la racine, seulement les `parentId === null` (pas les orphelines). */
-function childrenOf(p: PlanInput, parentId: string | null): DndNode[] {
+function childrenOf(p: Pick<TargetInput, "tree" | "index">, parentId: string | null): DndNode[] {
   if (parentId === null) return p.tree.filter((n) => n.parentId === null);
   return p.index.get(parentId)?.children ?? [];
 }
@@ -72,6 +82,46 @@ function isSelfOrDescendant(index: Map<string, DndNode>, id: string | null, ance
   return false;
 }
 
+/**
+ * Parent visé et fonction de position parmi ses enfants (calculée sur les
+ * frères APRÈS retrait éventuel de l'élément glissé). `null` : ligne inconnue.
+ */
+function aim(p: TargetInput): { parentId: string | null; pos: (siblings: DndNode[]) => number } | null {
+  const { index, target } = p;
+  if (target.id === null) return { parentId: null, pos: (s) => s.length };
+  const n = index.get(target.id);
+  if (!n) return null;
+  if (target.zone === "inside" && n.isFolder) return { parentId: n.id, pos: (s) => s.length }; // en dernier
+  if (target.zone === "after" && n.isFolder && p.isExpanded(n.id) && n.children.length > 0) {
+    // Le trait est juste au-dessus du premier enfant affiché : en tête du dossier.
+    return { parentId: n.id, pos: () => 0 };
+  }
+  const parentId = n.parentId !== null && index.has(n.parentId) ? n.parentId : null;
+  const before = target.zone === "before";
+  return {
+    parentId,
+    pos: (s) => {
+      const i = s.findIndex((x) => x.id === n.id);
+      if (i < 0) return s.length; // orpheline (affichée après les racines) : en fin de racine
+      return before ? i : i + 1;
+    },
+  };
+}
+
+const clampIndex = (i: number, len: number) => Math.max(0, Math.min(i, len));
+
+/**
+ * Mode « cible seule » (dépôt de fichiers depuis l'Explorateur : aucun élément
+ * glissé) : même zone et même calcul parent + index que `planDrop`, sans les
+ * refus « soi-même » / « descendant ». `null` : ligne visée inconnue.
+ */
+export function planTargetOnly(p: TargetInput): DropSlot | null {
+  const a = aim(p);
+  if (!a) return null;
+  const siblings = childrenOf(p, a.parentId);
+  return { parentId: a.parentId, index: clampIndex(a.pos(siblings), siblings.length) };
+}
+
 /** Ce que produit le dépôt de `dragId` sur `target` (voir les règles dans src-tauri/README.md, « Glisser-déposer dans l'arbre »). */
 export function planDrop(p: PlanInput): DropPlan {
   const { index, dragId, target } = p;
@@ -80,37 +130,15 @@ export function planDrop(p: PlanInput): DropPlan {
   if (target.id === dragId) return { kind: "refuse", reason: "self" };
 
   // Parent visé et position parmi ses enfants (la page déplacée retirée).
-  let parentId: string | null;
-  let pos: (siblings: DndNode[]) => number;
-  if (target.id === null) {
-    parentId = null;
-    pos = (s) => s.length;
-  } else {
-    const n = index.get(target.id);
-    if (!n) return { kind: "noop" };
-    if (target.zone === "inside" && n.isFolder) {
-      parentId = n.id;
-      pos = (s) => s.length; // en dernier
-    } else if (target.zone === "after" && n.isFolder && p.isExpanded(n.id) && n.children.length > 0) {
-      // Le trait est juste au-dessus du premier enfant affiché : en tête du dossier.
-      parentId = n.id;
-      pos = () => 0;
-    } else {
-      parentId = n.parentId !== null && index.has(n.parentId) ? n.parentId : null;
-      const before = target.zone === "before";
-      pos = (s) => {
-        const i = s.findIndex((x) => x.id === n.id);
-        if (i < 0) return s.length; // orpheline (affichée après les racines) : en fin de racine
-        return before ? i : i + 1;
-      };
-    }
-  }
+  const a = aim(p);
+  if (!a) return { kind: "noop" };
+  const { parentId } = a;
 
   if (isSelfOrDescendant(index, parentId, dragId)) return { kind: "refuse", reason: "descendant" };
 
   const current = childrenOf(p, parentId).map((x) => x.id);
   const siblings = childrenOf(p, parentId).filter((x) => x.id !== dragId);
-  const at = Math.max(0, Math.min(pos(siblings), siblings.length));
+  const at = clampIndex(a.pos(siblings), siblings.length);
 
   if (drag.parentId === parentId) {
     const ordered = siblings.map((x) => x.id);

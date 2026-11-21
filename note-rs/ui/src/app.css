@@ -324,6 +324,27 @@ html.dragging.drag-refuse * {
   text-decoration: underline;
   text-decoration-color: var(--accent-line);
 }
+/* Aperçu des images (protocole `noteatt`) : jamais plus large que la colonne,
+   hauteur bornée (proportions gardées). Aucune animation. */
+.cm-mode-rich .cm-md-img {
+  display: inline-block;
+  max-width: 100%;
+  max-height: 480px;
+  object-fit: contain;
+  vertical-align: middle;
+  margin: 4px 0;
+  border-radius: 4px;
+}
+/* Image introuvable ou illisible : cadre pointillé discret, texte alternatif lisible. */
+.cm-mode-rich .cm-md-img-broken {
+  min-width: 120px;
+  min-height: 48px;
+  padding: 4px 8px;
+  border: 1px dashed var(--danger);
+  background: var(--danger-soft);
+  color: var(--muted);
+  font-size: 14px;
+}
 .cm-mode-markdown .cm-wl,
 .cm-mode-markdown .cm-link {
   color: var(--accent);

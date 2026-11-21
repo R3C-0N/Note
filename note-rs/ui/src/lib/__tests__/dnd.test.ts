@@ -1,6 +1,6 @@
 // Règles du glisser-déposer dans l'arbre (dnd.ts) : un cas par règle.
 import { describe, expect, it } from "vitest";
-import { type DndNode, type DropTarget, planDrop, zoneOf } from "../dnd";
+import { type DndNode, type DropTarget, planDrop, planTargetOnly, zoneOf } from "../dnd";
 
 // Arbre :
 //   A (page)
@@ -105,5 +105,47 @@ describe("planDrop : autre parent ⇒ move", () => {
     expect(plan("F1", { id: null, zone: "end" })).toEqual({ kind: "move", id: "F1", parentId: null, index: 4 });
     expect(plan("A", { id: null, zone: "end" })).toEqual({ kind: "reorder", id: "A", parentId: null, orderedIds: ["F", "H", "B", "A"] });
     expect(plan("B", { id: null, zone: "end" })).toEqual({ kind: "noop" });
+  });
+});
+
+describe("planTargetOnly (dépôt de fichiers : aucun élément glissé)", () => {
+  const slot = (target: DropTarget, expanded: string[] = ["F", "G"]) =>
+    planTargetOnly({ tree, index, target, isExpanded: (id) => expanded.includes(id) });
+
+  it("dedans un dossier ⇒ en dernier parmi ses enfants (vide : index 0)", () => {
+    expect(slot({ id: "F", zone: "inside" })).toEqual({ parentId: "F", index: 3 });
+    expect(slot({ id: "G", zone: "inside" })).toEqual({ parentId: "G", index: 1 });
+    expect(slot({ id: "H", zone: "inside" })).toEqual({ parentId: "H", index: 0 });
+  });
+  it("après un dossier déplié non vide ⇒ index 0 dans ce dossier", () => {
+    expect(slot({ id: "F", zone: "after" })).toEqual({ parentId: "F", index: 0 });
+    expect(slot({ id: "G", zone: "after" })).toEqual({ parentId: "G", index: 0 });
+  });
+  it("après un dossier replié ou vide ⇒ frère suivant", () => {
+    expect(slot({ id: "F", zone: "after" }, [])).toEqual({ parentId: null, index: 2 });
+    expect(slot({ id: "H", zone: "after" })).toEqual({ parentId: null, index: 3 });
+    expect(slot({ id: "G", zone: "after" }, ["F"])).toEqual({ parentId: "F", index: 2 });
+  });
+  it("avant / après une ligne (aucun frère retiré)", () => {
+    expect(slot({ id: "A", zone: "before" })).toEqual({ parentId: null, index: 0 });
+    expect(slot({ id: "A", zone: "after" })).toEqual({ parentId: null, index: 1 });
+    expect(slot({ id: "F1", zone: "before" })).toEqual({ parentId: "F", index: 0 });
+    expect(slot({ id: "F2", zone: "after" })).toEqual({ parentId: "F", index: 3 });
+    expect(slot({ id: "G1", zone: "before" })).toEqual({ parentId: "G", index: 0 });
+    expect(slot({ id: "B", zone: "after" })).toEqual({ parentId: null, index: 4 });
+  });
+  it("pas de refus « soi-même » ni « descendant » (aucun élément glissé)", () => {
+    expect(slot({ id: "F1", zone: "after" })).toEqual({ parentId: "F", index: 1 });
+    expect(slot({ id: "G", zone: "before" })).toEqual({ parentId: "F", index: 1 });
+  });
+  it("fin de racine ⇒ en dernier à la racine (orphelines non comptées)", () => {
+    expect(slot({ id: null, zone: "end" })).toEqual({ parentId: null, index: 4 });
+  });
+  it("orpheline visée : parent absent ⇒ racine, en fin", () => {
+    expect(slot({ id: "O", zone: "before" })).toEqual({ parentId: null, index: 4 });
+    expect(slot({ id: "O", zone: "after" })).toEqual({ parentId: null, index: 4 });
+  });
+  it("ligne inconnue ⇒ null", () => {
+    expect(slot({ id: "inconnue", zone: "before" })).toBeNull();
   });
 });
