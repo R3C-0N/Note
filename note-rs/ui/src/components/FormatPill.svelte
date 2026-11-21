@@ -1,0 +1,124 @@
+<script lang="ts">
+  // Pilule de mise en forme de la maquette, au-dessus de la sélection :
+  // B I S lien surlignage, puis « ⋯ » qui déplie titres, listes, citation, code, commentaire.
+  import type { InlineFormat, LineFormat } from "../lib/markdown/format";
+  import Svg from "./Svg.svelte";
+
+  let {
+    x,
+    y,
+    active,
+    onInline,
+    onLine,
+    onComment,
+  }: {
+    x: number;
+    y: number;
+    active: Record<InlineFormat, boolean>;
+    onInline: (f: InlineFormat) => void;
+    onLine: (f: LineFormat) => void;
+    onComment: () => void;
+  } = $props();
+
+  // Ne pas voler le focus de l'éditeur (la sélection doit rester).
+  const keep = (e: MouseEvent) => e.preventDefault();
+</script>
+
+<span role="toolbar" aria-label="Mettre en forme la sélection" class="pill" style:left="{x}px" style:top="{y}px" onmousedown={keep} tabindex="-1" data-testid="format-pill">
+  <button type="button" class="pb" class:on={active.bold} aria-label="Gras" aria-pressed={active.bold} style="font-weight: 700" onclick={() => onInline("bold")}>B</button>
+  <button type="button" class="pb" class:on={active.italic} aria-label="Italique" aria-pressed={active.italic} style="font-style: italic" onclick={() => onInline("italic")}>I</button>
+  <button type="button" class="pb" class:on={active.strike} aria-label="Barré" aria-pressed={active.strike} style="text-decoration: line-through" onclick={() => onInline("strike")}>S</button>
+  <button type="button" class="pb" class:on={active.wikilink} aria-label="Lien vers une page" onclick={() => onInline("wikilink")}><Svg name="link" size={15} color="var(--pill-text)" /></button>
+  <button type="button" class="pb" class:on={active.highlight} aria-label="Surligner" onclick={() => onInline("highlight")}><span class="sw" aria-hidden="true"></span></button>
+  <span class="morewrap">
+    <span class="more">
+      <span class="sep" aria-hidden="true"></span>
+      <button type="button" class="pb" aria-label="Titre 1" style="font-weight: 700; font-size: 13px" onclick={() => onLine("h1")}>H1</button>
+      <button type="button" class="pb" aria-label="Titre 2" style="font-weight: 700; font-size: 13px" onclick={() => onLine("h2")}>H2</button>
+      <button type="button" class="pb" aria-label="Liste à puces" onclick={() => onLine("bullet")}><Svg name="bullets" size={16} color="var(--pill-text)" /></button>
+      <button type="button" class="pb" aria-label="Liste de tâches" onclick={() => onLine("task")}><Svg name="checklist" size={16} color="var(--pill-text)" /></button>
+      <button type="button" class="pb" aria-label="Citation" style="font-size: 18px; font-weight: 700" onclick={() => onLine("quote")}>”</button>
+      <button type="button" class="pb" class:on={active.code} aria-label="Code" style="font-family: var(--mono); font-size: 12px" onclick={() => onInline("code")}>&lt;/&gt;</button>
+      <button type="button" class="pb" aria-label="Commenter" onclick={onComment} data-testid="pill-comment"><Svg name="comment" size={15} color="var(--pill-text)" /></button>
+      <span class="sep" aria-hidden="true"></span>
+    </span>
+    <button type="button" class="pb dots" aria-label="Plus d'options de mise en forme" aria-haspopup="true"><Svg name="dots" size={16} color="var(--pill-text)" /></button>
+  </span>
+</span>
+
+<style>
+  .pill {
+    position: absolute;
+    transform: translate(-50%, -100%);
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--pill);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+    white-space: nowrap;
+    animation: popup 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    z-index: 20;
+    outline: none;
+  }
+  .pb {
+    all: unset;
+    cursor: pointer;
+    box-sizing: border-box;
+    min-width: 34px;
+    height: 34px;
+    padding: 0 8px;
+    display: grid;
+    place-content: center;
+    border-radius: 999px;
+    color: var(--pill-text);
+    font-size: 14px;
+    font-family: var(--font);
+  }
+  .pb:hover,
+  .pb:focus-visible {
+    background: var(--pill-hover);
+  }
+  .pb.on {
+    background: var(--pill-text);
+    color: var(--pill);
+  }
+  .sw {
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    background: #7fd3d6;
+  }
+  .sep {
+    width: 1px;
+    height: 18px;
+    background: var(--pill-sep);
+    margin: 0 4px;
+    flex: 0 0 auto;
+  }
+  .more {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    transition:
+      max-width 0.35s cubic-bezier(0.2, 0.8, 0.2, 1),
+      opacity 0.2s;
+  }
+  .morewrap {
+    display: flex;
+    align-items: center;
+  }
+  .morewrap:hover .more,
+  .morewrap:focus-within .more {
+    max-width: 420px;
+    opacity: 1;
+  }
+  .morewrap:hover .dots,
+  .morewrap:focus-within .dots {
+    background: var(--pill-hover);
+  }
+</style>

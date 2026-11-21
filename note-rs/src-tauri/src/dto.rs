@@ -1,0 +1,360 @@
+//! Types échangés avec le front.
+//!
+//! Miroirs des types de `note-core` / `note-search` (qui n'ont pas de derive
+//! `specta::Type` et ne doivent pas dépendre de specta) avec conversions `From`.
+//! Même forme JSON (camelCase) que les types du coeur.
+
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use uuid::Uuid;
+
+/// Métadonnées d'une page (sans contenu).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PageMeta {
+    pub id: Uuid,
+    /// Titre affiché = nom du fichier sans `.md` (ou du dossier).
+    pub title: String,
+    /// Emoji ou glyphe.
+    pub icon: String,
+    pub parent_id: Option<Uuid>,
+    pub sort_order: i32,
+    /// ISO 8601 (UTC).
+    pub created_at: DateTime<Utc>,
+    /// ISO 8601 (UTC) — « Edited … ».
+    pub updated_at: DateTime<Utc>,
+    pub is_favorite: bool,
+    pub is_folder: bool,
+    /// Chemin relatif au workspace, séparateur `/` (dossier : `Dossier/_index.md`).
+    pub relative_path: String,
+}
+
+impl From<note_core::PageMeta> for PageMeta {
+    fn from(m: note_core::PageMeta) -> Self {
+        Self {
+            id: m.id,
+            title: m.title,
+            icon: m.icon,
+            parent_id: m.parent_id,
+            sort_order: m.sort_order,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            is_favorite: m.is_favorite,
+            is_folder: m.is_folder,
+            relative_path: m.relative_path,
+        }
+    }
+}
+
+/// Page complète : métadonnées + Markdown brut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    #[serde(flatten)]
+    pub meta: PageMeta,
+    /// Corps Markdown brut (sans frontmatter).
+    pub content: String,
+}
+
+impl From<note_core::Page> for Page {
+    fn from(p: note_core::Page) -> Self {
+        Self { meta: p.meta.into(), content: p.content }
+    }
+}
+
+/// Noeud de l'arbre.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeNode {
+    #[serde(flatten)]
+    pub meta: PageMeta,
+    /// Nombre d'enfants directs (compteur affiché dans l'arbre).
+    pub child_count: u32,
+    pub children: Vec<TreeNode>,
+}
+
+impl From<note_core::TreeNode> for TreeNode {
+    fn from(n: note_core::TreeNode) -> Self {
+        Self {
+            meta: n.meta.into(),
+            child_count: to_u32(n.child_count),
+            children: n.children.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// `usize` → `u32` (specta interdit les entiers 64 bits côté TypeScript).
+fn to_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Type de lien interne.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkKind {
+    /// `[[Titre]]`, `[[Titre#ancre|alias]]`.
+    Wiki,
+    /// `[texte](Chemin.md)`.
+    Markdown,
+}
+
+impl From<note_core::LinkKind> for LinkKind {
+    fn from(k: note_core::LinkKind) -> Self {
+        match k {
+            note_core::LinkKind::Wiki => Self::Wiki,
+            note_core::LinkKind::Markdown => Self::Markdown,
+        }
+    }
+}
+
+/// Lien sortant d'une page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PageLink {
+    /// Texte exact du lien dans le contenu.
+    pub raw: String,
+    pub kind: LinkKind,
+    /// Cible écrite, sans ancre ni alias.
+    pub target_text: String,
+    pub alias: Option<String>,
+    /// Ancre, sans le `#`.
+    pub anchor: Option<String>,
+    /// Page cible ; `null` = lien non résolu.
+    pub target: Option<Uuid>,
+    /// Plage en octets UTF-8 dans le contenu.
+    pub start: u32,
+    pub end: u32,
+    /// Même plage en unités UTF-16 (indices JavaScript).
+    pub start_utf16: u32,
+    pub end_utf16: u32,
+}
+
+impl From<note_core::PageLink> for PageLink {
+    fn from(l: note_core::PageLink) -> Self {
+        Self {
+            raw: l.raw,
+            kind: l.kind.into(),
+            target_text: l.target_text,
+            alias: l.alias,
+            anchor: l.anchor,
+            target: l.target,
+            start: to_u32(l.start),
+            end: to_u32(l.end),
+            start_utf16: to_u32(l.start_utf16),
+            end_utf16: to_u32(l.end_utf16),
+        }
+    }
+}
+
+/// Lien entrant (« Linked from »).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Backlink {
+    /// Page qui contient le lien.
+    pub source: PageMeta,
+    /// Ligne contenant le lien.
+    pub context: String,
+    pub link: PageLink,
+}
+
+impl From<note_core::Backlink> for Backlink {
+    fn from(b: note_core::Backlink) -> Self {
+        Self { source: b.source.into(), context: b.context, link: b.link.into() }
+    }
+}
+
+/// Page récente (`openedAt` = `null` si elle complète la liste par date de modification).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentPage {
+    #[serde(flatten)]
+    pub meta: PageMeta,
+    pub opened_at: Option<DateTime<Utc>>,
+}
+
+impl From<note_core::RecentPage> for RecentPage {
+    fn from(r: note_core::RecentPage) -> Self {
+        Self { meta: r.meta.into(), opened_at: r.opened_at }
+    }
+}
+
+/// Ancrage d'un fil de commentaires : texte cité + contexte avant/après
+/// (pour le retrouver après édition).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentAnchor {
+    pub quote: String,
+    /// Texte juste avant la citation (peut être vide).
+    pub prefix: String,
+    /// Texte juste après la citation (peut être vide).
+    pub suffix: String,
+}
+
+impl From<note_core::CommentAnchor> for CommentAnchor {
+    fn from(a: note_core::CommentAnchor) -> Self {
+        Self { quote: a.quote, prefix: a.prefix, suffix: a.suffix }
+    }
+}
+
+impl From<CommentAnchor> for note_core::CommentAnchor {
+    fn from(a: CommentAnchor) -> Self {
+        Self { quote: a.quote, prefix: a.prefix, suffix: a.suffix }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentMessage {
+    pub id: Uuid,
+    pub author: Option<String>,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+    pub edited_at: Option<DateTime<Utc>>,
+}
+
+impl From<note_core::CommentMessage> for CommentMessage {
+    fn from(m: note_core::CommentMessage) -> Self {
+        Self { id: m.id, author: m.author, body: m.body, created_at: m.created_at, edited_at: m.edited_at }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentThread {
+    pub id: Uuid,
+    pub anchor: CommentAnchor,
+    pub created_at: DateTime<Utc>,
+    pub resolved: bool,
+    pub messages: Vec<CommentMessage>,
+}
+
+impl From<note_core::CommentThread> for CommentThread {
+    fn from(t: note_core::CommentThread) -> Self {
+        Self {
+            id: t.id,
+            anchor: t.anchor.into(),
+            created_at: t.created_at,
+            resolved: t.resolved,
+            messages: t.messages.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Résultat de recherche.
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub id: Uuid,
+    pub title: String,
+    pub relative_path: String,
+    /// Extrait en texte brut.
+    pub snippet: String,
+    pub score: f32,
+    /// Plages `[début, fin)` de `snippet` à surligner, en **unités UTF-16**
+    /// (directement utilisables avec `String.prototype.slice`). Vide en recherche de repli.
+    pub highlights: Vec<Highlight>,
+}
+
+/// Plage à surligner, en unités UTF-16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+pub struct Highlight {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Convertit un décalage en octets UTF-8 en unités UTF-16.
+fn utf16_offset(s: &str, byte: usize) -> u32 {
+    let byte = byte.min(s.len());
+    // Recule jusqu'à une frontière de caractère (défensif).
+    let byte = (0..=byte).rev().find(|&b| s.is_char_boundary(b)).unwrap_or(0);
+    let n: usize = s[..byte].chars().map(char::len_utf16).sum();
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+impl From<note_search::SearchHit> for SearchHit {
+    fn from(h: note_search::SearchHit) -> Self {
+        let highlights = h
+            .highlights
+            .iter()
+            .map(|&(a, b)| Highlight { start: utf16_offset(&h.snippet, a), end: utf16_offset(&h.snippet, b) })
+            .collect();
+        Self {
+            id: h.id,
+            title: h.title,
+            relative_path: h.relative_path,
+            snippet: h.snippet,
+            score: h.score,
+            highlights,
+        }
+    }
+}
+
+impl From<note_core::SearchHit> for SearchHit {
+    fn from(h: note_core::SearchHit) -> Self {
+        Self {
+            id: h.id,
+            title: h.title,
+            relative_path: h.relative_path,
+            snippet: h.snippet,
+            score: h.score,
+            highlights: Vec::new(),
+        }
+    }
+}
+
+/// Ce que supprimerait `delete_page` (à confirmer côté front quand
+/// `otherFiles > 0` : images, PDF… du dossier, qui ne sont pas des pages).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletePreview {
+    /// La page et, pour un dossier, ses descendants (triés par chemin).
+    pub pages: Vec<Uuid>,
+    /// Autres fichiers du dossier qui partiraient avec lui.
+    pub other_files: u32,
+}
+
+impl From<note_core::DeletePreview> for DeletePreview {
+    fn from(p: note_core::DeletePreview) -> Self {
+        Self { pages: p.pages, other_files: to_u32(p.other_files) }
+    }
+}
+
+/// Workspace tel que vu par le front (entrée du registre + état).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceInfo {
+    pub id: Uuid,
+    pub name: String,
+    pub icon: String,
+    /// Chemin absolu du dossier.
+    pub root: String,
+    /// `true` si le dossier n'existe plus (déplacé, disque débranché...).
+    pub missing: bool,
+    /// `true` pour le workspace actif.
+    pub active: bool,
+}
+
+pub(crate) fn path_string(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_offsets() {
+        let s = "é😀ab";
+        // é = 2 octets / 1 unité ; 😀 = 4 octets / 2 unités.
+        assert_eq!(utf16_offset(s, 0), 0);
+        assert_eq!(utf16_offset(s, 2), 1);
+        assert_eq!(utf16_offset(s, 6), 3);
+        assert_eq!(utf16_offset(s, 7), 4);
+        assert_eq!(utf16_offset(s, 99), 5);
+        // Au milieu d'un caractère : recule.
+        assert_eq!(utf16_offset(s, 3), 1);
+    }
+}

@@ -1,0 +1,869 @@
+// État de l'application (runes Svelte 5) branché sur les commandes et
+// événements du backend. Règles d'intégration (src-tauri/README.md) :
+// getActiveWorkspace() au chargement, expectedWorkspaceId partout, événements
+// filtrés par workspace, autosave débouncé + flush avant bascule/fermeture.
+import { homeDir } from "@tauri-apps/api/path";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ApiError, call, commands, errorText, events, isKind } from "./api";
+import type { ErrorKind, PageMeta, RecentPage, Settings, TreeNode, WorkspaceInfo } from "./api";
+import type { Autosaver } from "./autosave";
+import { coalesce, forWorkspace } from "./events";
+import { type LiveText, latestOnly } from "./sync";
+import { type Draft, DraftKeeper, afterRetry, withoutDrafts } from "./drafts";
+import * as T from "./tabs";
+import { ancestorIds, indexTree, rememberMeta } from "./tree";
+import type { EditorMode } from "./markdown/editor";
+
+export interface Toast {
+  id: number;
+  kind: "info" | "warn" | "error";
+  text: string;
+}
+
+export interface ConfirmRequest {
+  title: string;
+  message: string;
+  details?: string[];
+  confirmLabel: string;
+  danger?: boolean;
+  resolve: (ok: boolean) => void;
+}
+
+export interface PromptRequest {
+  title: string;
+  label: string;
+  value: string;
+  confirmLabel: string;
+  resolve: (v: string | null) => void;
+}
+
+export type { Draft };
+
+export interface CommentDraft {
+  pageId: string;
+  anchor: { quote: string; prefix: string; suffix: string };
+}
+
+const DEFAULT_SETTINGS: Settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false };
+
+function loadMode(): EditorMode {
+  try {
+    return localStorage.getItem("note.editorMode") === "markdown" ? "markdown" : "rich";
+  } catch {
+    return "rich";
+  }
+}
+
+class AppState {
+  // ---- workspaces
+  booted = $state(false);
+  workspaces = $state<WorkspaceInfo[]>([]);
+  ws = $state<WorkspaceInfo | null>(null);
+  pickerOpen = $state(false);
+  switching = $state(false);
+
+  // ---- contenu du workspace
+  tree = $state<TreeNode[]>([]);
+  index = $derived(indexTree(this.tree));
+  favorites = $state<PageMeta[]>([]);
+  recent = $state<RecentPage[]>([]);
+
+  // ---- session (onglets, panneaux, barre latérale)
+  tabs = $state<T.Tabs>(T.emptyTabs());
+  expanded = $state<string[]>([]);
+  sidebarCollapsedOverride = $state<boolean | null>(null);
+  sidebarWidth = $state<number | null>(null);
+
+  // ---- réglages et préférences d'affichage
+  settings = $state<Settings>({ ...DEFAULT_SETTINGS });
+  mode = $state<EditorMode>(loadMode());
+  systemDark = $state(false);
+  /** Dossier personnel de l'utilisateur courant (affichage des chemins en ~), `null` si inconnu. */
+  home = $state<string | null>(null);
+
+  // ---- surcouches
+  settingsOpen = $state(false);
+  confirmReq = $state<ConfirmRequest | null>(null);
+  promptReq = $state<PromptRequest | null>(null);
+  toasts = $state<Toast[]>([]);
+  commentsPage = $state<string | null>(null);
+  commentDraft = $state<CommentDraft | null>(null);
+  focusThread = $state<string | null>(null);
+  searchFocus = $state(0);
+
+  // ---- signaux vers les panneaux (par page)
+  extVersion = $state<Record<string, number>>({});
+  rewriteVersion = $state<Record<string, number>>({});
+  treeVersion = $state(0);
+  commentsVersion = $state<Record<string, number>>({});
+  liveText = $state<Record<string, LiveText>>({});
+  /** Numéro de la dernière diffusion de `liveText` (croissant). */
+  liveSeq = 0;
+  /** Brouillons non enregistrés de pages dont le panneau a été détruit (C-a). */
+  drafts = $state<Record<string, Draft>>({});
+  private readonly settingsReq = latestOnly();
+  /** Purge confirmée des brouillons de pages disparues (V1). */
+  readonly draftKeeper = new DraftKeeper({
+    get: () => this.drafts,
+    set: (d) => (this.drafts = d),
+    inTree: (id) => this.index.has(id),
+    confirmGone: async (id) => {
+      const W = this.W;
+      if (!W) return false;
+      try {
+        await call(commands.getPage(W, id));
+        return false;
+      } catch (e) {
+        return isKind(e, "notFound");
+      }
+    },
+    onGone: (id) => this.forgetPages([id]),
+  });
+
+  /** Ferme onglets, panneaux et commentaires de pages qui n'existent plus. */
+  forgetPages(ids: string[]) {
+    const pruned = T.prune(this.tabs, (id) => !ids.includes(id));
+    if (pruned !== this.tabs) {
+      this.abandoned = new Set([...this.abandoned, ...ids]); // pas de brouillon pour une page disparue
+      this.tabs = pruned;
+      this.scheduleSession();
+    }
+    if (this.commentsPage && ids.includes(this.commentsPage)) this.commentsPage = null;
+  }
+  renameFocus = $state<string | null>(null);
+
+  /** Autosavers des panneaux ouverts (pour tout envoyer avant bascule/fermeture). */
+  readonly savers = new Set<Autosaver>();
+  private toastSeq = 0;
+  private sessionTimer: ReturnType<typeof setTimeout> | null = null;
+
+  get W(): string | null {
+    return this.ws?.id ?? null;
+  }
+
+  get activeTab(): T.Tabs["tabs"][number] | null {
+    return this.tabs.active >= 0 ? (this.tabs.tabs[this.tabs.active] ?? null) : null;
+  }
+
+  get theme(): "light" | "dark" {
+    const t = this.settings.theme;
+    return t === "system" ? (this.systemDark ? "dark" : "light") : t;
+  }
+
+  get sidebarCollapsed(): boolean {
+    return this.sidebarCollapsedOverride ?? this.settings.sidebarCollapsed;
+  }
+
+  meta(id: string): PageMeta | undefined {
+    return this.index.get(id);
+  }
+
+  /** Dernières métadonnées connues (pages momentanément absentes de l'arbre comprises). */
+  lastMeta = $state<Record<string, PageMeta>>({});
+
+  /** Pour l'affichage (onglets…) : métadonnées actuelles, sinon les dernières connues. */
+  shownMeta(id: string): PageMeta | undefined {
+    return this.index.get(id) ?? this.lastMeta[id];
+  }
+
+  // ================================================================ démarrage
+  async init() {
+    try {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      this.systemDark = mq.matches;
+      mq.addEventListener("change", (e) => (this.systemDark = e.matches));
+    } catch {
+      /* pas de matchMedia */
+    }
+    await this.listen();
+    // Dossier personnel (permission core:path:default) : seulement pour abréger
+    // l'affichage des chemins ; en cas d'échec, les chemins s'affichent en entier.
+    homeDir()
+      .then((h) => (this.home = h))
+      .catch(() => (this.home = null));
+    try {
+      this.settings = await call(commands.getSettings());
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+    try {
+      this.workspaces = await call(commands.listWorkspaces());
+      // Le backend rouvre le dernier workspace au démarrage : le demander.
+      const ws = await call(commands.getActiveWorkspace());
+      if (ws) await this.loadWorkspace(ws, true);
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+    this.booted = true;
+    document.documentElement.dataset.ready = "1";
+    try {
+      const win = getCurrentWindow();
+      await win.onCloseRequested(async (ev) => {
+        const saved = await Promise.race([this.flushAll(), new Promise<boolean>((r) => setTimeout(() => r(false), 3000))]);
+        await this.saveSessionNow();
+        if (saved) return; // la fenêtre se ferme
+        // Il reste du texte non enregistré (échec d'écriture, conflit) : demander.
+        ev.preventDefault();
+        const quit = await this.confirm({
+          title: "Quitter sans enregistrer ?",
+          message: "Des modifications n'ont pas pu être enregistrées (écriture refusée ou conflit avec une modification externe). Elles seront perdues.",
+          details: this.unsavedTitles(),
+          confirmLabel: "Quitter sans enregistrer",
+          danger: true,
+        });
+        if (quit) await win.destroy();
+      });
+    } catch {
+      /* hors de Tauri */
+    }
+  }
+
+  private async listen() {
+    const cur = () => this.W;
+    const refresh = coalesce(() => void this.refreshTree(), 80);
+    await events.treeChanged.listen(forWorkspace(cur, () => refresh()));
+    await events.pageChanged.listen(
+      forWorkspace(cur, (p) => {
+        if (p.id) this.extVersion = { ...this.extVersion, [p.id]: (this.extVersion[p.id] ?? 0) + 1 };
+        refresh();
+      }),
+    );
+    await events.pagesRewritten.listen(
+      forWorkspace(cur, (p) => {
+        const v = { ...this.rewriteVersion };
+        for (const id of p.ids) v[id] = (v[id] ?? 0) + 1;
+        this.rewriteVersion = v;
+      }),
+    );
+    await events.storeWarning.listen(forWorkspace(cur, (p) => p.messages.forEach((m) => this.toast("warn", m)), true));
+    await events.workspaceChanged.listen(({ payload }) => {
+      const ws = payload.workspace;
+      void this.refreshWorkspaces();
+      if ((ws?.id ?? null) === this.W) {
+        if (ws) this.ws = ws;
+        return;
+      }
+      if (this.switching) return; // bascule lancée par ce front : déjà prise en charge
+      if (ws) void this.loadWorkspace(ws, true);
+      else this.unloadWorkspace();
+    });
+    await events.workspaceUpdated.listen(({ payload }) => {
+      const ws = payload.workspace;
+      this.workspaces = this.workspaces.map((w) => (w.id === ws.id ? { ...ws, active: w.active } : w));
+      if (ws.id === this.W) this.ws = { ...ws, active: true };
+    });
+  }
+
+  async refreshWorkspaces() {
+    try {
+      this.workspaces = await call(commands.listWorkspaces());
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+  }
+
+  // ================================================================ workspace
+  private unloadWorkspace() {
+    this.ws = null;
+    this.tree = [];
+    this.favorites = [];
+    this.recent = [];
+    this.tabs = T.emptyTabs();
+    this.expanded = [];
+    this.commentsPage = null;
+    this.commentDraft = null;
+    this.drafts = {}; // brouillons de l'ancien workspace : perte confirmée par switchWorkspace
+    this.lastMeta = {};
+    this.draftKeeper.reset();
+    this.abandoned = new Set();
+  }
+
+  /** Charge l'état d'un workspace devenu actif (sans réécrire sa session). */
+  async loadWorkspace(ws: WorkspaceInfo, restoreSession: boolean) {
+    this.unloadWorkspace();
+    this.ws = ws;
+    this.pickerOpen = false;
+    await this.refreshTree();
+    if (restoreSession) {
+      try {
+        const s = await call(commands.getSession(ws.id));
+        if (this.W !== ws.id) return;
+        this.tabs = T.prune(T.fromSession(s), (id) => this.index.has(id));
+        this.expanded = s.expandedNodes.filter((id) => this.index.has(id));
+        this.sidebarCollapsedOverride = s.sidebarCollapsed;
+        this.sidebarWidth = s.sidebarWidth;
+      } catch (e) {
+        if (!isKind(e, "workspaceChanged")) this.toast("error", errorText(e));
+      }
+    }
+  }
+
+  /** Bascule vers un autre workspace : tout envoyer, sauver la session, puis basculer. */
+  async switchWorkspace(id: string) {
+    if (id === this.W) {
+      this.pickerOpen = false;
+      return;
+    }
+    // Pendant la bascule, les éditeurs sont en lecture seule (C3) : aucune frappe
+    // ne peut partir vers l'ancien workspace après le flush.
+    this.switching = true;
+    try {
+      if (!(await this.flushAll())) {
+        const go = await this.confirm({
+          title: "Changer d'espace sans enregistrer ?",
+          message: "Des modifications n'ont pas pu être enregistrées. Elles seront perdues si vous changez d'espace.",
+          details: this.unsavedTitles(),
+          confirmLabel: "Changer quand même",
+          danger: true,
+        });
+        if (!go) return;
+      }
+      await this.saveSessionNow();
+      const ws = await call(commands.setActiveWorkspace(id));
+      await this.loadWorkspace(ws, true);
+      await this.refreshWorkspaces();
+    } catch (e) {
+      this.toast("error", errorText(e));
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  async addExistingWorkspace() {
+    try {
+      const path = await call(commands.pickFolder());
+      if (!path) return;
+      const ws = await call(commands.addExistingWorkspace(path));
+      await this.refreshWorkspaces();
+      await this.switchWorkspace(ws.id);
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+  }
+
+  async createWorkspace() {
+    try {
+      const path = await call(commands.pickFolder());
+      if (!path) return;
+      const base = path.split(/[\\/]/).filter(Boolean).pop() ?? "Notes";
+      const name = await this.prompt({ title: "Nouvel espace de travail", label: "Nom", value: base, confirmLabel: "Créer" });
+      if (!name) return;
+      const ws = await call(commands.createWorkspace(path, name));
+      await this.refreshWorkspaces();
+      await this.switchWorkspace(ws.id);
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+  }
+
+  async removeWorkspace(w: WorkspaceInfo) {
+    const ok = await this.confirm({
+      title: `Retirer « ${w.name} » ?`,
+      message: "L'espace est seulement retiré de la liste : le dossier et ses notes restent sur le disque.",
+      details: [w.root],
+      confirmLabel: "Retirer",
+    });
+    if (!ok) return;
+    try {
+      if (w.id === this.W) await this.flushAll();
+      await call(commands.removeWorkspace(w.id));
+      await this.refreshWorkspaces();
+      if (w.id === this.W) this.unloadWorkspace();
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+  }
+
+  async renameWorkspace(name: string) {
+    if (!this.ws || !name.trim() || name === this.ws.name) return;
+    try {
+      this.ws = await call(commands.renameWorkspace(this.ws.id, name.trim()));
+      await this.refreshWorkspaces();
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+  }
+
+  // ================================================================ arbre, listes
+  async refreshTree() {
+    const W = this.W;
+    if (!W) return;
+    try {
+      const [tree, favorites, recent] = await Promise.all([
+        call(commands.getTree(W)),
+        call(commands.listFavorites(W)),
+        call(commands.recent(W, 2)),
+      ]);
+      if (this.W !== W) return;
+      this.tree = tree;
+      this.lastMeta = rememberMeta(this.lastMeta, this.index);
+      this.favorites = favorites;
+      this.recent = recent;
+      this.treeVersion++;
+      // R1 / V1 / F1 : une page absente de cet arbre peut n'être absente qu'un
+      // instant (git checkout, synchro…). Ses onglets, panneaux, commentaires et
+      // brouillon ne sont retirés qu'une fois la disparition confirmée (onGone).
+      const watched = this.tabs.tabs.flatMap(T.columnsOf);
+      if (this.commentsPage) watched.push(this.commentsPage);
+      this.draftKeeper.reconcile(watched);
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  async refreshRecent() {
+    const W = this.W;
+    if (!W) return;
+    try {
+      const r = await call(commands.recent(W, 2));
+      if (this.W === W) this.recent = r;
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  /** Erreur d'une commande : `workspaceChanged` est ignorée (une bascule a eu lieu). */
+  handle(e: unknown) {
+    if (isKind(e, "workspaceChanged")) return;
+    this.toast("error", errorText(e));
+  }
+
+  // ================================================================ navigation
+  private markOpened(id: string) {
+    const W = this.W;
+    if (!W) return;
+    call(commands.markOpened(W, id))
+      .then(() => this.refreshRecent())
+      .catch((e) => this.handle(e));
+  }
+
+  private revealInTree(id: string) {
+    const ids = ancestorIds(this.index, id).filter((a) => !this.expanded.includes(a));
+    if (ids.length) this.expanded = [...this.expanded, ...ids];
+  }
+
+  openPage(id: string, opts: { newTab?: boolean } = {}) {
+    if (!this.index.has(id)) return;
+    this.tabs = opts.newTab === false ? T.replaceActive(this.tabs, id) : T.openPage(this.tabs, id);
+    this.revealInTree(id);
+    this.markOpened(id);
+    this.scheduleSession();
+  }
+
+  openPane(fromColumn: number, id: string) {
+    this.tabs = T.openPane(this.tabs, fromColumn, id);
+    this.markOpened(id);
+    this.scheduleSession();
+  }
+
+  /**
+   * Avant de fermer des colonnes : envoie leur texte en attente ; s'il reste du
+   * non-enregistré (échec, conflit), demande confirmation (B3).
+   */
+  private async canClose(pageIds: string[]): Promise<boolean> {
+    if (await this.flushPages(pageIds)) return true;
+    const ok = await this.confirm({
+      title: "Fermer sans enregistrer ?",
+      message: "Des modifications de cette page n'ont pas pu être enregistrées (écriture refusée ou conflit). Elles seront perdues.",
+      details: this.unsavedTitles(pageIds),
+      confirmLabel: "Fermer sans enregistrer",
+      danger: true,
+    });
+    if (ok) {
+      this.abandoned = new Set([...this.abandoned, ...pageIds]);
+      this.dropDrafts(pageIds);
+    }
+    return ok;
+  }
+
+  /**
+   * Pages dont l'utilisateur a accepté de perdre le texte (« Fermer sans
+   * enregistrer ») : leur panneau détruit ne garde pas de brouillon.
+   */
+  abandoned = new Set<string>();
+
+  async closePane(column: number) {
+    const tab = this.activeTab;
+    if (!tab) return;
+    if (!(await this.canClose(T.columnsOf(tab).slice(column)))) return;
+    this.tabs = T.closePane(this.tabs, column);
+    this.scheduleSession();
+  }
+
+  activateTab(i: number) {
+    this.tabs = T.activate(this.tabs, i);
+    this.scheduleSession();
+  }
+
+  cycleTab(delta: number) {
+    this.tabs = T.cycle(this.tabs, delta);
+    this.scheduleSession();
+  }
+
+  async closeTab(i: number) {
+    const tab = this.tabs.tabs[i];
+    if (!tab) return;
+    if (!(await this.canClose(T.columnsOf(tab)))) return;
+    const idx = this.tabs.tabs.indexOf(tab); // l'index a pu bouger pendant la confirmation
+    if (idx < 0) return;
+    this.tabs = T.closeTab(this.tabs, idx);
+    this.scheduleSession();
+  }
+
+  toggleExpanded(id: string) {
+    this.expanded = this.expanded.includes(id) ? this.expanded.filter((x) => x !== id) : [...this.expanded, id];
+    this.scheduleSession();
+  }
+
+  async expandSidebar() {
+    if (this.activeTab && this.activeTab.panes.length) {
+      // Maquette : le dos replié referme les panneaux empilés.
+      await this.closePane(1);
+      return;
+    }
+    this.sidebarCollapsedOverride = false;
+    this.scheduleSession();
+  }
+
+  /** Suit un lien (`[[…]]` ou `[…](…)`) cliqué dans la colonne `column` de l'onglet actif. */
+  async followLink(fromId: string, column: number, raw: string, newTab: boolean) {
+    const W = this.W;
+    if (!W) return;
+    try {
+      const target = await call(commands.resolveLink(W, fromId, raw));
+      if (target) {
+        if (newTab) this.openPage(target);
+        else this.openPane(column, target);
+        return;
+      }
+      const title = raw.replace(/^\[\[|\]\]$/g, "").split("|")[0].split("#")[0].replace(/\.md$/i, "").trim();
+      if (!title) return;
+      const ok = await this.confirm({
+        title: "Lien vers une page inexistante",
+        message: `La page « ${title} » n'existe pas. La créer à côté de la page actuelle ?`,
+        confirmLabel: "Créer la page",
+      });
+      if (!ok) return;
+      const parent = this.meta(fromId)?.parentId ?? null;
+      const page = await call(commands.createPage(W, parent, title));
+      await this.refreshTree();
+      this.openPane(column, page.id);
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  // ================================================================ mutations
+  async newNote(parentId: string | null = null) {
+    const W = this.W;
+    if (!W) return;
+    try {
+      const page = await call(commands.createQuickNote(W, parentId));
+      await this.refreshTree();
+      this.openPage(page.id);
+      this.renameFocus = page.id;
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  async newPage(parentId: string | null) {
+    const W = this.W;
+    if (!W) return;
+    const title = await this.prompt({ title: "Nouvelle page", label: "Titre", value: "", confirmLabel: "Créer" });
+    if (!title) return;
+    try {
+      const page = await call(commands.createPage(W, parentId, title));
+      if (parentId && !this.expanded.includes(parentId)) this.expanded = [...this.expanded, parentId];
+      await this.refreshTree();
+      this.openPage(page.id);
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  async newFolder(parentId: string | null) {
+    const W = this.W;
+    if (!W) return;
+    const title = await this.prompt({ title: "Nouveau dossier", label: "Nom du dossier", value: "", confirmLabel: "Créer" });
+    if (!title) return;
+    try {
+      const f = await call(commands.createFolder(W, parentId, title));
+      this.expanded = [...this.expanded, f.id, ...(parentId ? [parentId] : [])];
+      await this.refreshTree();
+      this.scheduleSession();
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  /** Renomme (le fichier suit) ; les liens des autres pages sont réécrits par le backend. */
+  async rename(id: string, title: string): Promise<PageMeta | null> {
+    const W = this.W;
+    const t = title.trim();
+    if (!W || !t || t === this.meta(id)?.title) return null;
+    try {
+      // Les pages dont les liens seront réécrits doivent partir de leur dernier
+      // texte : s'il reste du non-enregistré (conflit, échec), ne pas renommer.
+      if (!(await this.flushAll())) {
+        this.toast("warn", `Renommage annulé : des modifications ne sont pas enregistrées (${this.unsavedTitles().join(", ")}). Réglez-les d'abord.`);
+        return null;
+      }
+      const meta = await call(commands.renamePage(W, id, t));
+      await this.refreshTree();
+      return meta;
+    } catch (e) {
+      this.handle(e);
+      await this.refreshTree();
+      return null;
+    }
+  }
+
+  async renamePrompt(id: string) {
+    const m = this.meta(id);
+    if (!m) return;
+    const title = await this.prompt({ title: "Renommer", label: "Titre", value: m.title, confirmLabel: "Renommer" });
+    if (title) await this.rename(id, title);
+  }
+
+  async setIcon(id: string, icon: string) {
+    const W = this.W;
+    if (!W) return;
+    try {
+      await call(commands.updateIcon(W, id, icon));
+      await this.refreshTree();
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  async toggleFavorite(id: string) {
+    const W = this.W;
+    if (!W) return;
+    try {
+      await call(commands.toggleFavorite(W, id));
+      await this.refreshTree();
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  async move(id: string, parentId: string | null) {
+    const W = this.W;
+    if (!W) return;
+    try {
+      await this.flushAll();
+      const siblings = parentId ? (this.index.get(parentId)?.children.length ?? 0) : this.tree.length;
+      await call(commands.movePage(W, id, parentId, siblings));
+      if (parentId && !this.expanded.includes(parentId)) this.expanded = [...this.expanded, parentId];
+      await this.refreshTree();
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  /** Suppression : aperçu (`deletePreview`) puis confirmation, plus insistante s'il part des fichiers non-pages. */
+  async remove(id: string) {
+    const W = this.W;
+    const m = this.meta(id);
+    if (!W || !m) return;
+    try {
+      const p = await call(commands.deletePreview(W, id));
+      const n = p.pages.length;
+      const lines: string[] = [];
+      if (m.isFolder) lines.push(`${n} page${n > 1 ? "s" : ""} (le dossier et son contenu)`);
+      if (p.otherFiles > 0) lines.push(`${p.otherFiles} autre${p.otherFiles > 1 ? "s" : ""} fichier${p.otherFiles > 1 ? "s" : ""} du dossier (images, PDF…) qui ne sont pas des pages`);
+      const ok = await this.confirm({
+        title: `Supprimer « ${m.title} » ?`,
+        message: p.otherFiles > 0 ? "Attention : des fichiers qui ne sont pas des notes seront aussi supprimés du disque." : "La suppression est définitive.",
+        details: lines,
+        confirmLabel: "Supprimer",
+        danger: true,
+      });
+      if (!ok) return;
+      await this.flushAll();
+      const deleted = await call(commands.deletePage(W, id));
+      // Suppression faite ici (certaine) : brouillons et onglets retirés tout de suite.
+      this.dropDrafts(deleted); // R1 : pas de brouillon orphelin
+      this.forgetPages(deleted);
+      await this.refreshTree();
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  // ================================================================ réglages, session
+  async updateSettings(patch: Partial<Settings>) {
+    const next = { ...this.settings, ...patch };
+    // C2 : changer le réglage global « replier » annule la surcharge de ce workspace.
+    if (patch.sidebarCollapsed !== undefined && this.sidebarCollapsedOverride !== null) {
+      this.sidebarCollapsedOverride = null;
+      this.scheduleSession();
+    }
+    this.settings = next;
+    const my = this.settingsReq.next();
+    try {
+      const saved = await call(commands.setSettings(next));
+      if (this.settingsReq.isCurrent(my)) this.settings = saved; // réponses obsolètes ignorées
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+  }
+
+  setMode(m: EditorMode) {
+    this.mode = m;
+    try {
+      localStorage.setItem("note.editorMode", m);
+    } catch {
+      /* stockage indisponible */
+    }
+  }
+
+  /** La session n'est écrite qu'après une action de l'utilisateur (jamais au chargement). */
+  scheduleSession() {
+    if (this.sessionTimer) clearTimeout(this.sessionTimer);
+    this.sessionTimer = setTimeout(() => void this.saveSessionNow(), 400);
+  }
+
+  async saveSessionNow() {
+    if (!this.sessionTimer) return;
+    clearTimeout(this.sessionTimer);
+    this.sessionTimer = null;
+    const W = this.W;
+    if (!W) return;
+    const s = T.toSession(this.tabs, {
+      sidebarCollapsed: this.sidebarCollapsedOverride,
+      sidebarWidth: this.sidebarWidth,
+      expandedNodes: this.expanded,
+    });
+    try {
+      await call(commands.setSession(W, s));
+    } catch (e) {
+      this.handle(e);
+    }
+  }
+
+  /** Envoie tout le texte en attente ; `false` s'il reste du non-enregistré (échec, conflit). */
+  async flushAll(): Promise<boolean> {
+    return this.flushPages(null);
+  }
+
+  /**
+   * Comme `flushAll`, limité aux pages `ids` (`null` = toutes) : panneaux
+   * affichés ET brouillons gardés de panneaux détruits (C-a). Un brouillon en
+   * échec est renvoyé ; un brouillon en conflit n'est jamais envoyé sans choix.
+   */
+  async flushPages(ids: string[] | null): Promise<boolean> {
+    const has = (k: string | null) => !!k && (!ids || ids.includes(k));
+    const r = await Promise.all([...this.savers].filter((s) => has(s.key)).map((s) => s.flush()));
+    const drafts = await Promise.all(Object.keys(this.drafts).filter(has).map((id) => this.retryDraft(id)));
+    return r.every(Boolean) && drafts.every(Boolean);
+  }
+
+  /** Titres des pages qui ont encore du texte non enregistré (panneaux et brouillons gardés). */
+  unsavedTitles(ids?: string[]): string[] {
+    const keys = [...this.savers].filter((s) => s.dirty && s.key && (!ids || ids.includes(s.key))).map((s) => s.key!);
+    keys.push(...Object.keys(this.drafts).filter((k) => !ids || ids.includes(k)));
+    return [...new Set(keys)].map((k) => this.meta(k)?.title ?? k);
+  }
+
+  // ---- brouillons : texte non enregistré d'un panneau détruit (changement
+  // d'onglet, panneau remplacé ou replié…), gardé jusqu'au remontage.
+  stashDraft(pageId: string, d: Draft) {
+    this.drafts = { ...this.drafts, [pageId]: d };
+  }
+
+  /** Reprend (et retire du store) le brouillon d'une page, pour le panneau qui la remonte. */
+  takeDraft(pageId: string): Draft | null {
+    const d = this.drafts[pageId];
+    if (!d) return null;
+    const { [pageId]: _, ...rest } = this.drafts;
+    this.drafts = rest;
+    return d;
+  }
+
+  dropDrafts(ids: string[]) {
+    this.drafts = withoutDrafts(this.drafts, ids);
+  }
+
+  private async retryDraft(pageId: string): Promise<boolean> {
+    const d = this.drafts[pageId];
+    if (!d) return true;
+    if (d.conflict || d.W !== this.W) return false;
+    let kind: ErrorKind | null = null;
+    let message = "";
+    try {
+      await call(commands.updateContent(d.W, pageId, d.text));
+    } catch (e) {
+      kind = e instanceof ApiError ? e.kind : "internal";
+      message = errorText(e);
+    }
+    switch (afterRetry(kind)) {
+      case "saved":
+        if (this.drafts[pageId] === d) this.takeDraft(pageId);
+        return true;
+      case "drop":
+        // R1 / V1 / S-B1 : page introuvable. Le brouillon n'est purgé qu'une fois
+        // la disparition confirmée ; d'ici là il reste « non enregistré » (fermeture
+        // de fenêtre ou bascule demandent confirmation).
+        this.draftKeeper.check(pageId);
+        return false;
+      default:
+        this.drafts = { ...this.drafts, [pageId]: { ...d, error: message } };
+        return false;
+    }
+  }
+
+  /** Diffuse le texte enregistré par un panneau aux autres panneaux de la même page (B2). */
+  publishLive(pageId: string, text: string, src: number) {
+    this.liveText = { ...this.liveText, [pageId]: { text, src, seq: ++this.liveSeq } };
+  }
+
+  // ================================================================ commentaires
+  openComments(pageId: string, threadId: string | null = null) {
+    this.commentsPage = pageId;
+    this.focusThread = threadId;
+  }
+
+  bumpComments(pageId: string) {
+    this.commentsVersion = { ...this.commentsVersion, [pageId]: (this.commentsVersion[pageId] ?? 0) + 1 };
+  }
+
+  // ================================================================ dialogues, notifications
+  confirm(req: Omit<ConfirmRequest, "resolve">): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.confirmReq = {
+        ...req,
+        resolve: (ok) => {
+          this.confirmReq = null;
+          resolve(ok);
+        },
+      };
+    });
+  }
+
+  prompt(req: Omit<PromptRequest, "resolve">): Promise<string | null> {
+    return new Promise((resolve) => {
+      this.promptReq = {
+        ...req,
+        resolve: (v) => {
+          this.promptReq = null;
+          resolve(v && v.trim() ? v.trim() : null);
+        },
+      };
+    });
+  }
+
+  toast(kind: Toast["kind"], text: string) {
+    const id = ++this.toastSeq;
+    this.toasts = [...this.toasts.slice(-3), { id, kind, text }];
+    setTimeout(() => this.dismiss(id), kind === "error" ? 8000 : 5000);
+  }
+
+  dismiss(id: number) {
+    this.toasts = this.toasts.filter((t) => t.id !== id);
+  }
+}
+
+export const app = new AppState();
+export { ApiError };

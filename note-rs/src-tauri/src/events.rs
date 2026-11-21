@@ -1,0 +1,148 @@
+//! Événements émis vers le front, et puits abstrait (`EventSink`) pour pouvoir
+//! tester la logique sans fenêtre.
+//!
+//! Noms côté front (kebab-case dérivé du nom du type par tauri-specta) :
+//! `workspace-changed`, `workspace-updated`, `tree-changed`, `page-changed`,
+//! `pages-rewritten`, `store-warning`.
+
+use std::sync::Mutex;
+
+use serde::Serialize;
+use specta::Type;
+use uuid::Uuid;
+
+use crate::dto::WorkspaceInfo;
+
+/// Le workspace actif a changé (`null` : plus de workspace actif).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceChanged {
+    pub workspace: Option<WorkspaceInfo>,
+}
+
+/// Nom ou icône d'un workspace modifié (actif ou non). Ne change jamais le
+/// workspace actif : seul `workspace-changed` le fait. `workspace.active` est
+/// indicatif (calculé à l'émission).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceUpdated {
+    pub workspace: WorkspaceInfo,
+}
+
+/// L'arbre des pages doit être relu (`get_tree`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeChanged {
+    pub workspace_id: Uuid,
+    /// `true` : changement fait hors de l'app (détecté sur le disque) ;
+    /// `false` : conséquence d'une commande de l'app.
+    pub external: bool,
+}
+
+/// Le fichier d'une page a été modifié hors de l'app : recharger les panneaux
+/// qui l'affichent (`get_page`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct PageChanged {
+    pub workspace_id: Uuid,
+    /// `null` si le fichier n'a pas pu être rattaché à une page.
+    pub id: Option<Uuid>,
+    /// Chemin relatif, séparateur `/`.
+    pub path: String,
+}
+
+/// Avertissements non bloquants (l'opération a réussi ; le disque fait foi) :
+/// `FsPageStore::take_warnings` (id non persisté, `index.json` non écrit,
+/// fichier sauvegardé en `.bak`, liens non réécrits…) et erreurs de l'index de
+/// recherche (verrouillé par une autre instance, corrompu, écriture échouée →
+/// recherche simplifiée). Émis après l'ouverture d'un workspace, après chaque
+/// mutation et après un rechargement provoqué par le disque.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreWarning {
+    pub workspace_id: Option<Uuid>,
+    pub messages: Vec<String>,
+}
+
+/// Le store a réécrit le contenu de ces pages (liens mis à jour après un
+/// renommage ou un déplacement) : recharger les onglets/panneaux qui les affichent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct PagesRewritten {
+    pub workspace_id: Uuid,
+    pub ids: Vec<Uuid>,
+}
+
+/// Événement applicatif, indépendant de Tauri.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEvent {
+    WorkspaceChanged(WorkspaceChanged),
+    WorkspaceUpdated(WorkspaceUpdated),
+    TreeChanged(TreeChanged),
+    PageChanged(PageChanged),
+    PagesRewritten(PagesRewritten),
+    StoreWarning(StoreWarning),
+}
+
+/// Destination des événements (Tauri en production, collecteur en test).
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: AppEvent);
+}
+
+/// Ignore tout.
+#[derive(Debug, Default)]
+pub struct NoopSink;
+
+impl EventSink for NoopSink {
+    fn emit(&self, _event: AppEvent) {}
+}
+
+/// Mémorise les événements (tests).
+#[derive(Debug, Default)]
+pub struct CollectingSink {
+    events: Mutex<Vec<AppEvent>>,
+}
+
+impl CollectingSink {
+    pub fn take(&self) -> Vec<AppEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn snapshot(&self) -> Vec<AppEvent> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl EventSink for CollectingSink {
+    fn emit(&self, event: AppEvent) {
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    }
+}
+
+/// Émet via le système d'événements de Tauri (typé par tauri-specta).
+pub struct TauriSink<R: tauri::Runtime> {
+    app: tauri::AppHandle<R>,
+}
+
+impl<R: tauri::Runtime> TauriSink<R> {
+    pub fn new(app: tauri::AppHandle<R>) -> Self {
+        Self { app }
+    }
+}
+
+impl<R: tauri::Runtime> EventSink for TauriSink<R> {
+    fn emit(&self, event: AppEvent) {
+        use tauri_specta::Event;
+        let res = match event {
+            AppEvent::WorkspaceChanged(e) => e.emit(&self.app),
+            AppEvent::WorkspaceUpdated(e) => e.emit(&self.app),
+            AppEvent::TreeChanged(e) => e.emit(&self.app),
+            AppEvent::PageChanged(e) => e.emit(&self.app),
+            AppEvent::PagesRewritten(e) => e.emit(&self.app),
+            AppEvent::StoreWarning(e) => e.emit(&self.app),
+        };
+        if let Err(e) = res {
+            eprintln!("note-app: émission d'événement impossible : {e}");
+        }
+    }
+}

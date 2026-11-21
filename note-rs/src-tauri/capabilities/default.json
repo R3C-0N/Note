@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Fenêtre principale : écoute des événements typés (core:event) et lecture de l'état de la fenêtre (core:window : thème système, taille, focus) ; core:window:allow-destroy : le front intercepte la fermeture (onCloseRequested) pour envoyer l'autosave en attente, puis détruit la fenêtre ; core:path:default : homeDir() pour abréger l'affichage des chemins en ~ (aucun accès aux fichiers). Les commandes de l'app ne passent pas par l'ACL ; le choix de dossier passe par la commande Rust `pick_folder`, donc aucune permission dialog côté JS.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "core:window:default",
+    "core:window:allow-destroy",
+    "core:path:default"
+  ]
+}

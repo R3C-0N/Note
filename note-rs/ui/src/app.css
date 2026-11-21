@@ -1,0 +1,312 @@
+/* Jetons de la maquette « Panneaux — stacked panes » (clair) + variante sombre. */
+:root {
+  --bg: #e9ecef;
+  --surface: #ffffff;
+  --surface-2: #f1f3f5;
+  --hover: #f1f3f5;
+  --tile-hover: #e6eaed;
+  --text: #15181c;
+  --text-2: #3a4048;
+  --muted: #5e6670;
+  --body: #2b3036;
+  --accent: #0f7c80;
+  --accent-hover: #0a5a5d;
+  --accent-soft: #cdebec;
+  --accent-line: #9ccfd1;
+  --highlight: #7fd3d6;
+  --border: #eef0f2;
+  --soft: #f5f7f8;
+  --spine-hover: #f7f8f9;
+  --tabx-hover: #e3e7ea;
+  --primary: #15181c;
+  --primary-text: #ffffff;
+  --pill: #18181a;
+  --pill-hover: #2e2e33;
+  --pill-text: #f2f2f2;
+  --pill-sep: #3a3a40;
+  --comment: rgba(242, 166, 90, 0.22);
+  --comment-line: #f2a65a;
+  --danger: #c2413b;
+  --shadow-pop: 0 12px 32px rgba(21, 24, 28, 0.18), 0 0 0 1px rgba(21, 24, 28, 0.06);
+  --shadow-tab: 0 1px 2px rgba(21, 24, 28, 0.08);
+  --shadow-pane: -8px 0 24px rgba(21, 24, 28, 0.06);
+  --font: "Onest", system-ui, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  --icon-font: "Segoe UI Emoji", "Segoe Fluent Icons", "Segoe MDL2 Assets", sans-serif;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #0e1012;
+  --surface: #191c20;
+  --surface-2: #23272c;
+  --hover: #23272c;
+  --tile-hover: #2b3036;
+  --text: #eceff2;
+  --text-2: #c3c9d0;
+  --muted: #8d959e;
+  --body: #d6dbe0;
+  --accent: #4fb9bd;
+  --accent-hover: #7fd3d6;
+  --accent-soft: #1d4a4c;
+  --accent-line: #2f7a7d;
+  --highlight: #2f8a8d;
+  --border: #262a30;
+  --soft: #20242a;
+  --spine-hover: #1f2327;
+  --tabx-hover: #30353b;
+  --primary: #eceff2;
+  --primary-text: #15181c;
+  --pill: #050607;
+  --pill-hover: #2e2e33;
+  --comment: rgba(242, 166, 90, 0.18);
+  --danger: #ef6b64;
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-tab: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-pane: -8px 0 24px rgba(0, 0, 0, 0.25);
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+*:hover {
+  scrollbar-color: var(--tile-hover) transparent;
+}
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+#app {
+  height: 100%;
+}
+a {
+  color: var(--accent);
+}
+button {
+  font: inherit;
+  color: inherit;
+}
+.u {
+  all: unset;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.u:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.ico {
+  font-family: var(--icon-font);
+  line-height: 1;
+}
+.muted {
+  color: var(--muted);
+}
+
+@keyframes slide {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes grow {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes popup {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-100% + 4px)) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -100%);
+  }
+}
+.in {
+  animation: slide 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.fadein {
+  animation: grow 0.25s ease-out;
+}
+.picker {
+  animation: grow 0.18s ease-out;
+}
+.cb {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  flex: 0 0 auto;
+}
+
+/* ---------------------------------------------------------------- éditeur */
+.cm-editor {
+  font-family: var(--font);
+  font-size: 17px;
+  line-height: 1.6;
+  color: var(--body);
+  background: transparent;
+}
+.cm-editor.cm-focused {
+  outline: none;
+}
+.cm-editor .cm-scroller {
+  font-family: inherit !important;
+  line-height: inherit !important;
+  overflow: visible !important;
+}
+.cm-editor .cm-content {
+  padding: 0 0 24px;
+  caret-color: var(--text);
+}
+.cm-editor .cm-line {
+  padding: 0;
+}
+.cm-editor .cm-cursor {
+  border-left-color: var(--text);
+}
+.cm-editor .cm-selectionBackground,
+.cm-editor.cm-focused .cm-selectionBackground,
+.cm-editor .cm-content ::selection {
+  background: var(--accent-soft) !important;
+}
+.cm-editor .cm-placeholder {
+  color: var(--muted);
+}
+.pane-stacked .cm-editor {
+  font-size: 16px;
+}
+/* Mode Markdown : texte brut à chasse fixe. */
+.cm-mode-markdown {
+  font-family: var(--mono) !important;
+  font-size: 14.5px !important;
+  line-height: 1.65 !important;
+}
+/* Mode Riche */
+.cm-mode-rich .cm-md-h {
+  color: var(--text);
+  font-weight: 700;
+}
+.cm-mode-rich .cm-md-h1 {
+  font-size: 28px;
+  line-height: 1.2;
+  padding-top: 14px !important;
+  letter-spacing: -0.015em;
+}
+.cm-mode-rich .cm-md-h2 {
+  font-size: 19px;
+  padding-top: 12px !important;
+}
+.cm-mode-rich .cm-md-h3 {
+  font-size: 17px;
+  padding-top: 8px !important;
+}
+.cm-mode-rich .cm-md-strong {
+  font-weight: 700;
+  color: var(--text);
+}
+.cm-mode-rich .cm-md-em {
+  font-style: italic;
+}
+.cm-mode-rich .cm-md-strike {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.cm-mode-rich .cm-md-hl {
+  background: var(--accent-soft);
+  border-radius: 3px;
+  padding: 1px 2px;
+}
+.cm-mode-rich .cm-md-code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: var(--surface-2);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.cm-mode-rich .cm-md-codeblock {
+  font-family: var(--mono);
+  font-size: 14px;
+  background: var(--soft);
+  padding: 0 12px !important;
+}
+.cm-mode-rich .cm-md-quote {
+  border-left: 3px solid var(--accent-line);
+  padding-left: 14px !important;
+  color: var(--text-2);
+}
+.cm-mode-rich .cm-md-task {
+  font-size: 16px;
+  padding: 7px 0 !important;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.cm-mode-rich .cm-md-task-done {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.cm-mode-rich .cm-task-box {
+  cursor: pointer;
+  vertical-align: middle;
+}
+.cm-mode-rich .cm-bullet {
+  color: var(--muted);
+  display: inline-block;
+  width: 0.9em;
+}
+.cm-mode-rich .cm-md-listmark {
+  color: var(--muted);
+}
+.cm-mode-rich .cm-hr-widget {
+  display: inline-block;
+  width: 100%;
+  border-top: 1px solid var(--border);
+  vertical-align: middle;
+}
+.cm-mode-rich .cm-wl {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+  border-bottom: 1.5px solid var(--accent-line);
+}
+.cm-mode-rich .cm-wl:hover {
+  border-bottom-color: var(--accent);
+}
+.cm-mode-rich .cm-link {
+  cursor: pointer;
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-line);
+}
+.cm-mode-markdown .cm-wl,
+.cm-mode-markdown .cm-link {
+  color: var(--accent);
+}
+.cm-comment {
+  background: var(--comment);
+  border-bottom: 2px solid var(--comment-line);
+  cursor: pointer;
+}

@@ -1,0 +1,60 @@
+[package]
+name = "note-app"
+description = "Couche application Tauri 2 de NoteApp (commandes, état, événements)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+# tauri 2.12 exige Rust 1.90 (le reste du workspace : 1.88).
+rust-version = "1.90"
+publish = false
+default-run = "note-app"
+
+[lib]
+name = "note_app_lib"
+# Desktop uniquement : `staticlib`/`cdylib` ne servent qu'aux cibles mobiles
+# (et pèsent plus de 1 Go en debug).
+crate-type = ["rlib"]
+
+[[bin]]
+name = "note-app"
+path = "src/main.rs"
+
+# Régénère `note-rs/bindings/bindings.ts` :
+# `cargo run -p note-app --features export-bindings --bin export-bindings`.
+# Derrière une feature (absente par défaut) pour que `tauri build` ne
+# l'embarque pas dans l'installateur.
+[[bin]]
+name = "export-bindings"
+path = "src/bin/export-bindings.rs"
+required-features = ["export-bindings"]
+
+[features]
+# Outil de développement : active le binaire `export-bindings` (aucun code en plus).
+export-bindings = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+note-core = { path = "../crates/note-core" }
+note-search = { path = "../crates/note-search" }
+
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+# Une seule instance (l'index tantivy d'un workspace n'a qu'un écrivain).
+tauri-plugin-single-instance = "2"
+
+# Contrat TypeScript. Versions épinglées (`=`) : specta v2 est encore en RC.
+specta = { version = "=2.0.0-rc.28", features = ["derive", "uuid", "chrono"] }
+specta-typescript = "=0.0.15"
+tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
+
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tauri = { version = "2", features = ["test"] }

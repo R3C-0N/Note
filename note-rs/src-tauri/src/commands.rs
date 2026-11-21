@@ -1,0 +1,472 @@
+//! Commandes Tauri : enveloppes minces autour de [`AppCore`], exécutées hors du
+//! thread principal (`spawn_blocking`) car elles touchent le disque.
+//!
+//! Les commandes qui agissent sur le workspace actif prennent en premier
+//! argument `expectedWorkspaceId` : l'id du workspace que le front croit actif.
+//! S'il ne l'est plus (bascule entre-temps), rien n'est fait et l'erreur
+//! `workspaceChanged` est renvoyée.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tauri::State;
+use uuid::Uuid;
+
+use crate::config::{SessionState, Settings};
+use crate::dto::{
+    Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, Page, PageLink, PageMeta, RecentPage,
+    SearchHit, TreeNode, WorkspaceInfo,
+};
+use crate::error::{AppError, AppResult};
+use crate::state::AppCore;
+
+/// Boîte de dialogue de choix de dossier (injectée : plugin dialog en production,
+/// réponse fixe en test). `None` = annulée.
+pub type FolderPicker = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// État géré par Tauri.
+#[derive(Clone)]
+pub struct AppState {
+    pub core: Arc<AppCore>,
+    pub folder_picker: FolderPicker,
+}
+
+impl AppState {
+    pub fn new(core: Arc<AppCore>, folder_picker: FolderPicker) -> Self {
+        Self { core, folder_picker }
+    }
+}
+
+async fn blocking<T, F>(state: &AppState, f: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppCore) -> AppResult<T> + Send + 'static,
+{
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || f(&core))
+        .await
+        .map_err(|e| AppError::internal(format!("tâche interrompue : {e}")))?
+}
+
+// ------------------------------------------------------------------ workspaces
+
+/// Workspaces enregistrés sur cette machine.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_workspaces(state: State<'_, AppState>) -> AppResult<Vec<WorkspaceInfo>> {
+    blocking(&state, |c| c.list_workspaces()).await
+}
+
+/// Ajoute un dossier existant au registre (ne change pas le workspace actif).
+#[tauri::command]
+#[specta::specta]
+pub async fn add_existing_workspace(state: State<'_, AppState>, path: String) -> AppResult<WorkspaceInfo> {
+    blocking(&state, move |c| c.add_existing_workspace(&path)).await
+}
+
+/// Crée (si besoin) le dossier, l'initialise en workspace et l'ajoute au registre.
+#[tauri::command]
+#[specta::specta]
+pub async fn create_workspace(state: State<'_, AppState>, path: String, name: String) -> AppResult<WorkspaceInfo> {
+    blocking(&state, move |c| c.create_workspace(&path, &name)).await
+}
+
+/// Retire un workspace du registre, sans toucher au disque.
+#[tauri::command]
+#[specta::specta]
+pub async fn remove_workspace(state: State<'_, AppState>, id: Uuid) -> AppResult<()> {
+    blocking(&state, move |c| c.remove_workspace(id)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn rename_workspace(state: State<'_, AppState>, id: Uuid, name: String) -> AppResult<WorkspaceInfo> {
+    blocking(&state, move |c| c.rename_workspace(id, &name)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_workspace_icon(state: State<'_, AppState>, id: Uuid, icon: String) -> AppResult<WorkspaceInfo> {
+    blocking(&state, move |c| c.set_workspace_icon(id, &icon)).await
+}
+
+/// Ferme le workspace actif et ouvre `id` (émet `workspace-changed`).
+#[tauri::command]
+#[specta::specta]
+pub async fn set_active_workspace(state: State<'_, AppState>, id: Uuid) -> AppResult<WorkspaceInfo> {
+    blocking(&state, move |c| c.set_active_workspace(id)).await
+}
+
+/// Workspace actif (`null` si aucun) ; l'ouvre s'il ne l'est pas encore.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_active_workspace(state: State<'_, AppState>) -> AppResult<Option<WorkspaceInfo>> {
+    blocking(&state, |c| c.get_active_workspace()).await
+}
+
+/// Boîte de dialogue native de choix de dossier (`null` si annulée).
+#[tauri::command]
+#[specta::specta]
+pub async fn pick_folder(state: State<'_, AppState>) -> AppResult<Option<String>> {
+    let picker = Arc::clone(&state.folder_picker);
+    let picked = tauri::async_runtime::spawn_blocking(move || picker())
+        .await
+        .map_err(|e| AppError::internal(format!("tâche interrompue : {e}")))?;
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+// ----------------------------------------------------------------------- pages
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_tree(state: State<'_, AppState>, expected_workspace_id: Uuid) -> AppResult<Vec<TreeNode>> {
+    blocking(&state, move |c| c.tree(expected_workspace_id)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_page(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Page> {
+    blocking(&state, move |c| c.get_page(expected_workspace_id, id)).await
+}
+
+/// Crée une page en dernière position sous `parentId` (`null` = racine).
+#[tauri::command]
+#[specta::specta]
+pub async fn create_page(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    parent_id: Option<Uuid>,
+    title: String,
+) -> AppResult<Page> {
+    blocking(&state, move |c| c.create_page(expected_workspace_id, parent_id, &title)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn create_folder(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    parent_id: Option<Uuid>,
+    title: String,
+) -> AppResult<Page> {
+    blocking(&state, move |c| {
+        c.create_folder(expected_workspace_id, parent_id, &title)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn update_content(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+    content: String,
+) -> AppResult<PageMeta> {
+    blocking(&state, move |c| c.update_content(expected_workspace_id, id, &content)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn update_icon(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+    icon: String,
+) -> AppResult<PageMeta> {
+    blocking(&state, move |c| c.update_icon(expected_workspace_id, id, &icon)).await
+}
+
+/// Renomme le fichier/dossier ; le titre effectif (rendu unique) est renvoyé.
+#[tauri::command]
+#[specta::specta]
+pub async fn rename_page(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+    title: String,
+) -> AppResult<PageMeta> {
+    blocking(&state, move |c| c.rename_page(expected_workspace_id, id, &title)).await
+}
+
+/// Déplace sous `newParentId` (`null` = racine) à la position `index`.
+#[tauri::command]
+#[specta::specta]
+pub async fn move_page(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+    new_parent_id: Option<Uuid>,
+    index: u32,
+) -> AppResult<PageMeta> {
+    blocking(&state, move |c| {
+        c.move_page(expected_workspace_id, id, new_parent_id, index)
+    })
+    .await
+}
+
+/// Réordonne les enfants de `parentId` (les absents de `orderedIds` suivent).
+#[tauri::command]
+#[specta::specta]
+pub async fn reorder(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    parent_id: Option<Uuid>,
+    ordered_ids: Vec<Uuid>,
+) -> AppResult<()> {
+    blocking(&state, move |c| {
+        c.reorder(expected_workspace_id, parent_id, &ordered_ids)
+    })
+    .await
+}
+
+/// Ce que supprimerait `delete_page` : à confirmer quand `otherFiles > 0`.
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_preview(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<DeletePreview> {
+    blocking(&state, move |c| c.delete_preview(expected_workspace_id, id)).await
+}
+
+/// Supprime (récursivement pour un dossier) ; renvoie les ids supprimés.
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_page(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Vec<Uuid>> {
+    blocking(&state, move |c| c.delete_page(expected_workspace_id, id)).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_favorites(state: State<'_, AppState>, expected_workspace_id: Uuid) -> AppResult<Vec<PageMeta>> {
+    blocking(&state, move |c| c.favorites(expected_workspace_id)).await
+}
+
+/// Bascule l'épingle ; renvoie le nouvel état.
+#[tauri::command]
+#[specta::specta]
+pub async fn toggle_favorite(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<bool> {
+    blocking(&state, move |c| c.toggle_favorite(expected_workspace_id, id)).await
+}
+
+/// Recherche plein texte (limite par défaut 50, max 500).
+#[tauri::command]
+#[specta::specta]
+pub async fn search(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    query: String,
+    limit: Option<u32>,
+) -> AppResult<Vec<SearchHit>> {
+    blocking(&state, move |c| c.search(expected_workspace_id, &query, limit)).await
+}
+
+// ------------------------------------------- liens, récents, navigation
+
+/// Liens sortants de la page (ordre du texte), cibles résolues.
+#[tauri::command]
+#[specta::specta]
+pub async fn outgoing_links(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<Vec<PageLink>> {
+    blocking(&state, move |c| c.outgoing_links(expected_workspace_id, id)).await
+}
+
+/// Liens entrants (« Linked from »).
+#[tauri::command]
+#[specta::specta]
+pub async fn backlinks(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Vec<Backlink>> {
+    blocking(&state, move |c| c.backlinks(expected_workspace_id, id)).await
+}
+
+/// Résout un lien cliqué dans la page `fromId` (`[[Titre]]`, `Titre`, `chemin.md`...) ;
+/// `null` = lien cassé.
+#[tauri::command]
+#[specta::specta]
+pub async fn resolve_link(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    from_id: Uuid,
+    raw: String,
+) -> AppResult<Option<Uuid>> {
+    blocking(&state, move |c| c.resolve_link(expected_workspace_id, from_id, &raw)).await
+}
+
+/// Note l'ouverture d'une page (section « Recent »).
+#[tauri::command]
+#[specta::specta]
+pub async fn mark_opened(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
+    blocking(&state, move |c| c.mark_opened(expected_workspace_id, id)).await
+}
+
+/// Pages récentes, plus récente d'abord (limite par défaut 10).
+#[tauri::command]
+#[specta::specta]
+pub async fn recent(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    limit: Option<u32>,
+) -> AppResult<Vec<RecentPage>> {
+    blocking(&state, move |c| c.recent(expected_workspace_id, limit)).await
+}
+
+/// Ancêtres de la page, racine d'abord (page exclue).
+#[tauri::command]
+#[specta::specta]
+pub async fn breadcrumb(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Vec<PageMeta>> {
+    blocking(&state, move |c| c.breadcrumb(expected_workspace_id, id)).await
+}
+
+/// « New note » : page « Untitled » (numérotée si besoin) en dernière position.
+#[tauri::command]
+#[specta::specta]
+pub async fn create_quick_note(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    parent_id: Option<Uuid>,
+) -> AppResult<Page> {
+    blocking(&state, move |c| c.create_quick_note(expected_workspace_id, parent_id)).await
+}
+
+// -------------------------------------------------------------- commentaires
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_comments(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+) -> AppResult<Vec<CommentThread>> {
+    blocking(&state, move |c| c.list_comments(expected_workspace_id, page_id)).await
+}
+
+/// Ouvre un fil ancré sur `anchor` avec un premier message.
+#[tauri::command]
+#[specta::specta]
+pub async fn add_comment_thread(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    anchor: CommentAnchor,
+    body: String,
+    author: Option<String>,
+) -> AppResult<CommentThread> {
+    blocking(&state, move |c| {
+        c.add_comment_thread(expected_workspace_id, page_id, anchor, &body, author.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn reply_comment(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    thread_id: Uuid,
+    body: String,
+    author: Option<String>,
+) -> AppResult<CommentMessage> {
+    blocking(&state, move |c| {
+        c.reply_comment(expected_workspace_id, page_id, thread_id, &body, author.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn edit_comment(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    thread_id: Uuid,
+    message_id: Uuid,
+    body: String,
+) -> AppResult<CommentMessage> {
+    blocking(&state, move |c| {
+        c.edit_comment(expected_workspace_id, page_id, thread_id, message_id, &body)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn set_thread_resolved(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    thread_id: Uuid,
+    resolved: bool,
+) -> AppResult<CommentThread> {
+    blocking(&state, move |c| {
+        c.set_thread_resolved(expected_workspace_id, page_id, thread_id, resolved)
+    })
+    .await
+}
+
+/// Supprime un message (le fil disparaît s'il devient vide).
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_comment(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    thread_id: Uuid,
+    message_id: Uuid,
+) -> AppResult<()> {
+    blocking(&state, move |c| {
+        c.delete_comment(expected_workspace_id, page_id, thread_id, message_id)
+    })
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_thread(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    thread_id: Uuid,
+) -> AppResult<()> {
+    blocking(&state, move |c| {
+        c.delete_thread(expected_workspace_id, page_id, thread_id)
+    })
+    .await
+}
+
+// -------------------------------------------------------- réglages / session
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_settings(state: State<'_, AppState>) -> AppResult<Settings> {
+    blocking(&state, |c| c.get_settings()).await
+}
+
+/// Enregistre les réglages ; renvoie la valeur normalisée.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_settings(state: State<'_, AppState>, settings: Settings) -> AppResult<Settings> {
+    blocking(&state, move |c| c.set_settings(settings)).await
+}
+
+/// Session du workspace `workspaceId`, qui doit être l'actif (pages supprimées retirées).
+#[tauri::command]
+#[specta::specta]
+pub async fn get_session(state: State<'_, AppState>, workspace_id: Uuid) -> AppResult<SessionState> {
+    blocking(&state, move |c| c.get_session(workspace_id)).await
+}
+
+/// Enregistre la session de `workspaceId` (tout workspace enregistré, actif ou non).
+#[tauri::command]
+#[specta::specta]
+pub async fn set_session(
+    state: State<'_, AppState>,
+    workspace_id: Uuid,
+    session: SessionState,
+) -> AppResult<SessionState> {
+    blocking(&state, move |c| c.set_session(workspace_id, session)).await
+}

@@ -1,0 +1,808 @@
+#!/usr/bin/env node
+// E2E de l'INTERFACE réelle : vrai binaire (front Svelte embarqué), vraie WebView2,
+// pilotée comme un utilisateur (clics, saisie, raccourcis) par CDP, sur un workspace
+// de démonstration créé dans %TEMP%. Captures d'écran PNG de la vraie fenêtre.
+//
+//   node note-rs/src-tauri/e2e/run-ui-e2e.mjs [--skip-build] [--keep] [--port 9343] [--shots <dossier>]
+//
+// La configuration de l'utilisateur (%APPDATA% / %LOCALAPPDATA%\com.noteapp.desktop)
+// est mise de côté puis restaurée ; aucun process note-app ne reste. Code 0 si tout passe.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { CONFIG_DIRS, Cdp, NOTE_RS, build, closeApp, configGuard, findPageTarget, launch, log, noteAppPids, rmRetry, sleep, waitUiReady } from "./lib.mjs";
+
+const args = process.argv.slice(2);
+const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
+const SKIP_BUILD = args.includes("--skip-build");
+const KEEP = args.includes("--keep");
+const PORT = Number(opt("--port")) || 9343;
+const STAMP = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+const RUN_DIR = path.join(os.tmpdir(), `note-ui-e2e-${STAMP}`);
+const WS1 = path.join(RUN_DIR, "Notes perso");
+const WS2 = path.join(RUN_DIR, "Travail");
+const SHOTS = path.resolve(opt("--shots") || path.join(RUN_DIR, "captures"));
+
+const results = [];
+function record(phase, name, ok, detail) {
+  results.push({ phase, name, ok: !!ok, detail });
+  const d = detail === undefined ? "" : JSON.stringify(detail);
+  log(`${ok ? "OK" : "KO"}  [${phase}] ${name}${!ok || phase.startsWith("disque") ? "\n      " + (d.length > 600 ? d.slice(0, 600) + "…" : d) : ""}`);
+  return !!ok;
+}
+
+// ---------------------------------------------------------------- pilotage
+let cdp;
+const ev = (expr) => cdp.eval(expr);
+const J = JSON.stringify;
+
+async function waitFor(expr, timeoutMs = 8000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    let v = null;
+    try { v = await ev(expr); } catch { v = null; }
+    if (v || Date.now() > end) return v;
+    await sleep(120);
+  }
+}
+
+/** Centre (coordonnées CSS) d'un élément trouvé par une expression JS ; null s'il est absent ou invisible. */
+async function center(elExpr) {
+  return ev(`(() => { const el = (${elExpr}); if (!el) return null; el.scrollIntoView({ block: "nearest" });
+    const r = el.getBoundingClientRect(); return r.width && r.height ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null; })()`);
+}
+const $ = (sel) => `document.querySelector(${J(sel)})`;
+const byText = (sel, text) => `[...document.querySelectorAll(${J(sel)})].find((e) => e.textContent.includes(${J(text)}))`;
+
+async function mouse(type, x, y, extra = {}) {
+  await cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...extra });
+}
+async function clickAt(p, opts = {}) {
+  const button = opts.right ? "right" : "left";
+  await mouse("mouseMoved", p.x, p.y, { button: "none" });
+  await mouse("mousePressed", p.x, p.y, { button, clickCount: opts.count ?? 1, modifiers: opts.modifiers ?? 0 });
+  await mouse("mouseReleased", p.x, p.y, { button, clickCount: opts.count ?? 1, modifiers: opts.modifiers ?? 0 });
+  await sleep(opts.wait ?? 250);
+}
+async function click(elExpr, opts) {
+  const p = await waitFor(`(async () => { const el = (${elExpr}); if (!el) return null; const r = el.getBoundingClientRect(); return r.width ? 1 : null; })()`, opts?.timeout ?? 6000);
+  if (!p) throw new Error("élément introuvable : " + elExpr);
+  await clickAt(await center(elExpr), opts);
+}
+async function hover(elExpr) {
+  const p = await center(elExpr);
+  if (p) await mouse("mouseMoved", p.x, p.y, { button: "none" });
+  await sleep(450);
+}
+
+const KEYS = {
+  Enter: { code: "Enter", vk: 13, text: "\r" }, Escape: { code: "Escape", vk: 27 }, End: { code: "End", vk: 35 },
+  k: { code: "KeyK", vk: 75 }, z: { code: "KeyZ", vk: 90 }, w: { code: "KeyW", vk: 87 }, a: { code: "KeyA", vk: 65 },
+};
+async function key(k, modifiers = 0) {
+  const d = KEYS[k];
+  const base = { key: k, code: d.code, windowsVirtualKeyCode: d.vk, nativeVirtualKeyCode: d.vk, modifiers };
+  await cdp.send("Input.dispatchKeyEvent", { type: d.text && !modifiers ? "keyDown" : "rawKeyDown", ...base, ...(d.text && !modifiers ? { text: d.text } : {}) });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  await sleep(200);
+}
+const CTRL = 2;
+const type = async (text) => { await cdp.send("Input.insertText", { text }); await sleep(150); };
+
+/** Sélectionne `needle` dans l'éditeur de la colonne `pane` par un glisser de souris réel. */
+async function dragSelect(paneSel, needle) {
+  const pts = await ev(`(() => {
+    const root = document.querySelector(${J(paneSel + " .cm-content")});
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n; (n = w.nextNode()); ) {
+      const i = n.data.indexOf(${J(needle)});
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(n, i); r.setEnd(n, i + 1); const a = r.getBoundingClientRect();
+      r.setStart(n, i + ${needle.length} - 1); r.setEnd(n, i + ${needle.length}); const b = r.getBoundingClientRect();
+      return { x1: a.left + 1, y: (a.top + a.bottom) / 2, x2: b.right - 1 };
+    }
+    return null; })()`);
+  if (!pts) throw new Error("texte introuvable dans l'éditeur : " + needle);
+  await mouse("mouseMoved", pts.x1, pts.y, { button: "none" });
+  await mouse("mousePressed", pts.x1, pts.y);
+  for (let i = 1; i <= 5; i++) await mouse("mouseMoved", pts.x1 + ((pts.x2 - pts.x1) * i) / 5, pts.y, { buttons: 1 });
+  await mouse("mouseReleased", pts.x2, pts.y);
+  await sleep(350);
+}
+
+async function shot(name, what) {
+  // Ferme les notifications restées d'une étape précédente (bouton « × » de chacune).
+  for (let i = 0; i < 5; i++) {
+    const p = await center(`document.querySelector('[aria-label="Fermer la notification"]')`);
+    if (!p) break;
+    await clickAt(p, { wait: 150 });
+  }
+  await sleep(450); // fin des animations (.in / .fadein / pilule)
+  const r = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+  const file = path.join(SHOTS, name);
+  fs.writeFileSync(file, Buffer.from(r.data, "base64"));
+  record("captures", `${name} — ${what}`, fs.statSync(file).size > 10000, { file, bytes: fs.statSync(file).size });
+}
+
+// ---------------------------------------------------------------- disque
+const rd = (p) => fs.readFileSync(p, "utf8").replace(/^﻿/, "");
+function body(file) {
+  const t = rd(file);
+  // Format du coeur : `---`, lignes, `---`, ligne vide, corps (note-core/src/frontmatter.rs).
+  const m = /^---\r?\n[\s\S]*?\r?\n---\r?\n(?:\r?\n)?([\s\S]*)$/.exec(t);
+  return { text: t, body: m ? m[1] : t, fm: m ? t.slice(0, t.length - m[1].length) : "" };
+}
+async function waitDisk(pred, timeoutMs = 6000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    let v = null;
+    try { v = pred(); } catch { v = null; }
+    if (v || Date.now() > end) return v;
+    await sleep(150);
+  }
+}
+
+// ---------------------------------------------------------------- contenu de démonstration
+const Q3 = [
+  "Trois paris pour le trimestre, chacun avec un résultat mesurable. Garder une surface réduite — **livrer, puis élargir.**",
+  "",
+  "## Objectifs",
+  "",
+  "- [x] Recherche plein texte dans tous les espaces",
+  "- [ ] Exporter une note en PDF",
+  "- [ ] Autosave sans conflit entre deux machines",
+  "",
+  "L'autosave dépend du travail de surveillance des fichiers décrit dans [[Note App]]. Ouvrir un lien l'empile à côté de cette note au lieu de la remplacer.",
+  "",
+].join("\n");
+const NOTE_APP = [
+  "Les fichiers Markdown restent la source de vérité. L'app est une loupe sur un dossier : rien n'est enfermé dans une base de données.",
+  "",
+  "## Surveillance des fichiers",
+  "",
+  "Surveiller le dossier de l'espace ; quand un fichier change sur le disque, recharger le panneau ouvert et garder le curseur où il était.",
+  "",
+].join("\n");
+
+const SEED = `(async () => {
+  const ipc = window.__TAURI_INTERNALS__;
+  const inv = (c, a) => ipc.invoke(c, a);
+  await inv("set_settings", { settings: { theme: "light", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false } });
+  const travail = await inv("create_workspace", { path: ${J(WS2)}, name: "Travail" });
+  const ws = await inv("create_workspace", { path: ${J(WS1)}, name: "Notes perso" });
+  await inv("set_active_workspace", { id: ws.id });
+  const W = ws.id;
+  const folder = (parentId, title, icon) => inv("create_folder", { expectedWorkspaceId: W, parentId, title }).then(async (p) => (icon && await inv("update_icon", { expectedWorkspaceId: W, id: p.id, icon }), p));
+  const page = async (parentId, title, icon, content) => {
+    const p = await inv("create_page", { expectedWorkspaceId: W, parentId, title });
+    if (icon) await inv("update_icon", { expectedWorkspaceId: W, id: p.id, icon });
+    if (content) await inv("update_content", { expectedWorkspaceId: W, id: p.id, content });
+    return p;
+  };
+  const journal = await folder(null, "Journal", "📓");
+  const projets = await folder(null, "Projets", "📁");
+  await page(journal.id, "18 novembre", null, "Revue de la semaine : la recherche tolère les fautes de frappe.\\n");
+  await page(journal.id, "19 novembre", null, "Atelier maquette : panneaux empilés retenus.\\n");
+  await page(journal.id, "20 novembre", null, "Brancher le front Svelte sur le backend Tauri.\\n");
+  const q3 = await page(projets.id, "Planning T3", "🎯", ${J(Q3)});
+  const app = await page(projets.id, "Note App", "🗒️", ${J(NOTE_APP)});
+  const mixer = await page(projets.id, "Mixeur", "🎛️", "Tranche de console : gain, égaliseur, départs A/B, mute et solo. Tenir sur un écran.\\n");
+  const lecture = await page(null, "Liste de lecture", "📖", "Un livre à la fois. Les notes vont sous chaque titre une fois terminé.\\n\\n- [x] Le Mythe de Sisyphe\\n- [ ] Les Années\\n- [ ] Vingt mille lieues sous les mers\\n");
+  await page(null, "Idées", "💡", "- Raccourci pour épingler\\n- Thème sombre automatique le soir\\n");
+  await inv("toggle_favorite", { expectedWorkspaceId: W, id: lecture.id });
+  await inv("mark_opened", { expectedWorkspaceId: W, id: mixer.id });
+  await inv("mark_opened", { expectedWorkspaceId: W, id: lecture.id });
+  await inv("add_comment_thread", { expectedWorkspaceId: W, pageId: q3.id,
+    anchor: { quote: "livrer, puis élargir.", prefix: "surface réduite — **", suffix: "**" }, body: "On garde ce principe pour la v2 ?", author: "Camille" });
+  return { W, travail: travail.id, q3: q3.id, app: app.id, journal: journal.id, lecture: lecture.id, projets: projets.id };
+})()`;
+
+// ---------------------------------------------------------------- scénario
+async function scenario(child) {
+  const P = "ui";
+  const step = async (name, fn) => {
+    try {
+      const r = await fn();
+      return record(P, name, r?.ok ?? r, r?.detail ?? r);
+    } catch (e) {
+      return record(P, name, false, String(e && e.stack ? e.stack : e));
+    }
+  };
+
+  // ---- premier lancement : aucun workspace
+  const st = await waitUiReady(cdp);
+  record(P, "premier lancement : écran de choix d'espace (aucun workspace enregistré)", st?.screen === "workspace-picker", st);
+  await ev(`window.__TAURI_INTERNALS__.invoke("set_settings", { settings: { theme: "light", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false } })`);
+  await ev("location.reload()").catch(() => {});
+  await sleep(800);
+  await waitUiReady(cdp);
+  await shot("08-premier-lancement.png", "premier lancement, aucun espace : écran de choix");
+
+  // ---- données de démonstration (vrai IPC), l'interface suit par les événements
+  const ids = await ev(SEED);
+  const q3File = path.join(WS1, "Projets", "Planning T3.md");
+  await step("l'interface suit l'activation (workspace-changed) : barre latérale, arbre, récents, épinglées", async () => {
+    const v = await waitFor(`(() => {
+      const ws = document.querySelector('[data-testid="ws-button"]')?.textContent.trim();
+      const nodes = [...document.querySelectorAll("[data-node]")].map((e) => e.dataset.node);
+      const recent = [...document.querySelectorAll("[data-recent]")].map((e) => e.dataset.recent);
+      const favs = [...document.querySelectorAll("[data-fav]")].map((e) => e.dataset.fav);
+      return ws === "Notes perso" && nodes.includes("Projets") && recent.length === 2 && favs.length === 1 ? { ws, nodes, recent, favs } : null;
+    })()`, 10000);
+    return { ok: v && v.recent[0] === "Liste de lecture" && v.favs[0] === "Liste de lecture", detail: v };
+  });
+
+  await step("clic sur le dossier « Projets » : déplié, 3 pages", async () => {
+    await click(`document.querySelector('[data-node="Projets"] .name')`);
+    const v = await waitFor(`["Planning T3","Note App","Mixeur"].every((t) => document.querySelector('[data-node="' + t + '"]'))`);
+    return { ok: v, detail: await ev(`[...document.querySelectorAll("[data-node]")].map((e) => e.dataset.node)`) };
+  });
+
+  const MAIN = 'section[data-page="Planning T3"]';
+  await step("ouvrir « Planning T3 » : onglet, fil d'Ariane, rendu riche (cases, lien wiki, gras sans **)", async () => {
+    await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+    const v = await waitFor(`(() => {
+      const s = document.querySelector(${J(MAIN)}); if (!s) return null;
+      const c = s.querySelector(".cm-content"); if (!c || !c.textContent.includes("Trois paris")) return null;
+      return { tabs: [...document.querySelectorAll('[role="tab"]')].map((t) => t.textContent.trim()),
+        crumb: s.querySelector(".crumb").textContent.trim(), title: s.querySelector("h1").textContent,
+        boxes: s.querySelectorAll(".cm-task-box").length, checked: s.querySelectorAll(".cm-task-box:checked").length,
+        wiki: [...s.querySelectorAll(".cm-wl")].map((e) => e.textContent), stars: c.textContent.includes("**"),
+        h2: !!s.querySelector(".cm-md-h2"), edited: s.querySelector(".edited").textContent.trim() };
+    })()`);
+    return { ok: v && v.crumb === "Projets /" && v.title === "Planning T3" && v.boxes === 3 && v.checked === 1 && v.wiki[0] === "Note App" && !v.stars && v.h2 && /^Modifié/.test(v.edited), detail: v };
+  });
+
+  await step("sélection à la souris ⇒ pilule de mise en forme", async () => {
+    await dragSelect(MAIN, "Garder une surface réduite");
+    const v = await waitFor(`!!document.querySelector('[data-testid="format-pill"]')`);
+    return { ok: v, detail: v };
+  });
+  await shot("01-vue-principale.png", "vue principale : barre latérale (récents, épinglées, arbre), onglet, page riche, pilule de mise en forme sur la sélection");
+
+  await step("pilule « Gras » ⇒ **…** dans le fichier, puis Ctrl+Z ⇒ fichier identique à l'original (octet près)", async () => {
+    const before = body(q3File);
+    await click(`document.querySelector('[data-testid="format-pill"] [aria-label="Gras"]')`);
+    const bold = await waitDisk(() => body(q3File).body.includes("**Garder une surface réduite**") && body(q3File).body);
+    await key("z", CTRL);
+    const back = await waitDisk(() => body(q3File).body === before.body && body(q3File).body, 6000);
+    const noTs = (fm) => fm.replace(/^updatedAt:.*$/m, "");
+    const fmSame = noTs(body(q3File).fm) === noTs(before.fm);
+    return { ok: bold && back === Q3 && fmSame, detail: { bold: !!bold, restoredExact: back === Q3, frontmatterSameExceptUpdatedAt: fmSame } };
+  });
+
+  await step("saisie au clavier ⇒ autosave débouncé : fichier = original + ajout, frontmatter intact", async () => {
+    await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    const t0 = Date.now();
+    await key("Enter");
+    await type("Ajouté depuis l'interface.");
+    const early = body(q3File).body.includes("Ajouté depuis");
+    const state = await ev(`document.querySelector(${J(MAIN)}).dataset.saveState`);
+    const ok = await waitDisk(() => body(q3File).body === Q3 + "\nAjouté depuis l'interface.", 5000);
+    return { ok: ok && !early, detail: { pendingState: state, writtenBeforeDebounce: early, ms: Date.now() - t0, body: body(q3File).body.slice(-60) } };
+  });
+
+  await step("clic sur une case à cocher ⇒ « - [x] Exporter… » sur le disque (un seul caractère change)", async () => {
+    const before = body(q3File).body;
+    await click(`document.querySelectorAll(${J(MAIN + " .cm-task-box")})[1]`);
+    const ok = await waitDisk(() => body(q3File).body === before.replace("- [ ] Exporter", "- [x] Exporter"));
+    return { ok, detail: body(q3File).body.split("\n").filter((l) => l.startsWith("- [")) };
+  });
+
+  await step("B2 : modification externe puis onglet fermé et rouvert ⇒ le nouveau panneau montre la version du disque (pas un texte diffusé périmé)", async () => {
+    await sleep(900); // les frappes précédentes sont enregistrées (diffusées aux autres panneaux)
+    const f = body(q3File);
+    fs.writeFileSync(q3File, f.fm + f.body + "\nLigne externe B2.");
+    const seen = await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Ligne externe B2")`, 10000);
+    await click(`[...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent.includes("Planning T3"))?.parentElement.querySelector(".x")`);
+    await waitFor(`!document.querySelector(${J(MAIN)})`);
+    await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+    await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+    // Un AUTRE panneau enregistre pendant que le panneau recréé est affiché :
+    // la diffusion ne doit pas lui réappliquer l'ancien texte de « Planning T3 ».
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    await click(`document.querySelector(${J(MAIN + " .cm-wl")})`);
+    const P2 = 'section.pane-stacked[data-page="Note App"]';
+    await waitFor(`document.querySelector(${J(P2 + " .cm-content")})?.textContent.includes("source de vérité")`);
+    await ev(`document.querySelector(${J(P2 + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    await type(" ");
+    await waitFor(`document.querySelector(${J(P2)}).dataset.saveState === "idle"`, 5000);
+    await sleep(600);
+    const text = await ev(`document.querySelector(${J(MAIN + " .cm-content")}).textContent`);
+    await click($('[data-testid="spine"]')); // referme le panneau
+    await waitFor(`!document.querySelector("section.pane-stacked")`);
+    return { ok: seen && text.includes("Ligne externe B2"), detail: { reloadedInPlace: seen, afterOtherPaneSaved: text.slice(-80) } };
+  });
+
+  await step("clic sur [[Note App]] ⇒ panneau empilé, barre latérale repliée en dos, « Lié depuis »", async () => {
+    await click(`document.querySelector(${J(MAIN + " .cm-wl")})`);
+    const v = await waitFor(`(() => {
+      const p = document.querySelector('section.pane-stacked[data-page="Note App"]');
+      if (!p || !p.querySelector(".cm-content")?.textContent.includes("source de vérité")) return null;
+      return { spine: !!document.querySelector('[data-testid="spine"]'), sidebar: !!document.querySelector('[data-testid="sidebar"]'),
+        crumb: p.querySelector(".crumb").textContent.trim(), backlinks: p.querySelector('[data-testid="backlinks"]')?.textContent.trim() };
+    })()`);
+    return { ok: v && v.spine && !v.sidebar && v.crumb === "Projets /" && /Planning T3/.test(v.backlinks), detail: v };
+  });
+  await ev(`document.activeElement && document.activeElement.blur()`);
+  await shot("02-panneaux-empiles.png", "panneaux empilés : lien suivi ouvert à droite, navigation repliée en dos, « Lié depuis »");
+
+  await step("clic sur le dos ⇒ panneaux refermés, barre latérale de retour (comme la maquette)", async () => {
+    await click($('[data-testid="spine"]'));
+    const v = await waitFor(`!!document.querySelector('[data-testid="sidebar"]') && !document.querySelector("section.pane-stacked")`);
+    return { ok: v, detail: v };
+  });
+
+  await step("commentaires : panneau avec le fil existant, réponse au clavier ⇒ .note/comments", async () => {
+    await click($(`${MAIN} [data-testid="comments-button"]`));
+    await waitFor(`!!document.querySelector('[data-testid="comments-panel"] .thread')`);
+    await click($('[data-testid="comments-panel"] .reply'));
+    await type("Oui : c'est la règle pour chaque version.");
+    await key("Enter");
+    const v = await waitFor(`document.querySelector('[data-testid="comments-panel"]').textContent.includes("règle pour chaque version")`);
+    const dir = path.join(WS1, ".note", "comments");
+    const disk = await waitDisk(() => fs.readdirSync(dir).map((f) => rd(path.join(dir, f))).join("").includes("règle pour chaque version"));
+    const hl = await ev(`document.querySelectorAll(${J(MAIN + " .cm-comment")}).length`);
+    return { ok: v && disk && hl >= 1, detail: { panel: v, disk: !!disk, highlights: hl } };
+  });
+
+  await step("nouveau fil depuis la pilule (« ⋯ » puis Commenter) sur « Exporter une note en PDF »", async () => {
+    await dragSelect(MAIN, "Exporter une note en PDF");
+    await waitFor(`!!document.querySelector('[data-testid="format-pill"]')`);
+    await hover(`document.querySelector('[data-testid="format-pill"] .dots')`);
+    await click($('[data-testid="pill-comment"]'));
+    await waitFor(`!!document.querySelector('[data-testid="comment-draft"]')`);
+    await click($('[data-testid="comment-draft"]'));
+    await type("Prévoir la mise en page A4 et les liens cliquables.");
+    await click(byText('[data-testid="comments-panel"] button', "Commenter"));
+    const v = await waitFor(`document.querySelectorAll('[data-testid="comments-panel"] article.thread').length === 2`);
+    const n = await waitDisk(() => {
+      const dir = path.join(WS1, ".note", "comments");
+      const all = fs.readdirSync(dir).map((f) => rd(path.join(dir, f))).join("");
+      return all.includes("mise en page A4") && all.includes("Exporter une note en PDF");
+    });
+    return { ok: v && n, detail: { threads: await ev(`document.querySelectorAll('[data-testid="comments-panel"] article.thread').length`), disk: !!n } };
+  });
+  await ev(`document.activeElement && document.activeElement.blur()`);
+  await shot("04-commentaires.png", "commentaires : passages surlignés dans la page, colonne des fils (réponse, nouveau fil)");
+  await click($('[aria-label="Fermer les commentaires"]'));
+
+  await step("recherche Ctrl+K « surveilance » (faute) ⇒ « Note App » avec extrait surligné", async () => {
+    await key("k", CTRL);
+    for (const ch of "surveilance") await cdp.send("Input.insertText", { text: ch }); // frappe lettre à lettre
+    await sleep(150);
+    const typed = await ev(`document.querySelector('[data-testid="search-input"]').value`);
+    if (typed !== "surveilance") throw new Error("saisie lettre à lettre altérée : " + typed);
+    const v = await waitFor(`(() => { const r = document.querySelector('[data-testid="search-results"]'); if (!r) return null;
+      const hits = [...r.querySelectorAll('[role="option"] .t')].map((e) => e.textContent); return hits.length ? { hits, marks: r.querySelectorAll("mark").length } : null; })()`);
+    return { ok: v && v.hits.some((h) => h.startsWith("Note App")) && v.marks > 0, detail: v };
+  });
+  await shot("03-recherche.png", "recherche plein texte tolérante (« surveilance ») : résultats avec extraits surlignés");
+
+  await step("Entrée ⇒ ouvre le résultat dans un onglet", async () => {
+    const idx = await ev(`[...document.querySelectorAll('[data-testid="search-results"] [role="option"] .t')].findIndex((e) => e.textContent.startsWith("Note App"))`);
+    for (let i = 0; i < idx; i++) await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 }), await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+    await key("Enter");
+    const v = await waitFor(`(() => { const t = document.querySelector('[role="tab"][aria-selected="true"]'); return t && t.textContent.includes("Note App") ? [...document.querySelectorAll('[role="tab"]')].map((x) => x.textContent.trim()) : null; })()`);
+    return { ok: v, detail: v };
+  });
+
+  const APP = 'section.main[data-page="Note App"]';
+  const appFile = path.join(WS1, "Projets", "Note App.md");
+  await step("sélecteur d'icône (grande icône) ⇒ 🧭 dans le frontmatter", async () => {
+    await click($(`${APP} .bigicon`));
+    await waitFor(`!!document.querySelector('[data-testid="emoji-picker"]')`);
+    await shot("10-selecteur-icone.png", "sélecteur d'icône de la page (suggestions, recherche, Retirer)");
+    await click($('[data-testid="emoji-picker"] [aria-label="🧭"]'));
+    const ok = await waitDisk(() => body(appFile).fm.includes("🧭"));
+    const tab = await waitFor(`[...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes("🧭"))`);
+    return { ok: ok && tab, detail: body(appFile).fm };
+  });
+
+  await step("épingler (étoile) ⇒ section « Épinglées » + .note/favorites.json", async () => {
+    await click($(`${APP} [data-testid="pin-button"]`));
+    const v = await waitFor(`[...document.querySelectorAll("[data-fav]")].map((e) => e.dataset.fav).includes("Note App")`);
+    const disk = await waitDisk(() => rd(path.join(WS1, ".note", "favorites.json")).includes(ids.app));
+    return { ok: v && disk, detail: rd(path.join(WS1, ".note", "favorites.json")) };
+  });
+
+  await step("modification externe de « Note App.md » ⇒ le panneau recharge le texte", async () => {
+    const f = body(appFile);
+    fs.writeFileSync(appFile, f.fm + NOTE_APP + "\nAjout fait dans un autre éditeur.\n");
+    const v = await waitFor(`document.querySelector(${J(APP + " .cm-content")})?.textContent.includes("autre éditeur")`, 10000);
+    return { ok: v, detail: v };
+  });
+
+  // Frappe continue (le debounce n'expire jamais) pendant qu'un autre éditeur écrit le fichier.
+  async function typeDuringExternalWrite(external) {
+    await ev(`document.querySelector(${J(APP + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    let banner = false;
+    for (let i = 0; i < 80 && !banner; i++) {
+      await cdp.send("Input.insertText", { text: "z" });
+      if (i === 2) fs.writeFileSync(appFile, body(appFile).fm + external);
+      await sleep(150);
+      banner = await ev(`!!document.querySelector(${J(APP + ' [data-testid="conflict-banner"]')})`);
+    }
+    await sleep(1600); // plus de deux fois le délai d'autosave
+    return banner;
+  }
+
+  await step("B1 : modification externe pendant une frappe non envoyée ⇒ autosave suspendu (disque intact) ; « Recharger » = version du disque", async () => {
+    const external = NOTE_APP + "\nModif externe concurrente 1.\n";
+    const banner = await typeDuringExternalWrite(external);
+    const diskWhileConflict = body(appFile).body;
+    await click($(`${APP} [data-testid="conflict-reload"]`));
+    const ed = await waitFor(`(() => { const t = document.querySelector(${J(APP + " .cm-content")}).textContent; return t.includes("concurrente 1") && !t.includes("zzz"); })()`);
+    await sleep(1200);
+    return {
+      ok: banner && diskWhileConflict === external && ed && body(appFile).body === external,
+      detail: { banner, diskKeptExternal: diskWhileConflict === external, editorReloaded: ed, diskTail: body(appFile).body.slice(-50) },
+    };
+  });
+
+  await step("B1 : même conflit, « Garder ma version » ⇒ seule alors la version locale est écrite", async () => {
+    const external = NOTE_APP + "\nModif externe concurrente 2.\n";
+    const banner = await typeDuringExternalWrite(external);
+    const diskWhileConflict = body(appFile).body;
+    await click($(`${APP} [data-testid="conflict-keep"]`));
+    const mine = await waitDisk(() => /concurrente 1\.\nz{3,}$/.test(body(appFile).body.trimEnd()) || body(appFile).body.includes("zzz"));
+    return {
+      ok: banner && diskWhileConflict === external && mine && !body(appFile).body.includes("concurrente 2"),
+      detail: { banner, diskKeptExternal: diskWhileConflict === external, diskTail: body(appFile).body.slice(-60) },
+    };
+  });
+
+  await step("C-a : conflit affiché ⇒ changer d'onglet puis revenir ⇒ texte local et bandeau toujours là, disque intact", async () => {
+    await waitFor(`document.querySelector(${J(APP)}).dataset.saveState === "idle"`);
+    const external = NOTE_APP + "\nModif externe concurrente 3.\n";
+    const banner = await typeDuringExternalWrite(external);
+    await click(byText('[role="tab"]', "Planning T3"));
+    const away = await waitFor(`!document.querySelector(${J(APP)}) && !!document.querySelector(${J(MAIN)})`);
+    await sleep(1200);
+    const diskWhileAway = body(appFile).body;
+    await click(byText('[role="tab"]', "Note App"));
+    const back = await waitFor(`(() => {
+      const s = document.querySelector(${J(APP)}); if (!s) return null;
+      const t = s.querySelector(".cm-content")?.textContent ?? "";
+      return t ? { banner: !!s.querySelector('[data-testid="conflict-banner"]'), local: t.includes("zzz") && !t.includes("concurrente 3") } : null;
+    })()`);
+    await sleep(1200);
+    const diskAfterReturn = body(appFile).body;
+    // le conflit se règle ensuite normalement (« Recharger » = version du disque)
+    await click($(`${APP} [data-testid="conflict-reload"]`));
+    const reloaded = await waitFor(`document.querySelector(${J(APP + " .cm-content")}).textContent.includes("concurrente 3")`);
+    return {
+      ok: banner && away && back && back.banner && back.local && diskWhileAway === external && diskAfterReturn === external && reloaded,
+      detail: { banner, away, back, diskKeptExternal: diskWhileAway === external && diskAfterReturn === external, reloaded },
+    };
+  });
+
+  await step("changement d'attributs seul (lecture seule puis écriture) pendant une frappe ⇒ pas de faux conflit, texte enregistré", async () => {
+    await waitFor(`document.querySelector(${J(APP)}).dataset.saveState === "idle"`);
+    await ev(`document.querySelector(${J(APP + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    let falseConflict = false;
+    for (let i = 0; i < 20; i++) {
+      await cdp.send("Input.insertText", { text: "y" });
+      if (i === 2) fs.chmodSync(appFile, 0o444);
+      if (i === 4) fs.chmodSync(appFile, 0o666);
+      await sleep(150);
+      falseConflict ||= await ev(`!!document.querySelector(${J(APP + ' [data-testid="conflict-banner"]')})`);
+    }
+    const saved = await waitDisk(() => body(appFile).body.includes("yyyyyyyyyyyyyyyyyyyy"), 8000);
+    await sleep(800);
+    falseConflict ||= await ev(`!!document.querySelector(${J(APP + ' [data-testid="conflict-banner"]')})`);
+    return { ok: !falseConflict && saved, detail: { falseConflict, saved: !!saved } };
+  });
+
+  await step("B3 : écriture refusée (fichier en lecture seule) ⇒ texte gardé ; renommage refusé avec avertissement ; Ctrl+W demande confirmation (focus sur « Annuler ») ; après correction, Ctrl+W enregistre puis ferme", async () => {
+    await waitFor(`document.querySelector(${J(APP)}).dataset.saveState === "idle"`);
+    fs.chmodSync(appFile, 0o444);
+    try {
+      await ev(`document.querySelector(${J(APP + " .cm-content")}).focus()`);
+      await key("End", CTRL);
+      await type(" (échec B3)");
+      const err = await waitFor(`!!document.querySelector(${J(APP + ' [data-testid="save-error"]')})`, 8000);
+      // Renommer pendant qu'une modification n'est pas enregistrée : refusé, avec un avertissement.
+      await click(`document.querySelector(${J(APP + " h1")})`);
+      await key("a", CTRL);
+      await type("Note App renommée");
+      await key("Enter");
+      const renameWarned = await waitFor(`[...document.querySelectorAll('[role="status"]')].some((t) => t.textContent.includes("Renommage annulé"))`, 6000);
+      const notRenamed = fs.existsSync(appFile) && !fs.existsSync(path.join(WS1, "Projets", "Note App renommée.md"));
+      const titleBack = await waitFor(`document.querySelector(${J(APP + " h1")}).textContent === "Note App"`);
+      await key("w", CTRL);
+      const dlg = await waitFor(`document.querySelector('[data-testid="confirm-dialog"]')?.textContent`, 8000);
+      const focus = await ev(`document.activeElement?.dataset.testid ?? document.activeElement?.textContent`);
+      await click($('[data-testid="confirm-cancel"]'));
+      const stillOpen = await waitFor(`!!document.querySelector(${J(APP)})`);
+      const notOnDisk = !body(appFile).body.includes("(échec B3)");
+      fs.chmodSync(appFile, 0o666);
+      await key("w", CTRL);
+      const closed = await waitFor(`!document.querySelector(${J(APP)}) && !document.querySelector('[data-testid="confirm-dialog"]')`, 8000);
+      const saved = await waitDisk(() => body(appFile).body.includes("(échec B3)"));
+      return {
+        ok: err && renameWarned && notRenamed && titleBack && /Fermer sans enregistrer/.test(dlg ?? "") && focus === "confirm-cancel" && stillOpen && notOnDisk && closed && saved,
+        detail: { err, renameWarned, notRenamed, titleBack, dlg, focus, stillOpen, notOnDisk, closed, saved: !!saved },
+      };
+    } finally {
+      try { fs.chmodSync(appFile, 0o666); } catch { /* absent */ }
+    }
+  });
+
+  await step("R1 : écriture refusée (unsafeWrite) ⇒ onglet changé (brouillon gardé) ⇒ page supprimée dans l'app ⇒ brouillon purgé : renommer une autre page fonctionne", async () => {
+    const mixFile = path.join(WS1, "Projets", "Mixeur.md");
+    const MIX = 'section.main[data-page="Mixeur"]';
+    // Fichier réécrit hors de l'app en Latin-1 (octet 0xE9 isolé) : le coeur ne le
+    // réécrira jamais (encodage non reconnu ⇒ unsafeWrite).
+    const { fm } = body(mixFile);
+    fs.writeFileSync(mixFile, Buffer.concat([Buffer.from(fm, "utf8"), Buffer.from("Tranche de console : gain, ", "latin1"), Buffer.from([0xe9]), Buffer.from("galiseur.\r\n", "latin1")]));
+    await sleep(1200);
+    await click(`document.querySelector('[data-node="Mixeur"] .name')`);
+    await waitFor(`!!document.querySelector(${J(MIX + " .cm-content")})`);
+    await ev(`document.querySelector(${J(MIX + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    await type(" (brouillon R1)");
+    const err = await waitFor(`document.querySelector(${J(MIX + ' [data-testid="save-error"]')})?.textContent`, 8000);
+    await waitFor(`document.querySelector(${J(MIX)})?.dataset.saveState === "error"`, 8000);
+    await sleep(800);
+    await click(byText('[role="tab"]', "Planning T3")); // panneau détruit : brouillon gardé
+    const away = await waitFor(`!document.querySelector(${J(MIX)})`);
+    await sleep(500);
+    // suppression dans l'app (menu contextuel ⇒ confirmation)
+    await click(`document.querySelector('[data-node="Mixeur"] .name')`, { right: true });
+    await click(byText('[data-testid="context-menu"] button', "Supprimer"));
+    await waitFor(`!!document.querySelector('[data-testid="confirm-dialog"]')`);
+    await click(byText('[data-testid="confirm-dialog"] button', "Supprimer"));
+    const gone = await waitDisk(() => !fs.existsSync(mixFile), 6000);
+    const goneUi = await waitFor(`!document.querySelector('[data-node="Mixeur"]')`, 6000);
+    // renommer une autre page : aucun brouillon orphelin ne doit le bloquer
+    await click(`document.querySelector('[data-node="Idées"] .name')`, { right: true });
+    await click(byText('[data-testid="context-menu"] button', "Renommer"));
+    await waitFor(`!!document.querySelector('[data-testid="prompt-dialog"] input')`);
+    await key("a", CTRL);
+    await type("Idées v2");
+    await key("Enter");
+    const renamed = await waitDisk(() => fs.existsSync(path.join(WS1, "Idées v2.md")), 6000);
+    const warned = await ev(`[...document.querySelectorAll('[role="status"]')].some((t) => t.textContent.includes("Renommage annulé"))`);
+    const noOrphanPrompt = !(await ev(`!!document.querySelector('[data-testid="confirm-dialog"]')`));
+    return {
+      ok: /Écriture refusée/.test(err ?? "") && away && gone && goneUi && !!renamed && !warned && noOrphanPrompt && !fs.existsSync(mixFile),
+      detail: { err, away, gone: !!gone, goneUi, renamed: !!renamed, warned, noOrphanPrompt, recreated: fs.existsSync(mixFile) },
+    };
+  });
+
+  await step("« Nouvelle note » ⇒ onglet, titre à renommer au clavier ⇒ fichier renommé + contenu", async () => {
+    await click($('[data-testid="new-note"]'));
+    await waitFor(`document.activeElement && document.activeElement.tagName === "H1"`);
+    await type("Courses de la semaine");
+    await key("Enter");
+    await type("- [ ] Pain");
+    await key("Enter"); // la liste continue toute seule (« - [ ] »)
+    await type("Café");
+    const f = path.join(WS1, "Courses de la semaine.md");
+    // C1 : note neuve ⇒ fin de ligne de la plateforme (CRLF sous Windows, comme le
+    // frontmatter écrit par le coeur) : aucun fichier mixte.
+    const ok = await waitDisk(() => fs.existsSync(f) && body(f).body === "- [ ] Pain\r\n- [ ] Café", 8000);
+    const raw = fs.existsSync(f) ? rd(f) : "";
+    const mixed = /(^|[^\r])\n/.test(raw);
+    const tree = await waitFor(`!!document.querySelector('[data-node="Courses de la semaine"]')`);
+    return { ok: ok && !mixed && tree, detail: { exists: fs.existsSync(f), body: fs.existsSync(f) ? body(f).body : null, mixedLineEndings: mixed } };
+  });
+
+  await step("F1 : fichier supprimé puis recréé hors de l'app (< 1,5 s, comme git checkout) pendant une frappe ⇒ page toujours affichée et onglet ouvert, texte local conservé ; il finit sur le disque", async () => {
+    const f = path.join(WS1, "Courses de la semaine.md");
+    const C = 'section.main[data-page="Courses de la semaine"]';
+    await waitFor(`document.querySelector(${J(C)})?.dataset.saveState === "idle"`, 8000);
+    const original = fs.readFileSync(f); // octets exacts (frontmatter + corps)
+    await ev(`document.querySelector(${J(C + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    let sawMissing = false;
+    for (let i = 0; i < 24; i++) {
+      await cdp.send("Input.insertText", { text: "v" });
+      if (i === 2) fs.rmSync(f); // l'outil supprime…
+      if (i === 8) fs.writeFileSync(f, original); // … puis recrée le fichier ~0,9 s plus tard
+      await sleep(150);
+      const probe = await ev(`(() => { const s = document.querySelector(${J(C)}); if (!s) return "pane-absent:" + [...document.querySelectorAll("section[data-page]")].map((x) => x.dataset.page).join("|"); const m = s.querySelector(".missing"); return m ? "missing:" + m.textContent.trim() : null; })()`);
+      if (probe && !sawMissing) sawMissing = { i, probe };
+    }
+    await sleep(2500); // au-delà du délai de confirmation
+    const state = await ev(`(() => {
+      const s = document.querySelector(${J(C)}); if (!s) return null;
+      return { missing: !!s.querySelector(".missing"), local: (s.querySelector(".cm-content")?.textContent ?? "").includes("vvvvvvvvvvvvvvvvvvvvvvvv"),
+        conflict: !!s.querySelector('[data-testid="conflict-banner"]'), tabOpen: [...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes("Courses de la semaine")) };
+    })()`);
+    if (state?.conflict) await click($(`${C} [data-testid="conflict-keep"]`));
+    const onDisk = await waitDisk(() => fs.existsSync(f) && body(f).body.includes("vvvvvvvvvvvvvvvvvvvvvvvv"), 8000);
+    return {
+      ok: !sawMissing && state && !state.missing && state.local && state.tabOpen && !!onDisk,
+      detail: { sawMissing, state, onDisk: !!onDisk },
+    };
+  });
+
+  await step("mode Markdown : texte brut (`**`, `- [x]`, `[[…]]`) visible ; retour en Riche", async () => {
+    await click(byText('[role="tab"]', "Planning T3"));
+    await click(byText(`${MAIN} .seg button`, "Markdown"));
+    const v = await waitFor(`(() => { const c = document.querySelector(${J(MAIN + " .cm-content")}); return c && c.closest(".cm-mode-markdown") ? c.textContent : null; })()`);
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    await shot("09-mode-markdown.png", "mode Markdown : le texte exact du fichier (syntaxe visible)");
+    await click(byText(`${MAIN} .seg button`, "Riche"));
+    return { ok: v && v.includes("**livrer, puis élargir.**") && v.includes("- [x] Exporter") && v.includes("[[Note App]]"), detail: v && v.slice(0, 160) };
+  });
+
+  await step("réglages : thème Sombre ⇒ <html data-theme=dark> + settings.json", async () => {
+    await click($('[data-testid="settings-button"]'));
+    await waitFor(`!!document.querySelector('[data-testid="settings"]')`);
+    await shot("05-reglages.png", "réglages : thème, éditeur, barre latérale, correcteur orthographique, espace, raccourcis");
+    await click($('[data-theme-choice="dark"]'));
+    const v = await waitFor(`document.documentElement.dataset.theme === "dark"`);
+    const disk = await waitDisk(() => JSON.parse(rd(path.join(process.env.APPDATA, "com.noteapp.desktop", "settings.json"))).theme === "dark");
+    await key("Escape");
+    return { ok: v && disk, detail: rd(path.join(process.env.APPDATA, "com.noteapp.desktop", "settings.json")) };
+  });
+
+  await step("correcteur : désactivé dans les réglages ⇒ spellcheck=false sur l'éditeur", async () => {
+    await click($('[data-testid="settings-button"]'));
+    await click($('[data-testid="spellcheck-toggle"]'));
+    const off = await waitFor(`document.querySelector(${J(MAIN + " .cm-content")}).getAttribute("spellcheck") === "false"`);
+    await click($('[data-testid="spellcheck-toggle"]'));
+    const on = await waitFor(`document.querySelector(${J(MAIN + " .cm-content")}).getAttribute("spellcheck") === "true" && document.querySelector(${J(MAIN + " .cm-content")}).getAttribute("lang") === "fr-FR"`);
+    await key("Escape");
+    return { ok: off && on, detail: { off, on } };
+  });
+
+  await step("thème sombre : panneaux empilés", async () => {
+    await click(`document.querySelector(${J(MAIN + " .cm-wl")})`);
+    const v = await waitFor(`!!document.querySelector('section.pane-stacked[data-page="Note App"]')`);
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    return { ok: v, detail: v };
+  });
+  await shot("06-theme-sombre.png", "thème sombre : page + panneau empilé");
+  await click($('[data-testid="spine"]'));
+
+  await step("thème clair rétabli depuis les réglages", async () => {
+    await click($('[data-testid="settings-button"]'));
+    await click($('[data-theme-choice="light"]'));
+    const v = await waitFor(`document.documentElement.dataset.theme === "light"`);
+    await key("Escape");
+    return { ok: v, detail: v };
+  });
+
+  await step("C2 : réglage « Replier la barre latérale » toujours effectif après un dépliage manuel du dos", async () => {
+    const toggle = async () => {
+      await click($('[data-testid="settings-button"]'));
+      await click($('[data-testid="sidebar-collapse-toggle"]'));
+      await key("Escape");
+      await sleep(300);
+    };
+    const spine = () => ev(`!!document.querySelector('[data-testid="spine"]') && !document.querySelector('[data-testid="sidebar"]')`);
+    await toggle(); // replier : on
+    const s1 = await spine();
+    await click($('[data-testid="spine"]')); // dépliage manuel (surcharge du workspace)
+    const s2 = await ev(`!!document.querySelector('[data-testid="sidebar"]')`);
+    await toggle(); // off
+    await toggle(); // on à nouveau : doit replier
+    const s3 = await spine();
+    await click($('[data-testid="spine"]'));
+    await toggle(); // off : état initial pour la suite
+    const s4 = await ev(`!!document.querySelector('[data-testid="sidebar"]')`);
+    return { ok: s1 && s2 && s3 && s4, detail: { collapsedBySetting: s1, expandedBySpine: s2, collapsedAgainBySetting: s3, restored: s4 } };
+  });
+
+  await step("menu du workspace ⇒ « Gérer les espaces… » ⇒ écran de choix (2 espaces)", async () => {
+    await click($('[data-testid="ws-button"]'));
+    await waitFor(`!!document.querySelector('[data-testid="workspace-menu"]')`);
+    await shot("12-menu-workspace.png", "menu du sélecteur d'espace de travail");
+    await click(byText('[data-testid="workspace-menu"] button', "Gérer les espaces"));
+    const v = await waitFor(`(() => { const s = document.querySelector('[data-testid="workspace-picker"]'); return s ? [...s.querySelectorAll("[data-ws]")].map((e) => e.dataset.ws) : null; })()`);
+    // Chemins affichés : dossier personnel abrégé en « ~ » (homeDir()), le compte n'apparaît pas.
+    const paths = await ev(`[...document.querySelectorAll('[data-testid="workspace-picker"] .path')].map((e) => ({ shown: e.textContent, full: e.title }))`);
+    const home = process.env.USERPROFILE.toLowerCase();
+    const pathsOk = paths.length === 2 && paths.every((p) => p.shown.startsWith("~\\") && p.full.toLowerCase().startsWith(home) && !p.shown.toLowerCase().includes(home));
+    return { ok: v && v.length === 2 && v.includes("Travail") && v.includes("Notes perso") && pathsOk, detail: { v, pathsOk, shown: paths.map((p) => p.shown.slice(0, 2)) } };
+  });
+  await shot("07-choix-workspace.png", "écran de choix d'espace : espaces enregistrés, ouvrir un dossier, créer un espace");
+
+  await step("bascule vers « Travail » (vide) puis retour : session (onglets) restaurée", async () => {
+    await click($('[data-ws="Travail"]'));
+    const empty = await waitFor(`document.querySelector('[data-testid="ws-button"]')?.textContent.includes("Travail") && !!document.querySelector(".emptystate")`, 8000);
+    await click($('[data-testid="ws-button"]'));
+    await click(byText('[data-testid="workspace-menu"] button', "Notes perso"));
+    const back = await waitFor(`(() => { const t = [...document.querySelectorAll('[role="tab"]')].map((x) => x.textContent.trim()); return document.querySelector('[data-testid="ws-button"]')?.textContent.includes("Notes perso") && t.length >= 3 ? t : null; })()`, 8000);
+    // C3 : la lecture seule posée pendant la bascule est levée ensuite.
+    const editable = await waitFor(`[...document.querySelectorAll(".cm-content")].length > 0 && [...document.querySelectorAll(".cm-content")].every((c) => c.getAttribute("contenteditable") === "true")`);
+    return { ok: empty && back && back.some((t) => t.includes("Planning T3")) && editable, detail: { empty, back, editable } };
+  });
+
+  await step("supprimer « Journal » : aperçu ⇒ confirmation (3 pages + 1 autre fichier) ⇒ dossier supprimé", async () => {
+    fs.writeFileSync(path.join(WS1, "Journal", "photo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    await sleep(800);
+    await click(`document.querySelector('[data-node="Journal"] .name')`, { right: true });
+    await click(byText('[data-testid="context-menu"] button', "Supprimer"));
+    const d = await waitFor(`document.querySelector('[data-testid="confirm-dialog"]')?.textContent`);
+    const focus = await ev(`document.activeElement?.dataset.testid ?? null`); // action dangereuse : focus sur « Annuler »
+    await shot("11-confirmation-suppression.png", "suppression d'un dossier : confirmation avec pages et fichiers non-pages");
+    await click(byText('[data-testid="confirm-dialog"] button', "Supprimer"));
+    const gone = await waitDisk(() => !fs.existsSync(path.join(WS1, "Journal")), 6000);
+    const ui = await waitFor(`!document.querySelector('[data-node="Journal"]')`);
+    return { ok: d && /4 pages/.test(d) && /1 autre fichier/.test(d) && focus === "confirm-cancel" && gone && ui, detail: { d, focus } };
+  });
+
+  await step("lien vers une page inexistante ⇒ proposition de création ⇒ page créée et ouverte à côté", async () => {
+    await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    await type(" Voir aussi [[Rétrospective]].");
+    await ev(`document.activeElement.blur()`);
+    await sleep(300);
+    await click(`[...document.querySelectorAll(${J(MAIN + " .cm-wl")})].find((e) => e.textContent.includes("Rétrospective"))`);
+    await waitFor(`!!document.querySelector('[data-testid="confirm-dialog"]')`);
+    await click(byText('[data-testid="confirm-dialog"] button', "Créer la page"));
+    const v = await waitFor(`!!document.querySelector('section.pane-stacked[data-page="Rétrospective"]')`);
+    const f = await waitDisk(() => fs.existsSync(path.join(WS1, "Projets", "Rétrospective.md")));
+    await click($('[data-testid="spine"]'));
+    return { ok: v && f, detail: { pane: v, file: !!f } };
+  });
+
+  // Dernière frappe, fenêtre fermée tout de suite : l'autosave en attente doit partir (onCloseRequested).
+  await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+  await key("End", CTRL);
+  await type(" Fin.");
+  const pendingAtClose = await ev(`document.querySelector(${J(MAIN)}).dataset.saveState`);
+  return { pendingAtClose, before: body(q3File).body };
+}
+
+// ---------------------------------------------------------------- main
+async function main() {
+  if (noteAppPids().length) throw new Error("un process note-app tourne déjà : fermez-le (instance unique) avant l'E2E");
+  if (!SKIP_BUILD) build();
+  fs.mkdirSync(RUN_DIR, { recursive: true });
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const exe = path.join(RUN_DIR, "note-app.exe");
+  fs.copyFileSync(path.join(NOTE_RS, "target", "debug", "note-app.exe"), exe);
+  log(`dossier de travail : ${RUN_DIR}\ncaptures : ${SHOTS}`);
+  let child;
+  // Ctrl+C / fermeture de la console : l'app est tuée puis la configuration restaurée.
+  const guard = configGuard(STAMP, CONFIG_DIRS, { onAbort: () => child && !child.exitInfo && child.kill() });
+  try {
+    guard.backup(); // dans le try : restaurée par le finally même si la sauvegarde échoue à mi-chemin
+    child = launch(exe, PORT, path.join(RUN_DIR, "app.log"), RUN_DIR);
+    const target = await findPageTarget(PORT, child);
+    cdp = new Cdp(target.webSocketDebuggerUrl);
+    await cdp.ready;
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.enable");
+    const end = await scenario(child);
+    if (cdp.console.length) log("console :\n  " + cdp.console.join("\n  "));
+    cdp.close();
+    await closeApp(child, record, "fermeture");
+    const q3 = body(path.join(WS1, "Projets", "Planning T3.md")).body;
+    record("disque", "frappe non encore envoyée à la fermeture ⇒ enregistrée (flush via onCloseRequested)",
+      q3.endsWith(" Fin.") || q3.endsWith(" Fin.\n"), { saveStateAtClose: end.pendingAtClose, tail: q3.slice(-80) });
+  } catch (e) {
+    record("runner", "exception", false, e.stack || String(e));
+  } finally {
+    if (cdp) cdp.close();
+    if (child && !child.exitInfo) { child.kill(); await sleep(1000); }
+    const lf = path.join(RUN_DIR, "app.log");
+    if (fs.existsSync(lf) && fs.statSync(lf).size) log("--- app.log\n" + rd(lf).trim());
+    const pids = noteAppPids();
+    record("nettoyage", "aucun process note-app restant", pids.length === 0, pids);
+    await guard.restore(record);
+    if (!KEEP) {
+      await rmRetry(WS1);
+      await rmRetry(WS2);
+      await rmRetry(exe);
+    }
+    fs.writeFileSync(path.join(RUN_DIR, "report.json"), JSON.stringify({ results }, null, 2));
+  }
+  const ko = results.filter((r) => !r.ok);
+  log(`\n== ${results.length - ko.length}/${results.length} OK${ko.length ? ", KO : " + ko.map((r) => `[${r.phase}] ${r.name}`).join(" ; ") : ""}`);
+  log(`rapport : ${path.join(RUN_DIR, "report.json")}`);
+  process.exit(ko.length ? 1 : 0);
+}
+
+main().catch((e) => { console.error(e); process.exit(2); });

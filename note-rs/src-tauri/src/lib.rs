@@ -1,0 +1,146 @@
+//! `note-app` : couche application Tauri 2 de NoteApp.
+//!
+//! - [`state::AppCore`] : registre des workspaces, workspace actif (store +
+//!   index tantivy + watcher), réglages, sessions — testable sans fenêtre ;
+//! - [`commands`] : commandes Tauri (async, travail disque hors du thread principal) ;
+//! - [`events`] : événements émis vers le front ;
+//! - contrat TypeScript généré par tauri-specta dans `note-rs/bindings/bindings.ts`
+//!   (`cargo run -p note-app --features export-bindings --bin export-bindings`).
+
+pub mod commands;
+pub mod config;
+pub mod dto;
+pub mod error;
+pub mod events;
+pub mod indexer;
+pub mod paths;
+pub mod state;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use tauri::{Manager, Runtime};
+use tauri_specta::{Builder, ErrorHandlingMode, collect_commands, collect_events};
+
+use crate::commands::AppState;
+use crate::events::{PageChanged, PagesRewritten, StoreWarning, TauriSink, TreeChanged, WorkspaceChanged, WorkspaceUpdated};
+use crate::state::AppCore;
+
+/// Commandes et événements exposés au front.
+pub fn specta_builder<R: Runtime>() -> Builder<R> {
+    Builder::<R>::new()
+        .commands(collect_commands![
+            commands::list_workspaces,
+            commands::add_existing_workspace,
+            commands::create_workspace,
+            commands::remove_workspace,
+            commands::rename_workspace,
+            commands::set_workspace_icon,
+            commands::set_active_workspace,
+            commands::get_active_workspace,
+            commands::pick_folder,
+            commands::get_tree,
+            commands::get_page,
+            commands::create_page,
+            commands::create_folder,
+            commands::update_content,
+            commands::update_icon,
+            commands::rename_page,
+            commands::move_page,
+            commands::reorder,
+            commands::delete_preview,
+            commands::delete_page,
+            commands::list_favorites,
+            commands::toggle_favorite,
+            commands::search,
+            commands::outgoing_links,
+            commands::backlinks,
+            commands::resolve_link,
+            commands::mark_opened,
+            commands::recent,
+            commands::breadcrumb,
+            commands::create_quick_note,
+            commands::list_comments,
+            commands::add_comment_thread,
+            commands::reply_comment,
+            commands::edit_comment,
+            commands::set_thread_resolved,
+            commands::delete_comment,
+            commands::delete_thread,
+            commands::get_settings,
+            commands::set_settings,
+            commands::get_session,
+            commands::set_session,
+        ])
+        .events(collect_events![WorkspaceChanged, WorkspaceUpdated, TreeChanged, PageChanged, PagesRewritten, StoreWarning])
+        // Promesses typées `{ status: "ok", data } | { status: "error", error: AppError }`.
+        .error_handling(ErrorHandlingMode::Result)
+        // Un seul type TS par type Rust (sinon `Foo_Serialize`/`Foo_Deserialize`
+        // dès qu'un `Option` ou un `#[serde(default)]` rend un champ omissible en entrée).
+        .disable_serde_phases()
+}
+
+const BINDINGS_HEADER: &str = "// Fichier généré par `cargo run -p note-app --features export-bindings --bin export-bindings` — ne pas modifier à la main.\n";
+
+/// Écrit le contrat TypeScript (commandes, types, événements) dans `path`.
+pub fn export_bindings(path: &Path) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    specta_builder::<tauri::Wry>()
+        .export(specta_typescript::Typescript::default().header(BINDINGS_HEADER), path)
+        .map_err(|e| e.to_string())
+}
+
+/// Emplacement versionné des bindings : `note-rs/bindings/bindings.ts`.
+pub fn default_bindings_path() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("bindings").join("bindings.ts")
+}
+
+/// Point d'entrée de l'application.
+pub fn run() {
+    let builder = specta_builder::<tauri::Wry>();
+    let app = tauri::Builder::default()
+        // En premier : une seconde instance se contente de ramener la fenêtre
+        // existante au premier plan (sinon l'index tantivy serait verrouillé).
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(builder.invoke_handler())
+        .setup(move |app| {
+            builder.mount_events(app);
+            let config_dir = app.path().app_config_dir()?;
+            let core = Arc::new(AppCore::new(config_dir, Arc::new(TauriSink::new(app.handle().clone()))));
+            let handle = app.handle().clone();
+            let picker: commands::FolderPicker = Arc::new(move || {
+                use tauri_plugin_dialog::DialogExt;
+                handle.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok())
+            });
+            app.manage(AppState::new(Arc::clone(&core), picker));
+            // Ouvre le dernier workspace actif sans bloquer l'affichage de la fenêtre ;
+            // les commandes qui arrivent avant attendent la fin de l'ouverture.
+            // L'événement `workspace-changed` correspondant peut partir avant que
+            // le front écoute : il doit appeler `getActiveWorkspace()` au chargement.
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(e) = core.get_active_workspace() {
+                    eprintln!("note-app: ouverture du workspace actif impossible : {e}");
+                }
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("erreur au lancement de l'application Tauri");
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event
+            && let Some(state) = handle.try_state::<AppState>()
+        {
+            // Watcher arrêté, file de l'indexeur appliquée, verrou tantivy libéré.
+            state.core.shutdown();
+        }
+    });
+}

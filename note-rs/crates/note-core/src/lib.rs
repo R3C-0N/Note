@@ -1,0 +1,43 @@
+//! `note-core` : coeur de NoteApp (Rust), sans dépendance à Tauri.
+//!
+//! Stocke les pages comme des fichiers Markdown dans un dossier-workspace, au
+//! format **identique** à l'app .NET (`Note.FileSystem`) :
+//! - page = `Titre.md` avec un frontmatter `---` / `cle: valeur` / `---`
+//!   (`id`, `icon`, `sortOrder`, `createdAt`, `updatedAt`, `isFolder`) ;
+//! - page-dossier = sous-dossier contenant `_index.md` ;
+//! - `.note/favorites.json`, `.note/index.json`, `.note/workspace.json`.
+//!
+//! Le rendu Markdown est fait par le front : le coeur ne manipule que du texte.
+//! La recherche plein texte est branchée via [`SearchIndexer`].
+
+pub mod comments;
+pub mod dotnote;
+pub mod error;
+pub mod filename;
+pub mod frontmatter;
+pub mod fsutil;
+pub mod links;
+pub mod model;
+pub mod recent;
+pub mod scanner;
+pub mod search;
+pub mod store;
+pub mod timefmt;
+pub mod watcher;
+pub mod workspace;
+
+pub use comments::{CommentAnchor, CommentMessage, CommentThread};
+pub use error::{CoreError, Result};
+pub use links::{Backlink, LinkKind, PageLink, parse_links};
+pub use recent::{RecentEntry, RecentPage};
+pub use fsutil::{SelfWriteTracker, TextEncoding};
+pub use model::{
+    DEFAULT_FOLDER_ICON, DEFAULT_PAGE_ICON, DEFAULT_WORKSPACE_ICON, NEW_FOLDER_ICON, Page, PageMeta,
+    PageTree, TreeNode, Workspace,
+};
+pub use search::{IndexDoc, SearchHit, SearchIndexer};
+pub use store::{DeletePreview, FsPageStore, PageStore, StoreOptions};
+pub use watcher::{PathResolver, WatchEvent, WatchOptions, WorkspaceWatcher};
+pub use workspace::{init_workspace, is_workspace, load_workspace, read_workspace, update_workspace};
+
+pub use uuid::Uuid;

@@ -1,0 +1,1069 @@
+//! État applicatif et logique des commandes, sans dépendance à une fenêtre :
+//! les commandes Tauri (`commands.rs`) ne font qu'appeler ces méthodes hors du
+//! thread principal.
+//!
+//! # Concurrence
+//!
+//! Ordre d'acquisition des verrous (jamais l'inverse) :
+//! `open_lock` → `active` (écriture) → `registry_edit` → verrous « feuilles ».
+//!
+//! - `active` (`RwLock`) : chaque commande de workspace le prend **une seule
+//!   fois en lecture** pour toute sa durée ; ouvrir, basculer, retirer ou fermer
+//!   le workspace le prend en écriture et attend donc la fin des commandes en
+//!   vol (pas de commande « partie pour A » qui s'applique à B, pas de second
+//!   `FsPageStore` sur le même dossier). Le callback du watcher et le thread
+//!   d'indexation ne prennent **aucun** verrou d'`AppCore` : fermer un workspace
+//!   sous ce verrou ne peut pas les attendre en boucle.
+//! - `registry_edit` sérialise les modifications du registre et reste tenu
+//!   pendant leurs I/O (copie → I/O → sauvegarde → substitution) ;
+//! - `registry`, `active_id`, `last_search_warning` sont des feuilles : tenus
+//!   le temps d'une copie, sans I/O ni autre verrou.
+//!
+//! Chaque commande de workspace reçoit l'id du workspace attendu par le front :
+//! s'il n'est plus l'actif, rien n'est fait (`workspaceChanged`).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::time::{Duration, Instant};
+
+use note_core::{
+    FsPageStore, PageStore, StoreOptions, WatchEvent, WatchOptions, Workspace, WorkspaceWatcher, init_workspace,
+    is_workspace, load_workspace, read_workspace, update_workspace,
+};
+use uuid::Uuid;
+
+use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntry};
+use crate::dto::{
+    Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, Page, PageLink, PageMeta, RecentPage, SearchHit,
+    TreeNode, WorkspaceInfo, path_string,
+};
+use crate::error::{AppError, AppResult, ErrorKind};
+use crate::events::{
+    AppEvent, EventSink, PageChanged, PagesRewritten, StoreWarning, TreeChanged, WorkspaceChanged, WorkspaceUpdated,
+};
+use crate::indexer::{ErrorCallback, TantivyIndexer, open_index};
+use crate::paths::{PathPolicy, is_within, normalize};
+
+/// Nombre de résultats de recherche par défaut / maximal.
+pub const DEFAULT_SEARCH_LIMIT: u32 = 50;
+pub const MAX_SEARCH_LIMIT: u32 = 500;
+/// Nombre de pages récentes par défaut.
+pub const DEFAULT_RECENT_LIMIT: u32 = 10;
+
+/// Attente maximale, à la fermeture d'un workspace, d'un callback du watcher en cours.
+const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Porte des callbacks d'un workspace ouvert : compte les callbacks en vol et
+/// les refuse une fois le workspace fermé.
+///
+/// Le callback du watcher **peut écrire** (`reload`/`refresh_path` réécrivent
+/// `.note/index.json`) : la fermeture attend donc qu'il ait fini, pour qu'un
+/// A→B→A rapide ne fasse jamais écrire deux stores dans le même dossier.
+#[derive(Default)]
+pub struct CallbackGate {
+    closed: AtomicBool,
+    in_flight: Mutex<usize>,
+    idle: Condvar,
+}
+
+/// Callback en vol (décompté au drop).
+pub struct CallbackGuard<'a>(&'a CallbackGate);
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        let mut n = lock(&self.0.in_flight);
+        *n -= 1;
+        if *n == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+impl CallbackGate {
+    /// `None` si le workspace est fermé. Compte d'abord, vérifie ensuite : une
+    /// fermeture concurrente voit soit le compteur, soit fait refuser l'entrée.
+    pub fn enter(&self) -> Option<CallbackGuard<'_>> {
+        *lock(&self.in_flight) += 1;
+        let guard = CallbackGuard(self);
+        if self.closed.load(Ordering::SeqCst) { None } else { Some(guard) }
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Ferme la porte puis attend (au plus `timeout`) la fin des callbacks en
+    /// vol. `false` si le délai a expiré.
+    pub fn close_and_wait(&self, timeout: Duration) -> bool {
+        self.closed.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + timeout;
+        let mut n = lock(&self.in_flight);
+        while *n > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            n = self.idle.wait_timeout(n, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+}
+
+/// Relaie les événements tant que le workspace est ouvert : rien n'est émis
+/// pour un workspace fermé (callback du watcher ou erreur d'indexation tardifs).
+struct GatedSink {
+    inner: Arc<dyn EventSink>,
+    gate: Arc<CallbackGate>,
+}
+
+impl EventSink for GatedSink {
+    fn emit(&self, event: AppEvent) {
+        if self.gate.is_open() {
+            self.inner.emit(event);
+        }
+    }
+}
+
+/// Workspace ouvert.
+///
+/// Fermeture (drop, sous `active` en écriture) : la porte des callbacks se
+/// ferme (plus aucun événement, plus de nouveau callback), le watcher est
+/// arrêté (sans joindre son thread), puis on **attend la fin d'un callback en
+/// cours** (il peut réécrire `.note/index.json` ; il ne prend aucun verrou
+/// d'`AppCore`, donc pas d'interblocage ; attente bornée), puis l'indexeur
+/// (file appliquée, thread joint, verrou tantivy libéré), puis le store.
+pub struct ActiveWorkspace {
+    pub id: Uuid,
+    pub store: Arc<FsPageStore>,
+    /// `None` : pas d'index tantivy (verrouillé / indisponible) → recherche de repli.
+    pub indexer: Option<Arc<TantivyIndexer>>,
+    watcher: Option<WorkspaceWatcher>,
+    gate: Arc<CallbackGate>,
+}
+
+impl Drop for ActiveWorkspace {
+    fn drop(&mut self) {
+        self.gate.closed.store(true, Ordering::SeqCst);
+        drop(self.watcher.take());
+        if !self.gate.close_and_wait(CALLBACK_DRAIN_TIMEOUT) {
+            eprintln!("note-app: callback du watcher toujours en cours après {CALLBACK_DRAIN_TIMEOUT:?}");
+        }
+        if let Some(ix) = &self.indexer {
+            ix.shutdown();
+        }
+    }
+}
+
+/// Coeur de l'app (partagé via `Arc`).
+pub struct AppCore {
+    config: ConfigStore,
+    sink: Arc<dyn EventSink>,
+    watch_options: WatchOptions,
+    policy: PathPolicy,
+    /// Sérialise ouverture / bascule / retrait / fermeture.
+    open_lock: Mutex<()>,
+    active: RwLock<Option<ActiveWorkspace>>,
+    registry_edit: Mutex<()>,
+    /// Feuille.
+    registry: Mutex<Registry>,
+    /// Feuille : copie de l'id ouvert, lisible sans attendre `active`.
+    active_id: Mutex<Option<Uuid>>,
+    /// Feuille : dernier avertissement de recherche émis (pas un par frappe).
+    last_search_warning: Mutex<Option<String>>,
+    /// Posé par `shutdown` : toute commande ultérieure échoue (`shuttingDown`),
+    /// aucun workspace n'est rouvert.
+    closed: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn folder_name(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned())
+}
+
+fn require_dir(root: &Path) -> AppResult<()> {
+    if root.is_dir() {
+        Ok(())
+    } else if root.exists() {
+        Err(AppError::new(ErrorKind::InvalidPath, format!("{} n'est pas un dossier", root.display())))
+    } else {
+        Err(AppError::new(ErrorKind::WorkspaceMissing, format!("dossier introuvable : {}", root.display())))
+    }
+}
+
+fn non_empty(value: &str, what: &str) -> AppResult<String> {
+    let v = value.trim();
+    if v.is_empty() {
+        Err(AppError::new(ErrorKind::InvalidInput, format!("{what} vide")))
+    } else {
+        Ok(v.to_string())
+    }
+}
+
+fn unknown_workspace(id: Uuid) -> AppError {
+    AppError::new(ErrorKind::UnknownWorkspace, format!("workspace inconnu : {id}"))
+}
+
+fn workspace_changed(expected: Uuid, actual: Option<Uuid>) -> AppError {
+    let now = actual.map_or_else(|| "aucun".to_string(), |a| a.to_string());
+    AppError::new(
+        ErrorKind::WorkspaceChanged,
+        format!("le workspace actif a changé (attendu {expected}, actif : {now}) : commande ignorée"),
+    )
+}
+
+fn info(entry: &WorkspaceEntry, active: Option<Uuid>) -> WorkspaceInfo {
+    WorkspaceInfo {
+        id: entry.id,
+        name: entry.name.clone(),
+        icon: entry.icon.clone(),
+        root: path_string(&entry.root),
+        missing: !entry.root.is_dir(),
+        active: active == Some(entry.id),
+    }
+}
+
+impl AppCore {
+    pub fn new(config_dir: impl Into<PathBuf>, sink: Arc<dyn EventSink>) -> Self {
+        Self::with_watch_options(config_dir, sink, WatchOptions::default())
+    }
+
+    pub fn with_watch_options(config_dir: impl Into<PathBuf>, sink: Arc<dyn EventSink>, watch_options: WatchOptions) -> Self {
+        let config = ConfigStore::new(config_dir);
+        let registry = config.load_registry();
+        Self {
+            config,
+            sink,
+            watch_options,
+            policy: PathPolicy::from_env(),
+            open_lock: Mutex::new(()),
+            active: RwLock::new(None),
+            registry_edit: Mutex::new(()),
+            registry: Mutex::new(registry),
+            active_id: Mutex::new(None),
+            last_search_warning: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// Erreur `shuttingDown` après `shutdown`.
+    fn ensure_running(&self) -> AppResult<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            Err(AppError::new(ErrorKind::ShuttingDown, "l'application se ferme : commande ignorée"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn config(&self) -> &ConfigStore {
+        &self.config
+    }
+
+    fn emit(&self, e: AppEvent) {
+        self.sink.emit(e);
+    }
+
+    fn warn(&self, workspace_id: Option<Uuid>, messages: Vec<String>) {
+        if !messages.is_empty() {
+            self.emit(AppEvent::StoreWarning(StoreWarning { workspace_id, messages }));
+        }
+    }
+
+    fn open_id(&self) -> Option<Uuid> {
+        *lock(&self.active_id)
+    }
+
+    fn registry_snapshot(&self) -> Registry {
+        lock(&self.registry).clone()
+    }
+
+    fn entry(&self, id: Uuid) -> AppResult<WorkspaceEntry> {
+        lock(&self.registry).get(id).cloned().ok_or_else(|| unknown_workspace(id))
+    }
+
+    fn info_for(&self, id: Uuid) -> AppResult<WorkspaceInfo> {
+        let entry = self.entry(id)?;
+        Ok(info(&entry, self.open_id()))
+    }
+
+    /// Sauvegarde `next` puis le substitue au registre en mémoire (seulement si
+    /// la sauvegarde a réussi). `registry_edit` doit être tenu.
+    fn commit_registry(&self, next: Registry) -> AppResult<()> {
+        self.config.save_registry(&next)?;
+        *lock(&self.registry) = next;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- registre
+
+    pub fn list_workspaces(&self) -> AppResult<Vec<WorkspaceInfo>> {
+        self.ensure_running()?;
+        let entries = self.registry_snapshot().workspaces;
+        let active = self.open_id();
+        Ok(entries.iter().map(|e| info(e, active)).collect())
+    }
+
+    /// Refuse un dossier imbriqué dans un workspace enregistré, ou qui en contient un.
+    fn check_nesting(reg: &Registry, root: &Path, except: Option<Uuid>) -> AppResult<()> {
+        for e in reg.workspaces.iter().filter(|e| Some(e.id) != except) {
+            if is_within(root, &e.root) || is_within(&e.root, root) {
+                return Err(AppError::new(
+                    ErrorKind::InvalidPath,
+                    format!(
+                        "{} est imbriqué avec le workspace « {} » ({}) : un workspace ne peut pas en contenir un autre",
+                        root.display(),
+                        e.name,
+                        e.root.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enregistre un workspace lu sur le disque. `registry_edit` tenu ; `reg` est
+    /// la copie de travail.
+    fn register(&self, mut reg: Registry, ws: Workspace) -> AppResult<WorkspaceInfo> {
+        if let Some(other) = reg.get(ws.id).cloned() {
+            if other.root.is_dir() {
+                return Err(AppError::new(
+                    ErrorKind::InvalidWorkspace,
+                    format!(
+                        "ce dossier a le même identifiant que le workspace « {} » ({}) : copie d'un workspace ?",
+                        other.name,
+                        other.root.display()
+                    ),
+                ));
+            }
+            // L'ancien dossier a disparu : le workspace a été déplacé.
+            Self::check_nesting(&reg, &ws.root, Some(ws.id))?;
+            let entry = reg.get_mut(ws.id).ok_or_else(|| unknown_workspace(ws.id))?;
+            entry.root = ws.root;
+            entry.name = ws.name;
+            entry.icon = ws.icon;
+            let entry = entry.clone();
+            self.commit_registry(reg)?;
+            return Ok(info(&entry, self.open_id()));
+        }
+        Self::check_nesting(&reg, &ws.root, None)?;
+        let entry = WorkspaceEntry { id: ws.id, name: ws.name, icon: ws.icon, root: ws.root };
+        reg.workspaces.push(entry.clone());
+        self.commit_registry(reg)?;
+        Ok(info(&entry, self.open_id()))
+    }
+
+    /// Ajoute un dossier existant. S'il n'a pas de `.note/workspace.json`,
+    /// celui-ci est écrit (id stable), nommé d'après le dossier. Un dossier
+    /// déjà enregistré renvoie son entrée (et son `workspace.json` reprend
+    /// l'id du registre s'il manquait).
+    pub fn add_existing_workspace(&self, path: &str) -> AppResult<WorkspaceInfo> {
+        self.ensure_running()?;
+        let root = normalize(path, true)?;
+        self.add_existing_root(root)
+    }
+
+    /// `root` déjà normalisé.
+    fn add_existing_root(&self, root: PathBuf) -> AppResult<WorkspaceInfo> {
+        require_dir(&root)?;
+        self.policy.check(&root)?;
+        let _edit = lock(&self.registry_edit);
+        let reg = self.registry_snapshot();
+        if let Some(existing) = reg.find_by_root(&root).cloned() {
+            if !is_workspace(&root) {
+                let mut ws = load_workspace(&root);
+                ws.id = existing.id;
+                ws.name.clone_from(&existing.name);
+                ws.icon.clone_from(&existing.icon);
+                update_workspace(&mut ws)?;
+            }
+            return Ok(info(&existing, self.open_id()));
+        }
+        // Validation complète avant d'écrire quoi que ce soit dans le dossier.
+        let mut ws = load_workspace(&root);
+        if let Some(other) = reg.get(ws.id)
+            && other.root.is_dir()
+        {
+            return Err(AppError::new(
+                ErrorKind::InvalidWorkspace,
+                format!(
+                    "ce dossier a le même identifiant que le workspace « {} » ({}) : copie d'un workspace ?",
+                    other.name,
+                    other.root.display()
+                ),
+            ));
+        }
+        // `ws.id` exclu : entrée d'un workspace déplacé (ancien dossier disparu).
+        Self::check_nesting(&reg, &root, Some(ws.id))?;
+        if !is_workspace(&root) {
+            update_workspace(&mut ws)?;
+        }
+        self.register(reg, ws)
+    }
+
+    /// Crée (au besoin) le dossier et l'initialise en workspace. Un dossier qui
+    /// est déjà un workspace est simplement ajouté. Tout est validé avant de
+    /// créer quoi que ce soit.
+    pub fn create_workspace(&self, path: &str, name: &str) -> AppResult<WorkspaceInfo> {
+        self.ensure_running()?;
+        let root = normalize(path, false)?;
+        if root.exists() && !root.is_dir() {
+            return Err(AppError::new(ErrorKind::InvalidPath, format!("{} n'est pas un dossier", root.display())));
+        }
+        self.policy.check(&root)?;
+        if root.is_dir() && is_workspace(&root) {
+            return self.add_existing_root(root);
+        }
+        let _edit = lock(&self.registry_edit);
+        let reg = self.registry_snapshot();
+        if let Some(existing) = reg.find_by_root(&root) {
+            return Err(AppError::new(
+                ErrorKind::InvalidPath,
+                format!("{} est déjà le workspace « {} »", root.display(), existing.name),
+            ));
+        }
+        Self::check_nesting(&reg, &root, None)?;
+        std::fs::create_dir_all(&root)?;
+        let name = if name.trim().is_empty() { folder_name(&root) } else { name.trim().to_string() };
+        let ws = init_workspace(&root, &name)?;
+        self.register(reg, ws)
+    }
+
+    /// Retire du registre (le dossier n'est pas touché). Si c'est l'actif, il
+    /// est fermé (après attente des commandes en vol), seulement une fois le
+    /// registre sauvegardé.
+    pub fn remove_workspace(&self, id: Uuid) -> AppResult<()> {
+        self.ensure_running()?;
+        // `open_lock` empêche toute bascule entre la sauvegarde et la fermeture ;
+        // `active` n'est pris qu'après la sauvegarde (pas d'attente d'I/O sous lui).
+        let _open = lock(&self.open_lock);
+        {
+            let _edit = lock(&self.registry_edit);
+            let mut next = self.registry_snapshot();
+            if next.get(id).is_none() {
+                return Err(unknown_workspace(id));
+            }
+            next.workspaces.retain(|w| w.id != id);
+            if next.active_id == Some(id) {
+                next.active_id = None;
+            }
+            self.commit_registry(next)?;
+        }
+        let mut slot = write(&self.active);
+        let closed = if slot.as_ref().is_some_and(|a| a.id == id) {
+            *lock(&self.active_id) = None;
+            drop(slot.take());
+            true
+        } else {
+            false
+        };
+        drop(slot);
+        self.config.delete_session(id);
+        if closed {
+            self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged { workspace: None }));
+        }
+        Ok(())
+    }
+
+    /// Renommage / icône : `.note/workspace.json` puis registre. Si la
+    /// sauvegarde du registre échoue, `workspace.json` est restauré à
+    /// l'identique (ou supprimé s'il n'existait pas). Émet `workspace-updated`
+    /// (jamais `workspace-changed` : l'actif ne change pas).
+    fn edit_workspace(&self, id: Uuid, f: impl Fn(&mut String, &mut String)) -> AppResult<WorkspaceInfo> {
+        self.ensure_running()?;
+        let entry = {
+            let _edit = lock(&self.registry_edit);
+            let mut next = self.registry_snapshot();
+            let entry = next.get_mut(id).ok_or_else(|| unknown_workspace(id))?;
+            f(&mut entry.name, &mut entry.icon);
+            let entry = entry.clone();
+            let ws_file = entry.root.join(".note").join("workspace.json");
+            let mut backup: Option<Option<Vec<u8>>> = None;
+            if entry.root.is_dir() {
+                backup = Some(std::fs::read(&ws_file).ok());
+                let mut ws = read_workspace(&entry.root).unwrap_or_else(|| load_workspace(&entry.root));
+                ws.id = id;
+                f(&mut ws.name, &mut ws.icon);
+                update_workspace(&mut ws)?;
+            }
+            if let Err(e) = self.commit_registry(next) {
+                match backup {
+                    Some(Some(bytes)) => {
+                        let _ = std::fs::write(&ws_file, bytes);
+                    }
+                    Some(None) => {
+                        let _ = std::fs::remove_file(&ws_file);
+                    }
+                    None => {}
+                }
+                return Err(e);
+            }
+            entry
+        };
+        let info = info(&entry, self.open_id());
+        self.emit(AppEvent::WorkspaceUpdated(WorkspaceUpdated { workspace: info.clone() }));
+        Ok(info)
+    }
+
+    /// Renomme (registre + `.note/workspace.json` si le dossier est présent).
+    pub fn rename_workspace(&self, id: Uuid, name: &str) -> AppResult<WorkspaceInfo> {
+        let name = non_empty(name, "nom")?;
+        self.edit_workspace(id, |n, _| n.clone_from(&name))
+    }
+
+    pub fn set_workspace_icon(&self, id: Uuid, icon: &str) -> AppResult<WorkspaceInfo> {
+        let icon = non_empty(icon, "icône")?;
+        self.edit_workspace(id, |_, i| i.clone_from(&icon))
+    }
+
+    // ------------------------------------------------------- workspace actif
+
+    /// Ouvre le workspace `entry` (rien n'est encore publié). Renvoie aussi les
+    /// avertissements d'ouverture, à émettre après `workspace-changed`.
+    fn open(&self, entry: &WorkspaceEntry) -> AppResult<(ActiveWorkspace, Vec<String>)> {
+        require_dir(&entry.root)?;
+        let id = entry.id;
+        let gate = Arc::new(CallbackGate::default());
+        let gated: Arc<dyn EventSink> = Arc::new(GatedSink { inner: Arc::clone(&self.sink), gate: Arc::clone(&gate) });
+        let opened = open_index(&entry.root);
+        let indexer = opened.index.map(|ix| {
+            let sink = Arc::clone(&gated);
+            // Même erreur répétée (index cassé, une par lot) : signalée une fois.
+            let last = Mutex::new(None::<String>);
+            let on_error: ErrorCallback = Arc::new(move |message| {
+                if lock(&last).replace(message.clone()).as_ref() != Some(&message) {
+                    sink.emit(AppEvent::StoreWarning(StoreWarning { workspace_id: Some(id), messages: vec![message] }));
+                }
+            });
+            Arc::new(TantivyIndexer::spawn(ix, Some(on_error)))
+        });
+        let store_indexer = indexer.as_ref().map(|ix| Arc::clone(ix) as Arc<dyn note_core::SearchIndexer>);
+        let store = match FsPageStore::open_with(&entry.root, StoreOptions { indexer: store_indexer, ..StoreOptions::default() }) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                gate.closed.store(true, Ordering::SeqCst);
+                return Err(e.into());
+            }
+        };
+        let mut messages: Vec<String> = opened.warning.into_iter().collect();
+        let weak = Arc::downgrade(&store);
+        let sink = Arc::clone(&gated);
+        let cb_gate = Arc::clone(&gate);
+        let watcher = match store.watch(self.watch_options.clone(), move |events| {
+            // Refusé si le workspace est en cours de fermeture ; sinon compté
+            // jusqu'à la fin (la fermeture l'attend).
+            let Some(_in_flight) = cb_gate.enter() else { return };
+            handle_watch_events(&weak, sink.as_ref(), id, &events);
+        }) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                // L'app reste utilisable sans rechargement automatique.
+                messages.push(format!("changements faits hors de l'app non suivis : {e}"));
+                None
+            }
+        };
+        messages.extend(drain_warnings(&store));
+        Ok((ActiveWorkspace { id, store, indexer, watcher, gate }, messages))
+    }
+
+    /// Mémorise l'actif dans le registre. L'état en mémoire fait foi : en cas
+    /// d'échec de sauvegarde, le registre en mémoire est quand même mis à jour
+    /// et l'erreur renvoyée (pour un `store-warning`).
+    fn persist_active(&self, id: Option<Uuid>) -> AppResult<()> {
+        let _edit = lock(&self.registry_edit);
+        let mut next = self.registry_snapshot();
+        next.active_id = id;
+        let saved = self.config.save_registry(&next);
+        *lock(&self.registry) = next;
+        saved
+    }
+
+    /// Change de workspace actif : attend les commandes en vol, ferme l'ancien
+    /// (watcher, index) puis ouvre le nouveau. En cas d'échec d'ouverture,
+    /// l'ancien est rouvert et l'erreur renvoyée. Si seule la mémorisation du
+    /// choix échoue, la bascule est conservée : `workspace-changed` puis
+    /// `store-warning` (le choix ne survivra pas à un redémarrage).
+    pub fn set_active_workspace(&self, id: Uuid) -> AppResult<WorkspaceInfo> {
+        let _open = lock(&self.open_lock);
+        self.ensure_running()?;
+        let entry = self.entry(id)?;
+        if self.open_id() == Some(id) {
+            return self.info_for(id);
+        }
+        require_dir(&entry.root)?;
+        let mut slot = write(&self.active);
+        let previous = slot.take().map(|old| old.id);
+        *lock(&self.active_id) = None;
+        *lock(&self.last_search_warning) = None;
+        // `slot.take()` a fermé l'ancien (drop) : plus aucun événement de sa part.
+        match self.open(&entry) {
+            Ok((ws, messages)) => {
+                *slot = Some(ws);
+                *lock(&self.active_id) = Some(id);
+                drop(slot);
+                let persisted = self.persist_active(Some(id));
+                let info = self.info_for(id)?;
+                self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged { workspace: Some(info.clone()) }));
+                self.warn(Some(id), messages);
+                if let Err(e) = persisted {
+                    self.warn(
+                        Some(id),
+                        vec![format!("workspace actif non mémorisé (il ne sera pas rouvert au prochain lancement) : {e}")],
+                    );
+                }
+                Ok(info)
+            }
+            Err(e) => {
+                let back = previous.and_then(|p| self.entry(p).ok()).and_then(|p| self.open(&p).ok());
+                let mut reopened = None;
+                if let Some((ws, messages)) = back {
+                    let pid = ws.id;
+                    *slot = Some(ws);
+                    *lock(&self.active_id) = Some(pid);
+                    reopened = Some((pid, messages));
+                }
+                drop(slot);
+                let workspace = reopened.as_ref().and_then(|(p, _)| self.info_for(*p).ok());
+                self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged { workspace }));
+                if let Some((pid, messages)) = reopened {
+                    self.warn(Some(pid), messages);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Ouvre le workspace actif du registre si rien n'est ouvert.
+    fn ensure_open(&self) -> AppResult<()> {
+        let _open = lock(&self.open_lock);
+        // Sous `open_lock` : après `shutdown`, jamais de réouverture implicite.
+        self.ensure_running()?;
+        let mut slot = write(&self.active);
+        if slot.is_some() {
+            return Ok(());
+        }
+        let id = lock(&self.registry).active_id.ok_or_else(AppError::no_active)?;
+        let entry = self.entry(id)?;
+        let (ws, messages) = self.open(&entry)?;
+        *slot = Some(ws);
+        *lock(&self.active_id) = Some(id);
+        drop(slot);
+        let info = self.info_for(id)?;
+        self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged { workspace: Some(info) }));
+        self.warn(Some(id), messages);
+        Ok(())
+    }
+
+    /// Exécute `f` sur le workspace actif, qui doit être `expected`. Le verrou
+    /// de lecture est tenu pendant tout `f` (une seule acquisition : `f` ne
+    /// doit pas rappeler une méthode publique d'`AppCore`).
+    pub fn with_active<T>(&self, expected: Uuid, f: impl FnOnce(&ActiveWorkspace) -> AppResult<T>) -> AppResult<T> {
+        self.ensure_running()?;
+        for attempt in 0..2 {
+            {
+                let guard = read(&self.active);
+                match guard.as_ref() {
+                    Some(ws) if ws.id == expected => return f(ws),
+                    Some(ws) => return Err(workspace_changed(expected, Some(ws.id))),
+                    None => {}
+                }
+            }
+            if attempt == 0 {
+                let registered = lock(&self.registry).active_id;
+                match registered {
+                    None => return Err(AppError::no_active()),
+                    Some(r) if r != expected => return Err(workspace_changed(expected, Some(r))),
+                    Some(_) => self.ensure_open()?,
+                }
+            }
+        }
+        Err(AppError::no_active())
+    }
+
+    /// Workspace actif (`None` si aucun n'est choisi) ; l'ouvre si besoin.
+    /// Erreur `workspaceMissing` si son dossier a disparu.
+    pub fn get_active_workspace(&self) -> AppResult<Option<WorkspaceInfo>> {
+        self.ensure_running()?;
+        if self.open_id().is_none() {
+            if lock(&self.registry).active_id.is_none() {
+                return Ok(None);
+            }
+            self.ensure_open()?;
+        }
+        match self.open_id() {
+            Some(id) => self.info_for(id).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Ferme proprement le workspace actif (fin de l'application) : attend les
+    /// commandes en vol, arrête le watcher, applique la file de l'indexeur.
+    /// Idempotent ; ensuite toute commande échoue (`shuttingDown`).
+    pub fn shutdown(&self) {
+        let _open = lock(&self.open_lock);
+        self.closed.store(true, Ordering::SeqCst);
+        let mut slot = write(&self.active);
+        *lock(&self.active_id) = None;
+        drop(slot.take());
+    }
+
+    // ----------------------------------------------------------------- pages
+
+    /// Après une mutation : pages réécrites (liens), avertissements, arbre.
+    fn after_mutation(&self, ws: &ActiveWorkspace, tree_changed: bool) {
+        let rewritten = ws.store.take_changed_pages();
+        if !rewritten.is_empty() {
+            self.emit(AppEvent::PagesRewritten(PagesRewritten { workspace_id: ws.id, ids: rewritten }));
+        }
+        self.warn(Some(ws.id), drain_warnings(&ws.store));
+        if tree_changed {
+            self.emit(AppEvent::TreeChanged(TreeChanged { workspace_id: ws.id, external: false }));
+        }
+    }
+
+    fn mutate<T>(
+        &self,
+        expected: Uuid,
+        tree_changed: bool,
+        f: impl FnOnce(&FsPageStore) -> note_core::Result<T>,
+    ) -> AppResult<T> {
+        self.with_active(expected, |ws| {
+            let res = f(&ws.store);
+            self.after_mutation(ws, tree_changed && res.is_ok());
+            Ok(res?)
+        })
+    }
+
+    /// Écriture du contenu/de l'icône d'une page existante. Si la page a disparu du
+    /// disque, le store s'est resynchronisé et renvoie `NotFound` : l'arbre est alors
+    /// signalé comme changé hors de l'app (le watcher peut ne pas l'avoir encore fait).
+    fn write_existing<T>(
+        &self,
+        expected: Uuid,
+        tree_changed: bool,
+        f: impl FnOnce(&FsPageStore) -> note_core::Result<T>,
+    ) -> AppResult<T> {
+        self.with_active(expected, |ws| {
+            let res = f(&ws.store);
+            self.after_mutation(ws, tree_changed && res.is_ok());
+            if matches!(res, Err(note_core::CoreError::NotFound(_))) {
+                self.emit(AppEvent::TreeChanged(TreeChanged { workspace_id: ws.id, external: true }));
+            }
+            Ok(res?)
+        })
+    }
+
+    fn query<T>(&self, expected: Uuid, f: impl FnOnce(&FsPageStore) -> note_core::Result<T>) -> AppResult<T> {
+        self.with_active(expected, |ws| Ok(f(&ws.store)?))
+    }
+
+    pub fn tree(&self, ws: Uuid) -> AppResult<Vec<TreeNode>> {
+        Ok(self.query(ws, |s| s.tree())?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn get_page(&self, ws: Uuid, id: Uuid) -> AppResult<Page> {
+        self.query(ws, |s| s.get_page(id)).map(Into::into)
+    }
+
+    pub fn create_page(&self, ws: Uuid, parent: Option<Uuid>, title: &str) -> AppResult<Page> {
+        self.mutate(ws, true, |s| s.create_page(parent, title, false)).map(Into::into)
+    }
+
+    pub fn create_folder(&self, ws: Uuid, parent: Option<Uuid>, title: &str) -> AppResult<Page> {
+        self.mutate(ws, true, |s| s.create_page(parent, title, true)).map(Into::into)
+    }
+
+    pub fn update_content(&self, ws: Uuid, id: Uuid, content: &str) -> AppResult<PageMeta> {
+        self.write_existing(ws, false, |s| s.update_content(id, content)).map(Into::into)
+    }
+
+    pub fn update_icon(&self, ws: Uuid, id: Uuid, icon: &str) -> AppResult<PageMeta> {
+        let icon = non_empty(icon, "icône")?;
+        self.write_existing(ws, true, |s| s.update_icon(id, &icon)).map(Into::into)
+    }
+
+    pub fn rename_page(&self, ws: Uuid, id: Uuid, title: &str) -> AppResult<PageMeta> {
+        self.mutate(ws, true, |s| s.rename(id, title)).map(Into::into)
+    }
+
+    pub fn move_page(&self, ws: Uuid, id: Uuid, new_parent: Option<Uuid>, index: u32) -> AppResult<PageMeta> {
+        self.mutate(ws, true, |s| s.move_page(id, new_parent, index as usize)).map(Into::into)
+    }
+
+    pub fn reorder(&self, ws: Uuid, parent: Option<Uuid>, ordered: &[Uuid]) -> AppResult<()> {
+        self.mutate(ws, true, |s| s.reorder(parent, ordered))
+    }
+
+    /// Ce que supprimerait `delete_page` (aucune écriture).
+    pub fn delete_preview(&self, ws: Uuid, id: Uuid) -> AppResult<DeletePreview> {
+        self.query(ws, |s| s.delete_preview(id)).map(Into::into)
+    }
+
+    pub fn delete_page(&self, ws: Uuid, id: Uuid) -> AppResult<Vec<Uuid>> {
+        self.mutate(ws, true, |s| s.delete(id))
+    }
+
+    pub fn favorites(&self, ws: Uuid) -> AppResult<Vec<PageMeta>> {
+        Ok(self.query(ws, |s| s.favorites())?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn toggle_favorite(&self, ws: Uuid, id: Uuid) -> AppResult<bool> {
+        self.mutate(ws, true, |s| s.toggle_favorite(id))
+    }
+
+    /// Recherche plein texte (tantivy, avec plages à surligner). Sans index, ou
+    /// si tantivy échoue, recherche de repli (sous-chaîne insensible à la
+    /// casse, sans surlignage) ; l'échec n'est signalé (`store-warning`) que
+    /// lorsqu'il change, pas à chaque frappe.
+    pub fn search(&self, ws: Uuid, query: &str, limit: Option<u32>) -> AppResult<Vec<SearchHit>> {
+        let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT) as usize;
+        self.with_active(ws, |a| {
+            let Some(ix) = &a.indexer else {
+                // Store ouvert sans indexer : `PageStore::search` est la recherche de repli du coeur.
+                return Ok(a.store.search(query, limit)?.into_iter().map(Into::into).collect());
+            };
+            match ix.search_hits(query, limit) {
+                Ok(hits) => {
+                    *lock(&self.last_search_warning) = None;
+                    Ok(hits.into_iter().map(Into::into).collect())
+                }
+                Err(message) => {
+                    let message = format!("recherche simplifiée (index indisponible : {message})");
+                    let new = lock(&self.last_search_warning).replace(message.clone()).as_ref() != Some(&message);
+                    if new {
+                        self.warn(Some(a.id), vec![message]);
+                    }
+                    Ok(substring_search(&a.store.index_docs()?, query, limit))
+                }
+            }
+        })
+    }
+
+    // ------------------------------------------------- liens, récents, navigation
+
+    pub fn outgoing_links(&self, ws: Uuid, id: Uuid) -> AppResult<Vec<PageLink>> {
+        Ok(self.query(ws, |s| s.outgoing_links(id))?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn backlinks(&self, ws: Uuid, id: Uuid) -> AppResult<Vec<Backlink>> {
+        Ok(self.query(ws, |s| s.backlinks(id))?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn resolve_link(&self, ws: Uuid, from: Uuid, raw: &str) -> AppResult<Option<Uuid>> {
+        self.query(ws, |s| s.resolve_link(from, raw))
+    }
+
+    pub fn mark_opened(&self, ws: Uuid, id: Uuid) -> AppResult<()> {
+        self.mutate(ws, false, |s| s.mark_opened(id))
+    }
+
+    pub fn recent(&self, ws: Uuid, limit: Option<u32>) -> AppResult<Vec<RecentPage>> {
+        let limit = limit.unwrap_or(DEFAULT_RECENT_LIMIT).clamp(1, MAX_SEARCH_LIMIT) as usize;
+        Ok(self.query(ws, |s| s.recent(limit))?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn breadcrumb(&self, ws: Uuid, id: Uuid) -> AppResult<Vec<PageMeta>> {
+        Ok(self.query(ws, |s| s.breadcrumb(id))?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn create_quick_note(&self, ws: Uuid, parent: Option<Uuid>) -> AppResult<Page> {
+        self.mutate(ws, true, |s| s.create_quick_note(parent)).map(Into::into)
+    }
+
+    // ---------------------------------------------------------- commentaires
+
+    pub fn list_comments(&self, ws: Uuid, page: Uuid) -> AppResult<Vec<CommentThread>> {
+        Ok(self.query(ws, |s| s.list_comments(page))?.into_iter().map(Into::into).collect())
+    }
+
+    pub fn add_comment_thread(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        anchor: CommentAnchor,
+        body: &str,
+        author: Option<&str>,
+    ) -> AppResult<CommentThread> {
+        let body = non_empty(body, "commentaire")?;
+        self.mutate(ws, false, |s| s.add_comment_thread(page, anchor.into(), &body, author)).map(Into::into)
+    }
+
+    pub fn reply_comment(&self, ws: Uuid, page: Uuid, thread: Uuid, body: &str, author: Option<&str>) -> AppResult<CommentMessage> {
+        let body = non_empty(body, "commentaire")?;
+        self.mutate(ws, false, |s| s.reply_comment(page, thread, &body, author)).map(Into::into)
+    }
+
+    pub fn edit_comment(&self, ws: Uuid, page: Uuid, thread: Uuid, message: Uuid, body: &str) -> AppResult<CommentMessage> {
+        let body = non_empty(body, "commentaire")?;
+        self.mutate(ws, false, |s| s.edit_comment(page, thread, message, &body)).map(Into::into)
+    }
+
+    pub fn set_thread_resolved(&self, ws: Uuid, page: Uuid, thread: Uuid, resolved: bool) -> AppResult<CommentThread> {
+        self.mutate(ws, false, |s| s.set_thread_resolved(page, thread, resolved)).map(Into::into)
+    }
+
+    pub fn delete_comment(&self, ws: Uuid, page: Uuid, thread: Uuid, message: Uuid) -> AppResult<()> {
+        self.mutate(ws, false, |s| s.delete_comment(page, thread, message))
+    }
+
+    pub fn delete_thread(&self, ws: Uuid, page: Uuid, thread: Uuid) -> AppResult<()> {
+        self.mutate(ws, false, |s| s.delete_thread(page, thread))
+    }
+
+    // ------------------------------------------------------ réglages / session
+
+    pub fn get_settings(&self) -> AppResult<Settings> {
+        self.ensure_running()?;
+        Ok(self.config.load_settings())
+    }
+
+    pub fn set_settings(&self, settings: Settings) -> AppResult<Settings> {
+        self.ensure_running()?;
+        self.config.save_settings(settings)
+    }
+
+    /// Session du workspace `ws`, qui doit être l'actif (pages disparues retirées).
+    pub fn get_session(&self, ws: Uuid) -> AppResult<SessionState> {
+        self.with_active(ws, |a| {
+            let exists: HashSet<Uuid> = a.store.list_pages()?.into_iter().map(|m| m.id).collect();
+            Ok(self.config.load_session(a.id).filtered(&exists))
+        })
+    }
+
+    /// Enregistre la session du workspace `ws` (n'importe quel workspace
+    /// enregistré : le front peut sauver la session de l'ancien workspace
+    /// pendant une bascule).
+    pub fn set_session(&self, ws: Uuid, session: SessionState) -> AppResult<SessionState> {
+        self.ensure_running()?;
+        self.entry(ws)?;
+        self.config.save_session(ws, session)
+    }
+}
+
+/// Avertissements du store et erreur d'indexer synchrone éventuelle (consommés).
+fn drain_warnings(store: &FsPageStore) -> Vec<String> {
+    let mut messages = store.take_warnings();
+    messages.extend(store.take_indexer_error().map(|e| format!("index de recherche : {e}")));
+    messages
+}
+
+/// Repli quand tantivy échoue en cours de route (celui de `note-core` n'est
+/// pas public) : sous-chaîne insensible à la casse, titre avant contenu.
+fn substring_search(docs: &[note_core::IndexDoc], query: &str, limit: usize) -> Vec<SearchHit> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<SearchHit> = docs
+        .iter()
+        .filter_map(|d| {
+            let in_title = d.title.to_lowercase().contains(&needle);
+            let line = d.content.lines().find(|l| l.to_lowercase().contains(&needle));
+            if !in_title && line.is_none() {
+                return None;
+            }
+            let score = f32::from(u8::from(in_title)) * 2.0 + f32::from(u8::from(line.is_some()));
+            let snippet: String = line.unwrap_or("").trim().chars().take(160).collect();
+            Some(SearchHit {
+                id: d.id,
+                title: d.title.clone(),
+                relative_path: d.relative_path.clone(),
+                snippet,
+                score,
+                highlights: Vec::new(),
+            })
+        })
+        .collect();
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
+    hits.truncate(limit);
+    hits
+}
+
+/// Réaction aux changements disque (thread du watcher) : resynchronise le store
+/// puis prévient le front. Ne prend aucun verrou d'`AppCore`.
+pub(crate) fn handle_watch_events(store: &Weak<FsPageStore>, sink: &dyn EventSink, workspace_id: Uuid, events: &[WatchEvent]) {
+    let Some(store) = store.upgrade() else { return };
+    let tree_changed = events.iter().any(|e| matches!(e, WatchEvent::TreeChanged));
+    let mut emit_tree = tree_changed;
+    let mut messages = Vec::new();
+    if tree_changed && let Err(e) = store.reload() {
+        messages.push(format!("rechargement du workspace impossible : {e}"));
+    }
+    let mut pages = Vec::new();
+    for ev in events {
+        let WatchEvent::PageChanged { id, path } = ev else { continue };
+        let resolved = if tree_changed {
+            store.id_for_path(path).ok().flatten()
+        } else {
+            match store.refresh_path(path) {
+                Ok(r) => r,
+                Err(e) => {
+                    messages.push(format!("relecture de {path} impossible : {e}"));
+                    None
+                }
+            }
+        };
+        if resolved != *id {
+            // Id changé ou fichier inconnu : `refresh_path` a tout rechargé.
+            emit_tree = true;
+        }
+        pages.push(PageChanged { workspace_id, id: resolved.or(*id), path: path.clone() });
+    }
+    if emit_tree {
+        sink.emit(AppEvent::TreeChanged(TreeChanged { workspace_id, external: true }));
+    }
+    for p in pages {
+        sink.emit(AppEvent::PageChanged(p));
+    }
+    messages.extend(drain_warnings(&store));
+    if !messages.is_empty() {
+        sink.emit(AppEvent::StoreWarning(StoreWarning { workspace_id: Some(workspace_id), messages }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2 : la fermeture attend la fin d'un callback en vol, puis refuse les suivants.
+    #[test]
+    fn closing_waits_for_in_flight_callback() {
+        let gate = Arc::new(CallbackGate::default());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let cb = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let guard = gate.enter().expect("ouvert");
+                entered_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                drop(guard);
+                Instant::now()
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(gate.close_and_wait(Duration::from_secs(5)));
+        let closed_at = Instant::now();
+        let cb_done_at = cb.join().unwrap();
+        assert!(cb_done_at <= closed_at, "fermeture terminée après la fin du callback");
+        assert!(gate.enter().is_none(), "plus de callback après fermeture");
+        assert!(!gate.is_open());
+
+        // Attente bornée : un callback bloqué n'empêche pas la fermeture indéfiniment.
+        let stuck = Arc::new(CallbackGate::default());
+        let _held = stuck.enter().unwrap();
+        assert!(!stuck.close_and_wait(Duration::from_millis(50)));
+    }
+}

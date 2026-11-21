@@ -1,0 +1,802 @@
+<script lang="ts">
+  // Une colonne : la page de l'onglet (variant « main ») ou un panneau empilé (« stacked »).
+  import { onDestroy, untrack } from "svelte";
+  import { app, type Draft } from "../lib/app.svelte";
+  import { ApiError, call, commands, DEFAULT_FOLDER_ICON, DEFAULT_PAGE_ICON, errorText, isDefaultIcon, isKind } from "../lib/api";
+  import type { ErrorKind } from "../lib/api";
+  import type { Backlink, CommentThread, Page, PageMeta } from "../lib/api";
+  import { locateAnchor, makeAnchor } from "../lib/anchors";
+  import { Autosaver, type AutosaveState } from "../lib/autosave";
+  import { shouldApplyLive } from "../lib/sync";
+  import { needsCheck, shouldKeepDraft } from "../lib/drafts";
+  import { MarkdownEditor, type SelectionInfo } from "../lib/markdown/editor";
+  import { editedLabel } from "../lib/time";
+  import EmojiPicker from "./EmojiPicker.svelte";
+  import FormatPill from "./FormatPill.svelte";
+  import PageIcon from "./PageIcon.svelte";
+  import Svg from "./Svg.svelte";
+
+  let {
+    pageId,
+    column,
+    variant,
+  }: { pageId: string; column: number; variant: "main" | "stacked" } = $props();
+
+  const token = Math.random();
+  const W = app.W!;
+  let page = $state<Page | null>(null);
+  let missing = $state<string | null>(null);
+  let crumbs = $state<PageMeta[]>([]);
+  let backlinks = $state<Backlink[]>([]);
+  let threads = $state<CommentThread[]>([]);
+  let conflict = $state(false);
+  let saveState = $state<AutosaveState>("idle");
+  let saveError = $state<string | null>(null);
+  let saveErrorKind: ErrorKind | null = null;
+  let sel = $state<SelectionInfo | null>(null);
+  let picker = $state(false);
+  let host = $state<HTMLDivElement | null>(null);
+  let scroller = $state<HTMLDivElement | null>(null);
+  let titleEl = $state<HTMLHeadingElement | null>(null);
+  let editor: MarkdownEditor | null = null;
+
+  // Dernières métadonnées connues : si la page manque un instant dans l'arbre
+  // (fichier supprimé puis recréé), on garde son titre et son icône actuels
+  // plutôt que ceux du chargement initial (périmés après un renommage).
+  let lastMeta = $state<PageMeta | null>(null);
+  $effect(() => {
+    const m = app.meta(pageId);
+    if (m) lastMeta = m;
+  });
+  const meta = $derived(app.meta(pageId) ?? lastMeta ?? undefined);
+  const title = $derived(meta?.title ?? page?.title ?? "");
+  const icon = $derived(meta?.icon ?? page?.icon ?? "");
+  const isFolder = $derived(meta?.isFolder ?? page?.isFolder ?? false);
+  const isFav = $derived(meta?.isFavorite ?? false);
+  const openThreads = $derived(threads.filter((t) => !t.resolved));
+  const crumbText = $derived(crumbs.length ? crumbs.map((c) => c.title).join(" / ") : isFav ? "Épinglées" : (app.ws?.name ?? ""));
+  const sources = $derived([...new Map(backlinks.map((b) => [b.source.id, b])).values()]);
+  const children = $derived(isFolder ? (app.index.get(pageId)?.children ?? []) : []);
+
+  const saver = new Autosaver(
+    async (text) => {
+      const m = await call(commands.updateContent(W, pageId, text));
+      saveError = null;
+      saveErrorKind = null;
+      if (page) page = { ...page, updatedAt: m.updatedAt };
+      diskText = text;
+      app.publishLive(pageId, text, token);
+      liveSeen = app.liveSeq;
+    },
+    {
+      delay: 700,
+      onStateChange: (s) => (saveState = s),
+      onError: (e) => {
+        // C3 : l'espace actif a changé avant l'envoi : ne pas faire comme si c'était enregistré.
+        if (isKind(e, "workspaceChanged")) {
+          saveError = "l'espace de travail a changé avant l'enregistrement de cette page";
+          app.toast("warn", `« ${title} » : modification non enregistrée, l'espace de travail a changé pendant l'envoi.`);
+          return;
+        }
+        saveError = errorText(e);
+        saveErrorKind = e instanceof ApiError ? e.kind : "internal";
+        if (isKind(e, "notFound")) {
+          // F1 : le fichier peut n'avoir disparu qu'un instant (git checkout…) :
+          // texte gardé, article affiché ; la disparition est vérifiée avant tout retrait.
+          saveError = "le fichier de cette page a disparu du disque (vérification en cours ; votre texte est gardé)";
+          app.draftKeeper.check(pageId);
+        }
+      },
+    },
+  );
+  saver.key = untrack(() => pageId); // colonne recréée si la page change (clé id:index)
+  app.savers.add(saver);
+  app.abandoned.delete(untrack(() => pageId)); // page rouverte : ses brouillons comptent à nouveau
+  // B2 : dernière diffusion de `liveText` déjà prise en compte par ce panneau.
+  let liveSeen = app.liveSeq;
+  /** Dernier contenu connu sur le disque (chargé ou enregistré par ce panneau). */
+  let diskText: string | null = null;
+
+  async function loadAll(first: boolean) {
+    try {
+      const seq = app.liveSeq;
+      const [p, bc, bl, th] = await Promise.all([
+        call(commands.getPage(W, pageId)),
+        call(commands.breadcrumb(W, pageId)),
+        call(commands.backlinks(W, pageId)),
+        call(commands.listComments(W, pageId)),
+      ]);
+      page = p;
+      diskText = p.content;
+      liveSeen = Math.max(liveSeen, seq); // le disque fait foi à partir d'ici
+      crumbs = bc;
+      backlinks = bl;
+      threads = th;
+      missing = null;
+      if (editor && !first) editor.setText(p.content);
+      applyComments();
+    } catch (e) {
+      if (isKind(e, "workspaceChanged")) return;
+      if (isKind(e, "notFound")) missing = "Cette page n'existe plus.";
+      else app.handle(e);
+    }
+  }
+
+  async function reloadContent() {
+    try {
+      const seq = app.liveSeq;
+      const p = await call(commands.getPage(W, pageId));
+      page = p;
+      diskText = p.content;
+      liveSeen = Math.max(liveSeen, seq);
+      missing = null; // F1 : page de nouveau là
+      editor?.setText(p.content);
+      conflict = false;
+      applyComments();
+    } catch (e) {
+      if (isKind(e, "notFound")) {
+        missing = "Cette page n'existe plus.";
+        app.draftKeeper.check(pageId);
+      } else app.handle(e);
+    }
+  }
+
+  async function refreshSide() {
+    try {
+      const [bc, bl] = await Promise.all([call(commands.breadcrumb(W, pageId)), call(commands.backlinks(W, pageId))]);
+      crumbs = bc;
+      backlinks = bl;
+    } catch (e) {
+      if (!isKind(e, "notFound")) app.handle(e);
+    }
+  }
+
+  async function refreshComments() {
+    try {
+      threads = await call(commands.listComments(W, pageId));
+      applyComments();
+    } catch (e) {
+      app.handle(e);
+    }
+  }
+
+  function applyComments() {
+    if (!editor) return;
+    const text = editor.lfText; // positions CodeMirror (fins de ligne LF)
+    const ranges = [];
+    for (const t of threads) {
+      if (t.resolved) continue;
+      const r = locateAnchor(text, t.anchor);
+      if (r) ranges.push({ ...r, threadId: t.id });
+    }
+    editor.setComments(ranges);
+  }
+
+  void loadAll(true);
+
+  // Création de l'éditeur une fois la page chargée.
+  $effect(() => {
+    if (!host || !page || editor) return;
+    const p = untrack(() => page!);
+    // C-a : un panneau précédent de cette page a été détruit avec du texte non
+    // enregistré (conflit / échec) : le reprendre, avec son bandeau.
+    const draft = untrack(() => app.takeDraft(pageId));
+    editor = new MarkdownEditor(host, {
+      doc: draft ? draft.text : p.content,
+      mode: untrack(() => app.mode),
+      spellcheck: untrack(() => app.settings.spellcheckEnabled),
+      lang: untrack(() => app.settings.spellcheckLanguage),
+      readOnly: untrack(() => app.switching),
+      onChange: (text) => saver.schedule(text),
+      onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
+      onSelection: (info) => (sel = info),
+      onCommentClick: (id) => app.openComments(pageId, id),
+    });
+    if (draft) adoptDraft(draft, false);
+    applyComments();
+  });
+
+  /** Remet un brouillon gardé dans ce panneau : texte local + même état (conflit ou échec). */
+  function adoptDraft(d: Draft, replaceText: boolean) {
+    if (!editor) return;
+    if (replaceText) editor.setText(d.text);
+    if (d.conflict) {
+      saver.suspend();
+      saver.schedule(d.text); // gardé, pas envoyé
+      conflict = true;
+    } else {
+      saveError = d.error;
+      saver.schedule(d.text); // nouvel essai
+    }
+  }
+
+  // Brouillon arrivé après le montage (le flush de l'ancien panneau a échoué plus tard).
+  $effect(() => {
+    if (!app.drafts[pageId] || !editor) return;
+    untrack(() => {
+      if (saver.dirty) return;
+      const d = app.takeDraft(pageId);
+      if (d) adoptDraft(d, true);
+    });
+  });
+
+  // Réglages et mode d'édition.
+  $effect(() => {
+    const mode = app.mode;
+    const spell = app.settings.spellcheckEnabled;
+    const lang = app.settings.spellcheckLanguage;
+    const readOnly = app.switching; // C3 : pas de frappe pendant une bascule de workspace
+    if (!editor) return;
+    editor.setOptions({
+      doc: "",
+      mode,
+      spellcheck: spell,
+      lang,
+      readOnly,
+      onChange: (text) => saver.schedule(text),
+      onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
+      onSelection: (info) => (sel = info),
+      onCommentClick: (id) => app.openComments(pageId, id),
+    });
+  });
+
+  // Fichier modifié hors de l'app (ou liens réécrits) : recharger ; si des frappes
+  // ne sont pas enregistrées, SUSPENDRE l'autosave (B1) et laisser choisir :
+  // « Recharger » (version du disque) ou « Garder ma version » (envoi explicite).
+  async function onDiskChange() {
+    if (!saver.dirty) return void reloadContent();
+    // Suspendre tout de suite, puis vérifier que le contenu a vraiment changé :
+    // le watcher signale aussi un changement d'attributs (lecture seule…) ou
+    // notre propre écriture. Contenu identique ⇒ pas de conflit.
+    const wasSuspended = saver.isSuspended;
+    saver.suspend();
+    try {
+      const p = await call(commands.getPage(W, pageId));
+      missing = null; // F1 : le fichier est (de nouveau) là : réafficher l'article et son bandeau
+      if (saveErrorKind === "notFound") {
+        saveError = null;
+        saveErrorKind = null;
+      }
+      if (!wasSuspended && !conflict && diskText !== null && p.content === diskText) {
+        await saver.resume();
+        return;
+      }
+    } catch {
+      /* illisible : traiter comme un conflit */
+    }
+    conflict = true;
+  }
+
+  let ext0 = untrack(() => app.extVersion[pageId] ?? 0);
+  $effect(() => {
+    const v = app.extVersion[pageId] ?? 0;
+    if (v === ext0) return;
+    ext0 = v;
+    untrack(onDiskChange);
+  });
+
+  let rw0 = untrack(() => app.rewriteVersion[pageId] ?? 0);
+  $effect(() => {
+    const v = app.rewriteVersion[pageId] ?? 0;
+    if (v === rw0) return;
+    rw0 = v;
+    untrack(onDiskChange);
+  });
+
+  async function reloadFromDisk() {
+    saver.discard();
+    await saver.settled(); // un envoi en vol se termine avant de relire le disque (C-b)
+    void reloadContent();
+  }
+
+  async function keepMine() {
+    conflict = false;
+    if (editor) await saver.resume(editor.text);
+  }
+
+  // Même page ouverte dans une autre colonne : suivre ses frappes enregistrées,
+  // seulement si elles sont plus récentes que ce que ce panneau a chargé (B2).
+  $effect(() => {
+    const live = app.liveText[pageId];
+    if (!editor || !shouldApplyLive(live, token, liveSeen)) return;
+    untrack(() => {
+      liveSeen = live.seq;
+      if (!saver.dirty) editor!.setText(live.text);
+    });
+  });
+
+  // Arbre relu (renommage, déplacement, nouvelles pages) : fil d'Ariane et liens entrants.
+  let tv0 = untrack(() => app.treeVersion);
+  $effect(() => {
+    const v = app.treeVersion;
+    if (v === tv0) return;
+    tv0 = v;
+    untrack(() => {
+      void refreshSide();
+      // F1 : page réapparue après une absence (enregistrement en notFound, ou
+      // rechargement impossible) : relire le disque ; avec du texte en attente,
+      // c'est un conflit à trancher (bandeau), jamais un écrasement silencieux.
+      if ((saveErrorKind === "notFound" || missing) && app.index.has(pageId)) {
+        if (saver.dirty) void onDiskChange();
+        else void reloadContent();
+      }
+    });
+  });
+
+  let cv0 = untrack(() => app.commentsVersion[pageId] ?? 0);
+  $effect(() => {
+    const v = app.commentsVersion[pageId] ?? 0;
+    if (v === cv0) return;
+    cv0 = v;
+    untrack(() => void refreshComments());
+  });
+
+  // Titre : affiché quand on ne l'édite pas.
+  $effect(() => {
+    const t = title;
+    if (titleEl && document.activeElement !== titleEl) titleEl.textContent = t;
+  });
+
+  // « Nouvelle note » : sélectionner le titre pour le renommer.
+  $effect(() => {
+    if (app.renameFocus === pageId && titleEl && page) {
+      app.renameFocus = null;
+      titleEl.focus();
+      const r = document.createRange();
+      r.selectNodeContents(titleEl);
+      const s = window.getSelection();
+      s?.removeAllRanges();
+      s?.addRange(r);
+    }
+  });
+
+  async function commitTitle() {
+    if (!titleEl) return;
+    const t = (titleEl.textContent ?? "").replace(/\s+/g, " ").trim();
+    if (!t || t === title) {
+      titleEl.textContent = title;
+      return;
+    }
+    const m = await app.rename(pageId, t);
+    if (titleEl && document.activeElement !== titleEl) titleEl.textContent = m?.title ?? title;
+  }
+
+  function titleKey(e: KeyboardEvent) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      titleEl?.blur();
+      editor?.focus();
+    } else if (e.key === "Escape") {
+      if (titleEl) titleEl.textContent = title;
+      titleEl?.blur();
+    }
+  }
+
+  // Position de la pilule (coordonnées du conteneur défilant).
+  const pill = $derived.by(() => {
+    if (!sel || !scroller) return null;
+    const r = scroller.getBoundingClientRect();
+    const x = (sel.rect.left + sel.rect.right) / 2 - r.left;
+    const half = 120;
+    return {
+      x: Math.min(Math.max(x, half), Math.max(half, r.width - half)),
+      y: sel.rect.top - r.top + scroller.scrollTop - 12,
+    };
+  });
+
+  function comment() {
+    if (!editor || !sel) return;
+    const s = editor.selection();
+    app.commentDraft = { pageId, anchor: makeAnchor(editor.lfText, s.from, s.to) };
+    app.openComments(pageId);
+  }
+
+  function setIcon(e: string) {
+    picker = false;
+    void app.setIcon(pageId, e);
+  }
+
+  // Panneau détruit (onglet changé, panneau remplacé ou replié…) : le texte non
+  // enregistré n'est jamais abandonné en silence (C-a). En conflit ou en échec,
+  // il est gardé dans le store (brouillon) et repris au remontage de la page ;
+  // sinon il est envoyé, et gardé de même si l'envoi échoue.
+  onDestroy(() => {
+    const local = editor?.text ?? null;
+    const sameWs = app.W === W;
+    const keep = (error: string | null) => {
+      if (local !== null && !app.abandoned.has(pageId) && !sameWs) {
+        app.toast("warn", `« ${title} » : modification non enregistrée, l'espace de travail a changé.`);
+      }
+      // R1 : pas de brouillon pour une page introuvable (il échouerait à l'infini).
+      const ok = shouldKeepDraft({ hasText: local !== null, abandoned: app.abandoned.has(pageId), sameWorkspace: sameWs, errorKind: saveErrorKind });
+      if (!ok) return;
+      app.stashDraft(pageId, { text: local!, conflict: conflict || saver.isSuspended, error, W });
+      // F1 : page introuvable ou absente de l'arbre : brouillon gardé, purgé
+      // seulement si la disparition est confirmée.
+      if (needsCheck(saveErrorKind) || !app.index.has(pageId)) app.draftKeeper.check(pageId);
+    };
+    if (saver.isSuspended || saver.state === "error") {
+      app.savers.delete(saver); // le brouillon prend le relais
+      keep(saveError);
+    } else if (saver.dirty) {
+      // Reste dans app.savers jusqu'à la fin de l'envoi : une fermeture de
+      // fenêtre pendant ce délai l'attend (flushAll).
+      void saver
+        .flush()
+        .then((ok) => {
+          if (!ok) keep(saveError);
+        })
+        .finally(() => app.savers.delete(saver));
+    } else {
+      app.savers.delete(saver);
+    }
+    editor?.destroy();
+    editor = null;
+  });
+</script>
+
+<section
+  class="pane"
+  class:main={variant === "main"}
+  class:pane-stacked={variant === "stacked"}
+  class:in={variant === "stacked"}
+  aria-label={title}
+  data-page={title}
+  data-save-state={saveState}
+>
+  <div class="head">
+    <span class="crumb">{crumbText} /</span><span class="cur"><PageIcon icon={icon} folder={isFolder} size={13} /> {title}</span>
+    <div class="tools">
+      {#if variant === "main"}
+        <div role="group" aria-label="Mode de l'éditeur" class="seg">
+          <button type="button" class="u" aria-pressed={app.mode === "rich"} onclick={() => app.setMode("rich")}>Riche</button>
+          <button type="button" class="u" aria-pressed={app.mode === "markdown"} onclick={() => app.setMode("markdown")}>Markdown</button>
+        </div>
+      {/if}
+      <button
+        type="button"
+        class="u ib"
+        class:on={app.commentsPage === pageId}
+        aria-label="Commentaires ({openThreads.length})"
+        title="Commentaires"
+        onclick={() => (app.commentsPage === pageId ? (app.commentsPage = null) : app.openComments(pageId))}
+        data-testid="comments-button"
+      >
+        <Svg name="comment" size={16} color={openThreads.length ? "var(--accent)" : "var(--text-2)"} />
+        {#if openThreads.length}<span class="badge">{openThreads.length}</span>{/if}
+      </button>
+      {#if variant === "main"}
+        <button type="button" class="u ib" aria-label={isFav ? "Retirer des épinglées" : "Épingler"} aria-pressed={isFav} title={isFav ? "Épinglée" : "Épingler"} onclick={() => app.toggleFavorite(pageId)} data-testid="pin-button">
+          <Svg name={isFav ? "star" : "star-outline"} size={16} color={isFav ? "var(--accent)" : "var(--text-2)"} />
+        </button>
+      {:else}
+        <button type="button" class="u ib" aria-label="Fermer le panneau" onclick={() => app.closePane(column)} data-testid="close-pane">
+          <Svg name="close-lg" size={14} color="var(--text-2)" />
+        </button>
+      {/if}
+    </div>
+  </div>
+
+  <div class="scroll" bind:this={scroller}>
+    {#if missing}
+      <div class="missing">
+        <p>{missing}</p>
+        {#if variant === "stacked"}<button type="button" class="u btn" onclick={() => app.closePane(column)}>Fermer le panneau</button>{/if}
+      </div>
+    {:else}
+      {#if variant === "main"}
+        <div class="iconrow">
+          <button type="button" class="u bigicon" class:empty={isDefaultIcon(icon)} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" title="Changer l'icône">
+            {#if isDefaultIcon(icon)}＋{:else}<span class="ico">{icon}</span>{/if}
+          </button>
+          {#if picker}
+            <EmojiPicker style="top: 104px; left: 40px" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
+          {/if}
+        </div>
+      {/if}
+      <article class="fadein">
+        <div class="edited">
+          {page ? editedLabel(page.updatedAt) : ""}
+          {#if saveState === "pending" || saveState === "saving"}<span class="st"> · Enregistrement…</span>{/if}
+        </div>
+        {#if variant === "stacked"}
+          <div class="relative">
+            <button type="button" class="u midicon" onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note">
+              {#if isDefaultIcon(icon)}<span class="plus">＋</span>{:else}<span class="ico">{icon}</span>{/if}
+            </button>
+            {#if picker}
+              <EmojiPicker style="top: 48px; left: 0" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
+            {/if}
+          </div>
+        {/if}
+        <h1
+          bind:this={titleEl}
+          contenteditable="plaintext-only"
+          spellcheck="false"
+          aria-label="Titre de la page"
+          onblur={commitTitle}
+          onkeydown={titleKey}
+        ></h1>
+
+        {#if conflict}
+          <div class="banner" role="alert" data-testid="conflict-banner">
+            <span>Cette page a été modifiée hors de l'app pendant que vous écriviez.</span>
+            <button type="button" class="u btn sm" onclick={reloadFromDisk} data-testid="conflict-reload">Recharger</button>
+            <button type="button" class="u btn sm ghost" onclick={keepMine} data-testid="conflict-keep">Garder ma version</button>
+          </div>
+        {/if}
+        {#if saveError}
+          <div class="banner err" role="alert" data-testid="save-error">
+            <span>Non enregistré — {saveError}</span>
+            <button type="button" class="u btn sm" onclick={() => void saver.flush()} data-testid="save-retry">Réessayer</button>
+          </div>
+        {/if}
+
+        <div class="editor" bind:this={host} data-testid="editor"></div>
+
+        {#if isFolder && children.length}
+          <div class="box">
+            <div class="bh">Dans ce dossier</div>
+            {#each children as c (c.id)}
+              <button type="button" class="u bl" onclick={() => app.openPane(column, c.id)}><PageIcon icon={c.icon} folder={c.isFolder} size={13} /> {c.title}</button>
+            {/each}
+          </div>
+        {/if}
+        {#if sources.length}
+          <div class="box" data-testid="backlinks">
+            <div class="bh">Lié depuis</div>
+            {#each sources as b (b.source.id)}
+              <button type="button" class="u bl" title={b.context} onclick={() => app.openPane(column, b.source.id)}>{b.source.title}</button>
+            {/each}
+          </div>
+        {/if}
+      </article>
+      {#if pill && sel}
+        <FormatPill
+          x={pill.x}
+          y={pill.y}
+          active={sel.active}
+          onInline={(f) => editor?.format(f)}
+          onLine={(f) => editor?.line(f)}
+          onComment={comment}
+        />
+      {/if}
+    {/if}
+  </div>
+</section>
+
+<style>
+  .pane {
+    flex: 999 1 420px;
+    min-width: 0;
+    min-height: 0;
+    background: var(--surface);
+    border-radius: 14px;
+    display: flex;
+    flex-direction: column;
+  }
+  .pane-stacked {
+    box-shadow: var(--shadow-pane);
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px 10px 20px;
+    border-bottom: 1px solid var(--border);
+    min-height: 57px;
+    white-space: nowrap;
+  }
+  .crumb {
+    font-size: 13px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .cur {
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .tools {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .seg {
+    display: flex;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--surface-2);
+    font-size: 13px;
+  }
+  .seg button {
+    min-height: 28px;
+    padding: 0 10px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    border-radius: 7px;
+  }
+  .seg button[aria-pressed="true"] {
+    background: var(--surface);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    font-weight: 600;
+    color: var(--text);
+  }
+  .ib {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+    display: grid;
+    place-content: center;
+  }
+  .ib:hover,
+  .ib.on {
+    background: var(--hover);
+  }
+  .badge {
+    position: absolute;
+    top: 3px;
+    right: 2px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    display: grid;
+    place-content: center;
+  }
+  .scroll {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+  .iconrow {
+    position: relative;
+    padding: 36px 40px 0;
+  }
+  .bigicon {
+    width: 64px;
+    height: 64px;
+    border-radius: 14px;
+    display: grid;
+    place-content: center;
+    font-size: 44px;
+    line-height: 1;
+  }
+  .bigicon.empty {
+    font-size: 30px;
+    color: var(--muted);
+  }
+  .bigicon:hover,
+  .midicon:hover {
+    background: var(--hover);
+  }
+  article {
+    max-width: 640px;
+    padding: 12px 40px 48px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .pane-stacked article {
+    max-width: 600px;
+    padding: 40px 36px 48px;
+    gap: 18px;
+  }
+  .edited {
+    font-size: 13px;
+    color: var(--muted);
+    min-height: 18px;
+  }
+  .st {
+    color: var(--accent);
+  }
+  .relative {
+    position: relative;
+  }
+  .midicon {
+    font-size: 36px;
+    line-height: 1;
+    border-radius: 10px;
+    padding: 2px;
+    margin-left: -2px;
+  }
+  .plus {
+    font-size: 24px;
+    color: var(--muted);
+  }
+  h1 {
+    margin: 0;
+    font-size: 40px;
+    line-height: 1.05;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    outline: none;
+    color: var(--text);
+    word-break: break-word;
+  }
+  .pane-stacked h1 {
+    font-size: 34px;
+    letter-spacing: -0.02em;
+  }
+  h1:focus {
+    box-shadow: 0 2px 0 var(--accent-line);
+  }
+  .main .editor {
+    margin-top: 22px;
+  }
+  .box {
+    margin-top: 12px;
+    padding: 14px 16px;
+    border-radius: 10px;
+    background: var(--soft);
+    font-size: 13px;
+    color: var(--text-2);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+  .bh {
+    font-weight: 600;
+    margin-bottom: 2px;
+  }
+  .bl {
+    color: var(--accent);
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .bl:hover {
+    text-decoration: underline;
+  }
+  .banner {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    color: var(--text);
+    font-size: 13px;
+  }
+  .banner span {
+    flex: 1 1 200px;
+  }
+  .banner.err {
+    background: var(--surface-2);
+    border-left: 3px solid var(--danger);
+  }
+  .btn {
+    min-height: 32px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .btn.ghost {
+    background: transparent;
+  }
+  .missing {
+    padding: 40px;
+    color: var(--muted);
+  }
+</style>

@@ -1,0 +1,176 @@
+//! Bout en bout via l'IPC Tauri simulé (`tauri::test::mock_builder`) : la
+//! commande est invoquée comme le ferait le front (nom snake_case, arguments
+//! camelCase, erreur `{ kind, message }`), puis contrôle des bindings TypeScript.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use note_app_lib::commands::{AppState, FolderPicker};
+use note_app_lib::events::{AppEvent, EventSink, NoopSink, TauriSink, TreeChanged};
+use note_app_lib::state::AppCore;
+use serde_json::{Value, json};
+use tauri::{Listener, Manager};
+use tauri::ipc::{CallbackFn, InvokeBody};
+use tauri::test::{INVOKE_KEY, MockRuntime, mock_builder, mock_context, noop_assets};
+use tauri::webview::{InvokeRequest, WebviewWindow};
+
+fn invoke(webview: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Result<Value, Value> {
+    tauri::test::get_ipc_response(
+        webview,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|b| b.deserialize::<Value>().unwrap())
+}
+
+#[test]
+fn commands_end_to_end_through_mock_ipc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("config");
+    let ws_dir = tmp.path().join("Mes notes");
+    let picked = ws_dir.clone();
+    let picker: FolderPicker = Arc::new(move || Some(picked.clone()));
+
+    let app = mock_builder()
+        .invoke_handler(note_app_lib::specta_builder::<MockRuntime>().invoke_handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    // `setup` ne s'exécute qu'au `run` avec le runtime simulé : état géré directement.
+    let core = Arc::new(AppCore::new(cfg, Arc::new(NoopSink)));
+    app.manage(AppState::new(Arc::clone(&core), picker));
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+
+    assert_eq!(invoke(&webview, "list_workspaces", json!({})).unwrap(), json!([]));
+    assert_eq!(invoke(&webview, "get_active_workspace", json!({})).unwrap(), Value::Null);
+
+    // Erreur typée.
+    let nobody = "00000000-0000-0000-0000-000000000001";
+    let err = invoke(&webview, "get_tree", json!({ "expectedWorkspaceId": nobody })).unwrap_err();
+    assert_eq!(err["kind"], "noActiveWorkspace", "{err}");
+    assert!(err["message"].is_string());
+
+    let folder = invoke(&webview, "pick_folder", json!({})).unwrap();
+    assert_eq!(PathBuf::from(folder.as_str().unwrap()), ws_dir);
+
+    let ws = invoke(&webview, "create_workspace", json!({ "path": folder, "name": "Mes notes" })).unwrap();
+    let id = ws["id"].clone();
+    let active = invoke(&webview, "set_active_workspace", json!({ "id": id })).unwrap();
+    assert_eq!(active["active"], true);
+
+    // Chemin refusé : kind dédié.
+    let err = invoke(&webview, "create_workspace", json!({ "path": "relatif", "name": "x" })).unwrap_err();
+    assert_eq!(err["kind"], "invalidPath", "{err}");
+
+    let page = invoke(&webview, "create_page", json!({ "expectedWorkspaceId": id, "parentId": null, "title": "Bonjour" })).unwrap();
+    assert_eq!(page["title"], "Bonjour");
+    assert_eq!(page["content"], "");
+    let pid = page["id"].clone();
+    let meta = invoke(&webview, "update_content", json!({ "expectedWorkspaceId": id, "id": pid, "content": "Salut [[Bonjour]]" })).unwrap();
+    assert!(meta["updatedAt"].is_string());
+
+    let tree = invoke(&webview, "get_tree", json!({ "expectedWorkspaceId": id })).unwrap();
+    assert_eq!(tree[0]["id"], pid);
+    assert_eq!(tree[0]["childCount"], 0);
+    assert_eq!(tree[0]["children"], json!([]));
+
+    let hits = invoke(&webview, "search", json!({ "expectedWorkspaceId": id, "query": "salut", "limit": null })).unwrap();
+    assert_eq!(hits[0]["id"], pid);
+    assert!(hits[0]["highlights"].is_array());
+
+    let links = invoke(&webview, "outgoing_links", json!({ "expectedWorkspaceId": id, "id": pid })).unwrap();
+    assert_eq!(links[0]["kind"], "wiki");
+    assert_eq!(links[0]["target"], pid);
+
+    let preview = invoke(&webview, "delete_preview", json!({ "expectedWorkspaceId": id, "id": pid })).unwrap();
+    assert_eq!(preview, json!({ "pages": [pid], "otherFiles": 0 }));
+    let err = invoke(&webview, "get_page", json!({ "expectedWorkspaceId": id, "id": "00000000-0000-0000-0000-000000000000" })).unwrap_err();
+    assert_eq!(err["kind"], "notFound", "{err}");
+
+    let session = json!({
+        "openTabs": [{ "pageId": pid, "panes": [] }],
+        "activeTab": 0,
+        "sidebarCollapsed": null,
+        "sidebarWidth": 300.0,
+        "expandedNodes": [],
+        "lastPageId": pid
+    });
+    invoke(&webview, "set_session", json!({ "workspaceId": id, "session": session })).unwrap();
+    assert_eq!(invoke(&webview, "get_session", json!({ "workspaceId": id })).unwrap(), session);
+
+    let settings = invoke(&webview, "get_settings", json!({})).unwrap();
+    assert_eq!(settings["theme"], "system");
+    assert_eq!(settings["spellcheckEnabled"], true);
+
+    // Commande pour un autre workspace que l'actif : refusée, rien de fait.
+    let err = invoke(&webview, "create_page", json!({ "expectedWorkspaceId": nobody, "parentId": null, "title": "X" })).unwrap_err();
+    assert_eq!(err["kind"], "workspaceChanged", "{err}");
+    assert_eq!(invoke(&webview, "get_tree", json!({ "expectedWorkspaceId": id })).unwrap().as_array().unwrap().len(), 1);
+
+    // Argument manquant : erreur de Tauri (pas une AppError).
+    assert!(invoke(&webview, "get_page", json!({ "expectedWorkspaceId": id })).is_err());
+    core.shutdown();
+}
+
+/// Les bindings versionnés doivent correspondre au code.
+/// En cas d'échec : `cargo run -p note-app --features export-bindings --bin export-bindings`.
+#[test]
+fn bindings_are_up_to_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fresh = tmp.path().join("bindings.ts");
+    note_app_lib::export_bindings(&fresh).unwrap();
+    let fresh = std::fs::read_to_string(fresh).unwrap();
+    for needle in [
+        "listWorkspaces",
+        "getTree",
+        "backlinks",
+        "deletePreview",
+        "listFavorites",
+        "addCommentThread",
+        "workspaceChanged",
+        "\"workspace-changed\"",
+        "\"tree-changed\"",
+        "\"page-changed\"",
+        "\"pages-rewritten\"",
+        "\"store-warning\"",
+        "storeWarning",
+        "\"unsafeWrite\"",
+        "\"pathTooLong\"",
+        "\"workspaceChanged\"",
+        "\"workspace-updated\"",
+        "\"shuttingDown\"",
+        "\"invalidPath\"",
+        "expectedWorkspaceId: string",
+        "export type AppError",
+    ] {
+        assert!(fresh.contains(needle), "{needle} absent des bindings générés");
+    }
+    let committed = std::fs::read_to_string(note_app_lib::default_bindings_path()).unwrap_or_default();
+    assert!(
+        committed.replace("\r\n", "\n") == fresh.replace("\r\n", "\n"),
+        "note-rs/bindings/bindings.ts est périmé : lancer `cargo run -p note-app --features export-bindings --bin export-bindings`"
+    );
+}
+
+/// `TauriSink` émet réellement l'événement typé (nom kebab-case, charge camelCase).
+#[test]
+fn tauri_sink_emits_typed_events() {
+    let builder = note_app_lib::specta_builder::<MockRuntime>();
+    let app = mock_builder().invoke_handler(builder.invoke_handler()).build(mock_context(noop_assets())).unwrap();
+    builder.mount_events(&app);
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    app.listen_any("tree-changed", move |event| {
+        let _ = tx.send(event.payload().to_string());
+    });
+    let sink = TauriSink::new(app.handle().clone());
+    let ws = uuid::Uuid::new_v4();
+    sink.emit(AppEvent::TreeChanged(TreeChanged { workspace_id: ws, external: true }));
+    let payload: Value = serde_json::from_str(&rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).unwrap();
+    assert_eq!(payload, json!({ "workspaceId": ws, "external": true }));
+}
