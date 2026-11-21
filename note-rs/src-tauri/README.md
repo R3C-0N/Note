@@ -170,15 +170,17 @@ reduce` (app.css) ramène toutes les durées et tous les délais à .01ms.
 
 ### Import de fichiers depuis l'Explorateur (décisions du 21/11/2026)
 
-**Spécification, pas encore codée.** Aujourd'hui `dropGuard.ts` refuse tout
-dépôt externe (`Files` / `text/uri-list`) ; l'import remplacera ce refus par un
-traitement (la garde reste pour ce qui n'est pas importable, et pour empêcher
-la WebView de naviguer vers le fichier).
+**Partiellement codée.** Lots 1a et 1b (`009257a`) : pièces jointes dans l'arbre
+(scan, watcher, renommage, suppression, ordre). Côté front (lot 4a, `92b1c24`) :
+`ui/src/lib/dropGuard.ts` laisse passer `Files` dans les zones `[data-file-drop]`
+et refuse le reste (la WebView ne navigue plus vers le fichier) ; `fileDrop.ts`
+contient le côté page du message WebView2. **Pas encore codés** : les commandes
+d'import et d'aperçu, le transport Rust du dépôt (`dropId`), `open_attachment` /
+`reveal_attachment`, l'erreur `invalidImport`, le protocole `noteatt`.
 
 Vocabulaire : **page** = `.md` (frontmatter, comme aujourd'hui) ; **pièce
 jointe** = tout autre fichier copié dans le workspace, sans frontmatter et
-**sans note compagnon** ; **nom réservé** = nom caché (`.xxx`), commençant par `TMP_PREFIX` (`.~note-`, `fsutil.rs:16`) ou par `~$`, ou portant l'attribut Windows `FILE_ATTRIBUTE_HIDDEN` / `FILE_ATTRIBUTE_SYSTEM` (décision 26) ; que le scanner n'affiche pas
-(`is_page_file`, `scanner.rs:65-72`, à étendre aux attributs et à `~$`). Toutes les règles valent avec ou sans
+**sans note compagnon** ; **nom réservé** = nom que le scanner n'affiche pas (décision 26, liste exacte dans « Précisions de codage » ci-dessous) ; `is_page_file` (`scanner.rs:94`) s'appuie sur `is_hidden_file_name` (`attachment.rs:84`). Toutes les règles valent avec ou sans
 Maj, sauf mention contraire.
 
 | Décision | Conséquence pour l'implémentation |
@@ -202,7 +204,7 @@ Maj, sauf mention contraire.
 | 14. Dossier déposé ⇒ **import récursif immédiat** | `.md` ⇒ pages ; sous-dossiers ⇒ dossiers-pages avec `_index.md` créé (repris s'il existe dans la source : son texte devient le contenu du dossier-page, son en-tête (frontmatter) est relu, et un `id` déjà utilisé dans le workspace est remplacé par un nouveau ; frontmatter complété) ; autres fichiers ⇒ pièces jointes ; noms réservés ignorés comme par le scanner (`is_scanned_dir`, `is_page_file`) ; liens symboliques et jonctions : voir plus haut. Même règle d'échec que la décision 18, fichier par fichier. — décidé le 21/11/2026 (question 23) |
 | 15. Exécutables : importés, **jamais lancés** depuis l'app | **Liste blanche** côté Rust (*décidé le 21/11/2026 (question 21)*) des extensions ouvertes avec l'application système : `png jpg jpeg gif webp bmp avif`, `pdf`, `txt csv`, `docx xlsx pptx odt ods odp`, `mp3 wav m4a mp4 webm`. Tout le reste (dont `svg`, `html`, macros `docm`/`xlsm`, scripts, `.lnk`) : seulement « Afficher dans l'Explorateur » (`reveal_attachment`). Nom normalisé avant le test (points et espaces finaux retirés, comme Windows, puis minuscules). `open_attachment(W, id)` reçoit un **id** du workspace, jamais un chemin, et revérifie que le chemin canonisé est sous la racine canonisée du workspace actif. Aucune ouverture n'est décidée par le front. |
 | 16. Aperçu par un **protocole interne** `noteatt` | `register_uri_scheme_protocol` ; URL `http://noteatt.localhost/<workspaceId>/<chemin>` (WebView2 sert un schéma personnalisé en `http://<schéma>.localhost`, comme `asset` déjà dans la CSP, `tauri.conf.json:26`). Refus (404) si `<workspaceId>` n'est plus l'actif, si le chemin décodé et canonisé sort de la racine (`..`, lien symbolique, jonction) ou vise `.note/`. `Content-Type` tiré d'une **liste fermée** d'extensions (les images de la décision 20), 404 sinon ; `X-Content-Type-Options: nosniff` ; SVG avec `Content-Security-Policy: sandbox; default-src 'none'`, servi **seulement via `<img>`** (jamais `<iframe>`, `<object>` ni navigation). CSP (`csp` et `devCsp`, `tauri.conf.json:26-27`) : ajouter `http://noteatt.localhost` à `img-src` ; `connect-src` inchangé. |
-| 17. Pièces jointes **mêlées aux pages et réordonnables** | `sortOrder` dans `.note/attachments.json`, `{ "<chemin relatif au workspace, séparateur />": { "sortOrder": n } }`, écrit de façon atomique comme `favorites.json` (`atomic_write`, `dotnote.rs:62-69`). **Clé = chemin relatif**, mise à jour par l'app à chaque déplacement / renommage (de la pièce jointe ou d'un dossier parent) et suppression ; entrées orphelines purgées au rescan ; une pièce jointe déplacée **hors de l'app** perd sa place (accepté : ordre par défaut d'une page sans `sortOrder`). L'id **uuid v5** (chemin relatif en minuscules, espace de noms fixe de l'app) n'est jamais stocké : recalculé au scan, il sert à la sélection, à `app.expanded` et au glisser interne. Feature `v5` **à ajouter** à `uuid` (`Cargo.toml:20` : `["v4", "serde"]`). `children_sorted` (`store.rs:667`), `sibling_key` (`store.rs:275`) et `next_sort_order` (`store.rs:674`) traitent pages **et** pièces jointes ; `reorder` / `move_page` (`store.rs:64-66`) acceptent leurs ids. `renumber` (`store.rs:748-780`, appelé par `reorder_op`, `store.rs:1129-1146`) parcourt l'ordre mêlé : il écrit d'abord le frontmatter des pages modifiées (comme aujourd'hui, une à une, arrêt à la première erreur d'E/S, `store.rs:769`), **puis** `attachments.json` en une écriture. Échec sur une page : erreur renvoyée, `attachments.json` non écrit, pages déjà écrites gardent leur nouvel ordre. Échec sur `attachments.json` : erreur `io`, pages déjà renumérotées, ordre des pièces jointes relu depuis le disque (pas de divergence cache / disque). Dans les deux cas le front relit l'arbre ; l'ordre peut rester mêlé jusqu'au prochain glisser. |
+| 17. Pièces jointes **mêlées aux pages et réordonnables** | `sortOrder` dans `.note/attachments.json`, `{ "<chemin relatif au workspace, séparateur />": { "sortOrder": n } }`, écrit de façon atomique comme `favorites.json` (`atomic_write`, `dotnote.rs:62-69`). **Clé = chemin relatif**, mise à jour par l'app à chaque déplacement / renommage (de la pièce jointe ou d'un dossier parent) et suppression ; entrées orphelines jamais purgées au chargement ni au rescan, seulement à une écriture de l'app et si leur fichier est absent à ce moment (`store.rs:749`) ; une pièce jointe déplacée **hors de l'app** perd sa place (accepté : ordre par défaut d'une page sans `sortOrder`). L'id **uuid v5** (chemin relatif en minuscules, espace de noms fixe de l'app) n'est jamais stocké : recalculé au scan, il sert à la sélection, à `app.expanded` et au glisser interne. Feature `v5` ajoutée à `uuid` (`Cargo.toml:20`, fait). `children_sorted` (`store.rs:826`), `sibling_key` (`store.rs:316`) et `next_sort_order` (`store.rs:839`) traitent pages **et** pièces jointes ; `reorder` / `move_page` (`store.rs:71-73`) acceptent leurs ids. `renumber` (`store.rs:987`, appelé par `reorder_op`, `store.rs:1479`) parcourt l'ordre mêlé : il écrit d'abord le frontmatter des pages modifiées (comme aujourd'hui, une à une, arrêt à la première erreur d'E/S, `store.rs:769`), **puis** `attachments.json` en une écriture. Échec sur une page : erreur renvoyée, `attachments.json` non écrit, pages déjà écrites gardent leur nouvel ordre. Échec sur `attachments.json` : erreur `io`, pages déjà renumérotées, ordre des pièces jointes relu depuis le disque (pas de divergence cache / disque). Dans les deux cas le front relit l'arbre ; l'ordre peut rester mêlé jusqu'au prochain glisser. |
 | 18. Échec **partiel** : chaque fichier à part | Un échec n'annule pas les autres (pas de rollback global). Rapport : `{ imported: [{ id, name, kind: "page" \| "attachment" \| "folder", warning: string \| null }], failed: [{ name, kind: ErrorKind, message }], cancelled: boolean }` (`name` = nom final pour `imported`, nom source pour `failed`). Le front affiche **un** toast récapitulatif des échecs et avertissements, puis relit l'arbre. |
 | 19. Gros fichiers : copie **par blocs, annulable, avec progression** | Copie dans un temporaire (`TMP_PREFIX`, ignoré par le scanner) par blocs, puis renommage. Progression : **nouvel événement** `import-progress` `{ workspaceId, dropId, file, done, total }` (octets), à ajouter à « Événements » et aux bindings au codage. `cancel_import(W, dropId)` supprime le temporaire en cours, **garde** les fichiers déjà importés (et, en Maj, n'en supprime plus aucune source) ; la commande d'import renvoie alors un rapport **partiel** (`cancelled: true`, fichiers non traités absents), pas une erreur. |
 | 20. Images **affichées en mode « Riche »**, dans cette tâche | Formats : `png`, `jpg` / `jpeg`, `gif`, `webp`, `svg`, `bmp`, `avif`. Widget CodeMirror (décoration de remplacement) pour `![…](chemin relatif)` (avec ou sans `<…>`), servi par le protocole de la décision 16 ; en mode « Markdown », la syntaxe reste visible. Le texte du fichier n'est jamais modifié par l'affichage (`fidelity.test.ts`). |
@@ -211,7 +213,19 @@ Maj, sauf mention contraire.
 | 28. Renommer une pièce jointe | Le nouveau nom remplace le **nom complet**, extension comprise. Le champ présélectionne le nom **sans** son extension ; un avertissement est affiché si l'extension change (`rename_attachment`). — décidé le 21/11/2026 (question 28) |
 | 29. Clic sur une pièce jointe (arbre ou lien dans l'éditeur) | Extension dans la liste blanche (décision 15) : ouverture avec l'application système (`open_attachment`). Sinon : « Afficher dans l'Explorateur » directement (`reveal_attachment`). Les deux actions restent dans le menu contextuel. — décidé le 21/11/2026 (question 29) |
 
-**Conception prévue** (esquisse, à confirmer au codage) :
+**Précisions de codage (lots 1a et 1b, `009257a`)**
+
+- **Noms masqués (décision 26)**, dans `crates/note-core/src/attachment.rs`. Même prédicat au scan (`scanner.rs:94`, `106`) et au watcher (`watcher.rs:99-116`) :
+  - fichiers (`is_hidden_file_name`, l.84) : noms commençant par `.` (dont `.~note-`, `TMP_PREFIX`), noms `~$…` (verrous Office), temporaires Office `~….tmp` (`is_office_temp`), `desktop.ini`, `Thumbs.db`, `ehthumbs.db` (casse indifférente, l.76-78) ; et, pour les fichiers seulement, attributs Windows caché et système (`has_reserved_attributes`, l.110-114) ;
+  - dossiers (`is_hidden_dir_name`, l.92) : les mêmes noms, plus les dossiers techniques `node_modules`, `.git`, `target`, `bin`, `obj` (`TECHNICAL_DIRS`, l.62, casse indifférente), masqués avec tout leur contenu (« masqués comme avant », décision de l'utilisateur). Un **fichier** nommé `bin` ou `obj` reste une pièce jointe (test l.221-223).
+- **Noms produits par l'app.** `unmask_name` (`attachment.rs:102-105`) préfixe `_` un titre de page (`filename.rs:115`) ou de dossier (`filename.rs:122`) qui serait masqué : `~$50 budget` → `_~$50 budget.md`, `bin` → `_bin`.
+  - Renommer une pièce jointe vers un nom masqué (dont `desktop.ini`), ou vers `.md` / `_index.md`, est refusé : `CoreError::InvalidName` (`store.rs:1442-1452`), mappé en `invalidInput` (`src-tauri/src/error.rs:87`).
+  - Noms Windows réservés pour une pièce jointe (`attachment_file_name`, `filename.rs:75-103`) : `_` inséré après le radical, extension gardée (`con.png` → `con_.png`) ; coupe à 200 unités UTF-16 sur le radical seulement (`filename.rs:17`, `89`) ; une « extension » de plus de 32 unités n'en est pas une (`filename.rs:52`).
+- **Décision 17** (`store.rs:486-514`, `736-751`) : le chargement lit `attachments.json`, met de côté les clés orphelines sans les purger, et n'écrit jamais le fichier. Une écriture déclenchée par l'app purge une clé orpheline seulement si son fichier est absent à ce moment (`store.rs:749`). Un fichier illisible est sauvegardé en `.bak` avant réécriture (`store.rs:739-744` ; test `tests/attachments.rs:151-156`).
+- **`DeletePreview.attachments`** (`store.rs:151-157`, `dto.rs:369-375`) : ids des pièces jointes parmi `pages`. `pages` contient toujours **tous** les nœuds supprimés, pages et pièces jointes. Pour une pièce jointe seule : `pages = [id]`, `attachments = [id]` (`store.rs:1715`). `otherFiles` ne compte que le reste.
+- **Commandes** `rename_attachment(W, id, name)` (nom complet, extension comprise) et `delete_attachment(W, id)` (`src-tauri/src/commands.rs:250-264`, enregistrées `lib.rs:53-54`). L'id d'une pièce jointe étant le uuid v5 de son chemin, **renommer ou déplacer une pièce jointe lui donne un nouvel id** : `rename_attachment` renvoie la pièce jointe sous ce nouvel id, et le front relit l'arbre.
+
+**Conception prévue** (esquisse, à confirmer au codage ; *fait* = codé dans `009257a`, lots 1a et 1b) :
 
 - Transport (résultats de l'essai de la décision 9) :
   - Page : `drop` reçoit `dataTransfer.files` rempli ; dans `dragenter` /
@@ -248,15 +262,15 @@ Maj, sauf mention contraire.
     piloté par `dragover` / `drop`. Dépliage au survol après **400 ms**
     (`EXPAND_DELAY`, `treeDrag.svelte.ts:23`) et indicateurs partagés avec le
     glisser interne.
-- Scanner : type `ScannedAttachment` à côté de `ScannedPage` (`scanner.rs:27`),
+- Scanner *(fait : `ScannedAttachment`, `scanner.rs:55`, champ `ScanResult.attachments`, `scanner.rs:73`)* : type `ScannedAttachment` à côté de `ScannedPage` (`scanner.rs:27`),
   ajouté à `ScanResult` ; id uuid v5 (décision 17) ; `count_other_files` et
   `delete_preview` repris (décision 13).
-- Identifiants (dossiers synthétiques et pièces jointes, décisions 13 et 17) : id uuid v5 calculé sur "dir:" / "att:" + chemin relatif en minuscules, espace de noms fixe de l'app, pour que l'état déplié (`app.expanded`) survive aux rescans (aujourd'hui `scanner.rs` ~105-109 donne un `Uuid::new_v4()` à chaque scan). Pas de commande `move_attachment` : `move_page` et `reorder` acceptent les ids de pièces jointes.
+- Identifiants *(fait : `attachment_id` `attachment.rs:36`, `synthetic_dir_id` `attachment.rs:42`, utilisé par `scanner.rs:145`)* (dossiers synthétiques et pièces jointes, décisions 13 et 17) : id uuid v5 calculé sur "dir:" / "att:" + chemin relatif en minuscules, espace de noms fixe de l'app (`NS_NOTE`), pour que l'état déplié (`app.expanded`) survive aux rescans (l'ancien `Uuid::new_v4()` à chaque scan est remplacé). Pas de commande `move_attachment` : `move_page` et `reorder` acceptent les ids de pièces jointes.
 - Commandes (toutes avec `W` en premier argument) : `import_files(W, dropId,
   parentId, index, mode)` (arbre), `attach_files(W, dropId, pageId, mode)`
   (éditeur : copie + renvoi des liens à insérer, dans l'ordre du dépôt),
-  `cancel_import(W, dropId)`, `rename_attachment`,
-  `delete_attachment`, `open_attachment(W, id)`, `reveal_attachment(W, id)` ;
+  `cancel_import(W, dropId)`, `rename_attachment` *(fait)*,
+  `delete_attachment` *(fait)*, `open_attachment(W, id)`, `reveal_attachment(W, id)` ;
   bindings régénérés (`bindings_are_up_to_date`).
 - Erreurs : variante **à ajouter** `CoreError::InvalidImport(String)` (enum
   `CoreError`, `crates/note-core/src/error.rs:12-44`), mappée dans
@@ -267,15 +281,14 @@ Maj, sauf mention contraire.
   déjà dedans, lien symbolique / jonction, nom réservé…), par fichier dans
   `failed`. `invalidInput` (`ErrorKind::InvalidInput`, existant) = `dropId`
   inconnu, expiré ou réutilisé : toute la commande échoue.
-- `tauri-plugin-opener` : **dépendance à ajouter** (absente du `Cargo.toml` du
+- `tauri-plugin-opener` : **dépendance à ajouter** (non codé : toujours absente du `Cargo.toml` du
   workspace et de `src-tauri/Cargo.toml`), utilisée **seulement côté Rust**
   (pas de permission `opener:*` dans `capabilities/default.json`) :
   `open_attachment` / `reveal_attachment` décident seuls de ce qui est ouvert.
-- Watcher : `watcher.rs` est à modifier : `is_md` (`watcher.rs:182-184`) et
-  `classify` (`watcher.rs:214-219`) ignorent aujourd'hui tout fichier non `.md`
-  (seul un chemin sans extension donne `tree-changed`). Ajout / retrait /
+- Watcher *(fait : `classify`, `watcher.rs:215-237` ; `is_ignored`, `watcher.rs:85-118`)* : ajout / retrait /
   renommage d'une pièce jointe hors de l'app (nom non réservé) ⇒ `tree-changed`
-  (`external: true`). Un nom réservé (décision 26) n'en déclenche aucun. Les écritures de l'import (temporaire, renommage,
+  (`external: true`, `state.rs:1035`). Un nom réservé (décision 26) n'en déclenche aucun.
+  Reste à faire : `SelfWriteTracker` pour les écritures de l'import (ci-dessous). Les écritures de l'import (temporaire, renommage,
   `_index.md`, `attachments.json`) sont enregistrées dans le `SelfWriteTracker`
   (`fsutil.rs:137`, `begin_write` / `end_write` / `mark_removed`,
   `fsutil.rs:194-225`), donc ignorées (`is_ignored`, `watcher.rs:85`) ; les
@@ -454,6 +467,7 @@ await events.pageChanged.listen((e) => {
 |---|---|
 | Workspaces | `list_workspaces`, `add_existing_workspace(path)`, `create_workspace(path, name)`, `remove_workspace(id)` (registre seul, disque intact), `rename_workspace(id, name)`, `set_workspace_icon(id, icon)`, `set_active_workspace(id)`, `get_active_workspace`, `pick_folder` |
 | Pages | `get_tree(W)`, `get_page(W, id)`, `create_page(W, parentId, title)`, `create_folder(W, parentId, title)`, `create_quick_note(W, parentId)`, `update_content(W, id, content)`, `update_icon(W, id, icon)`, `rename_page(W, id, title)`, `move_page(W, id, newParentId, index)`, `reorder(W, parentId, orderedIds)`, `delete_preview(W, id)`, `delete_page(W, id)` |
+| Pièces jointes | `rename_attachment(W, id, name)` (nom complet ; renvoie la pièce jointe avec son **nouvel id**), `delete_attachment(W, id)`. Déplacer une pièce jointe (`move_page`) lui donne aussi un nouvel id. |
 | Favoris / recherche | `list_favorites(W)`, `toggle_favorite(W, id)`, `search(W, query, limit)` |
 | Navigation | `outgoing_links(W, id)`, `backlinks(W, id)`, `resolve_link(W, fromId, raw)`, `mark_opened(W, id)`, `recent(W, limit)`, `breadcrumb(W, id)` |
 | Commentaires | `list_comments(W, pageId)`, `add_comment_thread(W, pageId, anchor, body, author)`, `reply_comment(W, pageId, threadId, body, author)`, `edit_comment(W, pageId, threadId, messageId, body)`, `set_thread_resolved(W, pageId, threadId, resolved)`, `delete_comment(W, pageId, threadId, messageId)`, `delete_thread(W, pageId, threadId)` |
@@ -503,7 +517,7 @@ n'est émis qu'une fois ; l'échec de recherche aussi (remis à zéro à chaque 
 - **Suppression** : appeler `delete_preview(W, id)` avant `delete_page`, et
   demander confirmation au moins quand `otherFiles > 0` (images, PDF… d'un
   dossier qui ne sont pas des pages et partiraient avec lui) ; afficher
-  `pages.length`.
+  `pages.length` (dont `attachments.length` pièces jointes ; `attachments` ⊂ `pages`).
 - Sur `page-changed` pour une page en cours d'édition avec des modifications
   non envoyées : proposer de recharger plutôt qu'écraser.
 - Sur `pages-rewritten` : recharger les onglets/panneaux de ces ids.
