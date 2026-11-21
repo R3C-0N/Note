@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use note_core::{
-    CoreError, FsPageStore, PageStore, TreeNode, Uuid, attachment_id, init_workspace, synthetic_dir_id,
+    CoreError, FsPageStore, LinkKind, PageStore, TreeNode, Uuid, attachment_id, init_workspace, synthetic_dir_id,
 };
 
 fn setup() -> (tempfile::TempDir, FsPageStore) {
@@ -656,4 +656,108 @@ fn page_inside_technical_folder_is_not_shown() {
     assert_eq!(titles(&tree), ["Projet"]);
     assert_eq!(titles(&find(&tree, "Projet").children), ["Visible"]);
     assert!(s.search("Note", 10).unwrap().is_empty(), "ni dans la recherche");
+}
+
+// ---------------------------------------------------------------- lot 2 : liens
+
+fn body(s: &FsPageStore, id: Uuid) -> String {
+    s.get_page(id).unwrap().content
+}
+
+#[test]
+fn links_to_attachment_follow_its_rename_and_move() {
+    let (dir, s) = setup();
+    let f = s.create_page(None, "Dossier", true).unwrap().meta.id;
+    let src = s.create_page(None, "Source", false).unwrap().meta.id;
+    fs::create_dir_all(dir.path().join("Images")).unwrap();
+    fs::write(dir.path().join("Images/a.png"), [1u8]).unwrap();
+    s.reload().unwrap();
+    let a = attachment_id("Images/a.png");
+    s.update_content(
+        src,
+        "![i](<Images/a.png>) [doc](images/A.png#x) [ext](https://e.x/Images/a.png) [[a.png]] `[c](Images/a.png)`",
+    )
+    .unwrap();
+    let out = s.outgoing_links(src).unwrap();
+    let kinds: Vec<(LinkKind, Option<Uuid>)> = out.iter().map(|l| (l.kind, l.target)).collect();
+    assert_eq!(kinds, [(LinkKind::Attachment, Some(a)), (LinkKind::Attachment, Some(a)), (LinkKind::Wiki, None)]);
+    s.take_changed_pages();
+
+    // Renommage : `!`, `<…>`, ancre et lien externe conservés ; `<…>` pris pour une espace.
+    let r = s.rename_attachment(a, "b c.png").unwrap();
+    assert_eq!(
+        body(&s, src),
+        "![i](<Images/b c.png>) [doc](<Images/b c.png#x>) [ext](https://e.x/Images/a.png) [[a.png]] `[c](Images/a.png)`"
+    );
+    assert_eq!(s.take_changed_pages(), [src]);
+    assert!(s.outgoing_links(src).unwrap()[..2].iter().all(|l| l.target == Some(r.id)));
+
+    // Déplacement dans un autre dossier (nouvel id).
+    let moved = s.move_page(r.id, Some(f), 0).unwrap();
+    assert_eq!(moved.id, attachment_id("Dossier/b c.png"));
+    assert_eq!(
+        body(&s, src),
+        "![i](<Dossier/b c.png>) [doc](<Dossier/b c.png#x>) [ext](https://e.x/Images/a.png) [[a.png]] `[c](Images/a.png)`"
+    );
+    assert_eq!(s.take_changed_pages(), [src]);
+    // Les liens entrants d'une page ne voient pas les liens vers la pièce jointe.
+    assert!(s.backlinks(f).unwrap().is_empty());
+    // Relu par une nouvelle instance : liens résolus vers le nouvel id.
+    let s2 = FsPageStore::open(dir.path()).unwrap();
+    assert_eq!(s2.outgoing_links(src).unwrap()[0].target, Some(moved.id));
+}
+
+#[test]
+fn links_to_attachment_follow_folder_rename_and_move() {
+    let (dir, s) = setup();
+    let f = s.create_page(None, "Dossier", true).unwrap().meta.id;
+    let inner = s.create_page(Some(f), "Dedans", false).unwrap().meta.id;
+    let src = s.create_page(None, "Source", false).unwrap().meta.id;
+    fs::write(dir.path().join("Dossier/plan.pdf"), [1u8]).unwrap();
+    s.reload().unwrap();
+    s.update_content(src, "[p](Dossier/plan.pdf) et ![q](/Dossier/plan.pdf)").unwrap();
+    // Lien relatif depuis une page du même dossier : intact quand le dossier bouge.
+    s.update_content(inner, "[p](plan.pdf)").unwrap();
+    s.take_changed_pages();
+
+    s.rename(f, "Archive").unwrap();
+    assert_eq!(body(&s, src), "[p](Archive/plan.pdf) et ![q](Archive/plan.pdf)");
+    assert_eq!(body(&s, inner), "[p](plan.pdf)");
+    assert_eq!(s.take_changed_pages(), [src]);
+
+    let parent = s.create_page(None, "Parent", true).unwrap().meta.id;
+    s.move_page(f, Some(parent), 0).unwrap();
+    assert_eq!(body(&s, src), "[p](Parent/Archive/plan.pdf) et ![q](Parent/Archive/plan.pdf)");
+    assert_eq!(body(&s, inner), "[p](plan.pdf)");
+    let id = attachment_id("Parent/Archive/plan.pdf");
+    assert!(s.outgoing_links(inner).unwrap().iter().all(|l| l.target == Some(id)));
+}
+
+#[test]
+fn moving_the_source_page_rewrites_its_relative_attachment_links() {
+    let (dir, s) = setup();
+    let f = s.create_page(None, "Dossier", true).unwrap().meta.id;
+    let src = s.create_page(None, "Source", false).unwrap().meta.id;
+    fs::write(dir.path().join("photo (1).jpg"), [1u8]).unwrap();
+    s.reload().unwrap();
+    s.update_content(src, "![x](photo%20%281%29.jpg) [y](/photo%20%281%29.jpg)").unwrap();
+    s.take_changed_pages();
+    let moved = s.move_page(src, Some(f), 0).unwrap();
+    // Relatif réécrit (`<…>` pour l'espace) ; depuis la racine, toujours valide.
+    assert_eq!(body(&s, moved.id), "![x](<../photo (1).jpg>) [y](/photo%20%281%29.jpg)");
+    assert_eq!(s.outgoing_links(moved.id).unwrap()[0].target, Some(attachment_id("photo (1).jpg")));
+}
+
+#[test]
+fn resolve_link_returns_attachment_ids() {
+    let (dir, s) = setup();
+    let src = s.create_page(None, "Source", false).unwrap().meta.id;
+    fs::write(dir.path().join("a b.png"), [1u8]).unwrap();
+    s.reload().unwrap();
+    let a = attachment_id("a b.png");
+    for raw in ["a b.png", "a%20b.png", "<a b.png>", "[t](<a b.png>)", "![t](a%20b.png)", "A B.PNG#x"] {
+        assert_eq!(s.resolve_link(src, raw).unwrap(), Some(a), "{raw}");
+    }
+    // Pas de `[[…]]` vers une pièce jointe.
+    assert_eq!(s.resolve_link(src, "[[a b.png]]").unwrap(), None);
 }

@@ -937,3 +937,37 @@ fn attachments_rename_move_reorder_and_delete() {
     assert_eq!(e.core.delete_attachment(ws, moved.id).unwrap_err().kind, ErrorKind::NotFound);
     assert!(warnings(&e.sink.snapshot()).is_empty(), "{:?}", e.sink.snapshot());
 }
+
+/// Lot 2 : un lien vers une pièce jointe est réécrit à son renommage et à son
+/// déplacement ; `pages-rewritten` annonce la page source ; `outgoingLinks`
+/// porte le type `attachment` et l'id de la pièce jointe.
+#[test]
+fn attachment_links_are_rewritten_and_announced() {
+    use note_app_lib::dto::LinkKind;
+    let e = env();
+    let root = e.root.join("WS");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("photo.png"), [1u8]).unwrap();
+    let ws = e.core.create_workspace(&s(&root), "WS").unwrap().id;
+    e.core.set_active_workspace(ws).unwrap();
+    let folder = e.core.create_folder(ws, None, "Dossier").unwrap();
+    let source = e.core.create_page(ws, None, "Source").unwrap();
+    e.core.update_content(ws, source.meta.id, "![photo](<photo.png>)").unwrap();
+    let att = e.core.resolve_link(ws, source.meta.id, "photo.png").unwrap().unwrap();
+    let links = e.core.outgoing_links(ws, source.meta.id).unwrap();
+    assert_eq!(links.iter().map(|l| (l.kind, l.target)).collect::<Vec<_>>(), [(LinkKind::Attachment, Some(att))]);
+
+    let rewritten = |e: &Env| -> Vec<Vec<Uuid>> {
+        e.sink.take().into_iter().filter_map(|ev| if let AppEvent::PagesRewritten(p) = ev { Some(p.ids) } else { None }).collect()
+    };
+    e.sink.take();
+    let renamed = e.core.rename_attachment(ws, att, "vacances.png").unwrap();
+    assert_eq!(rewritten(&e), [vec![source.meta.id]]);
+    assert_eq!(e.core.get_page(ws, source.meta.id).unwrap().content, "![photo](<vacances.png>)");
+
+    let moved = e.core.move_page(ws, renamed.id, Some(folder.meta.id), 0).unwrap();
+    assert_eq!(rewritten(&e), [vec![source.meta.id]]);
+    assert_eq!(e.core.get_page(ws, source.meta.id).unwrap().content, "![photo](<Dossier/vacances.png>)");
+    assert_eq!(e.core.outgoing_links(ws, source.meta.id).unwrap()[0].target, Some(moved.id));
+    assert!(warnings(&e.sink.snapshot()).is_empty(), "{:?}", e.sink.snapshot());
+}

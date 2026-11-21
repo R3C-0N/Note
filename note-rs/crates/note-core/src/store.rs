@@ -101,7 +101,9 @@ pub trait PageStore: Send + Sync {
     /// Liens entrants ("Linked from"), triés par titre de la page source.
     fn backlinks(&self, id: Uuid) -> Result<Vec<Backlink>>;
     /// Résout un lien tel que cliqué dans la page `from` : `[[Titre#a|b]]`, `Titre`,
-    /// `Dossier/Titre`, `[t](chemin.md)` ou `chemin%20relatif.md`.
+    /// `Dossier/Titre`, `[t](chemin.md)` ou `chemin%20relatif.md`. Une destination
+    /// de pièce jointe (`[t](image.png)`, `![t](<a b.png>)`, `a%20b.png`) donne
+    /// l'id de la pièce jointe.
     fn resolve_link(&self, from: Uuid, raw: &str) -> Result<Option<Uuid>>;
     /// Pages dont le contenu a été réécrit par le store depuis le dernier appel
     /// (réécriture de liens après `rename` / `move_page`) : le front doit recharger
@@ -247,6 +249,10 @@ struct Inner {
     /// sont retirées qu'à la prochaine écriture due à une opération de l'app, et
     /// seulement si leur fichier est toujours absent à ce moment-là.
     att_orphans: BTreeMap<String, i32>,
+    /// Pièces jointes déplacées ou renommées pendant l'opération structurelle en
+    /// cours (ancien id → nouvel id : l'id v5 suit le chemin). Vidé par
+    /// [`FsPageStore::snapshot`], lu par `rewrite_after_structure`.
+    att_moved: HashMap<Uuid, Uuid>,
 }
 
 /// Remplacement (début, fin, ancien texte, nouveau texte) dans un contenu.
@@ -917,6 +923,9 @@ impl FsPageStore {
             if let Some(p) = a.parent_id.and_then(|p| remap.get(&p)) {
                 a.parent_id = Some(*p);
             }
+            if a.id != aid {
+                inner.att_moved.insert(aid, a.id);
+            }
             inner.attachments.insert(a.id, a);
             inner.att_dirty = true;
         }
@@ -1026,7 +1035,7 @@ impl FsPageStore {
     // ------------------------------------------------------------------- liens
 
     fn resolver(inner: &Inner) -> LinkResolver {
-        LinkResolver::new(inner.pages.values().map(|e| &e.meta))
+        LinkResolver::new(inner.pages.values().map(|e| &e.meta), inner.attachments.values())
     }
 
     fn reparse(inner: &mut Inner, id: Uuid) {
@@ -1046,7 +1055,10 @@ impl FsPageStore {
         }
     }
 
-    fn snapshot(inner: &Inner) -> LinkSnapshot {
+    /// État des liens avant une opération structurelle ; remet à zéro le suivi
+    /// des pièces jointes déplacées (`att_moved`).
+    fn snapshot(inner: &mut Inner) -> LinkSnapshot {
+        inner.att_moved.clear();
         LinkSnapshot { links: inner.links.clone(), resolver: Self::resolver(inner) }
     }
 
@@ -1055,6 +1067,8 @@ impl FsPageStore {
     fn rewrite_after_structure(&self, inner: &mut Inner, before: &LinkSnapshot) {
         if self.options.rewrite_links {
             let r = Self::resolver(inner);
+            // Une pièce jointe déplacée a changé d'id : on suit l'ancien vers le nouveau.
+            let moved = std::mem::take(&mut inner.att_moved);
             let mut sources: Vec<&Uuid> = before.links.keys().collect();
             sources.sort_by_key(|id| inner.pages.get(id).map(|e| e.meta.relative_path.clone()));
             let mut edits: Vec<(Uuid, Vec<TextEdit>)> = Vec::new();
@@ -1064,18 +1078,36 @@ impl FsPageStore {
                 }
                 let mut page_edits = Vec::new();
                 for l in &before.links[src] {
-                    let Some(t) = l.target else { continue };
-                    if !inner.pages.contains_key(&t) || l.target_text.trim().is_empty() {
+                    let Some(old_t) = l.target else { continue };
+                    if l.target_text.trim().is_empty() {
+                        continue;
+                    }
+                    let t = match l.kind {
+                        LinkKind::Attachment => *moved.get(&old_t).unwrap_or(&old_t),
+                        LinkKind::Wiki | LinkKind::Markdown => old_t,
+                    };
+                    let exists = match l.kind {
+                        LinkKind::Attachment => inner.attachments.contains_key(&t),
+                        LinkKind::Wiki | LinkKind::Markdown => inner.pages.contains_key(&t),
+                    };
+                    if !exists {
                         continue;
                     }
                     let still = match l.kind {
                         LinkKind::Wiki => r.resolve(*src, &l.target_text),
                         LinkKind::Markdown => {
                             // Un lien Markdown n'est réécrit que s'il était valide par chemin.
-                            if before.resolver.resolve_md_path(*src, &l.target_text) != Some(t) {
+                            if before.resolver.resolve_md_path(*src, &l.target_text) != Some(old_t) {
                                 continue;
                             }
                             r.resolve_md_path(*src, &l.target_text)
+                        }
+                        // Toujours par chemin : comme un lien Markdown.
+                        LinkKind::Attachment => {
+                            if before.resolver.resolve_attachment(*src, &l.target_text) != Some(old_t) {
+                                continue;
+                            }
+                            r.resolve_attachment(*src, &l.target_text)
                         }
                     };
                     if still == Some(t) {
@@ -1408,6 +1440,7 @@ impl FsPageStore {
     fn move_att_op(&self, inner: &mut Inner, id: Uuid, new_parent: Option<Uuid>, index: usize) -> Result<PageMeta> {
         let a = inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?;
         let new_container = Self::container_rel(inner, new_parent)?;
+        let before = Self::snapshot(inner);
         let old_parent = a.parent_id;
         let mut cur = id;
         if old_parent != new_parent {
@@ -1417,6 +1450,9 @@ impl FsPageStore {
             rename_path(&self.abs(&a.relative_path), &self.abs(&new_rel), &self.tracker)?;
             inner.attachments.remove(&id);
             cur = attachment_id(&new_rel);
+            if cur != id {
+                inner.att_moved.insert(id, cur);
+            }
             inner.attachments.insert(
                 cur,
                 AttachmentMeta { id: cur, name: new_name, parent_id: new_parent, relative_path: new_rel, ..a },
@@ -1430,6 +1466,8 @@ impl FsPageStore {
         let mut siblings: Vec<Uuid> = Self::children_sorted(inner, new_parent).into_iter().filter(|s| *s != cur).collect();
         siblings.insert(index.min(siblings.len()), cur);
         self.renumber(inner, &siblings, None)?;
+        // Liens vers la pièce jointe (chemin changé) réécrits dans les pages.
+        self.rewrite_after_structure(inner, &before);
         inner.attachments.get(&cur).map(AttachmentMeta::to_page_meta).ok_or(CoreError::NotFound(cur))
     }
 
@@ -1457,13 +1495,19 @@ impl FsPageStore {
         let new_name = make_unique(&desired, &self.existing_names(&container, Some(&a.name)), true);
         let new_rel = join_rel(&container, &new_name);
         self.check_path_len(&new_rel)?;
+        let before = Self::snapshot(inner);
         rename_path(&self.abs(&a.relative_path), &self.abs(&new_rel), &self.tracker)?;
         inner.attachments.remove(&id);
         let new_id = attachment_id(&new_rel);
+        if new_id != id {
+            inner.att_moved.insert(id, new_id);
+        }
         let out = AttachmentMeta { id: new_id, name: new_name, relative_path: new_rel, updated_at: Utc::now(), ..a };
         inner.attachments.insert(new_id, out.clone());
         inner.att_dirty = true;
         self.sync_att_order(inner);
+        // Liens vers la pièce jointe réécrits (l'ancien id était dans l'instantané).
+        self.rewrite_after_structure(inner, &before);
         Ok(out)
     }
 
@@ -1901,17 +1945,28 @@ impl PageStore for FsPageStore {
         self.ensure_loaded(&mut inner)?;
         Self::entry(&inner, from)?;
         let raw = raw.trim();
+        // Image `![t](…)` : le lien analysé commence au `[`.
+        let raw = raw.strip_prefix('!').filter(|r| r.starts_with('[') && !r.starts_with("[[")).unwrap_or(raw);
         let parsed = parse_links(raw);
         let (kind, target) = match parsed.first() {
             Some(l) if l.start == 0 && l.end == raw.len() => (l.kind, l.target_text.clone()),
             _ => {
+                let wiki = raw.starts_with("[[");
                 let text = raw.strip_prefix("[[").and_then(|r| r.strip_suffix("]]")).unwrap_or(raw);
+                // Destination cliquée sous la forme `<…>`.
+                let text = if wiki { text } else { text.strip_prefix('<').and_then(|r| r.strip_suffix('>')).unwrap_or(text) };
                 let no_alias = text.split('|').next().unwrap_or("");
                 let no_anchor = no_alias.split('#').next().unwrap_or("");
                 let t = links::percent_decode(no_anchor.trim());
                 // Une destination `....md` cliquée suit la sémantique Markdown (relative).
                 let kind = if t.to_ascii_lowercase().ends_with(".md") { LinkKind::Markdown } else { LinkKind::Wiki };
-                (kind, t)
+                let r = Self::resolver(&inner);
+                let found = r.resolve_kind(from, kind, &t);
+                // Destination cliquée hors `[[…]]` qui n'est pas une page : pièce jointe ?
+                if found.is_none() && kind == LinkKind::Wiki && !wiki {
+                    return Ok(r.resolve_attachment(from, &t));
+                }
+                return Ok(found);
             }
         };
         Ok(Self::resolver(&inner).resolve_kind(from, kind, &target))

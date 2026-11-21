@@ -71,7 +71,8 @@ export const commands = {
 	backlinks: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<Backlink[], AppError>(__TAURI_INVOKE("backlinks", { expectedWorkspaceId, id }, options)),
 	/**
 	 *  Résout un lien cliqué dans la page `fromId` (`[[Titre]]`, `Titre`, `chemin.md`...) ;
-	 *  `null` = lien cassé.
+	 *  `null` = lien cassé. Peut renvoyer l'id d'une **pièce jointe** (`image.png`,
+	 *  `[t](<a b.pdf>)`) : ce n'est pas une page (`getPage` la refuse).
 	 */
 	resolveLink: (expectedWorkspaceId: string, fromId: string, raw: string, options?: InvokeOptions) => typedError<string | null, AppError>(__TAURI_INVOKE("resolve_link", { expectedWorkspaceId, fromId, raw }, options)),
 	/**  Note l'ouverture d'une page (section « Recent »). */
@@ -256,7 +257,12 @@ export type LinkKind =
 /**  `[[Titre]]`, `[[Titre#ancre|alias]]`. */
 "wiki" | 
 /**  `[texte](Chemin.md)`. */
-"markdown";
+"markdown" | 
+/**
+ *  `[texte](chemin)` ou `![texte](chemin)` vers une pièce jointe (`target` =
+ *  id de la pièce jointe, qui change quand son chemin change).
+ */
+"attachment";
 
 /**  Page complète : métadonnées + Markdown brut. */
 export type Page = {
@@ -286,7 +292,7 @@ export type PageLink = {
 	alias: string | null,
 	/**  Ancre, sans le `#`. */
 	anchor: string | null,
-	/**  Page cible ; `null` = lien non résolu. */
+	/**  Page cible (pièce jointe pour `attachment`) ; `null` = lien non résolu. */
 	target: string | null,
 	/**  Plage en octets UTF-8 dans le contenu. */
 	start: number,

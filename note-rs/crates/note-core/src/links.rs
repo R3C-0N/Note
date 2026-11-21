@@ -1,5 +1,6 @@
 //! Liens entre pages : analyse (`[[Titre]]`, `[[Titre|alias]]`, `[[Dossier/Titre]]`,
-//! `[[Titre#ancre]]`, `[texte](chemin/relatif.md)`), résolution et réécriture.
+//! `[[Titre#ancre]]`, `[texte](chemin/relatif.md)`, `[texte](piece.pdf)`,
+//! `![texte](image.png)`), résolution et réécriture.
 //!
 //! Le contenu des blocs de code (```` ``` ```` / `~~~`) et du code inline est ignoré.
 
@@ -8,7 +9,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::PageMeta;
+use crate::model::{AttachmentMeta, PageMeta};
 
 /// Syntaxe du lien.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -18,6 +19,9 @@ pub enum LinkKind {
     Wiki,
     /// `[texte](chemin.md)`
     Markdown,
+    /// `[texte](chemin)` ou `![texte](chemin)` vers une pièce jointe (destination
+    /// ni externe ni `.md`). Le `!` d'une image reste hors de la plage du lien.
+    Attachment,
 }
 
 /// Lien sortant d'une page.
@@ -33,7 +37,8 @@ pub struct PageLink {
     pub alias: Option<String>,
     /// Ancre (`#...`), sans le `#`.
     pub anchor: Option<String>,
-    /// Page cible résolue ; `None` = lien non résolu.
+    /// Page (ou pièce jointe, pour [`LinkKind::Attachment`]) cible résolue ;
+    /// `None` = lien non résolu.
     pub target: Option<Uuid>,
     /// Plage en octets UTF-8 dans le contenu.
     pub start: usize,
@@ -313,7 +318,7 @@ pub fn parse_links(content: &str) -> Vec<PageLink> {
         i = e;
     }
 
-    // Liens Markdown vers des fichiers .md.
+    // Liens Markdown : vers des fichiers .md, ou vers des pièces jointes (images comprises).
     let mut i = 0;
     while let Some(off) = content[i..].find('[') {
         let s = i + off;
@@ -321,9 +326,11 @@ pub fn parse_links(content: &str) -> Vec<PageLink> {
         if in_ranges(&masked, s) || in_ranges(&wiki_ranges, s) {
             continue;
         }
-        if s > 0 && matches!(bytes[s - 1], b'!' | b'\\' | b'[') || bytes.get(s + 1) == Some(&b'[') {
+        if s > 0 && matches!(bytes[s - 1], b'\\' | b'[') || bytes.get(s + 1) == Some(&b'[') {
             continue;
         }
+        // `![…](…)` : image. Le lien commence au `[` (le `!` est conservé à la réécriture).
+        let image = s > 0 && bytes[s - 1] == b'!';
         let line_end = content[s..].find('\n').map_or(content.len(), |n| s + n);
         let Some(text_close) = content[s + 1..line_end].find(']') else { continue };
         let text_end = s + 1 + text_close;
@@ -360,12 +367,22 @@ pub fn parse_links(content: &str) -> Vec<PageLink> {
         }
         let (path_raw, anchor) = split_anchor(dest_raw);
         let path = percent_decode(path_raw);
-        if !path.to_ascii_lowercase().ends_with(".md") {
-            continue;
-        }
+        let kind = if path.to_ascii_lowercase().ends_with(".md") {
+            // `![x](y.md)` n'est pas un lien vers une page.
+            if image {
+                continue;
+            }
+            LinkKind::Markdown
+        } else {
+            // Ancre seule (`[x](#titre)`) ou dossier (`a/`) : pas une pièce jointe.
+            if path.trim().is_empty() || path.ends_with(['/', '\\']) {
+                continue;
+            }
+            LinkKind::Attachment
+        };
         links.push(PageLink {
             raw: content[s..e].to_string(),
-            kind: LinkKind::Markdown,
+            kind,
             target_text: path,
             alias: Some(content[s + 1..text_end].to_string()),
             anchor: anchor.map(percent_decode),
@@ -495,12 +512,20 @@ pub(crate) struct LinkResolver {
     nodes: HashMap<Uuid, NodeInfo>,
     by_path: HashMap<String, Uuid>,
     by_title: HashMap<String, Vec<Uuid>>,
+    /// Pièces jointes par chemin relatif en minuscules (table séparée : jamais
+    /// atteintes par un titre ni par un lien wiki).
+    att_by_path: HashMap<String, Uuid>,
 }
 
 impl LinkResolver {
     /// Ordre déterministe : pages avant dossiers, puis par chemin. Ainsi une page
     /// `A.md` et un dossier `A/` donnent toujours `[[A]]` → `A.md` (le fichier gagne).
-    pub fn new<'a>(pages: impl Iterator<Item = &'a PageMeta>) -> Self {
+    /// Les pièces jointes ne sont indexées que par chemin ; elles sont aussi
+    /// placées dans `nodes` pour le calcul des chemins relatifs.
+    pub fn new<'a>(
+        pages: impl Iterator<Item = &'a PageMeta>,
+        attachments: impl Iterator<Item = &'a AttachmentMeta>,
+    ) -> Self {
         let mut r = Self::default();
         let mut sorted: Vec<&PageMeta> = pages.collect();
         sorted.sort_by(|a, b| {
@@ -525,7 +550,33 @@ impl LinkResolver {
                 },
             );
         }
+        for a in attachments {
+            let Some(key) = normalize(&a.relative_path) else { continue };
+            r.att_by_path.insert(key.to_lowercase(), a.id);
+            r.nodes.insert(
+                a.id,
+                NodeInfo { parent: a.parent_id, rel: a.relative_path.clone(), node: a.relative_path.clone(), title: a.name.clone() },
+            );
+        }
         r
+    }
+
+    /// Lien vers une pièce jointe : chemin relatif au dossier du `.md` source (ou
+    /// à la racine s'il commence par `/`), normalisé, comparé sans casse.
+    pub fn resolve_attachment(&self, from: Uuid, target: &str) -> Option<Uuid> {
+        let target = target.trim();
+        let joined = match target.strip_prefix('/') {
+            Some(rooted) => rooted.to_string(),
+            None => {
+                let dir = parent_dir(&self.nodes.get(&from)?.rel);
+                if dir.is_empty() { target.to_string() } else { format!("{dir}/{target}") }
+            }
+        };
+        let key = normalize(&joined)?.to_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.att_by_path.get(&key).copied()
     }
 
     fn lookup_path(&self, path: &str) -> Option<Uuid> {
@@ -570,11 +621,12 @@ impl LinkResolver {
     }
 
     /// Résolution selon le type de lien : Markdown = chemin relatif puis titre ;
-    /// wiki = [`LinkResolver::resolve`].
+    /// wiki = [`LinkResolver::resolve`] ; pièce jointe = chemin seulement.
     pub fn resolve_kind(&self, from: Uuid, kind: LinkKind, target: &str) -> Option<Uuid> {
         match kind {
             LinkKind::Wiki => self.resolve(from, target),
             LinkKind::Markdown => self.resolve_md_path(from, target).or_else(|| self.resolve_title(from, target)),
+            LinkKind::Attachment => self.resolve_attachment(from, target),
         }
     }
 
@@ -667,22 +719,54 @@ pub(crate) fn rewrite_link(r: &LinkResolver, from: Uuid, target: Uuid, link: &Pa
     let target_ok = match link.kind {
         LinkKind::Wiki => r.resolve(from, &p.target_text) == Some(target),
         LinkKind::Markdown => r.resolve_md_path(from, &p.target_text) == Some(target),
+        LinkKind::Attachment => r.resolve_attachment(from, &p.target_text) == Some(target),
     };
     let same = p.start == 0 && p.end == new_raw.len() && p.kind == link.kind && p.anchor == link.anchor && p.alias == link.alias;
     (same && target_ok).then_some(new_raw)
 }
 
+/// Texte wiki (sans `[[ ]]`) qui se résout vers la page `target` depuis `from` :
+/// titre puis chemin depuis la racine (l'inverse si `path_first`), la première
+/// forme non ambiguë. `None` pour une pièce jointe : un texte wiki ne se résout
+/// jamais vers elle (pas de `[[…]]` vers une pièce jointe).
+fn wiki_form(r: &LinkResolver, from: Uuid, target: Uuid, path_first: bool) -> Option<String> {
+    let title = r.title(target)?.to_string();
+    let path = r.root_path_form(target)?;
+    let forms = if path_first { [path, title] } else { [title, path] };
+    // Un texte wiki ne peut contenir ni `[ ] | #` ni saut de ligne.
+    forms
+        .into_iter()
+        .filter(|f| !f.contains(['[', ']', '|', '#', '\n', '\r']))
+        .find(|f| r.resolve(from, f) == Some(target))
+}
+
+/// Lien wiki non ambigu vers la page `target`, écrit dans la page `from`
+/// (`[[Titre]]`, sinon `[[Dossier/Titre]]`). Même forme que la réécriture d'un
+/// lien `[[…]]` sans `/`. Servira à l'insertion d'un lien au dépôt d'un `.md`
+/// (lot 3 de l'import).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn page_link_for(r: &LinkResolver, from: Uuid, target: Uuid) -> Option<String> {
+    wiki_form(r, from, target, false).map(|f| format!("[[{f}]]"))
+}
+
+/// Destination réécrite d'un lien vers une pièce jointe : forme `<…>` gardée si
+/// elle était utilisée, ou prise si le chemin contient une espace ou une
+/// parenthèse ; `%xx` seulement si le chemin contient `%` ou `#` (ambigus dans
+/// les deux formes).
+fn attachment_dest(rel: &str, anchor: &str, angle: bool) -> String {
+    if rel.contains(['%', '#']) {
+        format!("{}{anchor}", percent_encode_path(rel))
+    } else if angle || rel.contains([' ', '(', ')']) {
+        format!("<{rel}{anchor}>")
+    } else {
+        format!("{rel}{anchor}")
+    }
+}
+
 fn build_rewrite(r: &LinkResolver, from: Uuid, target: Uuid, link: &PageLink) -> Option<String> {
     match link.kind {
         LinkKind::Wiki => {
-            let title = r.title(target)?.to_string();
-            let path = r.root_path_form(target)?;
-            let forms = if link.target_text.contains('/') { [path, title] } else { [title, path] };
-            // Un texte wiki ne peut contenir ni `[ ] | #` ni saut de ligne.
-            let chosen = forms
-                .into_iter()
-                .filter(|f| !f.contains(['[', ']', '|', '#', '\n', '\r']))
-                .find(|f| r.resolve(from, f) == Some(target))?;
+            let chosen = wiki_form(r, from, target, link.target_text.contains('/'))?;
             let mut s = format!("[[{chosen}");
             if let Some(a) = &link.anchor {
                 s.push('#');
@@ -695,14 +779,20 @@ fn build_rewrite(r: &LinkResolver, from: Uuid, target: Uuid, link: &PageLink) ->
             s.push_str("]]");
             Some(s)
         }
-        LinkKind::Markdown => {
+        LinkKind::Markdown | LinkKind::Attachment => {
             let rel = r.md_relative(from, target)?;
             let text = link.alias.as_deref().unwrap_or("");
             let inner = link.raw.get(text.len() + 3..link.raw.len() - 1)?;
             let (ds, de, angle) = parse_md_dest(inner)?;
             let dest_raw = if angle { &inner[ds + 1..de - 1] } else { &inner[ds..de] };
             let anchor = dest_raw.find('#').map_or("", |i| &dest_raw[i..]);
-            let new_dest = if angle { format!("<{rel}{anchor}>") } else { format!("{}{anchor}", percent_encode_path(&rel)) };
+            let new_dest = if link.kind == LinkKind::Attachment {
+                attachment_dest(&rel, anchor, angle)
+            } else if angle {
+                format!("<{rel}{anchor}>")
+            } else {
+                format!("{}{anchor}", percent_encode_path(&rel))
+            };
             Some(format!("[{text}]({}{}{})", &inner[..ds], new_dest, &inner[de..]))
         }
     }
@@ -716,7 +806,8 @@ mod tests {
     fn parses_all_syntaxes() {
         let c = "Voir [[Titre]], [[Autre|alias]], [[Dossier/Page#sec]] et [txt](sous%20dossier/P.md#h).\n![img](x.md) [ext](https://a.b/c.md) [m](mailto:x@y.md) [png](a.png)";
         let l = parse_links(c);
-        assert_eq!(l.len(), 4, "{l:?}");
+        // `![img](x.md)` et les liens externes sont ignorés ; `[png](a.png)` est une pièce jointe.
+        assert_eq!(l.len(), 5, "{l:?}");
         assert_eq!((l[0].kind, l[0].target_text.as_str()), (LinkKind::Wiki, "Titre"));
         assert_eq!(l[1].alias.as_deref(), Some("alias"));
         assert_eq!((l[2].target_text.as_str(), l[2].anchor.as_deref()), ("Dossier/Page", Some("sec")));
@@ -725,6 +816,125 @@ mod tests {
         assert_eq!(l[3].anchor.as_deref(), Some("h"));
         assert_eq!(l[3].alias.as_deref(), Some("txt"));
         assert_eq!(&c[l[3].start..l[3].end], l[3].raw);
+        assert_eq!((l[4].kind, l[4].target_text.as_str(), l[4].raw.as_str()), (LinkKind::Attachment, "a.png", "[png](a.png)"));
+    }
+
+    #[test]
+    fn parses_attachment_links() {
+        let c = "[a](a.png) ![b](<b c.png>) [d](d%20e.pdf#page=2) ![x](y.md) [w](https://x/y.png) [f](file:///c.png) \
+                 [n](#ancre) [r](rep/)\n`[i](i.png)`\n```\n![k](k.png)\n```\n";
+        let l = parse_links(c);
+        let got: Vec<(LinkKind, &str, Option<&str>, Option<&str>)> =
+            l.iter().map(|l| (l.kind, l.target_text.as_str(), l.alias.as_deref(), l.anchor.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                (LinkKind::Attachment, "a.png", Some("a"), None),
+                (LinkKind::Attachment, "b c.png", Some("b"), None),
+                (LinkKind::Attachment, "d e.pdf", Some("d"), Some("page=2")),
+            ]
+        );
+        // Le `!` reste hors de la plage du lien.
+        assert_eq!(l[1].raw, "[b](<b c.png>)");
+        assert_eq!(&c[l[1].start - 1..l[1].start], "!");
+        assert_eq!(&c[l[1].start..l[1].end], l[1].raw);
+    }
+
+    fn page(rel: &str, title: &str, parent: Option<Uuid>, is_folder: bool) -> PageMeta {
+        let now = chrono::Utc::now();
+        PageMeta {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            icon: String::new(),
+            parent_id: parent,
+            sort_order: 0,
+            created_at: now,
+            updated_at: now,
+            is_favorite: false,
+            is_folder,
+            relative_path: rel.into(),
+        }
+    }
+
+    fn att(rel: &str, parent: Option<Uuid>) -> AttachmentMeta {
+        let now = chrono::Utc::now();
+        AttachmentMeta {
+            id: crate::attachment::attachment_id(rel),
+            name: rel.rsplit('/').next().unwrap().into(),
+            parent_id: parent,
+            sort_order: 0,
+            relative_path: rel.into(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn resolves_attachments_relative_rooted_and_case_insensitive() {
+        let d = page("D/_index.md", "D", None, true);
+        let src = page("D/Src.md", "Src", Some(d.id), false);
+        let top = page("Top.md", "Top", None, false);
+        let a = att("D/Img/Photo.PNG", Some(d.id));
+        let r = LinkResolver::new([&d, &src, &top].into_iter(), [&a].into_iter());
+        assert_eq!(r.resolve_attachment(src.id, "img/photo.png"), Some(a.id));
+        assert_eq!(r.resolve_attachment(src.id, "./Img/../Img/Photo.PNG"), Some(a.id));
+        assert_eq!(r.resolve_attachment(src.id, "/D/Img/Photo.PNG"), Some(a.id));
+        assert_eq!(r.resolve_attachment(top.id, "D/Img/Photo.PNG"), Some(a.id));
+        assert_eq!(r.resolve_attachment(top.id, "Img/Photo.PNG"), None);
+        assert_eq!(r.resolve_attachment(src.id, "../../x.png"), None);
+        // Jamais par titre ni par lien wiki.
+        assert_eq!(r.resolve(src.id, "Photo.PNG"), None);
+        assert_eq!(r.resolve_kind(src.id, LinkKind::Wiki, "Img/Photo.PNG"), None);
+        assert_eq!(r.md_relative(top.id, a.id).as_deref(), Some("D/Img/Photo.PNG"));
+    }
+
+    #[test]
+    fn attachment_rewrite_keeps_bang_and_angle_form() {
+        let d = page("D/_index.md", "D", None, true);
+        let src = page("Src.md", "Src", None, false);
+        let a = att("D/b c.png", Some(d.id));
+        let p = att("D/plain.pdf", Some(d.id));
+        let pct = att("D/100%.pdf", Some(d.id));
+        let r = LinkResolver::new([&d, &src].into_iter(), [&a, &p, &pct].into_iter());
+        let rw = |link: &str, target: Uuid| {
+            let l = parse_links(link).remove(0);
+            rewrite_link(&r, src.id, target, &l)
+        };
+        // Forme `<…>` gardée ; nécessaire pour une espace.
+        assert_eq!(rw("[x](<old.png>)", a.id).as_deref(), Some("[x](<D/b c.png>)"));
+        assert_eq!(rw("[x](old.png)", a.id).as_deref(), Some("[x](<D/b c.png>)"));
+        assert_eq!(rw("[x](old.pdf#page=2 \"titre\")", p.id).as_deref(), Some("[x](D/plain.pdf#page=2 \"titre\")"));
+        assert_eq!(rw("[x](<old.pdf>)", p.id).as_deref(), Some("[x](<D/plain.pdf>)"));
+        assert_eq!(rw("[x](old.pdf)", pct.id).as_deref(), Some("[x](D/100%25.pdf)"));
+        // L'image garde son `!` : seule la plage `[…](…)` est remplacée.
+        let c = "voir ![x](<old.png>) !";
+        let l = parse_links(c).remove(0);
+        let new = rewrite_link(&r, src.id, a.id, &l).unwrap();
+        let mut out = c.to_string();
+        out.replace_range(l.start..l.end, &new);
+        assert_eq!(out, "voir ![x](<D/b c.png>) !");
+    }
+
+    #[test]
+    fn page_link_for_matches_wiki_rewrite() {
+        let a = page("A/_index.md", "A", None, true);
+        let b = page("B/_index.md", "B", None, true);
+        let na = page("A/Note.md", "Note", Some(a.id), false);
+        let nb = page("B/Note.md", "Note", Some(b.id), false);
+        let solo = page("A/Solo.md", "Solo", Some(a.id), false);
+        let src = page("B/Src.md", "Src", Some(b.id), false);
+        let img = att("A/i.png", Some(a.id));
+        let r = LinkResolver::new([&a, &b, &na, &nb, &solo, &src].into_iter(), [&img].into_iter());
+        for target in [na.id, nb.id, solo.id, a.id] {
+            let l = parse_links("[[ancien]]").remove(0);
+            assert_eq!(page_link_for(&r, src.id, target), rewrite_link(&r, src.id, target, &l), "{target}");
+        }
+        // Forme non ambiguë : `Note` désigne la note de B depuis B.
+        assert_eq!(page_link_for(&r, src.id, nb.id).as_deref(), Some("[[Note]]"));
+        assert_eq!(page_link_for(&r, src.id, na.id).as_deref(), Some("[[A/Note]]"));
+        assert_eq!(page_link_for(&r, src.id, solo.id).as_deref(), Some("[[Solo]]"));
+        // Jamais de `[[…]]` vers une pièce jointe.
+        assert_eq!(page_link_for(&r, src.id, img.id), None);
     }
 
     #[test]

@@ -156,6 +156,9 @@ pub enum LinkKind {
     Wiki,
     /// `[texte](Chemin.md)`.
     Markdown,
+    /// `[texte](chemin)` ou `![texte](chemin)` vers une pièce jointe (`target` =
+    /// id de la pièce jointe, qui change quand son chemin change).
+    Attachment,
 }
 
 impl From<note_core::LinkKind> for LinkKind {
@@ -163,6 +166,7 @@ impl From<note_core::LinkKind> for LinkKind {
         match k {
             note_core::LinkKind::Wiki => Self::Wiki,
             note_core::LinkKind::Markdown => Self::Markdown,
+            note_core::LinkKind::Attachment => Self::Attachment,
         }
     }
 }
@@ -179,7 +183,7 @@ pub struct PageLink {
     pub alias: Option<String>,
     /// Ancre, sans le `#`.
     pub anchor: Option<String>,
-    /// Page cible ; `null` = lien non résolu.
+    /// Page cible (pièce jointe pour `attachment`) ; `null` = lien non résolu.
     pub target: Option<Uuid>,
     /// Plage en octets UTF-8 dans le contenu.
     pub start: u32,

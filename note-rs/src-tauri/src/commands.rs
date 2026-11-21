@@ -310,7 +310,8 @@ pub async fn backlinks(state: State<'_, AppState>, expected_workspace_id: Uuid, 
 }
 
 /// Résout un lien cliqué dans la page `fromId` (`[[Titre]]`, `Titre`, `chemin.md`...) ;
-/// `null` = lien cassé.
+/// `null` = lien cassé. Peut renvoyer l'id d'une **pièce jointe** (`image.png`,
+/// `[t](<a b.pdf>)`) : ce n'est pas une page (`getPage` la refuse).
 #[tauri::command]
 #[specta::specta]
 pub async fn resolve_link(
