@@ -1,9 +1,13 @@
 <script lang="ts">
-  // Ligne de l'arbre : dossier (icône modifiable + nom + compteur, maquette) ou page.
+  // Ligne de l'arbre : dossier (icône modifiable + nom + compteur + chevron, maquette) ou page.
+  // Glisser-déposer : `drag` (contrôleur partagé, transmis récursivement) ; dépliage animé.
+  import { onMount } from "svelte";
   import { app } from "../lib/app.svelte";
   import { DEFAULT_FOLDER_ICON, type TreeNode } from "../lib/api";
+  import type { TreeDrag } from "../lib/treeDrag.svelte";
   import EmojiPicker from "./EmojiPicker.svelte";
   import PageIcon from "./PageIcon.svelte";
+  import Svg from "./Svg.svelte";
   import Self from "./TreeItem.svelte";
 
   let {
@@ -11,11 +15,37 @@
     depth,
     activeId,
     onMenu,
-  }: { node: TreeNode; depth: number; activeId: string | null; onMenu: (e: MouseEvent, n: TreeNode) => void } = $props();
+    drag,
+  }: { node: TreeNode; depth: number; activeId: string | null; onMenu: (e: MouseEvent, n: TreeNode) => void; drag: TreeDrag } = $props();
 
   let picker = $state(false);
   const expanded = $derived(app.expanded.includes(node.id));
   const containsActive = $derived(!!activeId && activeId !== node.id && isAncestor(node, activeId));
+  const hint = $derived(drag.hintFor(node.id));
+  const indent = $derived(node.isFolder ? 4 + depth * 22 : depth === 0 ? 4 : 36 + (depth - 1) * 22);
+  // Trait d'insertion « après » un dossier déplié non vide : au niveau de ses enfants.
+  const dropIndent = $derived(node.isFolder && hint === "after" && expanded && node.children.length ? 36 + depth * 22 : indent);
+
+  // Enfants montés au premier dépliage seulement ; débordement visible une fois
+  // l'animation finie (sélecteur d'icône d'un sous-dossier).
+  let mounted = $state(false);
+  let settled = $state(false);
+  $effect(() => {
+    if (expanded) mounted = true;
+    else settled = false;
+  });
+  onMount(() => {
+    if (expanded) settled = true;
+  });
+  // Secours si `transitionend` n'arrive pas (transition interrompue, onglet masqué…).
+  $effect(() => {
+    if (!expanded) return;
+    const t = setTimeout(() => (settled = true), 300);
+    return () => clearTimeout(t);
+  });
+  function kidsEnd(e: TransitionEvent) {
+    if (e.target === e.currentTarget && e.propertyName === "grid-template-rows" && expanded) settled = true;
+  }
 
   function isAncestor(n: TreeNode, id: string): boolean {
     return n.children.some((c) => c.id === id || isAncestor(c, id));
@@ -27,53 +57,75 @@
 </script>
 
 {#if node.isFolder}
-  <div class="relative">
-    <div
-      class="row folder"
-      class:active={activeId === node.id}
-      style:padding-left="{4 + depth * 22}px"
-      oncontextmenu={(e) => (e.preventDefault(), onMenu(e, node))}
-      role="presentation"
-      data-node={node.title}
-    >
-      <button type="button" class="u emobtn" onclick={() => (picker = !picker)} aria-label="Changer l'icône de {node.title}">
-        <PageIcon icon={node.icon} folder size={16} />
-      </button>
-      <button
-        type="button"
-        class="u name"
-        class:strong={expanded || containsActive}
-        aria-expanded={expanded}
-        onclick={() => app.toggleExpanded(node.id)}
-        ondblclick={openClick}
+  <!-- Ligne + enfants dans un seul bloc : le gap des listes ne compte qu'une fois par nœud, replié ou non. -->
+  <div class="fnode">
+    <div class="relative">
+      <div
+        class="row folder"
+        class:active={activeId === node.id}
+        class:drag-src={drag.dragId === node.id}
+        style:padding-left="{indent}px"
+        style:--drop-indent="{dropIndent}px"
+        oncontextmenu={(e) => (e.preventDefault(), onMenu(e, node))}
+        onpointerdown={(e) => drag.down(e, node.id)}
+        role="presentation"
+        data-node={node.title}
+        data-id={node.id}
+        data-drop={hint}
       >
-        <span class="ell">{node.title}</span>
-        <span class="count">{node.childCount}</span>
-      </button>
-      <button type="button" class="u more" aria-label="Actions pour {node.title}" onclick={(e) => onMenu(e, node)}>⋯</button>
+        <button type="button" class="u emobtn" onclick={() => (picker = !picker)} aria-label="Changer l'icône de {node.title}">
+          <PageIcon icon={node.icon} folder size={16} />
+        </button>
+        <button
+          type="button"
+          class="u name"
+          class:strong={expanded || containsActive}
+          aria-expanded={expanded}
+          onclick={() => app.toggleExpanded(node.id)}
+          ondblclick={openClick}
+        >
+          <span class="ell">{node.title}</span>
+          <span class="tail">
+            <span class="count">{node.childCount}</span>
+            <span class="chev" class:open={expanded}><Svg name="chevron" size={12} color="var(--muted)" /></span>
+          </span>
+        </button>
+        <button type="button" class="u more" aria-label="Actions pour {node.title}" onclick={(e) => onMenu(e, node)}>⋯</button>
+      </div>
+      {#if picker}
+        <EmojiPicker
+          style="top: 38px; left: {depth * 22}px"
+          onPick={(e) => ((picker = false), app.setIcon(node.id, e))}
+          onRemove={() => ((picker = false), app.setIcon(node.id, DEFAULT_FOLDER_ICON))}
+          onClose={() => (picker = false)}
+        />
+      {/if}
     </div>
-    {#if picker}
-      <EmojiPicker
-        style="top: 38px; left: {depth * 22}px"
-        onPick={(e) => ((picker = false), app.setIcon(node.id, e))}
-        onRemove={() => ((picker = false), app.setIcon(node.id, DEFAULT_FOLDER_ICON))}
-        onClose={() => (picker = false)}
-      />
-    {/if}
+    <div class="kids" class:open={expanded} class:settled inert={!expanded} ontransitionend={kidsEnd}>
+      <div class="kids-in">
+        {#if mounted || expanded}
+          {#each node.children as c, i (c.id)}
+            <div class="kid" style:--i={Math.min(i, 12)}>
+              <Self node={c} depth={depth + 1} {activeId} {onMenu} {drag} />
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
   </div>
-  {#if expanded}
-    {#each node.children as c (c.id)}
-      <Self node={c} depth={depth + 1} {activeId} {onMenu} />
-    {/each}
-  {/if}
 {:else}
   <div
     class="row page"
     class:active={activeId === node.id}
-    style:padding-left="{depth === 0 ? 4 : 36 + (depth - 1) * 22}px"
+    class:drag-src={drag.dragId === node.id}
+    style:padding-left="{indent}px"
+    style:--drop-indent="{dropIndent}px"
     oncontextmenu={(e) => (e.preventDefault(), onMenu(e, node))}
+    onpointerdown={(e) => drag.down(e, node.id)}
     role="presentation"
     data-node={node.title}
+    data-id={node.id}
+    data-drop={hint}
   >
     <button type="button" class="u name pagebtn" class:root={depth === 0} onclick={openClick}>
       <span class="pic" class:wide={depth === 0}><PageIcon icon={node.icon} size={depth === 0 ? 16 : 15} /></span>
@@ -87,18 +139,110 @@
   .relative {
     position: relative;
   }
+  /* Fond de survol : la surbrillance unique `.hl` de la barre latérale glisse d'une ligne à l'autre. */
   .row {
+    position: relative;
+    z-index: 1;
     display: flex;
     align-items: center;
     gap: 4px;
     border-radius: 8px;
     padding-right: 4px;
-  }
-  .row:hover {
-    background: var(--hover);
+    transition:
+      background-color 0.12s cubic-bezier(0.2, 0.8, 0.2, 1),
+      box-shadow 0.12s cubic-bezier(0.2, 0.8, 0.2, 1),
+      opacity 0.12s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .row.active {
     background: var(--hover);
+  }
+  /* Ligne visée au-dessus des voisines : le trait « après » déborde sur la ligne suivante. */
+  .row[data-drop] {
+    z-index: 2;
+  }
+
+  /* ---- glisser-déposer : indicateurs « accent affirmé » */
+  .row.drag-src {
+    opacity: 0.45;
+  }
+  .row[data-drop="before"]::before,
+  .row[data-drop="after"]::after {
+    content: "";
+    position: absolute;
+    left: calc(var(--drop-indent, 4px) - 3px);
+    right: 4px;
+    height: 6px;
+    pointer-events: none;
+    /* pastille ronde de 6 px à gauche + trait de 2 px (rayon 1 px) */
+    background:
+      radial-gradient(circle at 3px 50%, var(--accent) 2.6px, transparent 3.1px) left center / 6px 6px no-repeat,
+      linear-gradient(var(--accent), var(--accent)) left 3px center / calc(100% - 3px) 2px no-repeat;
+    border-radius: 1px;
+  }
+  .row[data-drop="before"]::before {
+    top: -3.5px;
+  }
+  .row[data-drop="after"]::after {
+    bottom: -3.5px;
+  }
+  .row[data-drop="inside"] {
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1.5px var(--accent-line);
+  }
+  .row[data-drop="refuse"] {
+    background: var(--danger-soft);
+    cursor: not-allowed;
+    animation: refuse-shake 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) 1;
+  }
+  @keyframes refuse-shake {
+    0%,
+    100% {
+      transform: none;
+    }
+    25% {
+      transform: translateX(-3px);
+    }
+    75% {
+      transform: translateX(3px);
+    }
+  }
+
+  /* ---- dépliage animé (maquette) : hauteur 0fr ↔ 1fr, enfants en cascade */
+  .kids {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .kids.open {
+    grid-template-rows: 1fr;
+  }
+  .kids-in {
+    overflow: hidden;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .kids.open.settled > .kids-in {
+    overflow: visible;
+  }
+  .kid {
+    opacity: 0;
+    transform: translateY(-4px);
+    transition:
+      opacity 0.2s ease-out 0ms,
+      transform 0.24s cubic-bezier(0.2, 0.8, 0.2, 1) 0ms;
+  }
+  .kids.open > .kids-in > .kid {
+    opacity: 1;
+    transform: none;
+    transition-delay: calc(40ms + var(--i, 0) * 25ms);
+  }
+  @starting-style {
+    .kids.open > .kids-in > .kid {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
   }
   .folder {
     min-height: 36px;
@@ -180,5 +324,19 @@
   }
   .more:hover {
     background: var(--tile-hover);
+  }
+  .tail {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+  }
+  .chev {
+    display: grid;
+    transform: rotate(-90deg);
+    transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .chev.open {
+    transform: rotate(0deg);
   }
 </style>

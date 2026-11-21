@@ -64,10 +64,22 @@ async function clickAt(p, opts = {}) {
   await mouse("mouseReleased", p.x, p.y, { button, clickCount: opts.count ?? 1, modifiers: opts.modifiers ?? 0 });
   await sleep(opts.wait ?? 250);
 }
+/** Centre d'un élément une fois immobile (fin d'un dépliage animé, d'une cascade…). */
+async function stableCenter(elExpr) {
+  let prev = await center(elExpr);
+  for (let i = 0; i < 20; i++) {
+    await sleep(50);
+    const c = await center(elExpr);
+    if (c && prev && Math.abs(c.x - prev.x) < 0.5 && Math.abs(c.y - prev.y) < 0.5) return c;
+    prev = c;
+  }
+  return prev;
+}
 async function click(elExpr, opts) {
-  const p = await waitFor(`(async () => { const el = (${elExpr}); if (!el) return null; const r = el.getBoundingClientRect(); return r.width ? 1 : null; })()`, opts?.timeout ?? 6000);
+  // Pas dans un sous-arbre replié (`inert`, hauteur nulle) : seulement un élément réellement cliquable.
+  const p = await waitFor(`(async () => { const el = (${elExpr}); if (!el || el.closest("[inert]")) return null; const r = el.getBoundingClientRect(); return r.width ? 1 : null; })()`, opts?.timeout ?? 6000);
   if (!p) throw new Error("élément introuvable : " + elExpr);
-  await clickAt(await center(elExpr), opts);
+  await clickAt(await stableCenter(elExpr), opts);
 }
 async function hover(elExpr) {
   const p = await center(elExpr);
@@ -111,9 +123,68 @@ async function dragSelect(paneSel, needle) {
   await sleep(350);
 }
 
-async function shot(name, what) {
+/** Ligne de l'arbre (`.row[data-node]`) visible : pas dans un dossier replié. */
+const treeRow = (title) => `[...document.querySelectorAll('.row[data-node]')].find((e) => e.dataset.node === ${J(title)} && !e.closest("[inert]"))`;
+/** Point d'une ligne de l'arbre : avant (haut), après (bas), dedans (milieu, dossier) ; « end » = sous la dernière ligne. */
+async function treePoint(title, pos) {
+  if (title === "end") return center(`document.querySelector("[data-drop-end]")`);
+  return ev(`(() => { const el = ${treeRow(title)}; if (!el) return null; el.scrollIntoView({ block: "nearest" });
+    const r = el.getBoundingClientRect(); const f = ${J(pos)} === "before" ? 0.12 : ${J(pos)} === "after" ? 0.88 : 0.5;
+    return { x: r.left + Math.min(90, r.width / 2), y: r.top + r.height * f }; })()`);
+}
+// Glisser à la souris (pointeur réel par CDP, comme dragSelect) : appui, seuil franchi, trajet, relâché.
+let dragAt = null;
+async function dragStart(from) {
+  const p = await treePoint(from, "middle");
+  if (!p) throw new Error("ligne introuvable : " + from);
+  await mouse("mouseMoved", p.x, p.y, { button: "none" });
+  await mouse("mousePressed", p.x, p.y);
+  await mouse("mouseMoved", p.x + 3, p.y + 4, { buttons: 1 }); // au-delà du seuil (4 px)
+  dragAt = { x: p.x + 3, y: p.y + 4 };
+  await sleep(60);
+}
+/** Point d'une ligne une fois immobile (fin d'un dépliage animé : les lignes glissent), comme stableCenter. */
+async function stableTreePoint(title, pos) {
+  let prev = await treePoint(title, pos);
+  for (let i = 0; i < 20; i++) {
+    await sleep(50);
+    const c = await treePoint(title, pos);
+    if (c && prev && Math.abs(c.x - prev.x) < 0.5 && Math.abs(c.y - prev.y) < 0.5) return c;
+    prev = c;
+  }
+  return prev;
+}
+async function dragTo(title, pos, steps = 8) {
+  const p = await stableTreePoint(title, pos);
+  if (!p) throw new Error("ligne introuvable : " + title);
+  for (let i = 1; i <= steps; i++) {
+    await mouse("mouseMoved", dragAt.x + ((p.x - dragAt.x) * i) / steps, dragAt.y + ((p.y - dragAt.y) * i) / steps, { buttons: 1 });
+    await sleep(25);
+  }
+  dragAt = p;
+  await sleep(60);
+}
+async function dragEnd() {
+  await mouse("mouseReleased", dragAt.x, dragAt.y);
+  dragAt = null;
+  await sleep(300);
+}
+/** Glisse la ligne `from` sur `to` (avant / après / dedans), garde `hold` ms (pendant lesquelles `during()` s'exécute), relâche. */
+async function dragTree(from, to, pos, { hold = 0, during = null, escape = false } = {}) {
+  await dragStart(from);
+  await dragTo(to, pos);
+  const t0 = Date.now();
+  const r = during ? await during() : undefined;
+  const left = hold - (Date.now() - t0);
+  if (left > 0) await sleep(left);
+  if (escape) await key("Escape");
+  await dragEnd();
+  return r;
+}
+
+async function shot(name, what, { keepToasts = false } = {}) {
   // Ferme les notifications restées d'une étape précédente (bouton « × » de chacune).
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < (keepToasts ? 0 : 5); i++) {
     const p = await center(`document.querySelector('[aria-label="Fermer la notification"]')`);
     if (!p) break;
     await clickAt(p, { wait: 150 });
@@ -716,6 +787,155 @@ async function scenario(child) {
     // C3 : la lecture seule posée pendant la bascule est levée ensuite.
     const editable = await waitFor(`[...document.querySelectorAll(".cm-content")].length > 0 && [...document.querySelectorAll(".cm-content")].every((c) => c.getAttribute("contenteditable") === "true")`);
     return { ok: empty && back && back.some((t) => t.includes("Planning T3")) && editable, detail: { empty, back, editable } };
+  });
+
+  // ---- glisser-déposer dans l'arbre (pointeur réel)
+  const sortOrder = (file) => Number(/^sortOrder:\s*(-?\d+)/m.exec(body(file).fm)?.[1]);
+  const visibleRows = () => ev(`[...document.querySelectorAll('.row[data-node]')].filter((e) => !e.closest("[inert]")).map((e) => e.dataset.node)`);
+  const toastCount = () => ev(`document.querySelectorAll('[role="status"]').length`);
+  const ensureExpanded = async (title, open) => {
+    const sel = `document.querySelector('.row[data-node="${title}"] .name')`;
+    if ((await ev(`${sel}.getAttribute("aria-expanded")`)) !== String(open)) await click(sel);
+    await waitFor(`${sel}.getAttribute("aria-expanded") === "${open}"`);
+    await sleep(400); // fin du dépliage animé
+  };
+  const snapshot = () => {
+    const list = (d) => fs.readdirSync(d).filter((f) => !f.startsWith(".")).sort();
+    const orders = (d) => list(d).filter((f) => f.endsWith(".md") && f !== "_index.md").map((f) => `${f}:${sortOrder(path.join(d, f))}`);
+    return JSON.stringify({ root: list(WS1), projets: list(path.join(WS1, "Projets")), journal: orders(path.join(WS1, "Journal")), projetsOrder: orders(path.join(WS1, "Projets")) });
+  };
+
+  await step("glisser-déposer : réordonner dans « Journal » (« 20 novembre » avant « 18 novembre ») ⇒ sortOrder sur le disque et ordre de l'arbre", async () => {
+    await ensureExpanded("Journal", true);
+    const J1 = (t) => path.join(WS1, "Journal", t + ".md");
+    const before = ["18 novembre", "19 novembre", "20 novembre"].map((t) => sortOrder(J1(t)));
+    await dragTree("20 novembre", "18 novembre", "before", { hold: 150 });
+    const disk = await waitDisk(() => sortOrder(J1("20 novembre")) === 0 && sortOrder(J1("18 novembre")) === 1 && sortOrder(J1("19 novembre")) === 2);
+    const dom = await waitFor(`(() => { const o = [...document.querySelectorAll('.row[data-node]')].map((e) => e.dataset.node).filter((t) => / novembre$/.test(t)); return o.join("|") === "20 novembre|18 novembre|19 novembre" ? o : null; })()`);
+    return { ok: !!disk && !!dom, detail: { before, after: ["18 novembre", "19 novembre", "20 novembre"].map((t) => `${t}:${sortOrder(J1(t))}`), dom } };
+  });
+
+  await step("glisser-déposer refusé : « Projets » sur son enfant « Planning T3 » ⇒ indication de refus pendant le glisser, rien de déplacé, aucune notification", async () => {
+    await ensureExpanded("Projets", true);
+    const disk0 = snapshot();
+    const toasts0 = await toastCount();
+    const during = await dragTree("Projets", "Planning T3", "before", {
+      hold: 300,
+      during: () => waitFor(`(() => { const r = document.querySelector('[data-drop="refuse"]'); return r ? { on: r.dataset.node, refuseCursor: document.documentElement.classList.contains("drag-refuse") } : null; })()`, 2000),
+    });
+    await sleep(700);
+    const disk1 = snapshot();
+    const toasts1 = await toastCount();
+    const leftovers = await ev(`({ hints: document.querySelectorAll("[data-drop]:not([data-drop=''])").length, ghost: !!document.querySelector('[data-testid="drag-ghost"]'), dragging: document.documentElement.classList.contains("dragging") })`);
+    return {
+      ok: during?.on === "Planning T3" && during.refuseCursor && disk0 === disk1 && toasts1 === toasts0 && !leftovers.hints && !leftovers.ghost && !leftovers.dragging,
+      detail: { during, unchanged: disk0 === disk1, toasts0, toasts1, leftovers },
+    };
+  });
+
+  await step("glisser-déposer : Échap pendant un glisser ⇒ annulé, rien de déplacé, l'onglet actif reste", async () => {
+    const disk0 = snapshot();
+    const tab0 = await ev(`document.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim()`);
+    const during = await dragTree("Liste de lecture", "Journal", "inside", {
+      hold: 150, escape: true,
+      during: () => waitFor(`document.querySelector('.row[data-node="Journal"]')?.dataset.drop === "inside"`, 2000),
+    });
+    const after = await ev(`({ hints: document.querySelectorAll("[data-drop]:not([data-drop=''])").length, ghost: !!document.querySelector('[data-testid="drag-ghost"]'), dragging: document.documentElement.classList.contains("dragging") })`);
+    await sleep(700);
+    const disk1 = snapshot();
+    const tab1 = await ev(`document.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim()`);
+    return { ok: during && disk0 === disk1 && tab0 === tab1 && !after.hints && !after.ghost && !after.dragging, detail: { insideHintBeforeEscape: during, unchanged: disk0 === disk1, tab0, tab1, after } };
+  });
+
+  await step("glisser-déposer : Échap puis relâché sur la ligne de départ ⇒ aucun clic (dossier ni plié ni déplié, onglet actif inchangé)", async () => {
+    const tabNow = () => ev(`document.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim()`);
+    const expandedNow = (t) => ev(`document.querySelector('.row[data-node="${t}"] .name').getAttribute("aria-expanded")`);
+    const res = {};
+    // Un dossier (un clic le plierait) puis une page non active (un clic l'ouvrirait).
+    for (const from of ["Journal", "Liste de lecture"]) {
+      const tab0 = await tabNow();
+      const exp0 = from === "Journal" ? await expandedNow(from) : null;
+      const origin = await stableTreePoint(from, "middle");
+      await dragStart(from);
+      await dragTo("Projets", "before");
+      await key("Escape");
+      const cancelled = await ev(`!document.documentElement.classList.contains("dragging") && !document.querySelector('[data-testid="drag-ghost"]')`);
+      // Retour sur la ligne de départ, bouton toujours enfoncé, après un délai (bien plus que setTimeout(0)).
+      for (let i = 1; i <= 6; i++) {
+        await mouse("mouseMoved", dragAt.x + ((origin.x - dragAt.x) * i) / 6, dragAt.y + ((origin.y - dragAt.y) * i) / 6, { buttons: 1 });
+        await sleep(25);
+      }
+      dragAt = origin;
+      await sleep(250);
+      await dragEnd();
+      await sleep(300);
+      res[from] = { cancelled, tab0, tab1: await tabNow(), exp0, exp1: from === "Journal" ? await expandedNow(from) : null };
+    }
+    const ok = Object.values(res).every((r) => r.cancelled && r.tab0 === r.tab1 && r.exp0 === r.exp1);
+    return { ok, detail: res };
+  });
+
+  await step("glisser-déposer : « Liste de lecture » (frappe non envoyée) sur « Projets » replié ⇒ déplié après ~400 ms ; déposée avant « Note App » ⇒ fichier déplacé, texte gardé, sortOrder, lien réécrit ; onglet et panneau toujours ouverts", async () => {
+    // Préparation par l'IPC : « 18 novembre » pointe vers « Liste de lecture » (wiki + Markdown relatif).
+    const n18 = path.join(WS1, "Journal", "18 novembre.md");
+    await ev(`(async () => {
+      const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+      const W = ${J(ids.W)};
+      const find = (ns, t) => { for (const n of ns) { if (n.title === t) return n; const c = find(n.children, t); if (c) return c; } return null; };
+      const p = find(await inv("get_tree", { expectedWorkspaceId: W }), "18 novembre");
+      await inv("update_content", { expectedWorkspaceId: W, id: p.id, content: "Revue de la semaine : voir [[Liste de lecture]] et [la liste](../Liste%20de%20lecture.md).\\n" });
+    })()`);
+    await ensureExpanded("Projets", false);
+    const LL = 'section.main[data-page="Liste de lecture"]';
+    await click(`document.querySelector('.row[data-node="Liste de lecture"] .name')`);
+    await waitFor(`document.querySelector(${J(LL + " .cm-content")})?.textContent.includes("Un livre")`);
+    await ev(`document.querySelector(${J(LL + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    const typed = " Relu en novembre.";
+    await type(typed);
+    await dragStart("Liste de lecture");
+    // Le glisser commence avant l'autosave : le texte tapé n'est pas encore sur le disque.
+    const unsentAtStart = !body(path.join(WS1, "Liste de lecture.md")).body.includes(typed.trim());
+    // Délai de dépliage mesuré dans la page : de la PREMIÈRE apparition de data-drop="inside"
+    // sur « Projets » au passage de aria-expanded à "true" (pas depuis la fin de dragTo).
+    await ev(`(() => {
+      const row = document.querySelector('.row[data-node="Projets"]'), name = row.querySelector(".name");
+      const t = (window.__unfold = { inside: null, expanded: null, expandedAtInside: null });
+      const look = () => {
+        if (t.inside === null && row.dataset.drop === "inside") { t.inside = performance.now(); t.expandedAtInside = name.getAttribute("aria-expanded") === "true"; }
+        if (t.expanded === null && name.getAttribute("aria-expanded") === "true") t.expanded = performance.now();
+        if (t.inside !== null && t.expanded !== null) mo.disconnect();
+      };
+      const mo = new MutationObserver(look);
+      mo.observe(row, { attributes: true, attributeFilter: ["data-drop"] });
+      mo.observe(name, { attributes: true, attributeFilter: ["aria-expanded"] });
+    })()`);
+    await dragTo("Projets", "inside");
+    const unfoldT = await waitFor(`(() => { const t = window.__unfold; return t.inside !== null && t.expanded !== null ? t : null; })()`, 3000);
+    const expandedAtArrival = unfoldT ? unfoldT.expandedAtInside : null;
+    const unfolded = !!unfoldT;
+    const unfoldMs = unfoldT ? Math.round(unfoldT.expanded - unfoldT.inside) : null;
+    const insideHint = await ev(`document.querySelector('.row[data-node="Projets"]')?.dataset.drop`);
+    await shot("13-glisser-deposer.png", "glisser-déposer : pilule fantôme, dossier « Projets » déplié au survol et surligné (dépôt dedans)", { keepToasts: true });
+    await dragTo("Note App", "before");
+    const lineHint = await ev(`document.querySelector('.row[data-node="Note App"]')?.dataset.drop`);
+    await dragEnd();
+    const moved = path.join(WS1, "Projets", "Liste de lecture.md");
+    const ok = await waitDisk(() => fs.existsSync(moved) && !fs.existsSync(path.join(WS1, "Liste de lecture.md")) && body(moved).body.includes(typed.trim()), 8000);
+    const orders = ["Planning T3", "Liste de lecture", "Note App"].map((t) => sortOrder(path.join(WS1, "Projets", t + ".md")));
+    const link = await waitDisk(() => { const b = body(n18).body; return b.includes("[[Liste de lecture]]") && b.includes("[la liste](../Projets/Liste%20de%20lecture.md)") && b; });
+    const ui = await waitFor(`(() => {
+      const tab = [...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes("Liste de lecture"));
+      const s = document.querySelector(${J(LL)}); if (!s || !tab) return null;
+      const order = [...document.querySelectorAll('.row[data-node]')].filter((e) => !e.closest("[inert]")).map((e) => e.dataset.node);
+      const i = order.indexOf("Projets");
+      return { tab, pane: true, crumb: s.querySelector(".crumb")?.textContent.trim(), text: s.querySelector(".cm-content").textContent.includes(${J(typed.trim())}), projets: order.slice(i + 1, i + 4) };
+    })()`, 6000);
+    await click(byText('[role="tab"]', "Planning T3")); // la suite du scénario part de « Planning T3 »
+    return {
+      ok: unsentAtStart && expandedAtArrival === false && unfolded && unfoldMs >= 350 && unfoldMs < 1500 && insideHint === "inside" && lineHint === "before" && !!ok && orders.join(",") === "0,1,2" && !!link && ui && ui.crumb === "Projets /" && ui.text && ui.projets.join("|") === "Planning T3|Liste de lecture|Note App",
+      detail: { unsentAtStart, expandedAtArrival, unfolded, unfoldMs, insideHint, lineHint, moved: !!ok, orders, link: link || body(n18).body, ui },
+    };
   });
 
   await step("supprimer « Journal » : aperçu ⇒ confirmation (3 pages + 1 autre fichier) ⇒ dossier supprimé", async () => {

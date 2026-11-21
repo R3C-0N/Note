@@ -37,6 +37,7 @@ export function errorText(e: unknown): string {
       invalidWorkspace: "Espace de travail invalide",
       workspaceMissing: "Dossier de l'espace introuvable",
       invalidMove: "Déplacement impossible",
+      notAFolder: "Pas un dossier",
       invalidInput: "Valeur invalide",
       io: "Erreur disque",
       indexLocked: "Index de recherche verrouillé",

@@ -126,6 +126,173 @@ WebView2) et les workspaces ne sont jamais touchés.
   `@tauri-apps/api` résolu depuis `ui/node_modules`).
 - Police Onest embarquée (`@fontsource/onest`) : la CSP interdit les polices externes.
 
+### Glisser-déposer dans l'arbre
+
+Règles pures dans `src/lib/dnd.ts` (`zoneOf`, `planDrop`, testées par
+`dnd.test.ts`), contrôleur en runes `src/lib/treeDrag.svelte.ts` (testé sous
+jsdom par `tree-drag.test.ts`), exécution `app.applyDrop(plan)` (testée par
+`app-drop.test.ts`), garde des dépôts externes `src/lib/dropGuard.ts`
+(`drop-guard.test.ts`) ; vérifié de bout en bout par `run-ui-e2e.mjs`.
+
+| Décision | Conséquence |
+|---|---|
+| Événements **pointeur** (pas le DnD HTML5 natif : Échap géré par l'OS, E2E incertain dans WebView2) | `pointerdown` sur une ligne (bouton gauche, sans modificateur, pas sur l'icône `.emobtn` ni sur « ⋯ »), glisser au-delà de **4 px** ; `pointermove` / `pointerup` / `pointercancel` / `keydown` écoutés en capture sur `window`, filtrés par le `pointerId` de l'appui. En deçà du seuil, c'est un clic normal. Pas de nouveau glisser tant qu'un déplacement est en cours d'envoi (`app.dropping`). |
+| `tauri.conf.json` : `"dragDropEnabled": false` (fenêtre `main`) | Les événements de glisser restent à la page. Garde globale (`dropGuard.ts`, installée par `main.ts`, en capture sur `window`) : `dragover` **et** `drop` dont `dataTransfer.types` contient `Files` ou `text/uri-list` ⇒ `preventDefault()` (`dropEffect = "none"` sur `dragover`), **partout, éditeur compris** (CodeMirror insérerait le texte des fichiers). Les autres glisser (texte déplacé dans l'éditeur ou un champ) ne sont pas touchés : CodeMirror ignore un `drop` déjà `defaultPrevented`. L'import de fichiers déposés depuis l'Explorateur est une tâche séparée : voir « Import de fichiers depuis l'Explorateur » (le blocage y sera remplacé par un traitement). |
+| Zones : page = avant (< 50 %) / après ; dossier = avant (< 25 %) / dedans / après (> 75 %) | `zoneOf(isFolder, fracY)`. Cible = `elementFromPoint(…).closest("[data-id]")` ; sous la dernière ligne, une zone `[data-drop-end]` = **fin de la racine**. |
+| « Dedans » un dossier ⇒ **en dernier** parmi ses enfants | `move(F, nombre d'enfants)` ; même règle pour « Déplacer vers » du menu, qui passe désormais par `applyDrop`. |
+| « Après » un dossier **déplié non vide** ⇒ en tête de ce dossier | Le trait est affiché juste au-dessus de son premier enfant : `move(F, 0)`. Replié (ou vide) : frère suivant. |
+| Avant / après une ligne N | Parent = `N.parentId`, ramené à la racine s'il est absent de l'arbre (orpheline) ; `dragId` retiré des frères, puis `index = avant ? i : i + 1` (orpheline visée : fin de racine). |
+| Refus : la page elle-même, ou un parent visé qui est la page ou l'un de ses descendants | Rien n'est envoyé (pas de toast) ; ligne teintée (`--danger-soft`), curseur interdit, court tremblement. Le backend refuserait de toute façon (`invalidMove`). |
+| Même parent ⇒ `reorder(W, parent, ids)` (`noop` si l'ordre ne change pas) ; autre parent ⇒ `movePage(W, id, parent, index)` | À la racine, `reorder` ne reçoit que les nœuds `parentId === null` (les orphelines rattachées par `get_tree` n'en sont pas enfants : `invalidMove`) ; une orpheline déplacée passe donc par `movePage`. `reorder` ne réécrit pas les liens, `movePage` si (`pages-rewritten`). |
+| `applyDrop` : `flushAll()` d'abord ; s'il reste du non-enregistré, **annulé** avec l'avertissement du renommage (« Déplacement annulé : … ») | Les liens réécrits partent du dernier texte. « Déplacer vers » est maintenant annulé dans ce cas aussi (il ignorait l'échec du flush). |
+| Un seul déplacement à la fois ; plan lié à son workspace | `app.dropping` (remis à faux dans un `finally`) : un second `applyDrop` (glisser ou « Déplacer vers ») pendant le premier est ignoré. Le plan porte le `W` du début du glisser : `applyDrop` le refuse (sans message) s'il diffère du workspace actif ; une bascule de workspace pendant un glisser l'annule. |
+| Pas de mise à jour optimiste | L'arbre est relu après la commande (et sur `tree-changed`) ; en erreur : toast (`errorText`, préfixe « Pas un dossier » pour `notAFolder`) puis relecture. Onglets et panneaux restent ouverts (indexés par id). Un déplacement déplie le dossier d'arrivée et sauve la session. |
+| Survol prolongé « dedans » d'un dossier replié | Déplié après **400 ms** (`app.expandFolder`) ; cible remesurée à l'image suivante puis à la fin du dépliage animé (~280 ms), le pointeur immobile n'émettant pas de `pointermove`. |
+| Défilement automatique | À moins de **24 px** du bord haut ou bas de `.scroll`. |
+| Échap | Annule ; `stopPropagation` **seulement pendant un glisser actif** (ContextMenu, Dialogs, PagePane écoutent aussi Échap). |
+| Clic piégé après un glisser | Le `click` qui suit un glisser (relâché, Échap, perte du focus) est neutralisé une fois, en capture, pour ne ni ouvrir ni replier la ligne de départ. Si le bouton est encore enfoncé (Échap), le piège attend le prochain `pointerup` puis son `click`. Retiré au premier `click`, au prochain `pointerdown`, ou **300 ms** après le relâché si aucun clic ne suit. `pointercancel` : piège de 300 ms seulement. |
+| Nettoyage | Fin de glisser (relâché, Échap, `pointercancel`, `blur`, bascule de workspace, barre latérale démontée) : écouteurs, minuteries (dépliage, remesure, défilement), indication, fantôme et classes `dragging` / `drag-refuse` de `<html>` retirés. Sans cible sous le pointeur, `drag-refuse` est retiré aussi. |
+| Indicateurs « accent affirmé » | Insertion : trait `--accent` de 2 px (rayon 1 px), pastille ronde de 6 px à gauche, retrait selon la profondeur d'arrivée. Dedans : fond `--accent-soft` + `inset 0 0 0 1.5px --accent-line`. Ligne visée au-dessus des voisines (`z-index: 2`, le trait « après » n'est pas masqué par la ligne suivante). Ligne source : opacité .45. Transitions .12s `cubic-bezier(.2,.8,.2,1)`. `<html class="dragging">` : pas de sélection, curseur « saisi ». |
+| Fantôme : pilule icône + titre | Fond `--surface`, bordure fine, ombre `0 4px 14px rgb(0 0 0/.18)`, à 12 px du pointeur, `pointer-events: none` (`data-testid="drag-ghost"`). |
+
+Animations de l'arbre (reprises de la maquette) : surbrillance de survol
+unique `.hl` qui glisse d'une ligne à l'autre (`transform`/`height` .2s,
+opacité .15s ; apparaît sur place au premier survol ; masquée pendant un
+glisser) ; chevron 12×12 à droite des dossiers (−90° fermé, 0° ouvert, .22s ;
+le compteur reste) ; dépliage `grid-template-rows: 0fr ↔ 1fr` (.26s), enfants
+repliés `inert` (ni focusables ni lus), montés au premier dépliage seulement,
+débordement visible une fois le dépliage fini (`transitionend`, ou 300 ms de
+secours) ; ligne et enfants d'un dossier dans un même bloc (`.fnode`), pour
+un espacement de 1 px entre frères identique à tous les niveaux ;
+cascade des enfants (opacité .2s, translation .24s, délai 40 ms + i × 25 ms à
+l'ouverture, plafonné à i = 12 ; 0 à la fermeture). `prefers-reduced-motion:
+reduce` (app.css) ramène toutes les durées et tous les délais à .01ms.
+
+### Import de fichiers depuis l'Explorateur (décisions du 21/11/2026)
+
+**Spécification, pas encore codée.** Aujourd'hui `dropGuard.ts` refuse tout
+dépôt externe (`Files` / `text/uri-list`) ; l'import remplacera ce refus par un
+traitement (la garde reste pour ce qui n'est pas importable, et pour empêcher
+la WebView de naviguer vers le fichier).
+
+Vocabulaire : **page** = `.md` (frontmatter, comme aujourd'hui) ; **pièce
+jointe** = tout autre fichier copié dans le workspace, sans frontmatter et
+**sans note compagnon** ; **nom réservé** = nom caché (`.xxx`) ou commençant
+par `TMP_PREFIX` (`.~note-`, `fsutil.rs:16`), que le scanner n'affiche pas
+(`is_page_file`, `scanner.rs:65-72`). Toutes les règles valent avec ou sans
+Maj, sauf mention contraire.
+
+| Décision | Conséquence pour l'implémentation |
+|---|---|
+| *Base.* Copie par défaut ; **Maj** enfoncée au relâché = déplacer | Lu sur l'événement DOM `drop` (`e.shiftKey`), transmis à la commande (`mode: "copy" \| "move"`). Déplacer = copier, vérifier (taille identique), puis supprimer la source **seulement si** la copie a réussi (jamais de suppression sur échec ; `rename` direct possible sur un même volume). |
+| *Base.* `.md` déposé dans l'arbre ⇒ page | Copié à l'emplacement visé (parent + index calculés comme le glisser interne, en mode « cible seule », voir *Front*), frontmatter complété (`id`, `icon`, `sortOrder`, dates) comme une page créée (`import_page`, `store.rs:1302`). |
+| *Base.* Autre fichier déposé dans l'arbre ⇒ pièce jointe, **sans note compagnon** | Fichier copié tel quel (octets intacts) dans le dossier visé ; aucun `.md` créé à côté. Affiché dans l'arbre comme nœud « pièce jointe » (icône selon l'extension). |
+| *Base.* Déposé sur l'éditeur ⇒ copie + lien inséré — décidé le 21/11/2026 (question 22) | Pièce jointe copiée dans le **dossier du `.md` réel** de la page ouverte : son dossier pour une page simple, `dossier/` (à côté de `_index.md`) pour une page-dossier. Lien relatif calculé depuis ce fichier, destination **toujours entre `<…>`** : `![nom](<chemin>)` pour une image (décision 20), `[nom](<chemin>)` sinon (forme lue par `parse_md_dest`, `links.rs:229-232` ; pas de `%20` à produire, et un nom Windows ne contient jamais `>`). Plusieurs fichiers : ordre du dépôt, **un lien par ligne**. |
+| *Relecture.* Source refusée : le workspace lui-même, un dossier qui le **contient**, ou un fichier / dossier **déjà dedans** | Comparaison sur chemins canonisés, avant toute copie ; refus fichier par fichier (`failed`, `kind: "invalidImport"`), avec ou sans Maj. Pas de « déplacement interne » déguisé : on passe par le glisser de l'arbre. |
+| *Relecture.* Liens symboliques et jonctions | Jamais suivis (`symlink_metadata` ; sous Windows, tout point d'analyse `FILE_ATTRIBUTE_REPARSE_POINT`), ni à la racine du dépôt ni dans un dossier déposé : ignorés et listés dans `failed` (`invalidImport`). |
+| *Relecture.* Maj sur un **dossier** | Suppression de la source **fichier par fichier**, seulement pour les fichiers copiés **et vérifiés** (taille identique), puis élagage des dossiers devenus vides (de bas en haut, `remove_dir` seul). **Jamais `remove_dir_all`** : ce qui n'a pas été importé (échec, nom réservé, lien) reste en place. |
+| *Relecture.* Source verrouillée / en lecture seule après une copie réussie | Fichier compté dans `imported` avec l'avertissement « source non supprimée » (champ `warning`) ; jamais dans `failed`. |
+| *Relecture.* Collision de nom (page ou pièce jointe) | Suffixe automatique comme les pages (`make_unique`, `filename.rs:86` : « Nom (2).ext »), comparé à **tous** les fichiers et dossiers du dossier cible, sans casse (`existing_names`, `store.rs:685`, ne liste aujourd'hui que les `.md` et les dossiers : à étendre). Le nom final est renvoyé dans `imported` et sert au lien inséré. |
+| *Relecture.* `_index.md` déposé directement | Page ordinaire, **renommée** par suffixe même sans collision (« _index (2).md ») pour ne pas devenir le contenu du dossier visé. |
+| *Relecture.* Nom réservé déposé directement | Refusé dans `failed` (`invalidImport`) : il serait invisible. Dans un dossier déposé, ignoré sans bruit, comme le scanner. |
+| 9. Transport : **garder `"dragDropEnabled": false`** — *validée par un essai simulé (21/11/2026, code retiré) ; vrai glisser depuis l'Explorateur à confirmer à la main* | `true` casserait le glisser de texte dans CodeMirror (wry remplace la cible OLE de WebView2, cf. wry `drag_drop.rs`) et l'événement Tauri ne porte pas Maj. Donc : la page, sur `drop`, envoie `e.dataTransfer.files` par `chrome.webview.postMessageWithAdditionalObjects` ; côté Rust, un handler `WebMessageReceived` (webview2-com, via `with_webview`) lit `ICoreWebView2File::Path()` et range les chemins dans un `DropRegistry` sous un **`dropId` à usage unique** qui expire après **60 s**. Le handler : vérifie `args.Source()` (origine de l'app, dev compris, sinon ignoré) ; ne range que des `ICoreWebView2File` (le reste est ignoré) ; **ignore** un `dropId` déjà présent (pas d'écrasement) ; plafonne les dépôts en attente (**16**, les plus anciens expirés d'abord ; au-delà, ignoré). La page appelle ensuite la commande d'import avec ce `dropId`. **Jamais de chemin arbitraire venant de la page** : un `dropId` inconnu, expiré ou déjà consommé ⇒ toute la commande échoue en `invalidInput`. Essai (dépôt simulé par CDP `Input.dispatchDragEvent`) : le glisser de texte CodeMirror reste intact, les `invoke` Tauri marchent avec le handler en plus, les chemins reviennent absolus et accents conservés. |
+| 10. `.md` déposé sur l'éditeur ⇒ page **sœur** de la page ouverte + lien — décidé le 21/11/2026 (question 22) | Page créée dans le même dossier disque que la pièce jointe ci-dessus (page simple : même parent ; page-dossier ouverte : dans `dossier/`, donc enfant d'elle), en dernier parmi les frères. Lien produit par la **fabrique du résolveur** (à extraire de `build_rewrite`, `links.rs:678-686` : titre, sinon forme chemin depuis la racine, la première qui se résout vers la nouvelle page depuis la page ouverte), jamais `[[Titre]]` construit à la main. Plusieurs `.md` : ordre du dépôt, un lien par ligne. |
+| 11. Lien inséré **au point de dépôt** | Position CodeMirror `view.posAtCoords({x, y})` de l'événement `drop` (repli : curseur courant si `null`) ; une seule transaction pour tous les liens d'un dépôt (un Ctrl+Z les retire tous). Le texte passe ensuite par l'autosave normal. |
+| 12. Liens vers les pièces jointes **réécrits** au déplacement / renommage (de la pièce jointe, ou d'un dossier qui la contient), **dans cette tâche** | Le blocage est dans le **parseur** : `parse_links` saute `![…](…)` (`links.rs:324`) et ne garde que les destinations `.md` (`links.rs:363`) ; `LinkKind` n'a que `Wiki` / `Markdown` (`links.rs:16-21`) et `PageLink.target` est un id de page (`links.rs:37`). À faire : nouveau `LinkKind::Attachment` pour `[t](chemin)` **et** `![t](chemin)` dont la destination n'est ni externe (`is_external`, `links.rs:252`) ni `.md` ; le `!` est conservé à la réécriture ; destination lue avec ou sans `<…>` (`parse_md_dest`), `%xx` décodé (`percent_decode`), relative au dossier du `.md` source, normalisée (`normalize`, `links.rs:464`), comparée sans casse ; `target` = id de la pièce jointe. Pas de `[[…]]` vers une pièce jointe : lien Markdown seulement (`[…](<…>)`, `![…](<…>)` pour une image) — décidé le 21/11/2026 (question 24). `LinkResolver::new` (`links.rs:503`) indexe aussi les pièces jointes par chemin ; `LinkSnapshot` (`store.rs:218-221`) porte donc l'**ancien** chemin, et le résolveur d'après le **nouveau** ; `rewrite_after_structure` (`store.rs:806`) traite `Attachment` comme `Markdown` (réécrit seulement si le lien était valide par chemin) ; `rewrite_prefix` (`store.rs:703`) déplace aussi les chemins des pièces jointes sous le préfixe. Pages modifiées annoncées par `pages-rewritten`. |
+| 13. Dossier qui ne contient **que** des pièces jointes : **affiché** | Dossier **synthétique**, sans `_index.md` écrit (le scanner n'écrit rien, `scanner.rs:8`) : créé comme aujourd'hui (`scanner.rs:95-126`), retiré seulement s'il n'a **ni page ni pièce jointe** en dessous (aujourd'hui : aucune page, `scanner.rs:163-166`). Dossiers vides, ou ne contenant que des noms réservés : toujours masqués. Compteur du dossier = nœuds affichés (pages + pièces jointes), **pas** `count_other_files` (`store.rs:1218`, qui compte aussi les fichiers des dossiers cachés, `store.rs:1228-1229`). `delete_preview` (`store.rs:1346-1352`) aligné : pièces jointes listées comme nœuds supprimés, `otherFiles` = le reste seulement. |
+| 14. Dossier déposé ⇒ **import récursif immédiat** | `.md` ⇒ pages ; sous-dossiers ⇒ dossiers-pages avec `_index.md` créé (repris s'il existe dans la source : son texte devient le contenu du dossier-page, son en-tête (frontmatter) est relu, et un `id` déjà utilisé dans le workspace est remplacé par un nouveau ; frontmatter complété) ; autres fichiers ⇒ pièces jointes ; noms réservés ignorés comme par le scanner (`is_scanned_dir`, `is_page_file`) ; liens symboliques et jonctions : voir plus haut. Même règle d'échec que la décision 18, fichier par fichier. — décidé le 21/11/2026 (question 23) |
+| 15. Exécutables : importés, **jamais lancés** depuis l'app | **Liste blanche** côté Rust (*décidé le 21/11/2026 (question 21)*) des extensions ouvertes avec l'application système : `png jpg jpeg gif webp bmp avif`, `pdf`, `txt csv`, `docx xlsx pptx odt ods odp`, `mp3 wav m4a mp4 webm`. Tout le reste (dont `svg`, `html`, macros `docm`/`xlsm`, scripts, `.lnk`) : seulement « Afficher dans l'Explorateur » (`reveal_attachment`). Nom normalisé avant le test (points et espaces finaux retirés, comme Windows, puis minuscules). `open_attachment(W, id)` reçoit un **id** du workspace, jamais un chemin, et revérifie que le chemin canonisé est sous la racine canonisée du workspace actif. Aucune ouverture n'est décidée par le front. |
+| 16. Aperçu par un **protocole interne** `noteatt` | `register_uri_scheme_protocol` ; URL `http://noteatt.localhost/<workspaceId>/<chemin>` (WebView2 sert un schéma personnalisé en `http://<schéma>.localhost`, comme `asset` déjà dans la CSP, `tauri.conf.json:26`). Refus (404) si `<workspaceId>` n'est plus l'actif, si le chemin décodé et canonisé sort de la racine (`..`, lien symbolique, jonction) ou vise `.note/`. `Content-Type` tiré d'une **liste fermée** d'extensions (les images de la décision 20), 404 sinon ; `X-Content-Type-Options: nosniff` ; SVG avec `Content-Security-Policy: sandbox; default-src 'none'`, servi **seulement via `<img>`** (jamais `<iframe>`, `<object>` ni navigation). CSP (`csp` et `devCsp`, `tauri.conf.json:26-27`) : ajouter `http://noteatt.localhost` à `img-src` ; `connect-src` inchangé. |
+| 17. Pièces jointes **mêlées aux pages et réordonnables** | `sortOrder` dans `.note/attachments.json`, `{ "<chemin relatif au workspace, séparateur />": { "sortOrder": n } }`, écrit de façon atomique comme `favorites.json` (`atomic_write`, `dotnote.rs:62-69`). **Clé = chemin relatif**, mise à jour par l'app à chaque déplacement / renommage (de la pièce jointe ou d'un dossier parent) et suppression ; entrées orphelines purgées au rescan ; une pièce jointe déplacée **hors de l'app** perd sa place (accepté : ordre par défaut d'une page sans `sortOrder`). L'id **uuid v5** (chemin relatif en minuscules, espace de noms fixe de l'app) n'est jamais stocké : recalculé au scan, il sert à la sélection, à `app.expanded` et au glisser interne. Feature `v5` **à ajouter** à `uuid` (`Cargo.toml:20` : `["v4", "serde"]`). `children_sorted` (`store.rs:667`), `sibling_key` (`store.rs:275`) et `next_sort_order` (`store.rs:674`) traitent pages **et** pièces jointes ; `reorder` / `move_page` (`store.rs:64-66`) acceptent leurs ids. `renumber` (`store.rs:748-780`, appelé par `reorder_op`, `store.rs:1129-1146`) parcourt l'ordre mêlé : il écrit d'abord le frontmatter des pages modifiées (comme aujourd'hui, une à une, arrêt à la première erreur d'E/S, `store.rs:769`), **puis** `attachments.json` en une écriture. Échec sur une page : erreur renvoyée, `attachments.json` non écrit, pages déjà écrites gardent leur nouvel ordre. Échec sur `attachments.json` : erreur `io`, pages déjà renumérotées, ordre des pièces jointes relu depuis le disque (pas de divergence cache / disque). Dans les deux cas le front relit l'arbre ; l'ordre peut rester mêlé jusqu'au prochain glisser. |
+| 18. Échec **partiel** : chaque fichier à part | Un échec n'annule pas les autres (pas de rollback global). Rapport : `{ imported: [{ id, name, kind: "page" \| "attachment" \| "folder", warning: string \| null }], failed: [{ name, kind: ErrorKind, message }], cancelled: boolean }` (`name` = nom final pour `imported`, nom source pour `failed`). Le front affiche **un** toast récapitulatif des échecs et avertissements, puis relit l'arbre. |
+| 19. Gros fichiers : copie **par blocs, annulable, avec progression** | Copie dans un temporaire (`TMP_PREFIX`, ignoré par le scanner) par blocs, puis renommage. Progression : **nouvel événement** `import-progress` `{ workspaceId, dropId, file, done, total }` (octets), à ajouter à « Événements » et aux bindings au codage. `cancel_import(W, dropId)` supprime le temporaire en cours, **garde** les fichiers déjà importés (et, en Maj, n'en supprime plus aucune source) ; la commande d'import renvoie alors un rapport **partiel** (`cancelled: true`, fichiers non traités absents), pas une erreur. |
+| 20. Images **affichées en mode « Riche »**, dans cette tâche | Formats : `png`, `jpg` / `jpeg`, `gif`, `webp`, `svg`, `bmp`, `avif`. Widget CodeMirror (décoration de remplacement) pour `![…](chemin relatif)` (avec ou sans `<…>`), servi par le protocole de la décision 16 ; en mode « Markdown », la syntaxe reste visible. Le texte du fichier n'est jamais modifié par l'affichage (`fidelity.test.ts`). |
+
+**Conception prévue** (esquisse, à confirmer au codage) :
+
+- Transport (résultats de l'essai de la décision 9) :
+  - Page : `drop` reçoit `dataTransfer.files` rempli ; dans `dragenter` /
+    `dragover` il est **vide** (Chromium), l'acceptation se décide donc sur
+    `types` / `items`. Toujours répondre `dropEffect = "copy"` et décider copie /
+    déplacement d'après `e.shiftKey` : l'Explorateur ne supprime jamais la
+    source, le déplacement est fait par l'app.
+  - Message `chrome.webview.postMessageWithAdditionalObjects("note-drop:<id>",
+    files)` ; l'`<id>` est généré par le front (rien d'autre ne relie le message
+    à l'`invoke` suivant) : Rust range les chemins sous cet id (le `dropId`
+    ci-dessus), l'`invoke` le cite.
+  - Rust : `WebviewWindow::with_webview` → `controller()` → `CoreWebView2()` →
+    `add_WebMessageReceived` ; `args.Source()` vérifié, puis
+    `args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>()` →
+    `AdditionalObjects()` → `GetValueAtIndex` → `cast::<ICoreWebView2File>()`
+    → `Path`. Dépendances **à ajouter** (absentes des `Cargo.toml`), sous
+    `[target.'cfg(windows)'.dependencies]` de `src-tauri/Cargo.toml` :
+    `webview2-com = "=0.39.1"` (épinglée sur la version de wry 0.57.3) et
+    `windows-core = "0.62"`.
+  - Dossier déposé : `File` de taille 0 côté JS, vrai chemin du dossier côté
+    Rust ; distinguer par `symlink_metadata(path)` (lien ⇒ refusé, puis
+    `is_dir()`). L'ordre des éléments est conservé.
+- Front :
+  - Zones autorisées marquées par un attribut `data-file-drop="tree"` /
+    `"editor"` ; `installDropGuard` (`dropGuard.ts:25-31`) teste
+    `closest("[data-file-drop]")` sur la cible : dedans, `Files` passe
+    (`dropEffect = "copy"`) ; ailleurs, et `text/uri-list` sans `Files`
+    partout, toujours bloqués. `drop-guard.test.ts` (4 cas « bloqué partout »,
+    lignes 24-57) à réécrire en « bloqué hors zone ».
+  - Arbre : `planDrop` suppose un `dragId` existant (`dnd.ts:76-121`, appelé
+    par `treeDrag.svelte.ts:181`, qui sort sans `dragId`, ligne 161). Ajouter un
+    mode **« cible seule »** (même `zoneOf` / même calcul parent + index, sans
+    les refus « soi-même » et « dans un descendant », `dnd.ts:80` et `109`),
+    piloté par `dragover` / `drop`. Dépliage au survol après **400 ms**
+    (`EXPAND_DELAY`, `treeDrag.svelte.ts:23`) et indicateurs partagés avec le
+    glisser interne.
+- Scanner : type `ScannedAttachment` à côté de `ScannedPage` (`scanner.rs:27`),
+  ajouté à `ScanResult` ; id uuid v5 (décision 17) ; `count_other_files` et
+  `delete_preview` repris (décision 13).
+- Commandes (toutes avec `W` en premier argument) : `import_files(W, dropId,
+  parentId, index, mode)` (arbre), `attach_files(W, dropId, pageId, mode)`
+  (éditeur : copie + renvoi des liens à insérer, dans l'ordre du dépôt),
+  `cancel_import(W, dropId)`, `move_attachment`, `rename_attachment`,
+  `delete_attachment`, `open_attachment(W, id)`, `reveal_attachment(W, id)` ;
+  bindings régénérés (`bindings_are_up_to_date`).
+- Erreurs : variante **à ajouter** `CoreError::InvalidImport(String)` (enum
+  `CoreError`, `crates/note-core/src/error.rs:12-44`), mappée dans
+  `From<CoreError> for AppError` (`src/error.rs:75-90`) vers un nouveau
+  `ErrorKind::InvalidImport` (`src/error.rs:10-50`) ⇒ `AppError.kind`
+  `invalidImport`, à ajouter à la liste du « Contrat TypeScript ».
+  `invalidImport` = **source** refusée (workspace lui-même, le contenant ou
+  déjà dedans, lien symbolique / jonction, nom réservé…), par fichier dans
+  `failed`. `invalidInput` (`ErrorKind::InvalidInput`, existant) = `dropId`
+  inconnu, expiré ou réutilisé : toute la commande échoue.
+- `tauri-plugin-opener` : **dépendance à ajouter** (absente du `Cargo.toml` du
+  workspace et de `src-tauri/Cargo.toml`), utilisée **seulement côté Rust**
+  (pas de permission `opener:*` dans `capabilities/default.json`) :
+  `open_attachment` / `reveal_attachment` décident seuls de ce qui est ouvert.
+- Watcher : `watcher.rs` est à modifier : `is_md` (`watcher.rs:182-184`) et
+  `classify` (`watcher.rs:214-219`) ignorent aujourd'hui tout fichier non `.md`
+  (seul un chemin sans extension donne `tree-changed`). Ajout / retrait /
+  renommage d'une pièce jointe hors de l'app (nom non réservé) ⇒ `tree-changed`
+  (`external: true`). Les écritures de l'import (temporaire, renommage,
+  `_index.md`, `attachments.json`) sont enregistrées dans le `SelfWriteTracker`
+  (`fsutil.rs:137`, `begin_write` / `end_write` / `mark_removed`,
+  `fsutil.rs:194-225`), donc ignorées (`is_ignored`, `watcher.rs:85`) ; les
+  sources supprimées en Maj sont hors du workspace (une source dedans est
+  refusée), le watcher ne les voit pas. Un **seul** `tree-changed`
+  (`external: false`) en fin de lot.
+
+**Points ouverts**
+
+- Vérification manuelle du vrai glisser depuis l'Explorateur (chemin OLE de
+  WebView2, non couvert par l'essai simulé), au premier lancement de la version
+  codée : un fichier ; le même avec Maj (la source ne doit pas être supprimée
+  par l'Explorateur, seulement déplacée par l'app) ; un dossier.
+- Bruit console : chaque message `note-drop` produit un `console.error("JSON
+  error: expected ident…")` côté page, le handler IPC de wry / Tauri recevant
+  aussi le message (tauri-2.12.7 `ipc/protocol.rs:421-428`). Sans effet
+  fonctionnel, non supprimable côté Rust ; à ne pas confondre avec une erreur
+  réelle (filtrer dans les E2E si besoin).
+- Choix **par défaut, à confirmer par l'utilisateur** : plafond de 16 dépôts
+  en attente (décision 9).
+
 ## E2E (app réelle)
 
 Deux scénarios dans le **vrai binaire** (vraie WebView2, vrai IPC Tauri sous la
@@ -201,6 +368,14 @@ version »), onglet rouvert après une modification externe (pas de texte diffus
 périmé), écriture refusée (fichier en lecture seule : texte gardé, confirmation
 à Ctrl+W, enregistré après correction), réglage « Replier la barre latérale »
 toujours effectif, focus sur « Annuler » dans les confirmations dangereuses ;
+glisser-déposer dans l'arbre (réordonner dans un dossier ⇒ `sortOrder` sur le
+disque et ordre de l'arbre ; refus d'un dossier sur son enfant ; Échap pendant
+un glisser ; Échap puis relâché sur la ligne de départ ⇒ aucun clic (dossier
+ni plié ni déplié, onglet actif inchangé) ; page avec une frappe non envoyée
+glissée sur un dossier replié ⇒ déplié ~400 ms après la première indication
+« dedans » (mesuré dans la page), déposée avant une page ⇒ fichier déplacé, texte gardé,
+`sortOrder`, lien Markdown d'une autre page réécrit, onglet et panneau toujours
+ouverts ; capture `13-glisser-deposer.png`) ;
 enfin une frappe non envoyée puis fermeture immédiate de la fenêtre ⇒ enregistrée. Captures PNG de la vraie
 fenêtre (`Page.captureScreenshot`) dans `--shots`.
 

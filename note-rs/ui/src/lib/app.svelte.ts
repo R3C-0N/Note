@@ -12,6 +12,7 @@ import { type LiveText, latestOnly } from "./sync";
 import { type Draft, DraftKeeper, afterRetry, withoutDrafts } from "./drafts";
 import * as T from "./tabs";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
+import type { WsDropPlan } from "./dnd";
 import type { EditorMode } from "./markdown/editor";
 
 export interface Toast {
@@ -71,6 +72,8 @@ class AppState {
   // ---- session (onglets, panneaux, barre latérale)
   tabs = $state<T.Tabs>(T.emptyTabs());
   expanded = $state<string[]>([]);
+  /** Un déplacement (glisser-déposer ou « Déplacer vers ») est en cours : pas d'autre avant sa fin. */
+  dropping = $state(false);
   sidebarCollapsedOverride = $state<boolean | null>(null);
   sidebarWidth = $state<number | null>(null);
 
@@ -648,18 +651,56 @@ class AppState {
     }
   }
 
-  async move(id: string, parentId: string | null) {
+  /** « Déplacer vers » (menu) : en dernier dans `parentId`, par le même chemin que le glisser-déposer. */
+  async move(id: string, parentId: string | null): Promise<boolean> {
     const W = this.W;
-    if (!W) return;
+    if (!W) return false;
+    const siblings = parentId ? (this.index.get(parentId)?.children.length ?? 0) : this.tree.length;
+    return this.applyDrop({ kind: "move", id, parentId, index: siblings, W });
+  }
+
+  /**
+   * Exécute un plan de glisser-déposer (`dnd.ts`). Pas de mise à jour optimiste :
+   * l'arbre est relu après la commande ; onglets et panneaux suivent (indexés par id).
+   * Annulé, comme un renommage, s'il reste du texte non enregistré : les liens
+   * réécrits par un déplacement doivent partir du dernier texte. Refusé (sans
+   * message) si le workspace a changé depuis le calcul du plan, ou si un autre
+   * déplacement est en cours (`dropping`).
+   */
+  async applyDrop(plan: WsDropPlan): Promise<boolean> {
+    const W = this.W;
+    if (!W || plan.W !== W || (plan.kind !== "reorder" && plan.kind !== "move")) return false;
+    if (this.dropping) return false;
+    this.dropping = true;
     try {
-      await this.flushAll();
-      const siblings = parentId ? (this.index.get(parentId)?.children.length ?? 0) : this.tree.length;
-      await call(commands.movePage(W, id, parentId, siblings));
-      if (parentId && !this.expanded.includes(parentId)) this.expanded = [...this.expanded, parentId];
+      if (!(await this.flushAll())) {
+        this.toast("warn", `Déplacement annulé : des modifications ne sont pas enregistrées (${this.unsavedTitles().join(", ")}). Réglez-les d'abord.`);
+        return false;
+      }
+      if (this.W !== W) return false; // bascule pendant l'envoi des brouillons
+      if (plan.kind === "reorder") {
+        await call(commands.reorder(W, plan.parentId, plan.orderedIds));
+      } else {
+        await call(commands.movePage(W, plan.id, plan.parentId, plan.index));
+        if (plan.parentId) this.expandFolder(plan.parentId);
+        this.scheduleSession();
+      }
       await this.refreshTree();
+      return true;
     } catch (e) {
       this.handle(e);
+      await this.refreshTree();
+      return false;
+    } finally {
+      this.dropping = false;
     }
+  }
+
+  /** Déplie le dossier `id` (sans effet s'il l'est déjà). */
+  expandFolder(id: string) {
+    if (this.expanded.includes(id)) return;
+    this.expanded = [...this.expanded, id];
+    this.scheduleSession();
   }
 
   /** Suppression : aperçu (`deletePreview`) puis confirmation, plus insistante s'il part des fichiers non-pages. */

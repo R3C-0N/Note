@@ -27,6 +27,7 @@
   --comment: rgba(242, 166, 90, 0.22);
   --comment-line: #f2a65a;
   --danger: #c2413b;
+  --danger-soft: rgba(194, 65, 59, 0.08);
   --shadow-pop: 0 12px 32px rgba(21, 24, 28, 0.18), 0 0 0 1px rgba(21, 24, 28, 0.06);
   --shadow-tab: 0 1px 2px rgba(21, 24, 28, 0.08);
   --shadow-pane: -8px 0 24px rgba(21, 24, 28, 0.06);
@@ -61,6 +62,7 @@
   --pill-hover: #2e2e33;
   --comment: rgba(242, 166, 90, 0.18);
   --danger: #ef6b64;
+  --danger-soft: rgba(239, 107, 100, 0.12);
   --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --shadow-tab: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-pane: -8px 0 24px rgba(0, 0, 0, 0.25);
@@ -152,6 +154,27 @@ button:focus-visible {
 }
 .picker {
   animation: grow 0.18s ease-out;
+}
+/* Glisser-déposer dans l'arbre (treeDrag.svelte.ts) : pas de sélection de texte, curseur. */
+html.dragging,
+html.dragging * {
+  user-select: none !important;
+  cursor: grabbing !important;
+}
+html.dragging.drag-refuse,
+html.dragging.drag-refuse * {
+  cursor: not-allowed !important;
+}
+/* Mouvement réduit (réglage de Windows) : animations et transitions quasi instantanées. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0.01ms !important;
+  }
 }
 .cb {
   width: 18px;

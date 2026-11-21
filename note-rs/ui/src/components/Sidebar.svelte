@@ -1,9 +1,11 @@
 <script lang="ts">
   // Barre latérale de la maquette : workspace, recherche, récents, épinglées, arbre, « Nouvelle note ».
+  import { untrack } from "svelte";
   import { app } from "../lib/app.svelte";
   import type { TreeNode } from "../lib/api";
   import { shortAgo } from "../lib/time";
   import { moveTargets } from "../lib/tree";
+  import { TreeDrag } from "../lib/treeDrag.svelte";
   import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
   import PageIcon from "./PageIcon.svelte";
   import SearchBox from "./SearchBox.svelte";
@@ -16,6 +18,47 @@
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const activeId = $derived(app.activeTab?.pageId ?? null);
   const width = $derived(Math.min(400, Math.max(232, app.sidebarWidth ?? 264)));
+
+  // Glisser-déposer dans l'arbre (« Déplacer vers » du menu reste l'alternative au clavier).
+  let scrollEl = $state<HTMLElement | null>(null);
+  const drag = new TreeDrag(() => scrollEl);
+  $effect(() => () => drag.destroy());
+  // Bascule de workspace pendant un glisser : plan calculé sur l'ancien arbre ⇒ annulé.
+  $effect(() => {
+    const W = app.W;
+    untrack(() => drag.workspaceChanged(W));
+  });
+
+  // Surbrillance de survol unique qui glisse d'une ligne à l'autre (maquette) ;
+  // au premier survol elle apparaît sur place, sans glisser ; masquée pendant un glisser.
+  let treeEl = $state<HTMLElement | null>(null);
+  let hl = $state<HTMLElement | null>(null);
+  let hlRow: Element | null = null;
+  function hover(e: PointerEvent) {
+    if (!hl || !treeEl || drag.active) return;
+    const row = (e.target as Element | null)?.closest(".row");
+    if (!row || !treeEl.contains(row)) return unhover();
+    if (row === hlRow && hl.style.opacity === "1") return;
+    hlRow = row;
+    const r = row.getBoundingClientRect();
+    const b = treeEl.getBoundingClientRect();
+    const snap = hl.style.opacity !== "1";
+    if (snap) hl.style.transition = "opacity .15s";
+    hl.style.height = r.height + "px";
+    hl.style.transform = `translateY(${r.top - b.top}px)`;
+    hl.style.opacity = "1";
+    if (snap) {
+      void hl.offsetWidth;
+      hl.style.transition = "";
+    }
+  }
+  function unhover() {
+    hlRow = null;
+    if (hl) hl.style.opacity = "0";
+  }
+  $effect(() => {
+    if (drag.active) unhover();
+  });
 
   function nodeMenu(e: MouseEvent, n: TreeNode) {
     const items: MenuItem[] = [
@@ -86,7 +129,7 @@
     </section>
   {/if}
 
-  <div class="scroll">
+  <div class="scroll" bind:this={scrollEl}>
     {#if app.favorites.length}
       <section class="sec list">
         <div class="h">Épinglées</div>
@@ -99,18 +142,28 @@
       </section>
     {/if}
 
-    <section class="sec list" aria-label="Arborescence des notes">
+    <section
+      class="sec list tree"
+      aria-label="Arborescence des notes"
+      bind:this={treeEl}
+      onpointermove={hover}
+      onpointerleave={unhover}
+      onclickcapture={unhover}
+    >
+      <div class="hl" bind:this={hl} aria-hidden="true"></div>
       <div class="h row-h">
         Notes
         <button type="button" class="u add" aria-label="Nouvelle page ou dossier" onclick={addMenu}><Svg name="plus" size={13} color="var(--muted)" /></button>
       </div>
       {#each app.tree as n (n.id)}
-        <TreeItem node={n} depth={0} {activeId} onMenu={nodeMenu} />
+        <TreeItem node={n} depth={0} {activeId} onMenu={nodeMenu} {drag} />
       {/each}
       {#if !app.tree.length}
         <div class="empty">Aucune note. Créez la première avec « Nouvelle note ».</div>
       {/if}
     </section>
+    <!-- Sous la dernière ligne : dépôt en fin de racine. -->
+    <div class="drop-end" data-drop-end data-drop={drag.hintFor(null)} aria-hidden="true"></div>
   </div>
 
   <div class="foot">
@@ -120,6 +173,14 @@
     </button>
   </div>
 </nav>
+
+{#if drag.ghost}
+  {@const g = drag.ghost}
+  <div class="ghost" style:transform="translate({g.x + 12}px, {g.y + 12}px)" aria-hidden="true" data-testid="drag-ghost">
+    <PageIcon icon={g.icon} folder={g.isFolder} size={14} />
+    <span class="ell">{g.title}</span>
+  </div>
+{/if}
 
 {#if menu}<ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => (menu = null)} />{/if}
 
@@ -270,6 +331,63 @@
   .ell {
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tree {
+    position: relative;
+  }
+  .hl {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 34px;
+    border-radius: 8px;
+    background: var(--hover);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 0;
+    transition:
+      transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
+      height 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
+      opacity 0.15s;
+  }
+  .drop-end {
+    flex: 1 0 32px;
+    margin-top: -18px; /* contre le gap de .scroll : collée à la dernière ligne */
+    position: relative;
+    border-radius: 8px;
+  }
+  .drop-end[data-drop="after"]::before {
+    content: "";
+    position: absolute;
+    left: 1px;
+    right: 4px;
+    top: -3px;
+    height: 6px;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 3px 50%, var(--accent) 2.6px, transparent 3.1px) left center / 6px 6px no-repeat,
+      linear-gradient(var(--accent), var(--accent)) left 3px center / calc(100% - 3px) 2px no-repeat;
+  }
+  .ghost {
+    position: fixed;
+    left: 0;
+    top: 0;
+    z-index: 1000;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 220px;
+    padding: 4px 10px 4px 8px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 4px 14px rgb(0 0 0 / 0.18);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
     white-space: nowrap;
   }
   .empty {
