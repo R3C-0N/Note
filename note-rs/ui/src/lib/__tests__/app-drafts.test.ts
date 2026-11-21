@@ -34,7 +34,7 @@ vi.mock("../api", async (importOriginal) => {
 
 const page = (id: string): TreeNode => ({
   id, title: id, icon: "", parentId: null, sortOrder: 0, createdAt: "", updatedAt: "",
-  isFavorite: false, isFolder: false, relativePath: `${id}.md`, childCount: 0, children: [],
+  isFavorite: false, isFolder: false, relativePath: `${id}.md`, childCount: 0, children: [], attachment: null,
 });
 
 describe("V1 : refreshTree ne purge pas un brouillon sur un arbre transitoire", () => {

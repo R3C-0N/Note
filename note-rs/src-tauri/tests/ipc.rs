@@ -89,7 +89,7 @@ fn commands_end_to_end_through_mock_ipc() {
     assert_eq!(links[0]["target"], pid);
 
     let preview = invoke(&webview, "delete_preview", json!({ "expectedWorkspaceId": id, "id": pid })).unwrap();
-    assert_eq!(preview, json!({ "pages": [pid], "otherFiles": 0 }));
+    assert_eq!(preview, json!({ "pages": [pid], "attachments": [], "otherFiles": 0 }));
     let err = invoke(&webview, "get_page", json!({ "expectedWorkspaceId": id, "id": "00000000-0000-0000-0000-000000000000" })).unwrap_err();
     assert_eq!(err["kind"], "notFound", "{err}");
 

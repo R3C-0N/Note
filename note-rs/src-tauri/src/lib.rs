@@ -50,6 +50,8 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::reorder,
             commands::delete_preview,
             commands::delete_page,
+            commands::rename_attachment,
+            commands::delete_attachment,
             commands::list_favorites,
             commands::toggle_favorite,
             commands::search,

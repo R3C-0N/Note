@@ -5,7 +5,8 @@
 import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ApiError, call, commands, errorText, events, isKind } from "./api";
-import type { ErrorKind, PageMeta, RecentPage, Settings, TreeNode, WorkspaceInfo } from "./api";
+import type { AttachmentMeta, ErrorKind, PageMeta, RecentPage, Settings, TreeNode, WorkspaceInfo } from "./api";
+import { attachmentNameError, deleteDetails, extensionChange, extensionWarning, stemEnd } from "./attachmentName";
 import type { Autosaver } from "./autosave";
 import { coalesce, forWorkspace } from "./events";
 import { type LiveText, latestOnly } from "./sync";
@@ -35,6 +36,8 @@ export interface PromptRequest {
   label: string;
   value: string;
   confirmLabel: string;
+  /** Fin de la présélection du champ (défaut : tout le texte). */
+  selectEnd?: number;
   resolve: (v: string | null) => void;
 }
 
@@ -445,8 +448,13 @@ class AppState {
     if (ids.length) this.expanded = [...this.expanded, ...ids];
   }
 
+  /** Nœud « pièce jointe » de l'arbre (pas une page : ni onglet, ni favori, ni icône). */
+  isAttachment(id: string): boolean {
+    return !!this.index.get(id)?.attachment;
+  }
+
   openPage(id: string, opts: { newTab?: boolean } = {}) {
-    if (!this.index.has(id)) return;
+    if (!this.index.has(id) || this.isAttachment(id)) return;
     this.tabs = opts.newTab === false ? T.replaceActive(this.tabs, id) : T.openPage(this.tabs, id);
     this.revealInTree(id);
     this.markOpened(id);
@@ -454,6 +462,7 @@ class AppState {
   }
 
   openPane(fromColumn: number, id: string) {
+    if (this.isAttachment(id)) return;
     this.tabs = T.openPane(this.tabs, fromColumn, id);
     this.markOpened(id);
     this.scheduleSession();
@@ -625,6 +634,7 @@ class AppState {
   async renamePrompt(id: string) {
     const m = this.meta(id);
     if (!m) return;
+    if (this.isAttachment(id)) return this.renameAttachmentPrompt(id);
     const title = await this.prompt({ title: "Renommer", label: "Titre", value: m.title, confirmLabel: "Renommer" });
     if (title) await this.rename(id, title);
   }
@@ -642,7 +652,7 @@ class AppState {
 
   async toggleFavorite(id: string) {
     const W = this.W;
-    if (!W) return;
+    if (!W || this.isAttachment(id)) return;
     try {
       await call(commands.toggleFavorite(W, id));
       await this.refreshTree();
@@ -681,6 +691,8 @@ class AppState {
       if (plan.kind === "reorder") {
         await call(commands.reorder(W, plan.parentId, plan.orderedIds));
       } else {
+        // Pièce jointe déplacée : nouvel id (uuid v5 du nouveau chemin), sans
+        // effet ici : elle n'est ni dépliable, ni en onglet, ni épinglée.
         await call(commands.movePage(W, plan.id, plan.parentId, plan.index));
         if (plan.parentId) this.expandFolder(plan.parentId);
         this.scheduleSession();
@@ -708,15 +720,15 @@ class AppState {
     const W = this.W;
     const m = this.meta(id);
     if (!W || !m) return;
+    if (this.isAttachment(id)) return this.removeAttachment(id);
     try {
       const p = await call(commands.deletePreview(W, id));
-      const n = p.pages.length;
-      const lines: string[] = [];
-      if (m.isFolder) lines.push(`${n} page${n > 1 ? "s" : ""} (le dossier et son contenu)`);
-      if (p.otherFiles > 0) lines.push(`${p.otherFiles} autre${p.otherFiles > 1 ? "s" : ""} fichier${p.otherFiles > 1 ? "s" : ""} du dossier (images, PDF…) qui ne sont pas des pages`);
+      // Pages et pièces jointes comptées à part (`p.attachments`, classées par le
+      // backend) ; `otherFiles` = fichiers non affichés.
+      const lines = deleteDetails(p, m.isFolder);
       const ok = await this.confirm({
         title: `Supprimer « ${m.title} » ?`,
-        message: p.otherFiles > 0 ? "Attention : des fichiers qui ne sont pas des notes seront aussi supprimés du disque." : "La suppression est définitive.",
+        message: p.otherFiles > 0 ? "Attention : des fichiers qui ne sont pas affichés dans l'arbre seront aussi supprimés du disque." : "La suppression est définitive.",
         details: lines,
         confirmLabel: "Supprimer",
         danger: true,
@@ -730,6 +742,101 @@ class AppState {
       await this.refreshTree();
     } catch (e) {
       this.handle(e);
+    }
+  }
+
+  // ================================================================ pièces jointes
+  /**
+   * Clic sur une pièce jointe de l'arbre. Point d'extension du lot 5b
+   * (décision 29) : ouvrir avec l'application système si `attachment.canOpen`,
+   * sinon l'afficher dans l'Explorateur. Sans effet pour l'instant.
+   */
+  activateAttachment(id: string): void {
+    void id;
+  }
+
+  /**
+   * Renomme une pièce jointe (`name` = nom complet, extension comprise ;
+   * décision 28). Les liens des pages vers elle sont réécrits par le backend :
+   * comme un renommage de page, annulé s'il reste du texte non enregistré.
+   * Renvoie la pièce jointe sous son nouvel id (uuid v5 du nouveau chemin) ;
+   * aucun état du front n'est à remapper : une pièce jointe n'est ni dépliable,
+   * ni en onglet ou panneau, ni épinglée.
+   */
+  async renameAttachment(id: string, name: string): Promise<AttachmentMeta | null> {
+    const W = this.W;
+    const n = name.trim();
+    if (!W || !n || n === this.meta(id)?.title) return null;
+    try {
+      if (!(await this.flushAll())) {
+        this.toast("warn", `Renommage annulé : des modifications ne sont pas enregistrées (${this.unsavedTitles().join(", ")}). Réglez-les d'abord.`);
+        return null;
+      }
+      const meta = await call(commands.renameAttachment(W, id, n));
+      await this.refreshTree();
+      return meta;
+    } catch (e) {
+      this.handle(e);
+      await this.refreshTree();
+      return null;
+    }
+  }
+
+  /**
+   * « Renommer… » d'une pièce jointe : champ présélectionné sans l'extension.
+   * Nom refusé (vide, `.md`) : message, puis retour au champ. Si l'extension
+   * change (ou disparaît) : avertissement, puis retour au champ en cas de
+   * refus (comme l'Explorateur).
+   */
+  async renameAttachmentPrompt(id: string) {
+    const m = this.meta(id);
+    if (!m) return;
+    let value = m.title;
+    for (;;) {
+      const name = await this.prompt({ title: "Renommer le fichier", label: "Nom du fichier", value, confirmLabel: "Renommer", selectEnd: stemEnd(value) });
+      if (!name || name === m.title) return;
+      const refused = attachmentNameError(name);
+      if (refused) {
+        this.toast("error", refused);
+        value = name;
+        continue;
+      }
+      const change = extensionChange(m.title, name);
+      if (change) {
+        const ok = await this.confirm({
+          title: "Changer l'extension ?",
+          message: extensionWarning(change),
+          details: [`${m.title} → ${name}`],
+          confirmLabel: "Changer l'extension",
+        });
+        if (!ok) {
+          value = name;
+          continue;
+        }
+      }
+      await this.renameAttachment(id, name);
+      return;
+    }
+  }
+
+  /** Supprime le fichier d'une pièce jointe, après une confirmation simple. */
+  async removeAttachment(id: string) {
+    const W = this.W;
+    const m = this.meta(id);
+    if (!W || !m) return;
+    const ok = await this.confirm({
+      title: `Supprimer « ${m.title} » ?`,
+      message: "Le fichier sera supprimé du disque. La suppression est définitive.",
+      confirmLabel: "Supprimer",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await call(commands.deleteAttachment(W, id));
+      await this.refreshTree();
+    } catch (e) {
+      this.handle(e);
+      await this.refreshTree();
     }
   }
 

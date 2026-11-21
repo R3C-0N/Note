@@ -19,9 +19,16 @@
   });
 
   $effect(() => {
-    if (app.promptReq) {
-      value = app.promptReq.value;
-      setTimeout(() => input?.select(), 0);
+    const p = app.promptReq;
+    if (p) {
+      value = p.value;
+      // Présélection partielle (nom d'un fichier sans son extension), sinon tout.
+      setTimeout(() => {
+        if (!input) return;
+        input.focus();
+        if (p.selectEnd !== undefined) input.setSelectionRange(0, p.selectEnd);
+        else input.select();
+      }, 0);
     }
   });
 

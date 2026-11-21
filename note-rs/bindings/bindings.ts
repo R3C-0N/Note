@@ -33,14 +33,33 @@ export const commands = {
 	updateIcon: (expectedWorkspaceId: string, id: string, icon: string, options?: InvokeOptions) => typedError<PageMeta, AppError>(__TAURI_INVOKE("update_icon", { expectedWorkspaceId, id, icon }, options)),
 	/**  Renomme le fichier/dossier ; le titre effectif (rendu unique) est renvoyé. */
 	renamePage: (expectedWorkspaceId: string, id: string, title: string, options?: InvokeOptions) => typedError<PageMeta, AppError>(__TAURI_INVOKE("rename_page", { expectedWorkspaceId, id, title }, options)),
-	/**  Déplace sous `newParentId` (`null` = racine) à la position `index`. */
+	/**
+	 *  Déplace sous `newParentId` (`null` = racine) à la position `index`.
+	 *  Accepte aussi l'id d'une pièce jointe : renvoie alors sa vue « noeud », sous
+	 *  son nouvel id si elle a changé de dossier (l'id suit le chemin).
+	 */
 	movePage: (expectedWorkspaceId: string, id: string, newParentId: string | null, index: number, options?: InvokeOptions) => typedError<PageMeta, AppError>(__TAURI_INVOKE("move_page", { expectedWorkspaceId, id, newParentId, index }, options)),
-	/**  Réordonne les enfants de `parentId` (les absents de `orderedIds` suivent). */
+	/**
+	 *  Réordonne les enfants de `parentId`, pages et pièces jointes mêlées (les
+	 *  absents de `orderedIds` suivent).
+	 */
 	reorder: (expectedWorkspaceId: string, parentId: string | null, orderedIds: string[], options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("reorder", { expectedWorkspaceId, parentId, orderedIds }, options)),
 	/**  Ce que supprimerait `delete_page` : à confirmer quand `otherFiles > 0`. */
 	deletePreview: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<DeletePreview, AppError>(__TAURI_INVOKE("delete_preview", { expectedWorkspaceId, id }, options)),
 	/**  Supprime (récursivement pour un dossier) ; renvoie les ids supprimés. */
 	deletePage: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<string[], AppError>(__TAURI_INVOKE("delete_page", { expectedWorkspaceId, id }, options)),
+	/**
+	 *  Renomme une pièce jointe : `name` = nom **complet**, extension comprise (rendu
+	 *  unique dans le dossier). Renvoie la pièce jointe sous son **nouvel id**.
+	 *  Nom vide, réservé (`.xxx`, `~$xxx`, `~xxx.tmp`) ou en `.md` : `invalidInput`.
+	 *  Noms Windows réservés : `_` ajouté au radical, extension gardée (`con.png` → `con_.png`).
+	 */
+	renameAttachment: (expectedWorkspaceId: string, id: string, name: string, options?: InvokeOptions) => typedError<AttachmentMeta, AppError>(__TAURI_INVOKE("rename_attachment", { expectedWorkspaceId, id, name }, options)),
+	/**
+	 *  Supprime le fichier d'une pièce jointe. Pour la déplacer ou la réordonner :
+	 *  `movePage` / `reorder`, qui acceptent son id.
+	 */
+	deleteAttachment: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("delete_attachment", { expectedWorkspaceId, id }, options)),
 	listFavorites: (expectedWorkspaceId: string, options?: InvokeOptions) => typedError<PageMeta[], AppError>(__TAURI_INVOKE("list_favorites", { expectedWorkspaceId }, options)),
 	/**  Bascule l'épingle ; renvoie le nouvel état. */
 	toggleFavorite: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("toggle_favorite", { expectedWorkspaceId, id }, options)),
@@ -98,6 +117,30 @@ export type AppError = {
 	message: string,
 };
 
+/**  Propriétés d'un noeud « pièce jointe ». */
+export type AttachmentInfo = {
+	/**  Extension dans la liste blanche d'ouverture avec l'application système. */
+	canOpen: boolean,
+	/**  Image affichable (png, jpg, gif, webp, bmp, avif, svg). */
+	isImage: boolean,
+};
+
+/**  Pièce jointe (renvoyée par `renameAttachment`). */
+export type AttachmentMeta = {
+	/**  uuid v5 du chemin relatif en minuscules : nouveau après un renommage. */
+	id: string,
+	/**  Nom complet, extension comprise. */
+	name: string,
+	parentId: string | null,
+	sortOrder: number,
+	/**  Chemin relatif au workspace, séparateur `/`. */
+	relativePath: string,
+	createdAt: string,
+	updatedAt: string,
+	canOpen: boolean,
+	isImage: boolean,
+};
+
 /**  Lien entrant (« Linked from »). */
 export type Backlink = {
 	/**  Page qui contient le lien. */
@@ -137,12 +180,20 @@ export type CommentThread = {
 
 /**
  *  Ce que supprimerait `delete_page` (à confirmer côté front quand
- *  `otherFiles > 0` : images, PDF… du dossier, qui ne sont pas des pages).
+ *  `otherFiles > 0` : fichiers du dossier qui ne sont pas affichés dans l'arbre).
  */
 export type DeletePreview = {
-	/**  La page et, pour un dossier, ses descendants (triés par chemin). */
+	/**
+	 *  Noeuds supprimés : la page et, pour un dossier, ses descendants, pages
+	 *  **et pièces jointes** (triés par chemin).
+	 */
 	pages: string[],
-	/**  Autres fichiers du dossier qui partiraient avec lui. */
+	/**  Parmi `pages`, les ids des **pièces jointes** (même ordre). */
+	attachments: string[],
+	/**
+	 *  Autres fichiers du dossier qui partiraient avec lui sans être affichés
+	 *  (noms réservés, contenu des dossiers cachés…).
+	 */
 	otherFiles: number,
 };
 
@@ -358,11 +409,13 @@ export type TreeChanged = {
 	external: boolean,
 };
 
-/**  Noeud de l'arbre. */
+/**  Noeud de l'arbre : page, dossier-page ou pièce jointe (fichier non-`.md`). */
 export type TreeNode = {
-	/**  Nombre d'enfants directs (compteur affiché dans l'arbre). */
+	/**  Nombre d'enfants directs affichés, pages et pièces jointes (compteur de l'arbre). */
 	childCount: number,
 	children: TreeNode[],
+	/**  Non `null` pour une pièce jointe (qui n'est pas une page : `getPage` la refuse). */
+	attachment: AttachmentInfo | null,
 } & PageMeta;
 
 /**  Le workspace actif a changé (`null` : plus de workspace actif). */

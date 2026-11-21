@@ -238,3 +238,136 @@ fn w2_failed_write_does_not_hide_following_external_delete() {
     let got = wait_for(&rx, Duration::from_secs(5), |e| matches!(e, WatchEvent::TreeChanged));
     assert!(got, "TreeChanged non reçu : suppression externe filtrée comme auto-écriture");
 }
+
+/// Lot 1a : une pièce jointe créée hors de l'app recharge l'arbre ; un nom
+/// réservé (`~$…`, `.~note-…`, `.xxx`) ne déclenche rien.
+#[test]
+fn attachment_creation_changes_tree_reserved_names_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    init_workspace(dir.path(), "W").unwrap();
+    let store = Arc::new(FsPageStore::open(dir.path()).unwrap());
+    let (tx, rx) = mpsc::channel();
+    let _watcher = store
+        .watch(options(), move |batch| {
+            let _ = tx.send(batch);
+        })
+        .unwrap();
+    drain(&rx, Duration::from_millis(400));
+
+    for name in ["~$Rapport.docx", ".~note-x.tmp", ".cache"] {
+        fs::write(dir.path().join(name), [1u8]).unwrap();
+    }
+    let quiet = drain(&rx, Duration::from_millis(800));
+    assert!(quiet.is_empty(), "noms réservés : {quiet:?}");
+
+    fs::write(dir.path().join("photo.png"), [1u8]).unwrap();
+    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged));
+}
+
+fn watched_store() -> (tempfile::TempDir, Arc<FsPageStore>, note_core::WorkspaceWatcher, Receiver<Vec<WatchEvent>>) {
+    let dir = tempfile::tempdir().unwrap();
+    init_workspace(dir.path(), "W").unwrap();
+    let store = Arc::new(FsPageStore::open(dir.path()).unwrap());
+    let (tx, rx) = mpsc::channel();
+    let watcher = store
+        .watch(options(), move |batch| {
+            let _ = tx.send(batch);
+        })
+        .unwrap();
+    drain(&rx, Duration::from_millis(400));
+    (dir, store, watcher, rx)
+}
+
+/// Lot 1a : vraie suppression puis vrai renommage sur disque d'une pièce jointe
+/// (hors de l'app) : `TreeChanged`, et le store rechargé suit.
+#[test]
+fn attachment_external_delete_and_rename_change_tree() {
+    let (dir, store, _w, rx) = watched_store();
+    fs::write(dir.path().join("a.png"), [1u8]).unwrap();
+    fs::write(dir.path().join("b.pdf"), [1u8]).unwrap();
+    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "création");
+    drain(&rx, Duration::from_millis(400));
+
+    fs::rename(dir.path().join("a.png"), dir.path().join("vacances.png")).unwrap();
+    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "renommage");
+    store.reload().unwrap();
+    assert!(store.get_attachment(note_core::attachment_id("vacances.png")).is_ok());
+    assert!(store.get_attachment(note_core::attachment_id("a.png")).is_err());
+    drain(&rx, Duration::from_millis(400));
+
+    fs::remove_file(dir.path().join("b.pdf")).unwrap();
+    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "suppression");
+    store.reload().unwrap();
+    assert!(store.get_attachment(note_core::attachment_id("b.pdf")).is_err());
+}
+
+/// Lot 1a : les opérations de l'app sur les pièces jointes (dont la réécriture
+/// de `.note/attachments.json`) ne remontent aucune notification.
+#[test]
+fn app_attachment_operations_and_order_file_are_silent() {
+    let (dir, store, _w, rx) = watched_store();
+    let page = store.create_page(None, "Page", false).unwrap().meta.id;
+    fs::write(dir.path().join("a.png"), [1u8]).unwrap();
+    fs::write(dir.path().join("b.pdf"), [1u8]).unwrap();
+    store.reload().unwrap();
+    drain(&rx, Duration::from_millis(1200));
+
+    let a = note_core::attachment_id("a.png");
+    let b = note_core::attachment_id("b.pdf");
+    store.reorder(None, &[b, a, page]).unwrap();
+    store.reorder(None, &[a, page, b]).unwrap();
+    assert!(dir.path().join(".note/attachments.json").is_file());
+    let r = store.rename_attachment(a, "photo.png").unwrap();
+    store.delete_attachment(r.id).unwrap();
+    let noise = drain(&rx, Duration::from_millis(1200));
+    assert!(noise.is_empty(), "écritures internes remontées : {noise:?}");
+}
+
+/// Complément : une création sous un dossier technique (`node_modules`…) ne
+/// recharge pas l'arbre.
+#[test]
+fn technical_folder_changes_do_not_change_tree() {
+    let (dir, _store, _w, rx) = watched_store();
+    fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+    fs::write(dir.path().join("node_modules/pkg/x.png"), [1u8]).unwrap();
+    fs::create_dir_all(dir.path().join("bin")).unwrap();
+    fs::write(dir.path().join("bin/a.dll"), [1u8]).unwrap();
+    let quiet = drain(&rx, Duration::from_millis(1000));
+    assert!(quiet.is_empty(), "dossiers techniques : {quiet:?}");
+    fs::write(dir.path().join("photo.png"), [1u8]).unwrap();
+    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged));
+}
+
+/// Même prédicat que le scanner pour les **dossiers** : un dossier `~$x`,
+/// `~x.tmp` ou `desktop.ini` est masqué au scan avec son contenu, donc ni sa
+/// création ni un changement à l'intérieur ne rechargent l'arbre.
+#[test]
+fn reserved_named_folders_and_their_content_do_not_change_tree() {
+    let (dir, store, _w, rx) = watched_store();
+    for d in ["~$Verrou", "~Dossier.tmp", "desktop.ini", "Thumbs.db"] {
+        fs::create_dir_all(dir.path().join(d).join("sous")).unwrap();
+        fs::write(dir.path().join(d).join("sous/x.png"), [1u8]).unwrap();
+        fs::write(dir.path().join(d).join("Note.md"), "x").unwrap();
+    }
+    let quiet = drain(&rx, Duration::from_millis(1000));
+    assert!(quiet.is_empty(), "dossiers aux noms réservés : {quiet:?}");
+    store.reload().unwrap();
+    assert!(store.tree().unwrap().is_empty(), "masqués au scan aussi");
+    fs::remove_dir_all(dir.path().join("~Dossier.tmp")).unwrap();
+    fs::rename(dir.path().join("~$Verrou"), dir.path().join("~$Autre")).unwrap();
+    let quiet = drain(&rx, Duration::from_millis(1000));
+    assert!(quiet.is_empty(), "suppression / renommage : {quiet:?}");
+}
+
+/// Un **fichier** sans extension nommé `bin`, `obj` ou `target` est une pièce
+/// jointe (visible au scan) : sa création recharge l'arbre.
+#[test]
+fn file_named_like_a_technical_folder_changes_tree() {
+    for name in ["bin", "OBJ", "target"] {
+        let (dir, store, _w, rx) = watched_store();
+        fs::write(dir.path().join(name), [1u8]).unwrap();
+        assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "{name}");
+        store.reload().unwrap();
+        assert!(store.get_attachment(note_core::attachment_id(name)).is_ok(), "{name} visible au scan");
+    }
+}

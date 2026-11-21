@@ -220,16 +220,23 @@ fn a4_readonly_file_without_id_does_not_block_open() {
 
 // ---------------------------------------------------------------- A5
 
+// Lot 1a (pièces jointes, décision 13) : un dossier qui ne contient que des
+// pièces jointes est désormais affiché (avant : masqué) ; un dossier vide reste masqué.
 #[test]
-fn a5_non_note_folders_are_hidden_and_untouched() {
+fn a5_attachment_only_folders_are_shown_and_untouched() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(dir.path().join("images")).unwrap();
     fs::write(dir.path().join("images/a.png"), [0u8, 1, 2]).unwrap();
+    fs::create_dir_all(dir.path().join("vide")).unwrap();
     fs::create_dir_all(dir.path().join("Projets/2026")).unwrap();
     fs::write(dir.path().join("Projets/2026/Plan.md"), "x").unwrap();
     let s = FsPageStore::open(dir.path()).unwrap();
     let titles: Vec<_> = s.list_pages().unwrap().into_iter().map(|p| p.title).collect();
-    assert_eq!(titles, ["Projets", "2026", "Plan"]);
+    assert_eq!(titles, ["images", "Projets", "2026", "Plan"]);
+    let tree = s.tree().unwrap();
+    assert_eq!(tree[0].children.len(), 1);
+    assert_eq!(tree[0].children[0].meta.title, "a.png");
+    assert!(tree[0].children[0].attachment.is_some());
     assert!(!dir.path().join("images/_index.md").exists());
     assert!(!dir.path().join("Projets/_index.md").exists());
     assert!(!dir.path().join("Projets/2026/_index.md").exists());
@@ -298,16 +305,22 @@ fn a8_delete_preview_counts_other_files() {
     fs::create_dir_all(dir.path().join("Dossier/Sub/.cache")).unwrap();
     fs::write(dir.path().join("Dossier/Sub/.cache/x"), [1u8]).unwrap();
     fs::write(dir.path().join("Dossier/Sub/doc.pdf"), [1u8]).unwrap();
+    // Lot 1a (décision 13) : une fois relus, image.png et doc.pdf sont des pièces
+    // jointes affichées, listées comme noeuds supprimés ; seul le fichier du
+    // dossier caché reste « autre fichier » (avant : 3).
+    s.reload().unwrap();
+    let png = note_core::attachment_id("Dossier/image.png");
+    let pdf = note_core::attachment_id("Dossier/Sub/doc.pdf");
     let preview = s.delete_preview(f).unwrap();
-    let mut expected = vec![f, p, sub];
+    let mut expected = vec![f, p, sub, png, pdf];
     expected.sort();
     let mut got = preview.pages.clone();
     got.sort();
     assert_eq!(got, expected);
-    assert_eq!(preview.other_files, 3);
+    assert_eq!(preview.other_files, 1);
     assert_eq!(s.delete_preview(p).unwrap().other_files, 0);
     let json = serde_json::to_value(&preview).unwrap();
-    assert_eq!(json["otherFiles"], 3);
+    assert_eq!(json["otherFiles"], 1);
 }
 
 #[cfg(windows)]

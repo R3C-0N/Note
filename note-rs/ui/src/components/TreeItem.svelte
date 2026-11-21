@@ -1,9 +1,11 @@
 <script lang="ts">
-  // Ligne de l'arbre : dossier (icône modifiable + nom + compteur + chevron, maquette) ou page.
+  // Ligne de l'arbre : dossier (icône modifiable + nom + compteur + chevron, maquette), page
+  // ou pièce jointe (icône selon l'extension, nom complet ; ni icône modifiable ni chevron).
   // Glisser-déposer : `drag` (contrôleur partagé, transmis récursivement) ; dépliage animé.
   import { onMount } from "svelte";
   import { app } from "../lib/app.svelte";
   import { DEFAULT_FOLDER_ICON, type TreeNode } from "../lib/api";
+  import { fileIcon } from "../lib/fileIcon";
   import type { TreeDrag } from "../lib/treeDrag.svelte";
   import EmojiPicker from "./EmojiPicker.svelte";
   import PageIcon from "./PageIcon.svelte";
@@ -56,7 +58,28 @@
   }
 </script>
 
-{#if node.isFolder}
+{#if node.attachment}
+  <!-- Pièce jointe : data-id et onpointerdown gardés pour le glisser interne (réordonner, déplacer). -->
+  <div
+    class="row page attach"
+    class:drag-src={drag.dragId === node.id}
+    style:padding-left="{indent}px"
+    style:--drop-indent="{dropIndent}px"
+    oncontextmenu={(e) => (e.preventDefault(), onMenu(e, node))}
+    onpointerdown={(e) => drag.down(e, node.id)}
+    role="presentation"
+    data-node={node.title}
+    data-id={node.id}
+    data-attachment=""
+    data-drop={hint}
+  >
+    <button type="button" class="u name pagebtn" class:root={depth === 0} title={node.title} onclick={() => app.activateAttachment(node.id)}>
+      <span class="pic" class:wide={depth === 0}><PageIcon icon={fileIcon(node.title)} size={depth === 0 ? 15 : 14} /></span>
+      <span class="ell">{node.title}</span>
+    </button>
+    <button type="button" class="u more" aria-label="Actions pour {node.title}" onclick={(e) => onMenu(e, node)}>⋯</button>
+  </div>
+{:else if node.isFolder}
   <!-- Ligne + enfants dans un seul bloc : le gap des listes ne compte qu'une fois par nœud, replié ou non. -->
   <div class="fnode">
     <div class="relative">
@@ -254,6 +277,18 @@
   .page.active {
     color: var(--text);
     font-weight: 600;
+  }
+  /* Pièce jointe : discrète (texte atténué, un peu plus petit), comme un fichier joint. */
+  .attach {
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .attach .root {
+    color: var(--muted);
+  }
+  .attach:hover,
+  .attach:hover .root {
+    color: var(--text-2);
   }
   .emobtn {
     width: 28px;

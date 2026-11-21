@@ -5,11 +5,14 @@
 //! - page = `Titre.md` avec un frontmatter `---` / `cle: valeur` / `---`
 //!   (`id`, `icon`, `sortOrder`, `createdAt`, `updatedAt`, `isFolder`) ;
 //! - page-dossier = sous-dossier contenant `_index.md` ;
-//! - `.note/favorites.json`, `.note/index.json`, `.note/workspace.json`.
+//! - `.note/favorites.json`, `.note/index.json`, `.note/workspace.json` ;
+//! - pièces jointes = autres fichiers (non réservés), affichés dans l'arbre,
+//!   ordre dans `.note/attachments.json` (module [`attachment`]).
 //!
 //! Le rendu Markdown est fait par le front : le coeur ne manipule que du texte.
 //! La recherche plein texte est branchée via [`SearchIndexer`].
 
+pub mod attachment;
 pub mod comments;
 pub mod dotnote;
 pub mod error;
@@ -31,9 +34,10 @@ pub use error::{CoreError, Result};
 pub use links::{Backlink, LinkKind, PageLink, parse_links};
 pub use recent::{RecentEntry, RecentPage};
 pub use fsutil::{SelfWriteTracker, TextEncoding};
+pub use attachment::{attachment_id, can_open, image_content_type, is_image, is_reserved, is_svg, synthetic_dir_id};
 pub use model::{
-    DEFAULT_FOLDER_ICON, DEFAULT_PAGE_ICON, DEFAULT_WORKSPACE_ICON, NEW_FOLDER_ICON, Page, PageMeta,
-    PageTree, TreeNode, Workspace,
+    ATTACHMENT_ICON, AttachmentInfo, AttachmentMeta, DEFAULT_FOLDER_ICON, DEFAULT_PAGE_ICON, DEFAULT_WORKSPACE_ICON,
+    NEW_FOLDER_ICON, Page, PageMeta, PageTree, TreeNode, Workspace,
 };
 pub use search::{IndexDoc, SearchHit, SearchIndexer};
 pub use store::{DeletePreview, FsPageStore, PageStore, StoreOptions};

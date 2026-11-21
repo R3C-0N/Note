@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntry};
 use crate::dto::{
-    Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, Page, PageLink, PageMeta, RecentPage, SearchHit,
+    AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, Page, PageLink, PageMeta, RecentPage, SearchHit,
     TreeNode, WorkspaceInfo, path_string,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -814,6 +814,15 @@ impl AppCore {
 
     pub fn delete_page(&self, ws: Uuid, id: Uuid) -> AppResult<Vec<Uuid>> {
         self.mutate(ws, true, |s| s.delete(id))
+    }
+
+    /// Renomme une pièce jointe : `name` = nom complet, extension comprise.
+    pub fn rename_attachment(&self, ws: Uuid, id: Uuid, name: &str) -> AppResult<AttachmentMeta> {
+        self.mutate(ws, true, |s| s.rename_attachment(id, name)).map(Into::into)
+    }
+
+    pub fn delete_attachment(&self, ws: Uuid, id: Uuid) -> AppResult<()> {
+        self.mutate(ws, true, |s| s.delete_attachment(id))
     }
 
     pub fn favorites(&self, ws: Uuid) -> AppResult<Vec<PageMeta>> {

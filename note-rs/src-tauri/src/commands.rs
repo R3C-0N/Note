@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, Page, PageLink, PageMeta, RecentPage,
+    AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, Page, PageLink, PageMeta, RecentPage,
     SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult};
@@ -190,6 +190,8 @@ pub async fn rename_page(
 }
 
 /// Déplace sous `newParentId` (`null` = racine) à la position `index`.
+/// Accepte aussi l'id d'une pièce jointe : renvoie alors sa vue « noeud », sous
+/// son nouvel id si elle a changé de dossier (l'id suit le chemin).
 #[tauri::command]
 #[specta::specta]
 pub async fn move_page(
@@ -205,7 +207,8 @@ pub async fn move_page(
     .await
 }
 
-/// Réordonne les enfants de `parentId` (les absents de `orderedIds` suivent).
+/// Réordonne les enfants de `parentId`, pages et pièces jointes mêlées (les
+/// absents de `orderedIds` suivent).
 #[tauri::command]
 #[specta::specta]
 pub async fn reorder(
@@ -236,6 +239,29 @@ pub async fn delete_preview(
 #[specta::specta]
 pub async fn delete_page(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Vec<Uuid>> {
     blocking(&state, move |c| c.delete_page(expected_workspace_id, id)).await
+}
+
+/// Renomme une pièce jointe : `name` = nom **complet**, extension comprise (rendu
+/// unique dans le dossier). Renvoie la pièce jointe sous son **nouvel id**.
+/// Nom vide, réservé (`.xxx`, `~$xxx`, `~xxx.tmp`) ou en `.md` : `invalidInput`.
+/// Noms Windows réservés : `_` ajouté au radical, extension gardée (`con.png` → `con_.png`).
+#[tauri::command]
+#[specta::specta]
+pub async fn rename_attachment(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+    name: String,
+) -> AppResult<AttachmentMeta> {
+    blocking(&state, move |c| c.rename_attachment(expected_workspace_id, id, &name)).await
+}
+
+/// Supprime le fichier d'une pièce jointe. Pour la déplacer ou la réordonner :
+/// `movePage` / `reorder`, qui acceptent son id.
+#[tauri::command]
+#[specta::specta]
+pub async fn delete_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
+    blocking(&state, move |c| c.delete_attachment(expected_workspace_id, id)).await
 }
 
 #[tauri::command]

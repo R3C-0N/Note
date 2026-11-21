@@ -14,6 +14,8 @@ pub const NOTE_DIR: &str = ".note";
 pub const FAVORITES_FILE: &str = "favorites.json";
 pub const INDEX_FILE: &str = "index.json";
 pub const WORKSPACE_FILE: &str = "workspace.json";
+/// Ordre des pièces jointes : `{ "<chemin relatif en minuscules>": { "sortOrder": n } }`.
+pub const ATTACHMENTS_FILE: &str = "attachments.json";
 
 /// Longueur de l'extrait stocké dans `index.json` (FilePageRepository.cs:455).
 pub const SNIPPET_CHARS: usize = 200;
@@ -66,6 +68,46 @@ pub fn write_favorites(root: &Path, favorites: &[Uuid], tracker: &SelfWriteTrack
         path: path.clone(),
         source,
     })?;
+    atomic_write(&path, json.as_bytes(), tracker)
+}
+
+/// Entrée de `attachments.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentOrder {
+    pub sort_order: i32,
+}
+
+/// Lit `attachments.json` (clés ramenées en minuscules, séparateur `/`).
+/// Absent ou vide : ordre vide ; illisible : erreur (l'appelant ignore le
+/// fichier et le sauvegarde en `.bak` avant de le réécrire, comme les favoris).
+pub fn read_attachment_order(root: &Path) -> Result<std::collections::BTreeMap<String, i32>> {
+    let path = note_dir(root).join(ATTACHMENTS_FILE);
+    if !path.exists() {
+        return Ok(Default::default());
+    }
+    let text = read_text(&path)?;
+    if text.trim().is_empty() {
+        return Ok(Default::default());
+    }
+    let raw: std::collections::BTreeMap<String, AttachmentOrder> =
+        serde_json::from_str(&text).map_err(|source| CoreError::Json { path: path.clone(), source })?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| (k.replace('\\', "/").trim_matches('/').to_lowercase(), v.sort_order))
+        .collect())
+}
+
+/// Écrit `attachments.json` (atomique, JSON indenté, clés triées).
+pub fn write_attachment_order(
+    root: &Path,
+    order: &std::collections::BTreeMap<String, i32>,
+    tracker: &SelfWriteTracker,
+) -> Result<()> {
+    let path = note_dir(root).join(ATTACHMENTS_FILE);
+    let map: std::collections::BTreeMap<&str, AttachmentOrder> =
+        order.iter().map(|(k, v)| (k.as_str(), AttachmentOrder { sort_order: *v })).collect();
+    let json = serde_json::to_string_pretty(&map).map_err(|source| CoreError::Json { path: path.clone(), source })?;
     atomic_write(&path, json.as_bytes(), tracker)
 }
 

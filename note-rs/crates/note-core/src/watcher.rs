@@ -19,9 +19,10 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::attachment::{has_reserved_attributes, is_hidden_dir_name, is_hidden_file_name};
 use crate::dotnote::NOTE_DIR;
 use crate::error::{CoreError, Result};
-use crate::fsutil::{SelfWriteTracker, TMP_PREFIX};
+use crate::fsutil::SelfWriteTracker;
 use crate::store::{FsPageStore, PageStore};
 
 /// Événement typé émis vers le consommateur.
@@ -89,11 +90,28 @@ fn is_ignored(root: &Path, path: &Path, tracker: &SelfWriteTracker) -> bool {
     if first.as_os_str().eq_ignore_ascii_case(NOTE_DIR) {
         return true;
     }
-    // Fichiers/dossiers cachés (non scannés, cf. scanner::is_page_file) et temporaires.
-    if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+    // Mêmes prédicats que le scanner (décision 26). Composants de **dossier**
+    // (tous sauf le dernier) : `is_hidden_dir_name` (cachés, `~$x`, `~x.tmp`,
+    // `desktop.ini`…, techniques `node_modules`, `target`, `bin`, `obj`), à tout
+    // niveau : non scannés, donc aucun rechargement pour ce qui s'y passe.
+    let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let Some((last, dirs)) = names.split_last() else { return true };
+    if dirs.iter().any(|d| is_hidden_dir_name(d)) {
         return true;
     }
-    if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TMP_PREFIX)) {
+    // Dernier composant, fichier **ou** dossier (inconnu une fois supprimé) :
+    // `is_hidden_file_name`, commun aux deux. Un fichier `bin` reste donc une
+    // pièce jointe ; un dossier technique existant est reconnu par son type
+    // (supprimé, il donne un rechargement sans effet visible).
+    if is_hidden_file_name(last) {
+        return true;
+    }
+    if is_hidden_dir_name(last) && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return true;
+    }
+    // Autre fichier à attribut caché ou système : non affiché. Testable seulement
+    // s'il existe encore (sa suppression donne un rechargement sans effet visible).
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && has_reserved_attributes(&m)) {
         return true;
     }
     tracker.is_self_write(path)
@@ -212,8 +230,10 @@ fn classify(batch: &[Event], root: &Path, resolver: &PathResolver) -> Vec<WatchE
                 continue;
             }
             if !is_md(path) {
-                // Suppression/renommage d'un chemin sans extension : peut-être un dossier.
-                if path.extension().is_none() && !content_change {
+                // Pièce jointe (ou dossier supprimé, chemin sans extension) : ajout,
+                // suppression ou renommage ⇒ arbre ; modification du contenu ⇒ rien
+                // (l'arbre n'en montre rien). Noms réservés filtrés par `is_ignored`.
+                if !content_change {
                     out.insert(WatchEvent::TreeChanged);
                 }
                 continue;
@@ -243,5 +263,114 @@ impl FsPageStore {
             weak.upgrade().and_then(|s| s.id_for_path(rel).ok().flatten())
         });
         WorkspaceWatcher::start(self.root().to_path_buf(), self.self_write_tracker(), resolver, options, sink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+
+    fn ev(kind: EventKind, path: &Path) -> Event {
+        Event::new(kind).add_path(path.to_path_buf())
+    }
+
+    fn run(root: &Path, events: &[Event]) -> Vec<WatchEvent> {
+        let tracker = SelfWriteTracker::new(Duration::from_secs(3));
+        let kept: Vec<Event> = events
+            .iter()
+            .cloned()
+            .filter_map(|mut e| {
+                e.paths.retain(|p| !is_ignored(root, p, &tracker));
+                (!e.paths.is_empty()).then_some(e)
+            })
+            .collect();
+        let resolver: PathResolver = Box::new(|_| None);
+        classify(&kept, root, &resolver)
+    }
+
+    #[test]
+    fn attachments_change_the_tree_but_not_on_content_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let png = root.join("photo.png");
+        std::fs::write(&png, [1u8]).unwrap();
+        assert_eq!(run(root, &[ev(EventKind::Create(CreateKind::File), &png)]), [WatchEvent::TreeChanged]);
+        assert_eq!(run(root, &[ev(EventKind::Modify(ModifyKind::Name(RenameMode::To)), &png)]), [WatchEvent::TreeChanged]);
+        assert!(run(root, &[ev(EventKind::Modify(ModifyKind::Data(DataChange::Content)), &png)]).is_empty());
+        assert!(run(root, &[ev(EventKind::Modify(ModifyKind::Any), &png)]).is_empty());
+        std::fs::remove_file(&png).unwrap();
+        assert_eq!(run(root, &[ev(EventKind::Remove(RemoveKind::File), &png)]), [WatchEvent::TreeChanged]);
+    }
+
+    #[test]
+    fn reserved_names_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in [".~note-abc.tmp", ".cache", "~$Rapport.docx", "~WRD0001.tmp"] {
+            let p = root.join(name);
+            std::fs::write(&p, [1u8]).unwrap();
+            for kind in [EventKind::Create(CreateKind::File), EventKind::Remove(RemoveKind::File)] {
+                assert!(run(root, &[ev(kind, &p)]).is_empty(), "{name} {kind:?}");
+            }
+        }
+    }
+
+    /// Dossiers techniques : rien sous eux (ni eux-mêmes) ne recharge l'arbre.
+    #[test]
+    fn technical_dirs_are_ignored_at_any_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in ["node_modules/pkg", "Projet/BIN", "Projet/obj/Debug", "target/release"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            let f = root.join(d).join("x.png");
+            std::fs::write(&f, [1u8]).unwrap();
+            for kind in [EventKind::Create(CreateKind::File), EventKind::Remove(RemoveKind::File)] {
+                assert!(run(root, &[ev(kind, &f)]).is_empty(), "{d} {kind:?}");
+            }
+            assert!(run(root, &[ev(EventKind::Create(CreateKind::Folder), &root.join(d))]).is_empty(), "{d}");
+        }
+        assert!(run(root, &[ev(EventKind::Remove(RemoveKind::Folder), &root.join("node_modules"))]).is_empty());
+        // Nom voisin : dossier ordinaire.
+        let p = root.join("binaires").join("a.png");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, [1u8]).unwrap();
+        assert_eq!(run(root, &[ev(EventKind::Create(CreateKind::File), &p)]), [WatchEvent::TreeChanged]);
+    }
+
+    /// Décision 26 : `desktop.ini`, `Thumbs.db`, `ehthumbs.db` ignorés par leur
+    /// nom seul (sans attribut, et une fois supprimés ou renommés).
+    #[test]
+    fn shell_metadata_files_are_ignored_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["desktop.ini", "Thumbs.db", "EHTHUMBS.DB", "~WRD0002.tmp"] {
+            let p = root.join(name);
+            // Fichier absent : l'attribut n'est pas lisible, seul le nom compte.
+            for kind in [
+                EventKind::Remove(RemoveKind::File),
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            ] {
+                assert!(run(root, &[ev(kind, &p)]).is_empty(), "{name} {kind:?}");
+            }
+            std::fs::write(&p, [1u8]).unwrap();
+            assert!(run(root, &[ev(EventKind::Create(CreateKind::File), &p)]).is_empty(), "{name} création");
+        }
+        // Un nom voisin reste une pièce jointe.
+        let p = root.join("thumbs.db.png");
+        assert_eq!(run(root, &[ev(EventKind::Remove(RemoveKind::File), &p)]), [WatchEvent::TreeChanged]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_or_system_files_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ini = root.join("desktop.ini");
+        std::fs::write(&ini, "[.ShellClassInfo]").unwrap();
+        let st = std::process::Command::new("attrib").args(["+h", "+s"]).arg(&ini).status().unwrap();
+        assert!(st.success());
+        assert!(run(root, &[ev(EventKind::Create(CreateKind::File), &ini)]).is_empty());
     }
 }

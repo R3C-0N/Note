@@ -938,9 +938,11 @@ async function scenario(child) {
     };
   });
 
-  await step("supprimer « Journal » : aperçu ⇒ confirmation (3 pages + 1 autre fichier) ⇒ dossier supprimé", async () => {
+  await step("supprimer « Journal » : aperçu ⇒ confirmation (4 pages et 1 pièce jointe, aucun autre fichier) ⇒ dossier supprimé", async () => {
     fs.writeFileSync(path.join(WS1, "Journal", "photo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-    await sleep(800);
+    // Le watcher relit l'arbre : attendre la ligne de la pièce jointe sous « Journal »
+    // (montée même repliée, déjà dépliée plus haut) plutôt qu'un délai fixe.
+    const seen = await waitFor(`[...document.querySelectorAll('.row[data-attachment]')].some((e) => e.dataset.node === "photo.png" && e.closest(".fnode")?.querySelector('.row[data-node="Journal"]'))`, 8000);
     await click(`document.querySelector('[data-node="Journal"] .name')`, { right: true });
     await click(byText('[data-testid="context-menu"] button', "Supprimer"));
     const d = await waitFor(`document.querySelector('[data-testid="confirm-dialog"]')?.textContent`);
@@ -949,7 +951,7 @@ async function scenario(child) {
     await click(byText('[data-testid="confirm-dialog"] button', "Supprimer"));
     const gone = await waitDisk(() => !fs.existsSync(path.join(WS1, "Journal")), 6000);
     const ui = await waitFor(`!document.querySelector('[data-node="Journal"]')`);
-    return { ok: d && /4 pages/.test(d) && /1 autre fichier/.test(d) && focus === "confirm-cancel" && gone && ui, detail: { d, focus } };
+    return { ok: seen && d && /4 pages et 1 pièce jointe/.test(d) && !/autre fichier/.test(d) && focus === "confirm-cancel" && gone && ui, detail: { seen, d, focus } };
   });
 
   await step("lien vers une page inexistante ⇒ proposition de création ⇒ page créée et ouverte à côté", async () => {

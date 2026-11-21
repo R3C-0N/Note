@@ -84,6 +84,7 @@ impl From<CoreError> for AppError {
             CoreError::Watch(_) => ErrorKind::Watch,
             CoreError::UnsafeWrite(_) => ErrorKind::UnsafeWrite,
             CoreError::PathTooLong(_) => ErrorKind::PathTooLong,
+            CoreError::InvalidName(_) => ErrorKind::InvalidInput,
         };
         Self::new(kind, e.to_string())
     }

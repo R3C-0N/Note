@@ -13,8 +13,14 @@
 //! - `.note/index.json`, l'indexer et la réécriture des liens d'autres pages sont
 //!   « au mieux » : leurs erreurs n'annulent pas l'opération et sont exposées par
 //!   [`FsPageStore::take_warnings`] / [`FsPageStore::take_indexer_error`].
+//!
+//! Pièces jointes (fichiers non-`.md` affichés dans l'arbre) : table **séparée**
+//! des pages (recherche, `index.json`, favoris, récents, `get_page` restent aux
+//! pages seules). Elles partagent avec les pages l'ordre des frères
+//! (`children_sorted`, `reorder`, `move_page`) ; leur `sortOrder` vit dans
+//! `.note/attachments.json`, clé = chemin relatif en minuscules.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,11 +30,12 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::attachment::{attachment_id, is_hidden_file_name, synthetic_dir_id};
 use crate::comments::{self, CommentAnchor, CommentMessage, CommentThread};
 use crate::dotnote::{self, IndexEntry};
 use crate::error::{CoreError, Result};
 use crate::filename::{
-    INDEX_FILE, MAX_PATH_UTF16, file_name_to_title, make_unique, title_to_file_name, title_to_folder_name,
+    INDEX_FILE, MAX_PATH_UTF16, attachment_file_name, file_name_to_title, make_unique, title_to_file_name, title_to_folder_name,
 };
 use crate::frontmatter::{Frontmatter, is_lossless, parse, serialize};
 use crate::fsutil::{
@@ -36,9 +43,9 @@ use crate::fsutil::{
     fingerprint, is_vanished, read_decoded, remove_path, rename_path,
 };
 use crate::links::{self, Backlink, LinkKind, LinkResolver, PageLink, parse_links};
-use crate::model::{DEFAULT_PAGE_ICON, NEW_FOLDER_ICON, Page, PageMeta, TreeNode};
+use crate::model::{AttachmentMeta, DEFAULT_PAGE_ICON, NEW_FOLDER_ICON, Page, PageMeta, TreeNode};
 use crate::recent::{self, MAX_RECENT, RecentEntry, RecentPage};
-use crate::scanner::{is_page_file, scan};
+use crate::scanner::{is_page_file, is_scanned_dir, scan};
 use crate::search::{IndexDoc, SearchHit, SearchIndexer, fallback_search};
 use crate::timefmt::{format_dotnet, parse_dotnet};
 
@@ -123,15 +130,33 @@ pub trait PageStore: Send + Sync {
     /// Supprime un message ; le fil est supprimé s'il devient vide.
     fn delete_comment(&self, page: Uuid, thread: Uuid, message: Uuid) -> Result<()>;
     fn delete_thread(&self, page: Uuid, thread: Uuid) -> Result<()>;
+
+    // --- Pièces jointes ----------------------------------------------------
+    //
+    // `move_page` et `reorder` acceptent aussi leurs ids ; `move_page` renvoie
+    // alors la vue « noeud » de la pièce jointe (nouvel id : il suit le chemin).
+
+    /// Pièce jointe d'id `id`.
+    fn get_attachment(&self, id: Uuid) -> Result<AttachmentMeta>;
+    /// Renomme : `name` = nom **complet**, extension comprise (rendu unique dans
+    /// le dossier). Renvoie la pièce jointe sous son nouvel id.
+    fn rename_attachment(&self, id: Uuid, name: &str) -> Result<AttachmentMeta>;
+    /// Supprime le fichier.
+    fn delete_attachment(&self, id: Uuid) -> Result<()>;
 }
 
 /// Résultat de [`PageStore::delete_preview`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletePreview {
-    /// Pages supprimées (la page elle-même et, pour un dossier, ses descendants), triées par chemin.
+    /// Noeuds supprimés (la page elle-même et, pour un dossier, ses descendants :
+    /// pages **et pièces jointes**), triés par chemin.
     pub pages: Vec<Uuid>,
-    /// Autres fichiers du dossier qui seraient supprimés (images, PDF, fichiers cachés…).
+    /// Parmi `pages`, les ids des **pièces jointes** (même ordre) : le front compte
+    /// pages et pièces jointes sans dépendre de son arbre local.
+    pub attachments: Vec<Uuid>,
+    /// Autres fichiers du dossier qui seraient supprimés sans être affichés
+    /// (noms réservés, contenu des dossiers cachés, fichiers pas encore relus…).
     pub other_files: usize,
 }
 
@@ -209,6 +234,19 @@ struct Inner {
     /// Écritures de fond non faites pendant l'opération en cours (fichier modifié
     /// ou supprimé hors de l'app) : un seul avertissement par opération.
     skipped: Vec<String>,
+    /// Pièces jointes, table séparée des pages.
+    attachments: HashMap<Uuid, AttachmentMeta>,
+    /// `attachments.json` illisible : sauvegardé en `.bak` avant toute réécriture.
+    att_unreadable: bool,
+    /// Ordre ou chemins des pièces jointes modifiés depuis la dernière écriture
+    /// réussie de `attachments.json`.
+    att_dirty: bool,
+    /// Entrées de `attachments.json` sans pièce jointe au dernier chargement :
+    /// ignorées en mémoire mais **jamais purgées par un chargement** (un fichier
+    /// peut être absent un instant, Word enregistrant via un temporaire). Elles ne
+    /// sont retirées qu'à la prochaine écriture due à une opération de l'app, et
+    /// seulement si leur fichier est toujours absent à ce moment-là.
+    att_orphans: BTreeMap<String, i32>,
 }
 
 /// Remplacement (début, fin, ancien texte, nouveau texte) dans un contenu.
@@ -271,9 +309,17 @@ fn under(rel: &str, dir: &str) -> Option<String> {
         .then(|| parts[d.len()..].join("/"))
 }
 
+/// Clé de tri des frères (voir [`sibling_key`]).
+type SiblingKey = (i32, bool, String, String);
+
 /// Ordre des frères : `sortOrder`, puis fichiers avant dossiers, nom, chemin (déterministe).
-fn sibling_key(m: &PageMeta) -> (i32, bool, String, String) {
+fn sibling_key(m: &PageMeta) -> SiblingKey {
     (m.sort_order, m.is_folder, m.title.to_lowercase(), m.relative_path.clone())
+}
+
+/// Même ordre pour une pièce jointe (traitée comme un fichier).
+fn att_sibling_key(a: &AttachmentMeta) -> SiblingKey {
+    (a.sort_order, false, a.name.to_lowercase(), a.relative_path.clone())
 }
 
 fn is_io(e: &CoreError) -> bool {
@@ -379,10 +425,17 @@ impl FsPageStore {
         let result = scan(&self.root)?;
         let mut pages: HashMap<Uuid, Entry> = HashMap::with_capacity(result.pages.len());
         let mut to_persist = Vec::new();
+        // Un dossier synthétique (id v5 calculé) cède toujours son id à une page
+        // réelle qui le porterait déjà (dossier renommé hors de l'app, par ex.).
+        let real_ids: HashSet<Uuid> = result.pages.iter().filter(|p| !p.synthetic).map(|p| p.meta.id).collect();
         for sp in result.pages {
             let mut meta = sp.meta;
             let mut generated = sp.generated_id;
-            if pages.contains_key(&meta.id) {
+            if sp.synthetic {
+                if real_ids.contains(&meta.id) || pages.contains_key(&meta.id) {
+                    meta.id = Uuid::new_v4();
+                }
+            } else if pages.contains_key(&meta.id) {
                 // Id dupliqué (fichier copié) : nouvel id pour le second.
                 meta.id = Uuid::new_v4();
                 generated = true;
@@ -411,7 +464,54 @@ impl FsPageStore {
             let node = node_rel(&e.meta).to_lowercase();
             e.meta.parent_id = folder_by_dir.get(parent_rel(&node)).copied();
         }
+        let mut attachments: HashMap<Uuid, AttachmentMeta> = HashMap::with_capacity(result.attachments.len());
+        for sa in result.attachments {
+            let mut id = sa.id;
+            if pages.contains_key(&id) || attachments.contains_key(&id) {
+                // Collision (casse différente sur un disque sensible à la casse…).
+                id = Uuid::new_v4();
+            }
+            let parent_id = folder_by_dir.get(parent_rel(&sa.relative_path.to_lowercase())).copied();
+            attachments.insert(
+                id,
+                AttachmentMeta {
+                    id,
+                    name: sa.name,
+                    parent_id,
+                    sort_order: 0,
+                    relative_path: sa.relative_path,
+                    created_at: sa.created_at,
+                    updated_at: sa.updated_at,
+                },
+            );
+        }
+        // Ordre des pièces jointes. Les entrées orphelines sont mises de côté, pas
+        // purgées : un chargement (rescan du watcher) n'écrit jamais ce fichier.
+        let mut orphans = BTreeMap::new();
+        match dotnote::read_attachment_order(&self.root) {
+            Ok(order) => {
+                let mut known = HashSet::with_capacity(attachments.len());
+                for a in attachments.values_mut() {
+                    let key = a.relative_path.to_lowercase();
+                    if let Some(o) = order.get(&key) {
+                        a.sort_order = *o;
+                    }
+                    known.insert(key);
+                }
+                orphans = order.into_iter().filter(|(k, _)| !known.contains(k)).collect();
+                inner.att_unreadable = false;
+            }
+            Err(e) => {
+                self.warn(format!(
+                    "ordre des pièces jointes illisible ({e}) : ignoré, sauvegardé en .bak avant toute réécriture"
+                ));
+                inner.att_unreadable = true;
+            }
+        }
         inner.pages = pages;
+        inner.attachments = attachments;
+        inner.att_dirty = false;
+        inner.att_orphans = orphans;
         match dotnote::read_favorites(&self.root) {
             Ok(f) => {
                 inner.favorites = f;
@@ -454,6 +554,7 @@ impl FsPageStore {
         if self.options.sync_index_json && (self.root.join(dotnote::NOTE_DIR).is_dir() || !inner.pages.is_empty()) {
             self.sync_index(inner);
         }
+        self.sync_att_order(inner);
         if let Some(ix) = &self.options.indexer {
             let docs = Self::docs(inner);
             self.record_indexer(ix.rebuild(&docs));
@@ -627,6 +728,41 @@ impl FsPageStore {
         dotnote::write_favorites(&self.root, &inner.favorites, &self.tracker)
     }
 
+    /// Ordre courant de toutes les pièces jointes, clé = chemin en minuscules.
+    fn att_order_map(inner: &Inner) -> BTreeMap<String, i32> {
+        inner.attachments.values().map(|a| (a.relative_path.to_lowercase(), a.sort_order)).collect()
+    }
+
+    /// Écrit `attachments.json` (une écriture atomique).
+    fn write_att_order(&self, inner: &mut Inner) -> Result<()> {
+        dotnote::ensure_note_dir(&self.root)?;
+        if inner.att_unreadable {
+            let path = dotnote::note_dir(&self.root).join(dotnote::ATTACHMENTS_FILE);
+            if let Some(bak) = dotnote::backup_file(&path)? {
+                self.warn(format!("attachments.json illisible sauvegardé dans {}", bak.display()));
+            }
+            inner.att_unreadable = false;
+        }
+        let mut map = Self::att_order_map(inner);
+        // Orphelines : gardées si leur fichier est revenu entre-temps (le prochain
+        // rescan les rattachera), purgées sinon.
+        inner.att_orphans.retain(|k, _| !map.contains_key(k) && self.abs(k).is_file());
+        map.extend(inner.att_orphans.iter().map(|(k, v)| (k.clone(), *v)));
+        dotnote::write_attachment_order(&self.root, &map, &self.tracker)?;
+        inner.att_dirty = false;
+        Ok(())
+    }
+
+    /// `attachments.json` au mieux (après une opération déjà faite sur le disque) :
+    /// une erreur devient un avertissement.
+    fn sync_att_order(&self, inner: &mut Inner) {
+        if inner.att_dirty
+            && let Err(e) = self.write_att_order(inner)
+        {
+            self.warn(format!("attachments.json non écrit : {e} (ordre des pièces jointes gardé en mémoire)"));
+        }
+    }
+
     fn write_recent(&self, inner: &mut Inner) -> Result<()> {
         if inner.recent_unreadable {
             let path = dotnote::note_dir(&self.root).join(recent::RECENT_FILE);
@@ -655,6 +791,9 @@ impl FsPageStore {
         match parent {
             None => Ok(String::new()),
             Some(pid) => {
+                if inner.attachments.contains_key(&pid) {
+                    return Err(CoreError::NotAFolder(pid));
+                }
                 let e = Self::entry(inner, pid)?;
                 if !e.meta.is_folder {
                     return Err(CoreError::NotAFolder(pid));
@@ -664,33 +803,60 @@ impl FsPageStore {
         }
     }
 
-    fn children_sorted(inner: &Inner, parent: Option<Uuid>) -> Vec<Uuid> {
-        let mut v: Vec<&Entry> = inner.pages.values().filter(|e| e.meta.parent_id == parent).collect();
-        v.sort_by(|a, b| sibling_key(&a.meta).cmp(&sibling_key(&b.meta)));
-        v.into_iter().map(|e| e.meta.id).collect()
+    /// Enfants de **chaque** parent, dans l'ordre affiché (un seul parcours,
+    /// pour construire l'arbre sans repasser sur toutes les entrées par dossier).
+    fn children_index(inner: &Inner) -> HashMap<Option<Uuid>, Vec<Uuid>> {
+        let mut by_parent: HashMap<Option<Uuid>, Vec<(SiblingKey, Uuid)>> = HashMap::new();
+        for e in inner.pages.values() {
+            by_parent.entry(e.meta.parent_id).or_default().push((sibling_key(&e.meta), e.meta.id));
+        }
+        for a in inner.attachments.values() {
+            by_parent.entry(a.parent_id).or_default().push((att_sibling_key(a), a.id));
+        }
+        by_parent
+            .into_iter()
+            .map(|(p, mut v)| {
+                v.sort();
+                (p, v.into_iter().map(|(_, id)| id).collect())
+            })
+            .collect()
     }
 
-    /// `GetNextSortOrderAsync` (FilePageRepository.cs:175-180).
+    /// Enfants (pages et pièces jointes mêlées) de `parent`, dans l'ordre affiché.
+    fn children_sorted(inner: &Inner, parent: Option<Uuid>) -> Vec<Uuid> {
+        let mut v: Vec<((i32, bool, String, String), Uuid)> = inner
+            .pages
+            .values()
+            .filter(|e| e.meta.parent_id == parent)
+            .map(|e| (sibling_key(&e.meta), e.meta.id))
+            .chain(inner.attachments.values().filter(|a| a.parent_id == parent).map(|a| (att_sibling_key(a), a.id)))
+            .collect();
+        v.sort();
+        v.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// `GetNextSortOrderAsync` (FilePageRepository.cs:175-180), pièces jointes comprises.
     fn next_sort_order(inner: &Inner, parent: Option<Uuid>) -> i32 {
         inner
             .pages
             .values()
             .filter(|e| e.meta.parent_id == parent)
             .map(|e| e.meta.sort_order)
+            .chain(inner.attachments.values().filter(|a| a.parent_id == parent).map(|a| a.sort_order))
             .max()
             .map_or(0, |m| m.saturating_add(1))
     }
 
-    /// Noms existants (minuscules) dans `dir_rel` : fichiers `.md` ou dossiers.
-    fn existing_names(&self, dir_rel: &str, dirs: bool, exclude: Option<&str>) -> HashSet<String> {
+    /// Noms existants (minuscules) dans `dir_rel` : **toutes** les entrées
+    /// (fichiers de tout type, dossiers, noms cachés), pour qu'un nom rendu
+    /// unique n'écrase jamais rien.
+    fn existing_names(&self, dir_rel: &str, exclude: Option<&str>) -> HashSet<String> {
         let exclude = exclude.map(str::to_lowercase);
         let mut set = HashSet::new();
         if let Ok(rd) = fs::read_dir(self.abs(dir_rel)) {
             for entry in rd.flatten() {
-                let Ok(ft) = entry.file_type() else { continue };
                 let name = entry.file_name().to_string_lossy().to_lowercase();
-                let keep = if dirs { ft.is_dir() } else { ft.is_file() && name.ends_with(".md") };
-                if keep && Some(&name) != exclude.as_ref() {
+                if Some(&name) != exclude.as_ref() {
                     set.insert(name);
                 }
             }
@@ -700,14 +866,83 @@ impl FsPageStore {
 
     /// Remplace le dossier `old` par `new` dans tous les chemins en cache, par
     /// composants (FilePageRepository.cs:292-295, frontière de composant en plus).
-    fn rewrite_prefix(inner: &mut Inner, old: &str, new: &str) -> Vec<Uuid> {
-        let mut changed = Vec::new();
-        for e in inner.pages.values_mut() {
-            if let Some(rest) = under(&e.meta.relative_path, old) {
+    ///
+    /// Les ids calculés suivent le chemin : les dossiers synthétiques dessous (sauf
+    /// `except`, le dossier renommé/déplacé lui-même, qui est réécrit avec son id)
+    /// et les pièces jointes reçoivent l'id v5 de leur nouveau chemin ; parents,
+    /// favoris et récents suivent. Renvoie les ids (à jour) des pages déplacées.
+    fn rewrite_prefix(&self, inner: &mut Inner, old: &str, new: &str, except: Uuid) -> Vec<Uuid> {
+        let ids: Vec<Uuid> =
+            inner.pages.values().filter(|e| under(&e.meta.relative_path, old).is_some()).map(|e| e.meta.id).collect();
+        for id in &ids {
+            if let Some(e) = inner.pages.get_mut(id)
+                && let Some(rest) = under(&e.meta.relative_path, old)
+            {
                 e.meta.relative_path = join_rel(new, &rest);
-                changed.push(e.meta.id);
             }
         }
+        let mut remap: HashMap<Uuid, Uuid> = HashMap::new();
+        for id in &ids {
+            let Some(e) = inner.pages.get(id) else { continue };
+            if e.synthetic && *id != except {
+                let v5 = synthetic_dir_id(parent_rel(&e.meta.relative_path));
+                if v5 != *id && !inner.pages.contains_key(&v5) {
+                    remap.insert(*id, v5);
+                }
+            }
+        }
+        for (old_id, new_id) in &remap {
+            if let Some(mut e) = inner.pages.remove(old_id) {
+                e.meta.id = *new_id;
+                inner.pages.insert(*new_id, e);
+            }
+            if let Some(l) = inner.links.remove(old_id) {
+                inner.links.insert(*new_id, l);
+            }
+            self.index_remove(*old_id);
+        }
+        for e in inner.pages.values_mut() {
+            if let Some(p) = e.meta.parent_id.and_then(|p| remap.get(&p)) {
+                e.meta.parent_id = Some(*p);
+            }
+        }
+        let att_ids: Vec<Uuid> =
+            inner.attachments.values().filter(|a| under(&a.relative_path, old).is_some()).map(|a| a.id).collect();
+        for aid in att_ids {
+            let Some(mut a) = inner.attachments.remove(&aid) else { continue };
+            if let Some(rest) = under(&a.relative_path, old) {
+                a.relative_path = join_rel(new, &rest);
+            }
+            a.id = attachment_id(&a.relative_path);
+            if let Some(p) = a.parent_id.and_then(|p| remap.get(&p)) {
+                a.parent_id = Some(*p);
+            }
+            inner.attachments.insert(a.id, a);
+            inner.att_dirty = true;
+        }
+        if !remap.is_empty() {
+            let mut fav = false;
+            for f in &mut inner.favorites {
+                if let Some(n) = remap.get(f) {
+                    *f = *n;
+                    fav = true;
+                }
+            }
+            if fav && let Err(e) = self.write_favorites(inner) {
+                self.warn(format!("favorites.json non mis à jour : {e}"));
+            }
+            let mut rec = false;
+            for r in &mut inner.recent {
+                if let Some(n) = remap.get(&r.id) {
+                    r.id = *n;
+                    rec = true;
+                }
+            }
+            if rec && let Err(e) = self.write_recent(inner) {
+                self.warn(format!("recent.json non mis à jour : {e}"));
+            }
+        }
+        let mut changed: Vec<Uuid> = ids.iter().map(|id| *remap.get(id).unwrap_or(id)).collect();
         changed.sort();
         changed
     }
@@ -718,8 +953,9 @@ impl FsPageStore {
             return self.check_path_len(new);
         }
         self.check_path_len(&join_rel(new, INDEX_FILE))?;
-        for e in inner.pages.values() {
-            if let Some(rest) = under(&e.meta.relative_path, old) {
+        let paths = inner.pages.values().map(|e| &e.meta.relative_path).chain(inner.attachments.values().map(|a| &a.relative_path));
+        for rel in paths {
+            if let Some(rest) = under(rel, old) {
                 self.check_path_len(&join_rel(new, &rest))?;
             }
         }
@@ -742,12 +978,22 @@ impl FsPageStore {
         false
     }
 
-    /// Renumérote 0..n selon `order` ; chaque page modifiée est écrite puis mise
-    /// en cache (sauf `skip_write`, mise en cache seulement). Les pages non
-    /// réécrivables (encodage inconnu) ne gardent leur ordre qu'en mémoire.
+    /// Renumérote 0..n selon `order` (pages et pièces jointes mêlées) ; chaque page
+    /// modifiée est écrite puis mise en cache (sauf `skip_write`, mise en cache
+    /// seulement). Les pages non réécrivables (encodage inconnu) ne gardent leur
+    /// ordre qu'en mémoire. **Puis** `attachments.json` en une écriture si une
+    /// pièce jointe a changé (ou si l'ordre en attente d'écriture) : un échec
+    /// est une erreur d'E/S (l'appelant relit alors le disque via `recover`).
     fn renumber(&self, inner: &mut Inner, order: &[Uuid], skip_write: Option<Uuid>) -> Result<()> {
         for (i, id) in order.iter().enumerate() {
             let i = i32::try_from(i).unwrap_or(i32::MAX);
+            if let Some(a) = inner.attachments.get_mut(id) {
+                if a.sort_order != i {
+                    a.sort_order = i;
+                    inner.att_dirty = true;
+                }
+                continue;
+            }
             let Some(cur) = inner.pages.get(id) else { continue };
             if cur.meta.sort_order == i {
                 continue;
@@ -770,6 +1016,9 @@ impl FsPageStore {
                 }
             }
             inner.pages.insert(*id, e);
+        }
+        if inner.att_dirty {
+            self.write_att_order(inner)?;
         }
         Ok(())
     }
@@ -898,16 +1147,34 @@ impl FsPageStore {
         Ok(out)
     }
 
-    fn build_tree(inner: &Inner, parent: Option<Uuid>, depth: usize) -> Vec<TreeNode> {
+    fn build_tree(inner: &Inner, index: &HashMap<Option<Uuid>, Vec<Uuid>>, parent: Option<Uuid>, depth: usize) -> Vec<TreeNode> {
         if depth > 1_000 {
             return Vec::new();
         }
-        Self::children_sorted(inner, parent)
+        index
+            .get(&parent)
             .into_iter()
-            .filter_map(|id| inner.pages.get(&id))
-            .map(|e| {
-                let children = if e.meta.is_folder { Self::build_tree(inner, Some(e.meta.id), depth + 1) } else { Vec::new() };
-                TreeNode { meta: Self::meta_out(inner, e), child_count: children.len(), children }
+            .flatten()
+            .filter_map(|&id| {
+                if let Some(e) = inner.pages.get(&id) {
+                    let children = if e.meta.is_folder {
+                        Self::build_tree(inner, index, Some(e.meta.id), depth + 1)
+                    } else {
+                        Vec::new()
+                    };
+                    return Some(TreeNode {
+                        meta: Self::meta_out(inner, e),
+                        child_count: children.len(),
+                        children,
+                        attachment: None,
+                    });
+                }
+                inner.attachments.get(&id).map(|a| TreeNode {
+                    meta: a.to_page_meta(),
+                    child_count: 0,
+                    children: Vec::new(),
+                    attachment: Some(a.info()),
+                })
             })
             .collect()
     }
@@ -931,11 +1198,11 @@ impl FsPageStore {
         let container = Self::container_rel(inner, parent)?;
         let now = Utc::now();
         let (rel, title, icon, dir_to_create) = if is_folder {
-            let name = make_unique(&title_to_folder_name(title), &self.existing_names(&container, true, None), false);
+            let name = make_unique(&title_to_folder_name(title), &self.existing_names(&container, None), false);
             let dir_rel = join_rel(&container, &name);
             (join_rel(&dir_rel, INDEX_FILE), name, NEW_FOLDER_ICON, Some(dir_rel))
         } else {
-            let name = make_unique(&title_to_file_name(title), &self.existing_names(&container, false, None), true);
+            let name = make_unique(&title_to_file_name(title), &self.existing_names(&container, None), true);
             let t = file_name_to_title(&name);
             (join_rel(&container, &name), t, DEFAULT_PAGE_ICON, None)
         };
@@ -1034,7 +1301,7 @@ impl FsPageStore {
         let desired = if meta.is_folder { title_to_folder_name(title) } else { title_to_file_name(title) };
         let mut moved = Vec::new();
         if desired != current {
-            let names = self.existing_names(&container, meta.is_folder, Some(&current));
+            let names = self.existing_names(&container, Some(&current));
             let new_name = make_unique(&desired, &names, !meta.is_folder);
             if new_name != current {
                 let new_node = join_rel(&container, &new_name);
@@ -1042,7 +1309,10 @@ impl FsPageStore {
                 rename_path(&self.abs(&node), &self.abs(&new_node), &self.tracker)?;
                 // Le disque a changé : le cache suit immédiatement.
                 if meta.is_folder {
-                    moved = Self::rewrite_prefix(inner, &node, &new_node);
+                    moved = self.rewrite_prefix(inner, &node, &new_node, id);
+                    // Clés de `attachments.json` déplacées **avant** toute écriture de
+                    // page : un échec plus loin (puis `recover`) ne perd pas l'ordre.
+                    self.sync_att_order(inner);
                 }
                 if let Some(e) = inner.pages.get_mut(&id) {
                     if meta.is_folder {
@@ -1066,11 +1336,15 @@ impl FsPageStore {
                 self.index_upsert(d);
             }
         }
+        self.sync_att_order(inner);
         self.rewrite_after_structure(inner, &before);
         Ok(Self::entry(inner, id).map(|e| Self::meta_out(inner, e)).unwrap_or(out))
     }
 
     fn move_op(&self, inner: &mut Inner, id: Uuid, new_parent: Option<Uuid>, index: usize) -> Result<PageMeta> {
+        if inner.attachments.contains_key(&id) {
+            return self.move_att_op(inner, id, new_parent, index);
+        }
         let meta = Self::entry(inner, id)?.meta.clone();
         if Self::is_descendant_or_self(inner, new_parent, id) {
             return Err(CoreError::InvalidMove("une page ne peut pas être déplacée dans elle-même ou un descendant".into()));
@@ -1085,13 +1359,15 @@ impl FsPageStore {
             // collision le .NET ne bougeait rien, ici le nom est rendu unique.
             let node = node_rel(&meta);
             let name = last_component(&node).to_string();
-            let names = self.existing_names(&new_container, meta.is_folder, None);
+            let names = self.existing_names(&new_container, None);
             let new_name = make_unique(&name, &names, !meta.is_folder);
             let new_node = join_rel(&new_container, &new_name);
             self.check_prefix_len(inner, &node, &new_node, meta.is_folder)?;
             rename_path(&self.abs(&node), &self.abs(&new_node), &self.tracker)?;
             if meta.is_folder {
-                moved = Self::rewrite_prefix(inner, &node, &new_node);
+                moved = self.rewrite_prefix(inner, &node, &new_node, id);
+                // Avant `renumber` et l'écriture de `_index.md` (voir `rename_op`).
+                self.sync_att_order(inner);
             }
             if let Some(e) = inner.pages.get_mut(&id) {
                 if meta.is_folder {
@@ -1126,27 +1402,97 @@ impl FsPageStore {
         Ok(Self::meta_out(inner, e))
     }
 
+    /// Déplacement d'une pièce jointe : physique si le parent change (nom rendu
+    /// unique parmi **toutes** les entrées du dossier cible, nouvel id v5, clé de
+    /// `attachments.json` déplacée), puis renumérotation des deux fratries.
+    fn move_att_op(&self, inner: &mut Inner, id: Uuid, new_parent: Option<Uuid>, index: usize) -> Result<PageMeta> {
+        let a = inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?;
+        let new_container = Self::container_rel(inner, new_parent)?;
+        let old_parent = a.parent_id;
+        let mut cur = id;
+        if old_parent != new_parent {
+            let new_name = make_unique(&a.name, &self.existing_names(&new_container, None), true);
+            let new_rel = join_rel(&new_container, &new_name);
+            self.check_path_len(&new_rel)?;
+            rename_path(&self.abs(&a.relative_path), &self.abs(&new_rel), &self.tracker)?;
+            inner.attachments.remove(&id);
+            cur = attachment_id(&new_rel);
+            inner.attachments.insert(
+                cur,
+                AttachmentMeta { id: cur, name: new_name, parent_id: new_parent, relative_path: new_rel, ..a },
+            );
+            inner.att_dirty = true;
+            // Clé déplacée avant les écritures de pages de `renumber`.
+            self.sync_att_order(inner);
+            let old_siblings = Self::children_sorted(inner, old_parent);
+            self.renumber(inner, &old_siblings, None)?;
+        }
+        let mut siblings: Vec<Uuid> = Self::children_sorted(inner, new_parent).into_iter().filter(|s| *s != cur).collect();
+        siblings.insert(index.min(siblings.len()), cur);
+        self.renumber(inner, &siblings, None)?;
+        inner.attachments.get(&cur).map(AttachmentMeta::to_page_meta).ok_or(CoreError::NotFound(cur))
+    }
+
+    fn rename_att_op(&self, inner: &mut Inner, id: Uuid, name: &str) -> Result<AttachmentMeta> {
+        let a = inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?;
+        let wanted = name.trim();
+        if wanted.trim_end_matches(['.', ' ']).is_empty() {
+            return Err(CoreError::InvalidName("nom de fichier vide".into()));
+        }
+        let desired = attachment_file_name(wanted).ok_or_else(|| CoreError::InvalidName("nom de fichier vide".into()))?;
+        if is_hidden_file_name(&desired) {
+            return Err(CoreError::InvalidName(format!(
+                "« {desired} » : nom réservé (« .x », « ~$x », « ~x.tmp », « desktop.ini », « Thumbs.db »), il serait masqué"
+            )));
+        }
+        if is_page_file(&desired) || desired.eq_ignore_ascii_case(INDEX_FILE) {
+            return Err(CoreError::InvalidName(format!(
+                "« {desired} » : une pièce jointe ne peut pas prendre l'extension .md"
+            )));
+        }
+        if desired == a.name {
+            return Ok(a);
+        }
+        let container = parent_rel(&a.relative_path).to_string();
+        let new_name = make_unique(&desired, &self.existing_names(&container, Some(&a.name)), true);
+        let new_rel = join_rel(&container, &new_name);
+        self.check_path_len(&new_rel)?;
+        rename_path(&self.abs(&a.relative_path), &self.abs(&new_rel), &self.tracker)?;
+        inner.attachments.remove(&id);
+        let new_id = attachment_id(&new_rel);
+        let out = AttachmentMeta { id: new_id, name: new_name, relative_path: new_rel, updated_at: Utc::now(), ..a };
+        inner.attachments.insert(new_id, out.clone());
+        inner.att_dirty = true;
+        self.sync_att_order(inner);
+        Ok(out)
+    }
+
+    fn delete_att_op(&self, inner: &mut Inner, id: Uuid) -> Result<()> {
+        let a = inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?;
+        remove_path(&self.abs(&a.relative_path), false, &self.tracker)?;
+        inner.attachments.remove(&id);
+        inner.att_dirty = true;
+        self.sync_att_order(inner);
+        Ok(())
+    }
+
     fn reorder_op(&self, inner: &mut Inner, parent: Option<Uuid>, ordered: &[Uuid]) -> Result<()> {
         if parent.is_some() {
             Self::container_rel(inner, parent)?;
         }
         let current = Self::children_sorted(inner, parent);
-        for id in ordered {
-            if !current.contains(id) {
-                return Err(CoreError::InvalidMove(format!("{id} n'est pas un enfant du parent indiqué")));
-            }
+        let known: HashSet<Uuid> = current.iter().copied().collect();
+        if let Some(id) = ordered.iter().find(|id| !known.contains(id)) {
+            return Err(CoreError::InvalidMove(format!("{id} n'est pas un enfant du parent indiqué")));
         }
+        let mut seen: HashSet<Uuid> = HashSet::with_capacity(ordered.len());
         let mut order: Vec<Uuid> = Vec::with_capacity(current.len());
-        for id in ordered {
-            if !order.contains(id) {
-                order.push(*id);
-            }
-        }
-        order.extend(current.into_iter().filter(|c| !ordered.contains(c)));
+        order.extend(ordered.iter().copied().filter(|id| seen.insert(*id)));
+        order.extend(current.into_iter().filter(|c| !seen.contains(c)));
         self.renumber(inner, &order, None)
     }
 
-    /// Ids supprimés par `delete(id)`, triés par chemin.
+    /// Ids supprimés par `delete(id)` (pages et pièces jointes), triés par chemin.
     fn removal_set(inner: &Inner, meta: &PageMeta) -> Vec<Uuid> {
         let mut ids: Vec<(&str, Uuid)> = if meta.is_folder {
             let dir = node_rel(meta);
@@ -1155,6 +1501,13 @@ impl FsPageStore {
                 .values()
                 .filter(|e| under(&e.meta.relative_path, &dir).is_some())
                 .map(|e| (e.meta.relative_path.as_str(), e.meta.id))
+                .chain(
+                    inner
+                        .attachments
+                        .values()
+                        .filter(|a| under(&a.relative_path, &dir).is_some())
+                        .map(|a| (a.relative_path.as_str(), a.id)),
+                )
                 .collect()
         } else {
             vec![(meta.relative_path.as_str(), meta.id)]
@@ -1173,6 +1526,10 @@ impl FsPageStore {
         }
         // Disque supprimé : le cache suit ; le reste est « au mieux ».
         for rid in &removed {
+            if inner.attachments.remove(rid).is_some() {
+                inner.att_dirty = true;
+                continue;
+            }
             inner.pages.remove(rid);
             inner.links.remove(rid);
             self.index_remove(*rid);
@@ -1194,6 +1551,7 @@ impl FsPageStore {
             self.warn(format!("favorites.json non mis à jour : {e}"));
         }
         self.sync_index(inner);
+        self.sync_att_order(inner);
         Ok(removed)
     }
 }
@@ -1207,30 +1565,36 @@ fn to_doc(e: &Entry) -> IndexDoc {
     }
 }
 
+/// Pages seules (les pièces jointes de l'arbre sont omises).
 fn flatten(nodes: Vec<TreeNode>, out: &mut Vec<PageMeta>) {
     for n in nodes {
+        if n.attachment.is_some() {
+            continue;
+        }
         out.push(n.meta);
         flatten(n.children, out);
     }
 }
 
-/// Compte les fichiers sous `dir` qui ne sont pas des pages.
-fn count_other_files(dir: &Path) -> usize {
+/// Compte les fichiers sous `dir` (chemin relatif `dir_rel`) qui ne sont pas
+/// affichés : ni page, ni pièce jointe connues (`known`, chemins en minuscules).
+/// Le contenu des dossiers cachés est compté en entier.
+fn count_other_files(dir: &Path, dir_rel: &str, known: &HashSet<String>) -> usize {
     let mut count = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
+    let mut stack = vec![(dir.to_path_buf(), dir_rel.to_string())];
+    while let Some((d, rel)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for entry in rd.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
             let name = entry.file_name().to_string_lossy().into_owned();
-            let hidden = name.starts_with('.');
+            let child_rel = join_rel(&rel, &name);
             if ft.is_dir() {
-                if hidden {
-                    count += count_files(&entry.path());
+                if is_scanned_dir(&name) {
+                    stack.push((entry.path(), child_rel));
                 } else {
-                    stack.push(entry.path());
+                    count += count_files(&entry.path());
                 }
-            } else if !(is_page_file(&name) || name.eq_ignore_ascii_case(INDEX_FILE)) {
+            } else if !known.contains(&child_rel.to_lowercase()) {
                 count += 1;
             }
         }
@@ -1264,7 +1628,8 @@ impl PageStore for FsPageStore {
         self.ensure_loaded(&mut inner)?;
         // Contrairement au .NET (racines dans l'ordre de scan, FilePageRepository.cs:75),
         // les racines sont aussi triées par sortOrder.
-        let mut tree = Self::build_tree(&inner, None, 0);
+        let index = Self::children_index(&inner);
+        let mut tree = Self::build_tree(&inner, &index, None, 0);
         // Pages orphelines (parent disparu) : rattachées à la racine.
         let mut orphans: Vec<&Entry> = inner
             .pages
@@ -1273,8 +1638,8 @@ impl PageStore for FsPageStore {
             .collect();
         orphans.sort_by(|a, b| a.meta.relative_path.cmp(&b.meta.relative_path));
         for e in orphans {
-            let children = Self::build_tree(&inner, Some(e.meta.id), 1);
-            tree.push(TreeNode { meta: Self::meta_out(&inner, e), child_count: children.len(), children });
+            let children = Self::build_tree(&inner, &index, Some(e.meta.id), 1);
+            tree.push(TreeNode { meta: Self::meta_out(&inner, e), child_count: children.len(), children, attachment: None });
         }
         Ok(tree)
     }
@@ -1346,10 +1711,25 @@ impl PageStore for FsPageStore {
     fn delete_preview(&self, id: Uuid) -> Result<DeletePreview> {
         let mut inner = self.lock();
         self.ensure_loaded(&mut inner)?;
+        if inner.attachments.contains_key(&id) {
+            return Ok(DeletePreview { pages: vec![id], attachments: vec![id], other_files: 0 });
+        }
         let meta = Self::entry(&inner, id)?.meta.clone();
         let pages = Self::removal_set(&inner, &meta);
-        let other_files = if meta.is_folder { count_other_files(&self.abs(&node_rel(&meta))) } else { 0 };
-        Ok(DeletePreview { pages, other_files })
+        let attachments = pages.iter().copied().filter(|p| inner.attachments.contains_key(p)).collect();
+        let other_files = if meta.is_folder {
+            let known: HashSet<String> = inner
+                .pages
+                .values()
+                .map(|e| e.meta.relative_path.to_lowercase())
+                .chain(inner.attachments.values().map(|a| a.relative_path.to_lowercase()))
+                .collect();
+            let dir = node_rel(&meta);
+            count_other_files(&self.abs(&dir), &dir, &known)
+        } else {
+            0
+        };
+        Ok(DeletePreview { pages, attachments, other_files })
     }
 
     fn favorites(&self) -> Result<Vec<PageMeta>> {
@@ -1684,5 +2064,25 @@ impl PageStore for FsPageStore {
             }
             Ok(())
         })
+    }
+
+    fn get_attachment(&self, id: Uuid) -> Result<AttachmentMeta> {
+        let mut inner = self.lock();
+        self.ensure_loaded(&mut inner)?;
+        inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))
+    }
+
+    fn rename_attachment(&self, id: Uuid, name: &str) -> Result<AttachmentMeta> {
+        let mut inner = self.lock();
+        self.ensure_loaded(&mut inner)?;
+        let r = self.rename_att_op(&mut inner, id, name);
+        self.recover(&mut inner, r)
+    }
+
+    fn delete_attachment(&self, id: Uuid) -> Result<()> {
+        let mut inner = self.lock();
+        self.ensure_loaded(&mut inner)?;
+        let r = self.delete_att_op(&mut inner, id);
+        self.recover(&mut inner, r)
     }
 }

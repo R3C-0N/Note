@@ -3,6 +3,7 @@
   import { untrack } from "svelte";
   import { app } from "../lib/app.svelte";
   import type { TreeNode } from "../lib/api";
+  import { fileIcon } from "../lib/fileIcon";
   import { shortAgo } from "../lib/time";
   import { moveTargets } from "../lib/tree";
   import { TreeDrag } from "../lib/treeDrag.svelte";
@@ -60,7 +61,28 @@
     if (drag.active) unhover();
   });
 
+  /** « Déplacer vers » : dossiers cibles (hors parent actuel), même chemin que le glisser-déposer. */
+  function moveSubmenu(n: TreeNode): NonNullable<MenuItem["submenu"]> {
+    return moveTargets(app.tree, n.id)
+      .filter((t) => t.id !== n.parentId)
+      .map((t) => ({ label: t.title, depth: t.depth, action: () => app.move(n.id, t.id) }));
+  }
+
   function nodeMenu(e: MouseEvent, n: TreeNode) {
+    if (n.attachment) {
+      // Pièce jointe : ni ouverture en onglet, ni épingle, ni sous-page, ni icône.
+      menu = {
+        x: e.clientX,
+        y: e.clientY,
+        items: [
+          { label: "Renommer…", action: () => app.renameAttachmentPrompt(n.id) },
+          { label: "Déplacer vers", submenu: moveSubmenu(n) },
+          { separator: true, label: "" },
+          { label: "Supprimer…", danger: true, action: () => app.removeAttachment(n.id) },
+        ],
+      };
+      return;
+    }
     const items: MenuItem[] = [
       { label: "Ouvrir", action: () => app.openPage(n.id) },
       { label: "Ouvrir à côté", action: () => app.openPane(app.activeTab ? app.activeTab.panes.length : 0, n.id) },
@@ -76,12 +98,7 @@
     items.push(
       { label: "Renommer…", action: () => app.renamePrompt(n.id) },
       { label: n.isFavorite ? "Retirer des épinglées" : "Épingler", action: () => app.toggleFavorite(n.id) },
-      {
-        label: "Déplacer vers",
-        submenu: moveTargets(app.tree, n.id)
-          .filter((t) => t.id !== n.parentId)
-          .map((t) => ({ label: t.title, depth: t.depth, action: () => app.move(n.id, t.id) })),
-      },
+      { label: "Déplacer vers", submenu: moveSubmenu(n) },
       { separator: true, label: "" },
       { label: "Supprimer…", danger: true, action: () => app.remove(n.id) },
     );
@@ -177,7 +194,8 @@
 {#if drag.ghost}
   {@const g = drag.ghost}
   <div class="ghost" style:transform="translate({g.x + 12}px, {g.y + 12}px)" aria-hidden="true" data-testid="drag-ghost">
-    <PageIcon icon={g.icon} folder={g.isFolder} size={14} />
+    <!-- Pièce jointe : icône du type de fichier, comme sa ligne de l'arbre. -->
+    <PageIcon icon={drag.dragId && app.isAttachment(drag.dragId) ? fileIcon(g.title) : g.icon} folder={g.isFolder} size={14} />
     <span class="ell">{g.title}</span>
   </div>
 {/if}

@@ -414,18 +414,32 @@ fn full_page_flow_on_temp_workspace() {
     e.core.mark_opened(ws, other.meta.id).unwrap();
     assert_eq!(e.core.recent(ws, Some(1)).unwrap()[0].meta.id, other.meta.id);
 
-    // Aperçu de suppression : le dossier, ses 2 pages, et un fichier qui n'est pas une page.
+    // Aperçu de suppression : le dossier, ses 2 pages, et une pièce jointe.
+    // Lot 1a : une fois relue par le watcher, photo.png est une pièce jointe
+    // affichée (noeud supprimé, `pages` 3 → 4), plus un « autre fichier » (1 → 0).
     std::fs::write(e.root.join("WS/Projets/photo.png"), [0u8; 4]).unwrap();
+    let start = Instant::now();
+    let photo = loop {
+        let tree = e.core.tree(ws).unwrap();
+        let found = tree.iter().flat_map(|n| n.children.iter()).find(|c| c.meta.title == "photo.png").cloned();
+        if let Some(n) = found {
+            break n;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "photo.png jamais apparue dans l'arbre");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(photo.attachment.is_some_and(|a| a.is_image && a.can_open));
     let preview = e.core.delete_preview(ws, folder.meta.id).unwrap();
-    assert_eq!(preview.pages.len(), 3);
+    assert_eq!(preview.pages.len(), 4);
     assert!(preview.pages.contains(&folder.meta.id));
-    assert_eq!(preview.other_files, 1);
+    assert!(preview.pages.contains(&photo.meta.id));
+    assert_eq!(preview.other_files, 0);
     assert_eq!(e.core.delete_preview(ws, other.meta.id).unwrap().other_files, 0);
     assert!(e.root.join("WS/Projets").is_dir(), "l'aperçu n'écrit rien");
 
     // Suppression récursive.
     let deleted = e.core.delete_page(ws, folder.meta.id).unwrap();
-    assert_eq!(deleted.len(), 3);
+    assert_eq!(deleted.len(), 4);
     assert!(e.core.tree(ws).unwrap().is_empty());
     assert!(e.core.search(ws, "crepe", None).unwrap().is_empty());
     assert_eq!(e.core.get_page(ws, page.meta.id).unwrap_err().kind, ErrorKind::NotFound);
@@ -879,4 +893,47 @@ fn h1_app_keeps_no_handle_after_refused_write() {
     let exists_right_after = file.exists();
     assert!(!exists_right_after, "nom encore présent juste après la suppression (delete pending)");
     assert!(busy.is_empty(), "handle ouvert par un tiers pendant {} sondes : {busy:?}", busy.len());
+}
+
+/// Lot 1a : pièces jointes dans l'arbre, renommage (nom complet), déplacement
+/// par `move_page`, réordonnancement mêlé et suppression, par la couche application.
+#[test]
+fn attachments_rename_move_reorder_and_delete() {
+    let e = env();
+    let root = e.root.join("WS");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("rapport.pdf"), [1u8]).unwrap();
+    let ws = e.core.create_workspace(&s(&root), "WS").unwrap().id;
+    e.core.set_active_workspace(ws).unwrap();
+    let folder = e.core.create_folder(ws, None, "Dossier").unwrap();
+    let tree = e.core.tree(ws).unwrap();
+    assert_eq!(titles(&tree), ["rapport.pdf", "Dossier"]);
+    let pdf = tree[0].clone();
+    assert_eq!(pdf.attachment.map(|a| (a.can_open, a.is_image)), Some((true, false)));
+    assert_eq!(e.core.get_page(ws, pdf.meta.id).unwrap_err().kind, ErrorKind::NotFound);
+
+    // Renommage : nom complet ; `.md` refusé en `invalidInput`.
+    let before = e.sink.snapshot().len();
+    let renamed = e.core.rename_attachment(ws, pdf.meta.id, "Bilan 2026.pdf").unwrap();
+    assert_eq!(renamed.name, "Bilan 2026.pdf");
+    assert_ne!(renamed.id, pdf.meta.id);
+    assert!(root.join("Bilan 2026.pdf").is_file());
+    assert!(e.sink.snapshot()[before..].iter().any(|ev| matches!(ev, AppEvent::TreeChanged(TreeChanged { external: false, .. }))));
+    assert_eq!(e.core.rename_attachment(ws, renamed.id, "bilan.md").unwrap_err().kind, ErrorKind::InvalidInput);
+
+    // Déplacement par `move_page`, puis ordre mêlé dans le dossier.
+    let page = e.core.create_page(ws, Some(folder.meta.id), "Page").unwrap();
+    let moved = e.core.move_page(ws, renamed.id, Some(folder.meta.id), 1).unwrap();
+    assert_eq!(moved.relative_path, "Dossier/Bilan 2026.pdf");
+    let kids = |e: &Env| e.core.tree(ws).unwrap()[0].children.iter().map(|n| n.meta.title.clone()).collect::<Vec<_>>();
+    assert_eq!(kids(&e), ["Page", "Bilan 2026.pdf"]);
+    e.core.reorder(ws, Some(folder.meta.id), &[moved.id, page.meta.id]).unwrap();
+    assert_eq!(kids(&e), ["Bilan 2026.pdf", "Page"]);
+    assert_eq!(e.core.tree(ws).unwrap()[0].child_count, 2);
+
+    e.core.delete_attachment(ws, moved.id).unwrap();
+    assert!(!root.join("Dossier/Bilan 2026.pdf").exists());
+    assert_eq!(kids(&e), ["Page"]);
+    assert_eq!(e.core.delete_attachment(ws, moved.id).unwrap_err().kind, ErrorKind::NotFound);
+    assert!(warnings(&e.sink.snapshot()).is_empty(), "{:?}", e.sink.snapshot());
 }

@@ -194,7 +194,10 @@ async function main() {
     // Fichier non-page dans Archive/ (deletePreview doit le compter), puis
     // modification EXTERNE de Q3 Planning.md en gardant son frontmatter.
     fs.writeFileSync(path.join(WS_DIR, "Archive", "image.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-    await sleep(1500);
+    // Attente bornée : le watcher a pris en compte image.png (l'arbre la contient)
+    // avant la modification externe de Q3, pour ne pas mêler leurs événements.
+    const img = await waitFor(cdp, `window.__e2e.treeHas(${JSON.stringify(ctx.W)}, "image.png")`, 10000);
+    record("disque-0", "watcher : image.png (écrite hors de l'app) visible dans l'arbre", !!img, img);
     const since = await cdp.eval("Date.now()");
     const q3File = path.join(WS_DIR, "Projects", "Q3 Planning.md");
     const { head } = frontmatter(q3File);

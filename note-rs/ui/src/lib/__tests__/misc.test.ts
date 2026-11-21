@@ -51,6 +51,7 @@ const node = (id: string, parentId: string | null, isFolder: boolean, children: 
   relativePath: id,
   childCount: children.length,
   children,
+  attachment: null,
 });
 
 describe("rememberMeta", () => {

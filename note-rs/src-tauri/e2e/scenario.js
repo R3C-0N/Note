@@ -40,6 +40,12 @@
     }
   }
   const eventsSince = (t, name) => received.filter((e) => e.at >= t && (!name || e.name === name));
+  // Pour le runner (attente bornée) : l'arbre du workspace contient-il un nœud de ce titre ?
+  async function treeHas(W, title) {
+    const r = await call("get_tree", { expectedWorkspaceId: W });
+    const walk = (ns) => ns.some((n) => n.title === title || walk(n.children || []));
+    return r.status === "ok" && walk(r.data);
+  }
 
   function newRun() {
     const steps = [];
@@ -238,9 +244,9 @@
   async function phase3(ctx) {
     const { steps, step } = newRun();
     const W = ctx.W;
-    await step("deletePreview(Archive) : 2 pages + 1 autre fichier", async () => {
+    await step("deletePreview(Archive) : 3 nœuds (2 pages + 1 pièce jointe), 0 autre fichier", async () => {
       const p = unwrap(await call("delete_preview", { expectedWorkspaceId: W, id: ctx.archive.id }), "delete_preview");
-      return ok(p.pages.length === 2 && p.pages.includes(ctx.archive.id) && p.pages.includes(ctx.oldNote.id) && p.otherFiles === 1, p);
+      return ok(p.pages.length === 3 && p.pages.includes(ctx.archive.id) && p.pages.includes(ctx.oldNote.id) && p.otherFiles === 0, p);
     });
     await step("deletePage(Archive) + arbre mis à jour", async () => {
       const t = Date.now();
@@ -314,5 +320,5 @@
     return { ok: steps.every((s) => s.ok), steps, ctx };
   }
 
-  window.__e2e = { phase1, phase2, phase3, phase4, received };
+  window.__e2e = { phase1, phase2, phase3, phase4, received, treeHas };
 })();

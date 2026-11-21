@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use crate::attachment::unmask_name;
+
 /// Caractères remplacés par `_` (FileNameHelper.cs:5).
 const INVALID_CHARS: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 
@@ -33,16 +35,7 @@ fn sanitize(title: &str) -> Option<String> {
     let mut s = replaced.trim().trim_end_matches(['.', ' ']).trim().to_string();
     if s.encode_utf16().count() > MAX_STEM_UTF16 {
         // Windows limite un composant à 255 unités UTF-16 : on coupe à 200.
-        let mut units = 0;
-        s = s
-            .chars()
-            .take_while(|c| {
-                units += c.len_utf16();
-                units <= MAX_STEM_UTF16
-            })
-            .collect::<String>()
-            .trim_end_matches(['.', ' '])
-            .to_string();
+        s = cut_utf16(&s, MAX_STEM_UTF16);
     }
     if s.is_empty() {
         return None;
@@ -54,21 +47,79 @@ fn sanitize(title: &str) -> Option<String> {
     Some(s)
 }
 
+/// Longueur max (unités UTF-16) d'une extension gardée telle quelle par
+/// [`attachment_file_name`] ; au-delà, le nom entier est traité comme un radical.
+const MAX_EXT_UTF16: usize = 32;
+
+/// Coupe `s` à `max` unités UTF-16 (sans couper un caractère), points et espaces finaux retirés.
+fn cut_utf16(s: &str, max: usize) -> String {
+    let mut units = 0;
+    s.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= max
+        })
+        .collect::<String>()
+        .trim_end_matches(['.', ' '])
+        .to_string()
+}
+
+/// Nom de fichier d'une **pièce jointe** (renommage) : contrairement à
+/// [`title_to_file_name`], le nom donné porte déjà son extension. Radical et
+/// dernière extension sont séparés ; caractères interdits remplacés partout,
+/// mais la coupe de longueur et la règle des noms Windows réservés ne
+/// s'appliquent qu'au radical, et l'extension est gardée intacte :
+/// `con.png` → `con_.png`, `nul.tar.gz` → `nul_.tar.gz`, `COM1` → `COM1_`.
+/// Une « extension » de plus de 32 unités UTF-16 n'en est pas une (nom entier
+/// traité comme radical). `None` si le nom est vide après nettoyage.
+pub fn attachment_file_name(name: &str) -> Option<String> {
+    let replaced: String =
+        name.chars().map(|c| if INVALID_CHARS.contains(&c) || c.is_control() { '_' } else { c }).collect();
+    // Windows retire silencieusement les points et espaces finaux.
+    let s = replaced.trim().trim_end_matches(['.', ' ']).trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (stem, ext) = match s.rsplit_once('.') {
+        Some((stem, ext)) if !stem.trim_end_matches(['.', ' ']).is_empty() && ext.encode_utf16().count() <= MAX_EXT_UTF16 => {
+            (stem.trim_end_matches(['.', ' ']).to_string(), Some(ext))
+        }
+        _ => (s.to_string(), None),
+    };
+    let mut stem = if stem.encode_utf16().count() > MAX_STEM_UTF16 { cut_utf16(&stem, MAX_STEM_UTF16) } else { stem };
+    if stem.is_empty() {
+        return None;
+    }
+    // Windows lit `CON.x.y` comme `CON` : le `_` va juste après le premier composant.
+    let base_len = stem.find('.').unwrap_or(stem.len());
+    let base = stem[..base_len].trim_end();
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(base)) {
+        stem.insert(base_len, '_');
+    }
+    Some(match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    })
+}
+
 /// `TitleToFileName` (FileNameHelper.cs:7-13) : titre vide donne `Untitled.md`.
 /// En plus du .NET : noms réservés Windows suffixés par `_`, points/espaces finaux
 /// retirés, caractères de contrôle remplacés, longueur bornée, et `_index` évité
-/// (sinon la page serait lue comme l'index d'un dossier).
+/// (sinon la page serait lue comme l'index d'un dossier). Un nom que le scan
+/// masquerait (`~$x.md`, `.x.md` : voir [`unmask_name`]) est préfixé par `_`.
 pub fn title_to_file_name(title: &str) -> String {
     let mut stem = sanitize(title).unwrap_or_else(|| "Untitled".to_string());
     if stem.eq_ignore_ascii_case("_index") {
         stem.push('_');
     }
-    format!("{stem}.md")
+    unmask_name(format!("{stem}.md"), false)
 }
 
 /// `TitleToFolderName` (FileNameHelper.cs:20-25) : titre vide donne `New Folder`.
+/// Un nom de dossier masqué au scan (`~$x`, `~x.tmp`, `desktop.ini`, `bin`,
+/// `node_modules`… : voir [`unmask_name`]) est préfixé par `_`.
 pub fn title_to_folder_name(title: &str) -> String {
-    sanitize(title).unwrap_or_else(|| "New Folder".to_string())
+    unmask_name(sanitize(title).unwrap_or_else(|| "New Folder".to_string()), true)
 }
 
 /// `FileNameToTitle` = `Path.GetFileNameWithoutExtension` (FileNameHelper.cs:15-18).
@@ -135,6 +186,45 @@ mod tests {
         // 150 emojis = 300 unités UTF-16 : coupé à 100 emojis (200 unités).
         let stem = file_name_to_title(&title_to_file_name(&"😀".repeat(150)));
         assert_eq!(stem.encode_utf16().count(), 200);
+    }
+
+    #[test]
+    fn names_hidden_by_the_scan_are_prefixed() {
+        assert_eq!(title_to_file_name("~$50 budget"), "_~$50 budget.md");
+        assert_eq!(title_to_file_name(".cachée"), "_.cachée.md");
+        assert_eq!(title_to_file_name("~x.tmp"), "~x.tmp.md");
+        assert_eq!(title_to_file_name("desktop.ini"), "desktop.ini.md");
+        assert_eq!(title_to_file_name("bin"), "bin.md");
+        assert_eq!(title_to_folder_name("~$50 budget"), "_~$50 budget");
+        assert_eq!(title_to_folder_name("~x.tmp"), "_~x.tmp");
+        assert_eq!(title_to_folder_name("Desktop.ini"), "_Desktop.ini");
+        assert_eq!(title_to_folder_name("node_modules"), "_node_modules");
+        assert_eq!(title_to_folder_name("BIN"), "_BIN");
+        assert_eq!(title_to_folder_name("binaires"), "binaires");
+    }
+
+    #[test]
+    fn attachment_names_keep_their_extension() {
+        assert_eq!(attachment_file_name("con.png").as_deref(), Some("con_.png"));
+        assert_eq!(attachment_file_name("nul.txt").as_deref(), Some("nul_.txt"));
+        assert_eq!(attachment_file_name("COM1").as_deref(), Some("COM1_"));
+        assert_eq!(attachment_file_name("Lpt9.tar.gz").as_deref(), Some("Lpt9_.tar.gz"));
+        assert_eq!(attachment_file_name("console.png").as_deref(), Some("console.png"));
+        assert_eq!(attachment_file_name("sans extension").as_deref(), Some("sans extension"));
+        assert_eq!(attachment_file_name("Rapport.PDF. . ").as_deref(), Some("Rapport.PDF"));
+        assert_eq!(attachment_file_name("a/b:c.png").as_deref(), Some("a_b_c.png"));
+        assert_eq!(attachment_file_name("  ").as_deref(), None);
+        assert_eq!(attachment_file_name("...").as_deref(), None);
+        // Radical trop long : coupé à 200 unités, extension gardée.
+        let long = attachment_file_name(&format!("{}.png", "x".repeat(250))).unwrap();
+        assert_eq!(long, format!("{}.png", "x".repeat(200)));
+        assert!(crate::attachment::can_open(&long));
+        let emoji = attachment_file_name(&format!("{}.jpeg", "😀".repeat(150))).unwrap();
+        assert!(emoji.ends_with(".jpeg"));
+        assert_eq!(file_name_to_title(&emoji).encode_utf16().count(), 200);
+        // Extension démesurée : pas une extension, le nom entier est borné.
+        let odd = attachment_file_name(&format!("a.{}", "e".repeat(300))).unwrap();
+        assert_eq!(odd.encode_utf16().count(), 200);
     }
 
     #[test]

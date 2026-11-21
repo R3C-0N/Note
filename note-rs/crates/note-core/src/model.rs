@@ -44,15 +44,72 @@ pub struct Page {
     pub content: String,
 }
 
-/// Noeud de l'arbre des pages.
+/// Icône d'une pièce jointe dans `PageMeta.icon` (📎 ; le front choisit la
+/// sienne d'après l'extension).
+pub const ATTACHMENT_ICON: &str = "\u{1F4CE}";
+
+/// Pièce jointe : fichier non-`.md` affiché dans l'arbre (sans frontmatter).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentMeta {
+    /// uuid v5 du chemin relatif en minuscules ([`crate::attachment::attachment_id`]) :
+    /// change quand la pièce jointe est déplacée ou renommée.
+    pub id: Uuid,
+    /// Nom complet du fichier, extension comprise.
+    pub name: String,
+    pub parent_id: Option<Uuid>,
+    /// Lu dans `.note/attachments.json` (0 si absent).
+    pub sort_order: i32,
+    /// Chemin relatif au workspace, séparateur `/`.
+    pub relative_path: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl AttachmentMeta {
+    /// Vue « noeud » commune avec les pages (`title` = nom complet).
+    pub fn to_page_meta(&self) -> PageMeta {
+        PageMeta {
+            id: self.id,
+            title: self.name.clone(),
+            icon: ATTACHMENT_ICON.to_string(),
+            parent_id: self.parent_id,
+            sort_order: self.sort_order,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            is_favorite: false,
+            is_folder: false,
+            relative_path: self.relative_path.clone(),
+        }
+    }
+
+    /// Propriétés d'affichage / d'ouverture.
+    pub fn info(&self) -> AttachmentInfo {
+        AttachmentInfo { can_open: crate::attachment::can_open(&self.name), is_image: crate::attachment::is_image(&self.name) }
+    }
+}
+
+/// Propriétés d'un noeud « pièce jointe » de l'arbre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInfo {
+    /// Extension dans la liste blanche d'ouverture (décision 15).
+    pub can_open: bool,
+    /// Image affichable (png, jpg, gif, webp, bmp, avif, svg).
+    pub is_image: bool,
+}
+
+/// Noeud de l'arbre : page, dossier-page ou pièce jointe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeNode {
     #[serde(flatten)]
     pub meta: PageMeta,
-    /// Nombre d'enfants directs (`childCount`).
+    /// Nombre d'enfants directs affichés, pages et pièces jointes (`childCount`).
     pub child_count: usize,
     pub children: Vec<TreeNode>,
+    /// `Some` pour une pièce jointe (alors `meta.title` = nom complet, sans enfant).
+    pub attachment: Option<AttachmentInfo>,
 }
 
 /// Racines de l'arbre, triées par `sortOrder`.

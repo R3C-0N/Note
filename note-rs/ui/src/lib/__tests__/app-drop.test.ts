@@ -30,7 +30,7 @@ vi.mock("../api", async (importOriginal) => {
 
 const node = (id: string, parentId: string | null, children: TreeNode[] = []): TreeNode => ({
   id, title: id, icon: "", parentId, sortOrder: 0, createdAt: "", updatedAt: "",
-  isFavorite: false, isFolder: children.length > 0, relativePath: `${id}.md`, childCount: children.length, children,
+  isFavorite: false, isFolder: children.length > 0, relativePath: `${id}.md`, childCount: children.length, children, attachment: null,
 });
 
 async function fresh() {

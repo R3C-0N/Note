@@ -65,15 +65,20 @@ impl From<note_core::Page> for Page {
     }
 }
 
-/// Noeud de l'arbre.
+/// Noeud de l'arbre : page, dossier-page ou pièce jointe (fichier non-`.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeNode {
+    /// Pour une pièce jointe : `title` = nom complet (extension comprise),
+    /// `isFolder` = `false`, `isFavorite` = `false` ; son `id` (uuid v5 du chemin)
+    /// change quand elle est déplacée ou renommée.
     #[serde(flatten)]
     pub meta: PageMeta,
-    /// Nombre d'enfants directs (compteur affiché dans l'arbre).
+    /// Nombre d'enfants directs affichés, pages et pièces jointes (compteur de l'arbre).
     pub child_count: u32,
     pub children: Vec<TreeNode>,
+    /// Non `null` pour une pièce jointe (qui n'est pas une page : `getPage` la refuse).
+    pub attachment: Option<AttachmentInfo>,
 }
 
 impl From<note_core::TreeNode> for TreeNode {
@@ -82,6 +87,58 @@ impl From<note_core::TreeNode> for TreeNode {
             meta: n.meta.into(),
             child_count: to_u32(n.child_count),
             children: n.children.into_iter().map(Into::into).collect(),
+            attachment: n.attachment.map(Into::into),
+        }
+    }
+}
+
+/// Propriétés d'un noeud « pièce jointe ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInfo {
+    /// Extension dans la liste blanche d'ouverture avec l'application système.
+    pub can_open: bool,
+    /// Image affichable (png, jpg, gif, webp, bmp, avif, svg).
+    pub is_image: bool,
+}
+
+impl From<note_core::AttachmentInfo> for AttachmentInfo {
+    fn from(i: note_core::AttachmentInfo) -> Self {
+        Self { can_open: i.can_open, is_image: i.is_image }
+    }
+}
+
+/// Pièce jointe (renvoyée par `renameAttachment`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentMeta {
+    /// uuid v5 du chemin relatif en minuscules : nouveau après un renommage.
+    pub id: Uuid,
+    /// Nom complet, extension comprise.
+    pub name: String,
+    pub parent_id: Option<Uuid>,
+    pub sort_order: i32,
+    /// Chemin relatif au workspace, séparateur `/`.
+    pub relative_path: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub can_open: bool,
+    pub is_image: bool,
+}
+
+impl From<note_core::AttachmentMeta> for AttachmentMeta {
+    fn from(a: note_core::AttachmentMeta) -> Self {
+        let info = a.info();
+        Self {
+            id: a.id,
+            name: a.name,
+            parent_id: a.parent_id,
+            sort_order: a.sort_order,
+            relative_path: a.relative_path,
+            created_at: a.created_at,
+            updated_at: a.updated_at,
+            can_open: info.can_open,
+            is_image: info.is_image,
         }
     }
 }
@@ -306,19 +363,23 @@ impl From<note_core::SearchHit> for SearchHit {
 }
 
 /// Ce que supprimerait `delete_page` (à confirmer côté front quand
-/// `otherFiles > 0` : images, PDF… du dossier, qui ne sont pas des pages).
+/// `otherFiles > 0` : fichiers du dossier qui ne sont pas affichés dans l'arbre).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletePreview {
-    /// La page et, pour un dossier, ses descendants (triés par chemin).
+    /// Noeuds supprimés : la page et, pour un dossier, ses descendants, pages
+    /// **et pièces jointes** (triés par chemin).
     pub pages: Vec<Uuid>,
-    /// Autres fichiers du dossier qui partiraient avec lui.
+    /// Parmi `pages`, les ids des **pièces jointes** (même ordre).
+    pub attachments: Vec<Uuid>,
+    /// Autres fichiers du dossier qui partiraient avec lui sans être affichés
+    /// (noms réservés, contenu des dossiers cachés…).
     pub other_files: u32,
 }
 
 impl From<note_core::DeletePreview> for DeletePreview {
     fn from(p: note_core::DeletePreview) -> Self {
-        Self { pages: p.pages, other_files: to_u32(p.other_files) }
+        Self { pages: p.pages, attachments: p.attachments, other_files: to_u32(p.other_files) }
     }
 }
 

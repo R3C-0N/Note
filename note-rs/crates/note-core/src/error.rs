@@ -41,6 +41,9 @@ pub enum CoreError {
     /// Chemin trop long pour Windows (limite ~250 unités UTF-16).
     #[error("chemin trop long: {0}")]
     PathTooLong(String),
+    /// Nom de fichier refusé (vide, réservé, extension interdite…).
+    #[error("nom invalide: {0}")]
+    InvalidName(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;
