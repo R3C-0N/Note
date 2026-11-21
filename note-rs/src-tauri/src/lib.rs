@@ -9,12 +9,15 @@
 
 pub mod commands;
 pub mod config;
+pub mod drops;
 pub mod dto;
 pub mod error;
 pub mod events;
 pub mod indexer;
 pub mod paths;
 pub mod state;
+#[cfg(windows)]
+mod webview_drop;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -23,7 +26,9 @@ use tauri::{Manager, Runtime};
 use tauri_specta::{Builder, ErrorHandlingMode, collect_commands, collect_events};
 
 use crate::commands::AppState;
-use crate::events::{PageChanged, PagesRewritten, StoreWarning, TauriSink, TreeChanged, WorkspaceChanged, WorkspaceUpdated};
+use crate::events::{
+    ImportProgress, PageChanged, PagesRewritten, StoreWarning, TauriSink, TreeChanged, WorkspaceChanged, WorkspaceUpdated,
+};
 use crate::state::AppCore;
 
 /// Commandes et événements exposés au front.
@@ -52,6 +57,9 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::delete_page,
             commands::rename_attachment,
             commands::delete_attachment,
+            commands::import_files,
+            commands::attach_files,
+            commands::cancel_import,
             commands::list_favorites,
             commands::toggle_favorite,
             commands::search,
@@ -74,7 +82,15 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::get_session,
             commands::set_session,
         ])
-        .events(collect_events![WorkspaceChanged, WorkspaceUpdated, TreeChanged, PageChanged, PagesRewritten, StoreWarning])
+        .events(collect_events![
+            WorkspaceChanged,
+            WorkspaceUpdated,
+            TreeChanged,
+            PageChanged,
+            PagesRewritten,
+            StoreWarning,
+            ImportProgress
+        ])
         // Promesses typées `{ status: "ok", data } | { status: "error", error: AppError }`.
         .error_handling(ErrorHandlingMode::Result)
         // Un seul type TS par type Rust (sinon `Foo_Serialize`/`Foo_Deserialize`
@@ -124,6 +140,9 @@ pub fn run() {
                 handle.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok())
             });
             app.manage(AppState::new(Arc::clone(&core), picker));
+            // Fichiers déposés depuis l'Explorateur : chemins rangés sous un `dropId`.
+            #[cfg(windows)]
+            webview_drop::install(app, Arc::clone(&core));
             // Ouvre le dernier workspace actif sans bloquer l'affichage de la fenêtre ;
             // les commandes qui arrivent avant attendent la fin de l'ouverture.
             // L'événement `workspace-changed` correspondant peut partir avant que

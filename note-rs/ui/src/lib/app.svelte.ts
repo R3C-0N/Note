@@ -5,7 +5,7 @@
 import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ApiError, call, commands, errorText, events, isKind } from "./api";
-import type { AttachmentMeta, ErrorKind, PageMeta, RecentPage, Settings, TreeNode, WorkspaceInfo } from "./api";
+import type { AttachmentMeta, ErrorKind, ImportProgress, ImportReport, PageMeta, RecentPage, Settings, TreeNode, WorkspaceInfo } from "./api";
 import { attachmentNameError, deleteDetails, extensionChange, extensionWarning, stemEnd } from "./attachmentName";
 import type { Autosaver } from "./autosave";
 import { coalesce, forWorkspace } from "./events";
@@ -13,7 +13,10 @@ import { type LiveText, latestOnly } from "./sync";
 import { type Draft, DraftKeeper, afterRetry, withoutDrafts } from "./drafts";
 import * as T from "./tabs";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
-import type { WsDropPlan } from "./dnd";
+import type { DropSlot, WsDropPlan } from "./dnd";
+import { type DropMode, newDropId, postDroppedFiles } from "./fileDrop";
+import { type ImportJob, applyProgress, newJob } from "./importJobs";
+import { importReportToast } from "./importReport";
 import type { EditorMode } from "./markdown/editor";
 
 export interface Toast {
@@ -48,6 +51,12 @@ export interface CommentDraft {
   anchor: { quote: string; prefix: string; suffix: string };
 }
 
+/** Fichiers déposés (`DataTransfer.files`, ou liste simulée par les tests). */
+export type DroppedFiles = FileList | readonly File[];
+
+/** Message quand les fichiers ne peuvent pas être transmis à Rust (hors WebView2). */
+export const DROP_UNAVAILABLE = "Import impossible : les fichiers déposés n'ont pas pu être transmis à l'application (dépôt de fichiers disponible seulement dans l'application de bureau).";
+
 const DEFAULT_SETTINGS: Settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false };
 
 function loadMode(): EditorMode {
@@ -77,6 +86,8 @@ class AppState {
   expanded = $state<string[]>([]);
   /** Un déplacement (glisser-déposer ou « Déplacer vers ») est en cours : pas d'autre avant sa fin. */
   dropping = $state(false);
+  /** Imports de fichiers en cours (un toast de progression chacun, voir `importJobs.ts`). */
+  imports = $state<readonly ImportJob[]>([]);
   sidebarCollapsedOverride = $state<boolean | null>(null);
   sidebarWidth = $state<number | null>(null);
 
@@ -241,6 +252,8 @@ class AppState {
         this.rewriteVersion = v;
       }),
     );
+    // Progression d'un import : filtrée par workspace et dropId (applyProgress).
+    await events.importProgress.listen(({ payload }) => this.onImportProgress(payload));
     await events.storeWarning.listen(forWorkspace(cur, (p) => p.messages.forEach((m) => this.toast("warn", m)), true));
     await events.workspaceChanged.listen(({ payload }) => {
       const ws = payload.workspace;
@@ -705,6 +718,141 @@ class AppState {
       return false;
     } finally {
       this.dropping = false;
+    }
+  }
+
+  // ================================================================ import de fichiers
+  /**
+   * Transmet les fichiers déposés à Rust sous un nouveau `dropId`
+   * (`postDroppedFiles`). SYNCHRONE : à appeler dans le gestionnaire `drop`,
+   * avant tout `await` (les fichiers ne sont lisibles que pendant l'événement).
+   * `null` : aucun fichier, ou hors WebView2 (toast d'erreur) ; la commande
+   * d'import n'est alors pas appelée.
+   */
+  private postDrop(files: DroppedFiles | null | undefined): string | null {
+    if (!files || files.length === 0) return null;
+    const dropId = newDropId();
+    if (!postDroppedFiles(dropId, files)) {
+      this.toast("error", DROP_UNAVAILABLE);
+      return null;
+    }
+    return dropId;
+  }
+
+  /** Import refusé (toast) pendant un déplacement interne ou une bascule de workspace. */
+  private refuseWhileBusy(): boolean {
+    const why = this.dropping ? "un déplacement" : this.switching ? "le changement d'espace de travail" : null;
+    if (!why) return false;
+    this.toast("warn", `Import impossible pendant ${why}.`);
+    return true;
+  }
+
+  private addJob(job: ImportJob) {
+    this.imports = [...this.imports, job];
+  }
+
+  private endJob(dropId: string) {
+    this.imports = this.imports.filter((j) => j.dropId !== dropId);
+  }
+
+  /** Événement `import-progress` (public pour les tests : `listen` est privé). */
+  onImportProgress(p: ImportProgress) {
+    const next = applyProgress(this.imports, p);
+    if (next !== this.imports) this.imports = next;
+  }
+
+  /** Un seul toast récapitulatif (échecs, avertissements, annulation) ; rien si l'import est sans incident. */
+  private reportToast(r: ImportReport) {
+    const t = importReportToast(r);
+    if (t) this.toast(t.level, t.text);
+  }
+
+  /**
+   * Fichiers de l'Explorateur déposés dans l'arbre, à l'emplacement `target`
+   * (`TreeDrag.externalDrop`). Fichiers transmis tout de suite (synchrone),
+   * puis `importFiles` ; progression suivie dans `imports` ; à la fin : toast
+   * récapitulatif, dossier visé déplié, arbre relu. Workspace changé depuis le
+   * survol : rien. Workspace changé pendant l'import : ni dépliage ni relecture
+   * (l'arbre affiché est celui d'un autre workspace), le toast reste.
+   */
+  async importDropped(files: DroppedFiles | null | undefined, target: DropSlot & { W: string }, mode: DropMode): Promise<ImportReport | null> {
+    const W = this.W;
+    if (!W || target.W !== W) return null;
+    if (this.refuseWhileBusy()) return null;
+    const dropId = this.postDrop(files);
+    if (!dropId) return null;
+    this.addJob(newJob(dropId, W, "tree", files!.length));
+    try {
+      const r = await call(commands.importFiles(W, dropId, target.parentId, target.index, mode));
+      this.reportToast(r);
+      if (this.W === W) {
+        if (target.parentId) this.expandFolder(target.parentId);
+        await this.refreshTree();
+      }
+      return r;
+    } catch (e) {
+      this.handle(e);
+      if (this.W === W) await this.refreshTree();
+      return null;
+    } finally {
+      this.endJob(dropId);
+    }
+  }
+
+  /**
+   * Fichiers déposés sur l'éditeur de la page `pageId` : copiés à côté de son
+   * `.md` (`attachFiles`), renvoie les liens à insérer (un par élément importé,
+   * dans l'ordre du dépôt), ou `null` (rien d'importé à insérer : erreur déjà
+   * signalée, ou annulé). Fichiers transmis tout de suite (synchrone) ; puis,
+   * comme `applyDrop`, le texte en cours est enregistré d'abord (`flushAll`) :
+   * s'il reste du non-enregistré, import annulé avec un avertissement.
+   */
+  async attachDropped(pageId: string, files: DroppedFiles | null | undefined, mode: DropMode): Promise<string[] | null> {
+    const W = this.W;
+    if (!W || this.isAttachment(pageId)) return null;
+    if (this.refuseWhileBusy()) return null;
+    const dropId = this.postDrop(files);
+    if (!dropId) return null;
+    this.addJob(newJob(dropId, W, "editor", files!.length));
+    try {
+      if (!(await this.flushAll())) {
+        this.toast("warn", `Import annulé : des modifications ne sont pas enregistrées (${this.unsavedTitles().join(", ")}). Réglez-les d'abord.`);
+        return null;
+      }
+      if (this.W !== W) {
+        // bascule pendant l'envoi des brouillons
+        this.toast("info", "Import abandonné : l'espace de travail a changé.");
+        return null;
+      }
+      const r = await call(commands.attachFiles(W, dropId, pageId, mode));
+      this.reportToast(r);
+      // Pièces jointes et pages sœurs nouvelles : arbre relu sans retarder l'insertion des liens.
+      if (this.W === W) void this.refreshTree();
+      return r.links;
+    } catch (e) {
+      this.handle(e);
+      return null;
+    } finally {
+      this.endJob(dropId);
+    }
+  }
+
+  /**
+   * « Annuler » d'un import en cours : le backend abandonne le fichier en
+   * cours et garde ce qui est déjà importé ; la commande d'import renvoie
+   * alors un rapport partiel (`cancelled`), affiché par le toast récapitulatif.
+   */
+  async cancelImport(dropId: string): Promise<boolean> {
+    const job = this.imports.find((j) => j.dropId === dropId);
+    if (!job || job.cancelling) return false;
+    const mark = (cancelling: boolean) => (this.imports = this.imports.map((j) => (j.dropId === dropId ? { ...j, cancelling } : j)));
+    mark(true);
+    try {
+      return await call(commands.cancelImport(job.W, dropId));
+    } catch (e) {
+      mark(false);
+      this.handle(e);
+      return false;
     }
   }
 

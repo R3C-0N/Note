@@ -43,8 +43,12 @@ pub enum ErrorKind {
     IndexLocked,
     /// Surveillance du dossier impossible.
     Watch,
-    /// Argument invalide.
+    /// Argument invalide (dont un `dropId` inconnu, expiré ou déjà consommé).
     InvalidInput,
+    /// Source d'import refusée (le workspace lui-même, un dossier qui le
+    /// contient ou déjà dedans, lien symbolique ou jonction, nom réservé…) :
+    /// par fichier, dans `failed` du rapport d'import.
+    InvalidImport,
     /// Erreur interne (tâche annulée, panique, ...).
     Internal,
 }
@@ -85,6 +89,7 @@ impl From<CoreError> for AppError {
             CoreError::UnsafeWrite(_) => ErrorKind::UnsafeWrite,
             CoreError::PathTooLong(_) => ErrorKind::PathTooLong,
             CoreError::InvalidName(_) => ErrorKind::InvalidInput,
+            CoreError::InvalidImport(_) => ErrorKind::InvalidImport,
         };
         Self::new(kind, e.to_string())
     }

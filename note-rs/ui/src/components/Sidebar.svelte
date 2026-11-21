@@ -3,6 +3,7 @@
   import { untrack } from "svelte";
   import { app } from "../lib/app.svelte";
   import type { TreeNode } from "../lib/api";
+  import { modeOf } from "../lib/fileDrop";
   import { fileIcon } from "../lib/fileIcon";
   import { shortAgo } from "../lib/time";
   import { moveTargets } from "../lib/tree";
@@ -60,6 +61,14 @@
   $effect(() => {
     if (drag.active) unhover();
   });
+
+  // Fichiers de l'Explorateur déposés sur l'arbre (zone `data-file-drop="tree"`,
+  // fin de racine comprise) : emplacement en mode « cible seule », puis import.
+  // `importDropped` transmet les fichiers de façon synchrone (pendant l'événement).
+  function fileDrop(e: DragEvent) {
+    const target = drag.externalDrop(e);
+    if (target) void app.importDropped(e.dataTransfer?.files, target, modeOf(e));
+  }
 
   /** « Déplacer vers » : dossiers cibles (hors parent actuel), même chemin que le glisser-déposer. */
   function moveSubmenu(n: TreeNode): NonNullable<MenuItem["submenu"]> {
@@ -146,7 +155,15 @@
     </section>
   {/if}
 
-  <div class="scroll" bind:this={scrollEl}>
+  <div
+    class="scroll"
+    bind:this={scrollEl}
+    data-file-drop="tree"
+    role="presentation"
+    ondragover={(e) => drag.externalOver(e)}
+    ondragleave={(e) => drag.externalLeave(e)}
+    ondrop={fileDrop}
+  >
     {#if app.favorites.length}
       <section class="sec list">
         <div class="h">Épinglées</div>

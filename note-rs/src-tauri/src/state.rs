@@ -21,27 +21,38 @@
 //!
 //! Chaque commande de workspace reçoit l'id du workspace attendu par le front :
 //! s'il n'est plus l'actif, rien n'est fait (`workspaceChanged`).
+//!
+//! # Imports
+//!
+//! Un import (`import_files`, `attach_files`) tient `active` en lecture pendant
+//! toute sa copie. `cancel_import` ne prend donc **pas** ce verrou (il
+//! attendrait derrière un écrivain en attente) : il lève le drapeau de la table
+//! `imports` (feuille). Bascule, retrait du workspace actif et fermeture
+//! annulent d'abord les imports en cours (`cancel_imports`), puis attendent le
+//! verrou en écriture : l'import s'arrête au bloc suivant et rend la main.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
 use note_core::{
-    FsPageStore, PageStore, StoreOptions, WatchEvent, WatchOptions, Workspace, WorkspaceWatcher, init_workspace,
-    is_workspace, load_workspace, read_workspace, update_workspace,
+    FsPageStore, ImportControl, ImportDest, PageStore, StoreOptions, WatchEvent, WatchOptions, Workspace, WorkspaceWatcher,
+    init_workspace, is_workspace, load_workspace, read_workspace, update_workspace,
 };
 use uuid::Uuid;
 
 use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntry};
+use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
-    AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, Page, PageLink, PageMeta, RecentPage, SearchHit,
-    TreeNode, WorkspaceInfo, path_string,
+    AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, ImportMode, ImportReport,
+    Page, PageLink, PageMeta, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::events::{
-    AppEvent, EventSink, PageChanged, PagesRewritten, StoreWarning, TreeChanged, WorkspaceChanged, WorkspaceUpdated,
+    AppEvent, EventSink, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TreeChanged, WorkspaceChanged,
+    WorkspaceUpdated,
 };
 use crate::indexer::{ErrorCallback, TantivyIndexer, open_index};
 use crate::paths::{PathPolicy, is_within, normalize};
@@ -54,6 +65,45 @@ pub const DEFAULT_RECENT_LIMIT: u32 = 10;
 
 /// Attente maximale, à la fermeture d'un workspace, d'un callback du watcher en cours.
 const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Intervalle minimal entre deux `import-progress` d'un même fichier (~10/s).
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Entrées au plus dans la table des imports (en cours + pré-annulations).
+const MAX_IMPORT_SLOTS: usize = 64;
+
+/// Import inscrit dans la table `imports` (clé : `dropId`).
+struct ImportSlot {
+    ws: Uuid,
+    cancel: Arc<AtomicBool>,
+    /// `false` : pré-annulation (`cancel_import` arrivé avant l'import), purgée
+    /// après [`DROP_TTL`].
+    running: bool,
+    at: Instant,
+}
+
+/// Remet à zéro le drapeau « fermeture en cours » une fois le verrou en
+/// écriture obtenu (ou sur sortie anticipée).
+struct ClosingGuard<'a>(&'a AtomicBool);
+
+impl Drop for ClosingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Retire l'import `drop_id` de la table `imports` à la sortie de l'import,
+/// panique comprise (sinon l'entrée resterait « en cours » indéfiniment).
+struct ImportSlotGuard<'a> {
+    state: &'a AppCore,
+    drop_id: &'a str,
+}
+
+impl Drop for ImportSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.state.end_import(self.drop_id);
+    }
+}
 
 /// Porte des callbacks d'un workspace ouvert : compte les callbacks en vol et
 /// les refuse une fois le workspace fermé.
@@ -175,6 +225,14 @@ pub struct AppCore {
     /// Posé par `shutdown` : toute commande ultérieure échoue (`shuttingDown`),
     /// aucun workspace n'est rouvert.
     closed: AtomicBool,
+    /// Dépôts de fichiers en attente (`dropId` → chemins), remplis par le
+    /// handler WebView2.
+    drops: DropRegistry,
+    /// Feuille : imports en cours et pré-annulations, par `dropId`.
+    imports: Mutex<HashMap<String, ImportSlot>>,
+    /// Bascule, retrait de l'actif ou fermeture en attente du verrou en
+    /// écriture : un import qui démarre maintenant est annulé d'emblée.
+    closing: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -257,7 +315,15 @@ impl AppCore {
             active_id: Mutex::new(None),
             last_search_warning: Mutex::new(None),
             closed: AtomicBool::new(false),
+            drops: DropRegistry::new(),
+            imports: Mutex::new(HashMap::new()),
+            closing: AtomicBool::new(false),
         }
+    }
+
+    /// Dépôts en attente (rempli par le handler WebView2, consommé par les imports).
+    pub fn drops(&self) -> &DropRegistry {
+        &self.drops
     }
 
     /// Erreur `shuttingDown` après `shutdown`.
@@ -462,7 +528,9 @@ impl AppCore {
             }
             self.commit_registry(next)?;
         }
+        let closing = (self.open_id() == Some(id)).then(|| self.cancel_imports());
         let mut slot = write(&self.active);
+        drop(closing);
         let closed = if slot.as_ref().is_some_and(|a| a.id == id) {
             *lock(&self.active_id) = None;
             drop(slot.take());
@@ -604,7 +672,10 @@ impl AppCore {
             return self.info_for(id);
         }
         require_dir(&entry.root)?;
+        // Un import en cours tient `active` en lecture : annulé avant l'attente.
+        let closing = self.cancel_imports();
         let mut slot = write(&self.active);
+        drop(closing);
         let previous = slot.take().map(|old| old.id);
         *lock(&self.active_id) = None;
         *lock(&self.last_search_warning) = None;
@@ -715,9 +786,134 @@ impl AppCore {
     pub fn shutdown(&self) {
         let _open = lock(&self.open_lock);
         self.closed.store(true, Ordering::SeqCst);
+        let closing = self.cancel_imports();
         let mut slot = write(&self.active);
+        drop(closing);
         *lock(&self.active_id) = None;
         drop(slot.take());
+    }
+
+    // ---------------------------------------------------------------- imports
+
+    /// Annule tous les imports en cours et fait annuler d'emblée ceux qui
+    /// démarrent avant que l'appelant ait obtenu `active` en écriture.
+    fn cancel_imports(&self) -> ClosingGuard<'_> {
+        self.closing.store(true, Ordering::SeqCst);
+        for slot in lock(&self.imports).values().filter(|s| s.running) {
+            slot.cancel.store(true, Ordering::SeqCst);
+        }
+        ClosingGuard(&self.closing)
+    }
+
+    /// Inscrit l'import `drop_id` et renvoie son drapeau d'annulation, déjà levé
+    /// si un `cancel_import` l'a précédé ou si une fermeture est en cours.
+    fn begin_import(&self, ws: Uuid, drop_id: &str) -> Arc<AtomicBool> {
+        let now = Instant::now();
+        let mut imports = lock(&self.imports);
+        imports.retain(|_, s| s.running || now.saturating_duration_since(s.at) <= DROP_TTL);
+        let cancel = match imports.get(drop_id) {
+            Some(s) if !s.running && s.ws == ws => Arc::clone(&s.cancel),
+            _ => Arc::new(AtomicBool::new(false)),
+        };
+        imports.insert(drop_id.to_string(), ImportSlot { ws, cancel: Arc::clone(&cancel), running: true, at: now });
+        drop(imports);
+        if self.closing.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        cancel
+    }
+
+    fn end_import(&self, drop_id: &str) {
+        lock(&self.imports).remove(drop_id);
+    }
+
+    /// **Tests uniquement** : état du drapeau d'annulation de l'import en cours
+    /// `drop_id` (`None` s'il n'est pas en cours).
+    #[doc(hidden)]
+    pub fn import_cancel_requested(&self, drop_id: &str) -> Option<bool> {
+        lock(&self.imports).get(drop_id).filter(|s| s.running).map(|s| s.cancel.load(Ordering::SeqCst))
+    }
+
+    /// Demande l'arrêt de l'import `drop_id` du workspace `ws` : le fichier en
+    /// cours de copie est abandonné (temporaire supprimé), les éléments déjà
+    /// importés sont gardés, et en Maj plus aucune source n'est supprimée ;
+    /// l'import renvoie alors un rapport partiel (`cancelled: true`). Ne prend
+    /// **pas** le verrou du workspace actif. `true` si un import était en cours ;
+    /// `false` sinon (une pré-annulation est notée : l'import annoncé par ce
+    /// `dropId`, s'il démarre dans la minute, s'arrête d'emblée).
+    pub fn cancel_import(&self, ws: Uuid, drop_id: &str) -> AppResult<bool> {
+        self.ensure_running()?;
+        if !is_valid_drop_id(drop_id) {
+            return Err(AppError::new(ErrorKind::InvalidInput, format!("dropId invalide : « {drop_id} »")));
+        }
+        let now = Instant::now();
+        let mut imports = lock(&self.imports);
+        if let Some(s) = imports.get(drop_id).filter(|s| s.running) {
+            if s.ws != ws {
+                return Err(workspace_changed(ws, Some(s.ws)));
+            }
+            s.cancel.store(true, Ordering::SeqCst);
+            return Ok(true);
+        }
+        imports.retain(|_, s| s.running || now.saturating_duration_since(s.at) <= DROP_TTL);
+        if imports.len() < MAX_IMPORT_SLOTS {
+            let cancel = Arc::new(AtomicBool::new(true));
+            imports.insert(drop_id.to_string(), ImportSlot { ws, cancel, running: false, at: now });
+        }
+        Ok(false)
+    }
+
+    /// Import du dépôt `drop_id` vers `dest`, dans le workspace `ws` (qui doit
+    /// être l'actif ; le dépôt n'est consommé qu'ensuite). Progression émise
+    /// (`import-progress`, ~10/s par fichier + fin de fichier), puis un seul
+    /// `tree-changed` si quelque chose a été importé.
+    fn run_import(&self, ws: Uuid, drop_id: &str, dest: ImportDest, mode: ImportMode) -> AppResult<note_core::ImportReport> {
+        self.with_active(ws, |a| {
+            let paths = self.drops.take(drop_id).ok_or_else(|| {
+                AppError::new(ErrorKind::InvalidInput, format!("dépôt « {drop_id} » inconnu, expiré ou déjà utilisé"))
+            })?;
+            let cancel = self.begin_import(a.id, drop_id);
+            let last: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+            let progress = |file: &str, done: u64, total: u64| {
+                let now = Instant::now();
+                {
+                    let mut last = lock(&last);
+                    let due = last.as_ref().is_none_or(|(f, at)| {
+                        f != file || done >= total || now.saturating_duration_since(*at) >= PROGRESS_INTERVAL
+                    });
+                    if !due {
+                        return;
+                    }
+                    *last = Some((file.to_string(), now));
+                }
+                self.emit(AppEvent::ImportProgress(ImportProgress {
+                    workspace_id: a.id,
+                    drop_id: drop_id.to_string(),
+                    file: file.to_string(),
+                    done: done as f64,
+                    total: total as f64,
+                }));
+            };
+            // Garde : l'entrée de `imports` est retirée même si l'import panique.
+            let slot = ImportSlotGuard { state: self, drop_id };
+            let res = a.store.import(&paths, dest, mode.into(), &ImportControl { cancel: &cancel, progress: &progress });
+            drop(slot);
+            self.after_mutation(a, res.as_ref().is_ok_and(|r| !r.imported.is_empty()));
+            Ok(res?)
+        })
+    }
+
+    /// Dépôt dans l'arbre : `.md` ⇒ pages, autres fichiers ⇒ pièces jointes,
+    /// dossiers ⇒ import récursif, sous `parent` à la position `index`, dans
+    /// l'ordre du dépôt. `drop_id` inconnu, expiré ou déjà consommé : `invalidInput`.
+    pub fn import_files(&self, ws: Uuid, drop_id: &str, parent: Option<Uuid>, index: u32, mode: ImportMode) -> AppResult<ImportReport> {
+        self.run_import(ws, drop_id, ImportDest::Tree { parent, index: index as usize }, mode).map(Into::into)
+    }
+
+    /// Dépôt sur l'éditeur de `page` : fichiers dans le dossier de son `.md`
+    /// réel, `.md` ⇒ pages sœurs ; renvoie les liens à insérer (ordre du dépôt).
+    pub fn attach_files(&self, ws: Uuid, drop_id: &str, page: Uuid, mode: ImportMode) -> AppResult<AttachReport> {
+        self.run_import(ws, drop_id, ImportDest::Beside { page }, mode).map(Into::into)
     }
 
     // ----------------------------------------------------------------- pages
@@ -1058,8 +1254,11 @@ mod tests {
                 let guard = gate.enter().expect("ouvert");
                 entered_tx.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(300));
+                // Instant pris avant de libérer : sinon la fermeture peut se
+                // terminer (et mesurer son instant) avant celui du callback.
+                let done = Instant::now();
                 drop(guard);
-                Instant::now()
+                done
             })
         };
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();

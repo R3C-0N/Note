@@ -39,6 +39,7 @@ export function errorText(e: unknown): string {
       invalidMove: "Déplacement impossible",
       notAFolder: "Pas un dossier",
       invalidInput: "Valeur invalide",
+      invalidImport: "Import refusé",
       io: "Erreur disque",
       indexLocked: "Index de recherche verrouillé",
     };

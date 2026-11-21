@@ -742,9 +742,8 @@ fn wiki_form(r: &LinkResolver, from: Uuid, target: Uuid, path_first: bool) -> Op
 
 /// Lien wiki non ambigu vers la page `target`, écrit dans la page `from`
 /// (`[[Titre]]`, sinon `[[Dossier/Titre]]`). Même forme que la réécriture d'un
-/// lien `[[…]]` sans `/`. Servira à l'insertion d'un lien au dépôt d'un `.md`
-/// (lot 3 de l'import).
-#[cfg_attr(not(test), allow(dead_code))]
+/// lien `[[…]]` sans `/`. Sert à l'insertion d'un lien au dépôt d'un `.md` sur
+/// l'éditeur (import, décision 10 : `FsPageStore::import`).
 pub(crate) fn page_link_for(r: &LinkResolver, from: Uuid, target: Uuid) -> Option<String> {
     wiki_form(r, from, target, false).map(|f| format!("[[{f}]]"))
 }

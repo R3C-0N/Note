@@ -33,14 +33,19 @@ use uuid::Uuid;
 use crate::attachment::{attachment_id, is_hidden_file_name, synthetic_dir_id};
 use crate::comments::{self, CommentAnchor, CommentMessage, CommentThread};
 use crate::dotnote::{self, IndexEntry};
-use crate::error::{CoreError, Result};
+use crate::error::{CoreError, IoContext, Result};
 use crate::filename::{
     INDEX_FILE, MAX_PATH_UTF16, attachment_file_name, file_name_to_title, make_unique, title_to_file_name, title_to_folder_name,
 };
-use crate::frontmatter::{Frontmatter, is_lossless, parse, serialize};
+use crate::frontmatter::{Frontmatter, ParsedDocument, is_lossless, parse, serialize};
 use crate::fsutil::{
-    Fingerprint, SelfWriteTracker, Target, TextEncoding, atomic_write_to, cleanup_temp_files, create_dir, encode,
+    Fingerprint, SelfWriteTracker, Target, TextEncoding, atomic_write_to, cleanup_temp_files, create_dir, decode, encode,
     fingerprint, is_vanished, read_decoded, remove_path, rename_path,
+};
+use crate::import::{
+    Copied, ImportControl, ImportDest, ImportFailure, ImportMode, ImportReport, ImportedItem, ImportedKind, SourceKind,
+    HeldSource, WARN_SOURCE_KEPT, attachment_link, check_top_source, classify_child, clear_readonly, copy_chunked,
+    find_index_file, rename_no_replace, source_name,
 };
 use crate::links::{self, Backlink, LinkKind, LinkResolver, PageLink, parse_links};
 use crate::model::{AttachmentMeta, DEFAULT_PAGE_ICON, NEW_FOLDER_ICON, Page, PageMeta, TreeNode};
@@ -272,6 +277,12 @@ pub struct FsPageStore {
     inner: Mutex<Inner>,
     indexer_error: Mutex<Option<String>>,
     warnings: Mutex<Vec<String>>,
+    /// Feuille : chemins relatifs (minuscules) choisis par un import dont la
+    /// copie est en cours hors du verrou `inner` : [`FsPageStore::existing_names`]
+    /// les compte comme pris, pour qu'aucune autre opération ne les réutilise.
+    reserved: Mutex<HashSet<String>>,
+    /// Tests : Maj sans `rename` direct ([`FsPageStore::set_import_move_by_copy`]).
+    move_by_copy: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for FsPageStore {
@@ -353,6 +364,8 @@ impl FsPageStore {
             inner: Mutex::new(Inner::default()),
             indexer_error: Mutex::new(None),
             warnings: Mutex::new(Vec::new()),
+            reserved: Mutex::new(HashSet::new()),
+            move_by_copy: std::sync::atomic::AtomicBool::new(false),
         };
         for p in cleanup_temp_files(&store.root, Duration::from_secs(60)) {
             store.warn(format!("temporaire orphelin non supprimé : {}", p.display()));
@@ -854,8 +867,8 @@ impl FsPageStore {
     }
 
     /// Noms existants (minuscules) dans `dir_rel` : **toutes** les entrées
-    /// (fichiers de tout type, dossiers, noms cachés), pour qu'un nom rendu
-    /// unique n'écrase jamais rien.
+    /// (fichiers de tout type, dossiers, noms cachés), plus les noms réservés
+    /// par un import en cours, pour qu'un nom rendu unique n'écrase jamais rien.
     fn existing_names(&self, dir_rel: &str, exclude: Option<&str>) -> HashSet<String> {
         let exclude = exclude.map(str::to_lowercase);
         let mut set = HashSet::new();
@@ -867,7 +880,21 @@ impl FsPageStore {
                 }
             }
         }
+        let dir = normalize_rel(dir_rel).to_lowercase();
+        let reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        set.extend(reserved.iter().filter(|r| parent_rel(r) == dir).map(|r| last_component(r).to_string()));
         set
+    }
+
+    /// Réserve (ou libère) le chemin relatif `rel` pendant une copie d'import.
+    fn reserve(&self, rel: &str, on: bool) {
+        let key = normalize_rel(rel).to_lowercase();
+        let mut reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            reserved.insert(key);
+        } else {
+            reserved.remove(&key);
+        }
     }
 
     /// Remplace le dossier `old` par `new` dans tous les chemins en cache, par
@@ -1214,16 +1241,23 @@ impl FsPageStore {
     // ------------------------------------------------------------- opérations
 
     /// Met en cache une entrée écrite avec succès et met à jour liens/index.
-    fn commit_entry(&self, inner: &mut Inner, mut e: Entry) -> PageMeta {
+    fn commit_entry(&self, inner: &mut Inner, e: Entry) -> PageMeta {
+        let id = self.cache_entry(inner, e);
+        Self::relink_all(inner);
+        self.sync_index(inner);
+        Self::meta_out(inner, &inner.pages[&id])
+    }
+
+    /// Comme [`commit_entry`](Self::commit_entry), sans re-résolution des liens
+    /// ni écriture de `index.json` : un import en fait une seule en fin de lot.
+    fn cache_entry(&self, inner: &mut Inner, mut e: Entry) -> Uuid {
         e.synthetic = false;
         e.generated_id = false;
         let id = e.meta.id;
         self.index_upsert(&e);
         inner.pages.insert(id, e);
         Self::reparse(inner, id);
-        Self::relink_all(inner);
-        self.sync_index(inner);
-        Self::meta_out(inner, &inner.pages[&id])
+        id
     }
 
     fn create_op(&self, inner: &mut Inner, parent: Option<Uuid>, title: &str, is_folder: bool, content: &str) -> Result<Page> {
@@ -1440,8 +1474,10 @@ impl FsPageStore {
     fn move_att_op(&self, inner: &mut Inner, id: Uuid, new_parent: Option<Uuid>, index: usize) -> Result<PageMeta> {
         let a = inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?;
         let new_container = Self::container_rel(inner, new_parent)?;
-        let before = Self::snapshot(inner);
         let old_parent = a.parent_id;
+        // Simple réordonnancement (même parent) : chemin inchangé, aucun lien à
+        // réécrire, donc ni instantané ni réécriture.
+        let before = (old_parent != new_parent).then(|| Self::snapshot(inner));
         let mut cur = id;
         if old_parent != new_parent {
             let new_name = make_unique(&a.name, &self.existing_names(&new_container, None), true);
@@ -1467,7 +1503,9 @@ impl FsPageStore {
         siblings.insert(index.min(siblings.len()), cur);
         self.renumber(inner, &siblings, None)?;
         // Liens vers la pièce jointe (chemin changé) réécrits dans les pages.
-        self.rewrite_after_structure(inner, &before);
+        if let Some(before) = before {
+            self.rewrite_after_structure(inner, &before);
+        }
         inner.attachments.get(&cur).map(AttachmentMeta::to_page_meta).ok_or(CoreError::NotFound(cur))
     }
 
@@ -1493,6 +1531,10 @@ impl FsPageStore {
         }
         let container = parent_rel(&a.relative_path).to_string();
         let new_name = make_unique(&desired, &self.existing_names(&container, Some(&a.name)), true);
+        if new_name == a.name {
+            // Chemin inchangé : ni instantané ni réécriture de liens.
+            return Ok(a);
+        }
         let new_rel = join_rel(&container, &new_name);
         self.check_path_len(&new_rel)?;
         let before = Self::snapshot(inner);
@@ -1516,6 +1558,9 @@ impl FsPageStore {
         remove_path(&self.abs(&a.relative_path), false, &self.tracker)?;
         inner.attachments.remove(&id);
         inner.att_dirty = true;
+        // Comme `delete_op` : les liens vers la pièce jointe supprimée ne
+        // pointent plus vers son id.
+        Self::relink_all(inner);
         self.sync_att_order(inner);
         Ok(())
     }
@@ -1597,6 +1642,578 @@ impl FsPageStore {
         self.sync_index(inner);
         self.sync_att_order(inner);
         Ok(removed)
+    }
+}
+
+// ------------------------------------------------------------------- import
+
+/// Emplacement d'un élément importé. Le dossier qui le reçoit n'est **pas**
+/// figé : il est recalculé sous le verrou, à chaque fichier, à partir de
+/// `parent` ([`FsPageStore::import_container`]), car le dossier visé peut être
+/// renommé, déplacé ou supprimé pendant un long import.
+struct Place {
+    parent: Option<Uuid>,
+    sort: i32,
+}
+
+/// Issue de l'import d'un élément : id s'il a été importé (un dossier l'est
+/// même si son contenu est annulé), annulation à propager.
+#[derive(Default)]
+struct Step {
+    id: Option<Uuid>,
+    cancelled: bool,
+}
+
+/// Page à créer pour un `.md` importé (ou le `_index.md` d'un dossier).
+struct NewPage {
+    title: String,
+    rel: String,
+    parent: Option<Uuid>,
+    sort: i32,
+    is_folder: bool,
+}
+
+/// État d'un import en cours.
+struct ImportRun<'a> {
+    mode: ImportMode,
+    ctl: &'a ImportControl<'a>,
+    report: ImportReport,
+    /// `sortOrder` des pièces jointes importées, réappliqué en fin de lot (un
+    /// rechargement du watcher pendant l'import relit `attachments.json`, pas
+    /// encore écrit).
+    att_orders: Vec<(Uuid, i32)>,
+    /// Un dossier de destination a disparu pendant l'import : tous les
+    /// éléments restants sont mis dans `failed`, aucune source n'est supprimée.
+    stopped: bool,
+}
+
+impl ImportRun<'_> {
+    fn fail(&mut self, name: &str, error: CoreError) -> Step {
+        self.report.failed.push(ImportFailure { name: name.to_string(), error });
+        Step::default()
+    }
+
+    /// Élément non importé parce que le dossier de destination a disparu.
+    fn fail_stopped(&mut self, name: &str) -> Step {
+        self.stopped = true;
+        self.fail(
+            name,
+            CoreError::InvalidImport(format!(
+                "« {name} » non importé : le dossier de destination a été supprimé ou n'existe plus (import arrêté)"
+            )),
+        )
+    }
+
+    fn done(&mut self, id: Uuid, name: String, kind: ImportedKind, warning: Option<String>) -> Step {
+        self.report.imported.push(ImportedItem { id, name, kind, warning });
+        Step { id: Some(id), cancelled: false }
+    }
+
+    /// Maj : supprime la source `src` d'un fichier importé (par le handle tenu
+    /// depuis le début de la lecture), seulement si sa copie `dst` a la taille
+    /// attendue, si l'import n'est ni annulé ni arrêté, et si la source n'a pas
+    /// changé ni été ouverte en écriture ailleurs ([`HeldSource::remove`]).
+    /// `None` si supprimée (ou en mode copie), sinon « source non supprimée ».
+    fn remove_source(&self, held: HeldSource, src: &Path, dst: &Path, expected: Option<u64>) -> Option<String> {
+        if self.mode != ImportMode::Move {
+            return None;
+        }
+        let verified = expected.is_some() && fs::metadata(dst).ok().map(|m| m.len()) == expected;
+        if verified && !self.ctl.is_cancelled() && !self.stopped && held.remove(src) {
+            None
+        } else {
+            Some(WARN_SOURCE_KEPT.to_string())
+        }
+    }
+}
+
+/// Nom réservé pendant une copie d'import, libéré à la sortie (panique comprise).
+struct Reservation<'a> {
+    store: &'a FsPageStore,
+    rel: String,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.store.reserve(&self.rel, false);
+    }
+}
+
+impl FsPageStore {
+    /// **Tests uniquement** : en Maj, désactive le `rename` direct des pièces
+    /// jointes pour passer par la copie puis la suppression de la source
+    /// (chemin d'un import entre deux volumes).
+    #[doc(hidden)]
+    pub fn set_import_move_by_copy(&self, on: bool) {
+        self.move_by_copy.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Dossier relatif qui reçoit les enfants de `parent`, recalculé sous le
+    /// verrou. `None` (et import arrêté) si le parent a disparu du cache, n'est
+    /// plus un dossier, ou si son dossier n'existe plus sur le disque : jamais
+    /// recréé par l'import.
+    fn import_container(&self, inner: &Inner, parent: Option<Uuid>) -> Option<String> {
+        Self::container_rel(inner, parent).ok().filter(|c| self.abs(c).is_dir())
+    }
+
+    /// Importe des fichiers et dossiers déposés depuis l'Explorateur (chemins
+    /// absolus, dans l'ordre du dépôt) : `.md` ⇒ page (en-tête complété), autre
+    /// fichier ⇒ pièce jointe (octets intacts), dossier ⇒ import récursif.
+    ///
+    /// Chaque élément à part (rapport `imported` / `failed`, jamais de rollback) ;
+    /// une erreur n'est renvoyée que si la destination est invalide (parent
+    /// introuvable ou qui n'est pas un dossier, page introuvable). Le verrou du
+    /// store n'est tenu que pour placer (nom unique, réservé pendant la copie) et
+    /// mettre en cache : la copie, par blocs et annulable, se fait hors verrou.
+    /// Le dossier de destination est recalculé à chaque fichier ; s'il a
+    /// disparu, l'import s'arrête (éléments restants dans `failed`).
+    /// En fin de lot : une renumérotation, une écriture de `index.json` et de
+    /// `attachments.json`. Toutes les écritures sont enregistrées dans le
+    /// [`SelfWriteTracker`] : le watcher ne les signale pas.
+    pub fn import(&self, sources: &[PathBuf], dest: ImportDest, mode: ImportMode, ctl: &ImportControl<'_>) -> Result<ImportReport> {
+        let root = fs::canonicalize(&self.root).at(&self.root)?;
+        let (parent, index, base, beside) = {
+            let mut inner = self.lock();
+            self.ensure_loaded(&mut inner)?;
+            match dest {
+                ImportDest::Tree { parent, index } => {
+                    Self::container_rel(&inner, parent)?;
+                    (parent, index, i32::try_from(index).unwrap_or(i32::MAX), None)
+                }
+                ImportDest::Beside { page } => {
+                    let e = Self::entry(&inner, page)?;
+                    // Dossier du `.md` réel : celui de la page (dossier de son
+                    // parent), ou le dossier d'une page-dossier.
+                    let parent = if e.meta.is_folder { Some(page) } else { e.meta.parent_id };
+                    (parent, usize::MAX, Self::next_sort_order(&inner, parent), Some(page))
+                }
+            }
+        };
+        let mut run = ImportRun { mode, ctl, report: ImportReport::default(), att_orders: Vec::new(), stopped: false };
+        let mut top: Vec<(Uuid, ImportedKind, String)> = Vec::new();
+        for src in sources {
+            if ctl.is_cancelled() {
+                run.report.cancelled = true;
+                break;
+            }
+            let label = source_name(src);
+            let kind = match check_top_source(src, &root) {
+                Ok(SourceKind::Dir) if beside.is_some() => {
+                    run.fail(
+                        &label,
+                        CoreError::InvalidImport(format!("« {label} » : un dossier se dépose dans l'arbre, pas dans une page")),
+                    );
+                    continue;
+                }
+                Ok(k) => k,
+                Err(e) => {
+                    run.fail(&label, e);
+                    continue;
+                }
+            };
+            if run.stopped {
+                run.fail_stopped(&label);
+                continue;
+            }
+            let sort = base.saturating_add(i32::try_from(top.len()).unwrap_or(i32::MAX));
+            let place = Place { parent, sort };
+            let step = match kind {
+                SourceKind::Page => self.import_page_file(&mut run, src, &label, &place),
+                SourceKind::Attachment => self.import_att_file(&mut run, src, &label, &place),
+                SourceKind::Dir => self.import_dir(&mut run, src, &label, &place),
+            };
+            if let Some(id) = step.id
+                && let Some(item) = run.report.imported.iter().find(|i| i.id == id)
+            {
+                top.push((id, item.kind, item.name.clone()));
+            }
+            if step.cancelled {
+                run.report.cancelled = true;
+                break;
+            }
+        }
+        self.finish_import(&mut run, parent, index, &top, beside);
+        Ok(run.report)
+    }
+
+    /// Fin de lot : ordre des éléments déposés (insérés à `index`, dans l'ordre
+    /// du dépôt, une renumérotation), `attachments.json`, liens re-résolus,
+    /// `index.json`, puis liens à insérer pour un dépôt sur l'éditeur.
+    fn finish_import(
+        &self,
+        run: &mut ImportRun<'_>,
+        parent: Option<Uuid>,
+        index: usize,
+        top: &[(Uuid, ImportedKind, String)],
+        beside: Option<Uuid>,
+    ) {
+        let mut inner = self.lock();
+        if let Err(e) = self.ensure_loaded(&mut inner) {
+            self.warn(format!("import : relecture du workspace impossible ({e})"));
+            return;
+        }
+        for (id, sort) in &run.att_orders {
+            if let Some(a) = inner.attachments.get_mut(id)
+                && a.sort_order != *sort
+            {
+                a.sort_order = *sort;
+                inner.att_dirty = true;
+            }
+        }
+        if !top.is_empty() {
+            let ids: HashSet<Uuid> = top.iter().map(|t| t.0).collect();
+            let mut order: Vec<Uuid> = Self::children_sorted(&inner, parent).into_iter().filter(|c| !ids.contains(c)).collect();
+            let at = index.min(order.len());
+            order.splice(at..at, top.iter().map(|t| t.0));
+            if let Err(e) = self.renumber(&mut inner, &order, None) {
+                self.warn(format!("ordre des éléments importés non enregistré : {e}"));
+                self.resync(&mut inner);
+            }
+        }
+        self.sync_att_order(&mut inner);
+        Self::relink_all(&mut inner);
+        if !run.report.imported.is_empty() {
+            self.sync_index(&inner);
+        }
+        self.flush_skipped(&mut inner);
+        let Some(from) = beside else { return };
+        let r = Self::resolver(&inner);
+        for (id, kind, name) in top {
+            let link = match kind {
+                // Fabrique du résolveur ; repli (titre ambigu sous toutes ses
+                // formes) : lien Markdown relatif.
+                ImportedKind::Page => links::page_link_for(&r, from, *id).or_else(|| {
+                    let text = file_name_to_title(name).replace('[', "(").replace(']', ")");
+                    r.md_relative(from, *id).map(|rel| format!("[{text}](<{rel}>)"))
+                }),
+                ImportedKind::Attachment | ImportedKind::Folder => Some(attachment_link(name)),
+            };
+            run.report.links.extend(link);
+        }
+    }
+
+    /// Entrée d'une page importée : en-tête source relu (clés inconnues
+    /// gardées), id repris s'il est libre dans le workspace (sinon nouveau),
+    /// icône et date de création reprises, `updatedAt` = maintenant.
+    fn imported_entry(inner: &Inner, doc: ParsedDocument, encoding: TextEncoding, p: NewPage) -> Entry {
+        let fm = doc.frontmatter;
+        let id = fm
+            .get("id")
+            .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            .filter(|u| !u.is_nil() && !inner.pages.contains_key(u) && !inner.attachments.contains_key(u))
+            .unwrap_or_else(Uuid::new_v4);
+        let now = Utc::now();
+        let default_icon = if p.is_folder { NEW_FOLDER_ICON } else { DEFAULT_PAGE_ICON };
+        let icon = fm.get("icon").filter(|i| !i.trim().is_empty()).unwrap_or(default_icon).to_string();
+        let created_at = fm.get("createdAt").and_then(parse_dotnet).unwrap_or(now);
+        Entry {
+            meta: PageMeta {
+                id,
+                title: p.title,
+                icon,
+                parent_id: p.parent,
+                sort_order: p.sort,
+                created_at,
+                updated_at: now,
+                is_favorite: false,
+                is_folder: p.is_folder,
+                relative_path: p.rel,
+            },
+            content: doc.body,
+            fm,
+            encoding,
+            synthetic: false,
+            generated_id: false,
+            disk: None,
+        }
+    }
+
+    /// Lit une page source (`.md`) par un handle tenu jusqu'à sa suppression
+    /// (Maj) : `(handle, texte décodé, encodage)`.
+    fn read_source_page(run: &ImportRun<'_>, src: &Path, label: &str) -> Result<(HeldSource, String, TextEncoding)> {
+        let held = HeldSource::open(src, run.mode == ImportMode::Move)?;
+        let bytes = held.read_all(src)?;
+        let (text, encoding) = decode(&bytes);
+        if !encoding.is_writable() {
+            return Err(CoreError::UnsafeWrite(format!("« {label} » : encodage non reconnu, la page perdrait des caractères")));
+        }
+        Ok((held, text, encoding))
+    }
+
+    /// `.md` ⇒ page : lu hors verrou (handle gardé jusqu'à la suppression en
+    /// Maj), encodage conservé (non décodable : `unsafeWrite`), écrit sous le
+    /// verrou avec son en-tête complété.
+    fn import_page_file(&self, run: &mut ImportRun<'_>, src: &Path, label: &str, place: &Place) -> Step {
+        let (held, text, encoding) = match Self::read_source_page(run, src, label) {
+            Ok(r) => r,
+            Err(e) => return run.fail(label, e),
+        };
+        let doc = parse(&text);
+        let name = source_name(src);
+        let mut inner = self.lock();
+        if let Err(e) = self.ensure_loaded(&mut inner) {
+            return run.fail(label, e);
+        }
+        let Some(container) = self.import_container(&inner, place.parent) else {
+            return run.fail_stopped(label);
+        };
+        let mut names = self.existing_names(&container, None);
+        if name.eq_ignore_ascii_case(INDEX_FILE) {
+            // Déposé directement : page ordinaire, renommée même sans collision
+            // (« _index (2).md »), jamais le contenu du dossier visé.
+            names.insert(INDEX_FILE.to_string());
+        }
+        let final_name = make_unique(&name, &names, true);
+        let rel = join_rel(&container, &final_name);
+        if let Err(e) = self.check_path_len(&rel) {
+            return run.fail(label, e);
+        }
+        let new = NewPage { title: file_name_to_title(&final_name), rel, parent: place.parent, sort: place.sort, is_folder: false };
+        let mut entry = Self::imported_entry(&inner, doc, encoding, new);
+        if let Err(e) = self.write_entry(&mut entry, false, Target::Create) {
+            return run.fail(label, e);
+        }
+        let dst = self.abs(&entry.meta.relative_path);
+        let expected = entry.disk.map(|d| d.0);
+        let id = self.cache_entry(&mut inner, entry);
+        drop(inner);
+        let warning = run.remove_source(held, src, &dst, expected);
+        run.done(id, final_name, ImportedKind::Page, warning)
+    }
+
+    /// Met en cache une pièce jointe posée à `rel` (sous le verrou).
+    fn cache_attachment(&self, inner: &mut Inner, run: &mut ImportRun<'_>, rel: &str, place: &Place) -> Uuid {
+        let id = attachment_id(rel);
+        let now = Utc::now();
+        inner.attachments.insert(
+            id,
+            AttachmentMeta {
+                id,
+                name: last_component(rel).to_string(),
+                parent_id: place.parent,
+                sort_order: place.sort,
+                relative_path: rel.to_string(),
+                created_at: now,
+                updated_at: now,
+            },
+        );
+        inner.att_dirty = true;
+        run.att_orders.push((id, place.sort));
+        id
+    }
+
+    /// Autre fichier ⇒ pièce jointe. Maj : `rename` direct sans remplacement
+    /// (même volume) ; s'il échoue (autre volume, source verrouillée, nom pris
+    /// entre-temps), copie depuis un handle qui interdit l'écriture, puis
+    /// suppression de la source par ce même handle ([`HeldSource`]).
+    fn import_att_file(&self, run: &mut ImportRun<'_>, src: &Path, label: &str, place: &Place) -> Step {
+        let name = source_name(src);
+        let reservation = {
+            let mut inner = self.lock();
+            if let Err(e) = self.ensure_loaded(&mut inner) {
+                return run.fail(label, e);
+            }
+            let Some(container) = self.import_container(&inner, place.parent) else {
+                return run.fail_stopped(label);
+            };
+            let unique = make_unique(&name, &self.existing_names(&container, None), true);
+            let rel = join_rel(&container, &unique);
+            if let Err(e) = self.check_path_len(&rel) {
+                return run.fail(label, e);
+            }
+            if run.mode == ImportMode::Move && !self.move_by_copy.load(std::sync::atomic::Ordering::SeqCst) {
+                let dst = self.abs(&rel);
+                self.tracker.begin_write(&dst);
+                if rename_no_replace(src, &dst).is_ok() {
+                    clear_readonly(&dst);
+                    self.tracker.end_write(&dst);
+                    let id = self.cache_attachment(&mut inner, run, &rel, place);
+                    return run.done(id, unique, ImportedKind::Attachment, None);
+                }
+                self.tracker.cancel_write(&dst);
+            }
+            // Nom tenu pendant la copie, faite hors verrou.
+            self.reserve(&rel, true);
+            Reservation { store: self, rel }
+        };
+        let held = match HeldSource::open(src, run.mode == ImportMode::Move) {
+            Ok(h) => h,
+            Err(e) => return run.fail(label, e),
+        };
+        // Temporaire à la racine du workspace (jamais renommée ni supprimée) :
+        // le dossier visé n'a aucun fichier ouvert pendant la copie et peut être
+        // renommé, déplacé ou supprimé ; il est relu ci-dessous.
+        let (tmp, len) = match copy_chunked(&held, src, &self.root, label, run.ctl) {
+            Ok(Copied::Done { tmp, len }) => (tmp, len),
+            Ok(Copied::Cancelled) => return Step { id: None, cancelled: true },
+            Err(e) => return run.fail(label, e),
+        };
+        let mut inner = self.lock();
+        let wanted = last_component(&reservation.rel).to_string();
+        drop(reservation);
+        // Temporaire supprimé sur tout échec ci-dessous.
+        let mut tmp = TmpFile(Some(tmp));
+        if let Err(e) = self.ensure_loaded(&mut inner) {
+            return run.fail(label, e);
+        }
+        // Dossier recalculé : il a pu être renommé ou déplacé pendant la copie,
+        // ou supprimé (import arrêté).
+        let Some(container) = self.import_container(&inner, place.parent) else {
+            return run.fail_stopped(label);
+        };
+        let tmp_path = tmp.0.clone().unwrap_or_default();
+        // Un fichier du même nom a pu apparaître pendant la copie : jamais écrasé
+        // (renommage sans remplacement ; nom pris entre-temps : nouveau nom).
+        let mut last_err = None;
+        for _ in 0..3 {
+            let names = self.existing_names(&container, None);
+            let final_name = if names.contains(&wanted.to_lowercase()) { make_unique(&wanted, &names, true) } else { wanted.clone() };
+            let rel = join_rel(&container, &final_name);
+            if let Err(e) = self.check_path_len(&rel) {
+                return run.fail(label, e);
+            }
+            let dst = self.abs(&rel);
+            self.tracker.begin_write(&dst);
+            match rename_no_replace(&tmp_path, &dst) {
+                Ok(()) => {
+                    tmp.0 = None;
+                    self.tracker.end_write(&dst);
+                    let id = self.cache_attachment(&mut inner, run, &rel, place);
+                    drop(inner);
+                    let warning = run.remove_source(held, src, &dst, Some(len));
+                    return run.done(id, final_name, ImportedKind::Attachment, warning);
+                }
+                Err(e) => {
+                    self.tracker.cancel_write(&dst);
+                    let exists = e.kind() == std::io::ErrorKind::AlreadyExists;
+                    last_err = Some(CoreError::Io { path: dst, source: e });
+                    if !exists {
+                        break;
+                    }
+                }
+            }
+        }
+        run.fail(label, last_err.unwrap_or_else(|| CoreError::InvalidImport(format!("« {label} » : nom indisponible"))))
+    }
+
+    /// Dossier ⇒ page-dossier (`_index.md` source repris : texte, en-tête relu,
+    /// id déjà utilisé remplacé ; sinon créé), puis son contenu, récursivement,
+    /// trié par nom (noms réservés et dossiers techniques ignorés sans bruit,
+    /// liens refusés). Maj : chaque fichier importé est supprimé à part, puis
+    /// le dossier source s'il est devenu vide (`remove_dir` seul).
+    fn import_dir(&self, run: &mut ImportRun<'_>, src: &Path, label: &str, place: &Place) -> Step {
+        let name = source_name(src);
+        let index_src = find_index_file(src);
+        let mut index_doc = None;
+        if let Some(p) = &index_src {
+            let index_label = format!("{label}/{}", source_name(p));
+            match Self::read_source_page(run, p, &index_label) {
+                Ok((held, text, enc)) => index_doc = Some((held, parse(&text), enc)),
+                Err(CoreError::UnsafeWrite(_)) => {
+                    run.fail(
+                        &index_label,
+                        CoreError::UnsafeWrite(format!("« {index_label} » : encodage non reconnu, texte du dossier non repris")),
+                    );
+                }
+                Err(e) => {
+                    run.fail(&index_label, e);
+                }
+            }
+        }
+        let (index_held, doc, encoding) = match index_doc {
+            Some((held, doc, enc)) => (Some(held), doc, enc),
+            None => (None, parse(""), TextEncoding::Utf8),
+        };
+        let (id, final_name, dst_index, expected) = {
+            let mut inner = self.lock();
+            if let Err(e) = self.ensure_loaded(&mut inner) {
+                return run.fail(label, e);
+            }
+            let Some(container) = self.import_container(&inner, place.parent) else {
+                return run.fail_stopped(label);
+            };
+            let unique = make_unique(&name, &self.existing_names(&container, None), false);
+            let dir_rel = join_rel(&container, &unique);
+            let index_rel = join_rel(&dir_rel, INDEX_FILE);
+            if let Err(e) = self.check_path_len(&index_rel) {
+                return run.fail(label, e);
+            }
+            if let Err(e) = create_dir(&self.abs(&dir_rel), &self.tracker) {
+                return run.fail(label, e);
+            }
+            let new = NewPage { title: unique.clone(), rel: index_rel, parent: place.parent, sort: place.sort, is_folder: true };
+            let mut entry = Self::imported_entry(&inner, doc, encoding, new);
+            if let Err(e) = self.write_entry(&mut entry, false, Target::Create) {
+                let _ = fs::remove_dir(self.abs(&dir_rel));
+                return run.fail(label, e);
+            }
+            let dst = self.abs(&entry.meta.relative_path);
+            let expected = entry.disk.map(|d| d.0);
+            (self.cache_entry(&mut inner, entry), unique, dst, expected)
+        };
+        let warning = match (index_held, &index_src) {
+            (Some(held), Some(p)) => run.remove_source(held, p, &dst_index, expected),
+            _ => None,
+        };
+        run.done(id, final_name, ImportedKind::Folder, warning);
+        let imported = Step { id: Some(id), cancelled: false };
+        let mut children: Vec<(String, PathBuf)> = match fs::read_dir(src).at(src) {
+            Ok(rd) => rd.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect(),
+            Err(e) => {
+                run.fail(label, e);
+                return imported;
+            }
+        };
+        children.sort_by_key(|(n, _)| (n.to_lowercase(), n.clone()));
+        let mut sort = 0i32;
+        for (child_name, path) in children {
+            if run.ctl.is_cancelled() {
+                return Step { id: Some(id), cancelled: true };
+            }
+            let child_label = format!("{label}/{child_name}");
+            let kind = match classify_child(&path, &child_name) {
+                None => continue,
+                Some(Err(e)) => {
+                    run.fail(&child_label, e);
+                    continue;
+                }
+                Some(Ok(k)) => k,
+            };
+            if run.stopped {
+                run.fail_stopped(&child_label);
+                continue;
+            }
+            // Dossier des enfants recalculé à chaque fichier depuis l'id du dossier importé.
+            let child = Place { parent: Some(id), sort };
+            let step = match kind {
+                SourceKind::Page => self.import_page_file(run, &path, &child_label, &child),
+                SourceKind::Attachment => self.import_att_file(run, &path, &child_label, &child),
+                SourceKind::Dir => self.import_dir(run, &path, &child_label, &child),
+            };
+            if step.id.is_some() {
+                sort = sort.saturating_add(1);
+            }
+            if step.cancelled {
+                return Step { id: Some(id), cancelled: true };
+            }
+        }
+        if run.mode == ImportMode::Move && !run.ctl.is_cancelled() && !run.stopped {
+            // Élagage : `remove_dir` seul, qui échoue si quelque chose est resté
+            // (échec, nom réservé, lien) : jamais `remove_dir_all`.
+            let _ = fs::remove_dir(src);
+        }
+        imported
+    }
+}
+
+/// Temporaire d'import supprimé s'il n'est pas renommé (échec, panique).
+struct TmpFile(Option<PathBuf>);
+
+impl Drop for TmpFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
     }
 }
 

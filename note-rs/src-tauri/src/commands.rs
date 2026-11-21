@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, Page, PageLink, PageMeta, RecentPage,
-    SearchHit, TreeNode, WorkspaceInfo,
+    AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, ImportMode, ImportReport,
+    Page, PageLink, PageMeta, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult};
 use crate::state::AppCore;
@@ -262,6 +262,52 @@ pub async fn rename_attachment(
 #[specta::specta]
 pub async fn delete_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
     blocking(&state, move |c| c.delete_attachment(expected_workspace_id, id)).await
+}
+
+/// Importe un dépôt de fichiers dans l'arbre (`dropId` rangé par le handler
+/// WebView2 ; jamais de chemin venant de la page) : `.md` ⇒ pages, autres
+/// fichiers ⇒ pièces jointes, dossiers ⇒ import récursif, sous `parentId` à la
+/// position `index`, dans l'ordre du dépôt. `mode` : `copy` (défaut) ou `move`
+/// (Maj). Chaque élément à part : `imported` / `failed` (`invalidImport` =
+/// source refusée), `cancelled` après `cancelImport`. `dropId` inconnu, expiré
+/// ou déjà consommé : `invalidInput` (rien n'est fait). Progression :
+/// `import-progress` ; un seul `tree-changed` à la fin.
+#[tauri::command]
+#[specta::specta]
+pub async fn import_files(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    drop_id: String,
+    parent_id: Option<Uuid>,
+    index: u32,
+    mode: ImportMode,
+) -> AppResult<ImportReport> {
+    blocking(&state, move |c| c.import_files(expected_workspace_id, &drop_id, parent_id, index, mode)).await
+}
+
+/// Dépôt sur l'éditeur de la page `pageId` : pièces jointes copiées dans le
+/// dossier de son `.md` réel (page-dossier : dans son dossier), `.md` ⇒ pages
+/// sœurs en dernier ; `links` = liens à insérer au point de dépôt, un par
+/// élément importé, dans l'ordre du dépôt. Mêmes règles que `importFiles`.
+#[tauri::command]
+#[specta::specta]
+pub async fn attach_files(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    drop_id: String,
+    page_id: Uuid,
+    mode: ImportMode,
+) -> AppResult<AttachReport> {
+    blocking(&state, move |c| c.attach_files(expected_workspace_id, &drop_id, page_id, mode)).await
+}
+
+/// Annule l'import `dropId` (fichier en cours abandonné, éléments déjà importés
+/// gardés ; en Maj, plus aucune source supprimée) : la commande d'import renvoie
+/// un rapport partiel. `true` si un import était en cours.
+#[tauri::command]
+#[specta::specta]
+pub async fn cancel_import(state: State<'_, AppState>, expected_workspace_id: Uuid, drop_id: String) -> AppResult<bool> {
+    blocking(&state, move |c| c.cancel_import(expected_workspace_id, &drop_id)).await
 }
 
 #[tauri::command]

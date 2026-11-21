@@ -55,6 +55,12 @@ uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 
+# Transport des fichiers déposés (`src/webview_drop.rs`) : handler
+# `WebMessageReceived` de WebView2. Versions alignées sur wry 0.57.3 (Cargo.lock).
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+windows-core = "0.62"
+
 [dev-dependencies]
 tempfile.workspace = true
 tauri = { version = "2", features = ["test"] }

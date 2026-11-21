@@ -19,6 +19,7 @@ pub mod error;
 pub mod filename;
 pub mod frontmatter;
 pub mod fsutil;
+pub mod import;
 pub mod links;
 pub mod model;
 pub mod recent;
@@ -31,6 +32,9 @@ pub mod workspace;
 
 pub use comments::{CommentAnchor, CommentMessage, CommentThread};
 pub use error::{CoreError, Result};
+pub use import::{
+    ImportControl, ImportDest, ImportFailure, ImportMode, ImportReport, ImportedItem, ImportedKind, WARN_SOURCE_KEPT,
+};
 pub use links::{Backlink, LinkKind, PageLink, parse_links};
 pub use recent::{RecentEntry, RecentPage};
 pub use fsutil::{SelfWriteTracker, TextEncoding};

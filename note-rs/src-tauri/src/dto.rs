@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use uuid::Uuid;
 
+use crate::error::{AppError, ErrorKind};
+
 /// Métadonnées d'une page (sans contenu).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -384,6 +386,120 @@ pub struct DeletePreview {
 impl From<note_core::DeletePreview> for DeletePreview {
     fn from(p: note_core::DeletePreview) -> Self {
         Self { pages: p.pages, attachments: p.attachments, other_files: to_u32(p.other_files) }
+    }
+}
+
+/// Copie (défaut) ou déplacement (Maj enfoncée au relâché) d'un import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportMode {
+    Copy,
+    /// Copie vérifiée puis suppression de la source, fichier par fichier.
+    Move,
+}
+
+impl From<ImportMode> for note_core::ImportMode {
+    fn from(m: ImportMode) -> Self {
+        match m {
+            ImportMode::Copy => Self::Copy,
+            ImportMode::Move => Self::Move,
+        }
+    }
+}
+
+/// Nature d'un élément importé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ImportedKind {
+    Page,
+    Attachment,
+    Folder,
+}
+
+impl From<note_core::ImportedKind> for ImportedKind {
+    fn from(k: note_core::ImportedKind) -> Self {
+        match k {
+            note_core::ImportedKind::Page => Self::Page,
+            note_core::ImportedKind::Attachment => Self::Attachment,
+            note_core::ImportedKind::Folder => Self::Folder,
+        }
+    }
+}
+
+/// Élément importé (contenu des dossiers déposés compris).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedItem {
+    pub id: Uuid,
+    /// Nom final (après suffixe de collision), sans le chemin.
+    pub name: String,
+    pub kind: ImportedKind,
+    /// Ex. « source non supprimée » (Maj : copie réussie, source verrouillée).
+    pub warning: Option<String>,
+}
+
+impl From<note_core::ImportedItem> for ImportedItem {
+    fn from(i: note_core::ImportedItem) -> Self {
+        Self { id: i.id, name: i.name, kind: i.kind.into(), warning: i.warning }
+    }
+}
+
+/// Élément non importé.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFailure {
+    /// Nom source (chemin depuis l'élément déposé pour le contenu d'un dossier).
+    pub name: String,
+    /// `invalidImport` (source refusée), `io`, `unsafeWrite`, `pathTooLong`…
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl From<note_core::ImportFailure> for ImportFailure {
+    fn from(f: note_core::ImportFailure) -> Self {
+        let e = AppError::from(f.error);
+        Self { name: f.name, kind: e.kind, message: e.message }
+    }
+}
+
+/// Rapport de `import_files` : chaque élément à part, jamais de rollback.
+/// Annulé (`cancel_import`) : `cancelled`, éléments non traités absents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub imported: Vec<ImportedItem>,
+    pub failed: Vec<ImportFailure>,
+    pub cancelled: bool,
+}
+
+impl From<note_core::ImportReport> for ImportReport {
+    fn from(r: note_core::ImportReport) -> Self {
+        Self {
+            imported: r.imported.into_iter().map(Into::into).collect(),
+            failed: r.failed.into_iter().map(Into::into).collect(),
+            cancelled: r.cancelled,
+        }
+    }
+}
+
+/// Rapport de `attach_files` : celui de l'import, plus les liens à insérer au
+/// point de dépôt, un par élément importé, dans l'ordre du dépôt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachReport {
+    pub imported: Vec<ImportedItem>,
+    pub failed: Vec<ImportFailure>,
+    pub cancelled: bool,
+    /// `![nom](<chemin>)` (image), `[nom](<chemin>)` (autre fichier),
+    /// `[[Titre]]` (page) ; un par ligne à l'insertion.
+    pub links: Vec<String>,
+}
+
+impl From<note_core::ImportReport> for AttachReport {
+    fn from(r: note_core::ImportReport) -> Self {
+        let links = r.links.clone();
+        let base = ImportReport::from(r);
+        Self { imported: base.imported, failed: base.failed, cancelled: base.cancelled, links }
     }
 }
 

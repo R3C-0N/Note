@@ -6,6 +6,9 @@
   import type { ErrorKind } from "../lib/api";
   import type { Backlink, CommentThread, Page, PageMeta } from "../lib/api";
   import { locateAnchor, makeAnchor } from "../lib/anchors";
+  import { attachmentUrl } from "../lib/attachments";
+  import { hasFiles } from "../lib/dropGuard";
+  import { copyToClipboard, dropOnEditor } from "../lib/editorDrop";
   import { Autosaver, type AutosaveState } from "../lib/autosave";
   import { shouldApplyLive } from "../lib/sync";
   import { needsCheck, shouldKeepDraft } from "../lib/drafts";
@@ -57,6 +60,14 @@
   const crumbText = $derived(crumbs.length ? crumbs.map((c) => c.title).join(" / ") : isFav ? "Épinglées" : (app.ws?.name ?? ""));
   const sources = $derived([...new Map(backlinks.map((b) => [b.source.id, b])).values()]);
   const children = $derived(isFolder ? (app.index.get(pageId)?.children ?? []) : []);
+  // Aperçu des images en mode « Riche » : chemins relatifs au `.md` de la page.
+  // Nouvelle fonction seulement si le chemin change (page déplacée / renommée) :
+  // l'éditeur est alors reconfiguré (`setOptions` compare la référence).
+  const relPath = $derived(meta?.relativePath ?? page?.relativePath ?? null);
+  const imageUrl = $derived.by(() => {
+    const rel = relPath;
+    return rel === null ? null : (d: string) => attachmentUrl(W, rel, d);
+  });
 
   const saver = new Autosaver(
     async (text) => {
@@ -187,6 +198,7 @@
       spellcheck: untrack(() => app.settings.spellcheckEnabled),
       lang: untrack(() => app.settings.spellcheckLanguage),
       readOnly: untrack(() => app.switching),
+      imageUrl: untrack(() => imageUrl),
       onChange: (text) => saver.schedule(text),
       onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
       onSelection: (info) => (sel = info),
@@ -226,6 +238,7 @@
     const spell = app.settings.spellcheckEnabled;
     const lang = app.settings.spellcheckLanguage;
     const readOnly = app.switching; // C3 : pas de frappe pendant une bascule de workspace
+    const img = imageUrl;
     if (!editor) return;
     editor.setOptions({
       doc: "",
@@ -233,6 +246,7 @@
       spellcheck: spell,
       lang,
       readOnly,
+      imageUrl: img,
       onChange: (text) => saver.schedule(text),
       onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
       onSelection: (info) => (sel = info),
@@ -396,6 +410,38 @@
     void app.setIcon(pageId, e);
   }
 
+  // Fichiers de l'Explorateur déposés sur l'éditeur (zone `data-file-drop="editor"`) :
+  // copiés à côté du `.md` (`app.attachDropped`, qui transmet les fichiers pendant
+  // l'événement), liens insérés à la position du dépôt suivie pendant la copie.
+  const editorReadOnly = (ed: MarkdownEditor) => app.switching || ed.view.state.readOnly;
+
+  function fileDragOver(e: DragEvent) {
+    // Après la garde (capture, « copy ») : refus visible si l'éditeur est en lecture seule.
+    if (!hasFiles(e.dataTransfer) || !e.dataTransfer) return;
+    if (!editor || editorReadOnly(editor)) e.dataTransfer.dropEffect = "none";
+  }
+
+  function fileDrop(e: DragEvent) {
+    if (!hasFiles(e.dataTransfer)) return; // glisser de texte interne : CodeMirror
+    const ed = editor;
+    if (!ed) return;
+    void dropOnEditor(
+      {
+        currentPageId: () => (editor === ed && app.W === W ? pageId : null),
+        readOnly: () => editorReadOnly(ed),
+        dropPos: (ev) => ed.dropPos(ev),
+        trackPos: (pos) => ed.trackPos(pos),
+        insertLinks: (at, links) => ed.insertLinks(at, links),
+      },
+      { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey, files: e.dataTransfer?.files },
+      {
+        attach: (id, files, mode) => app.attachDropped(id, files, mode),
+        toast: (kind, text) => app.toast(kind, text),
+        copy: copyToClipboard,
+      },
+    );
+  }
+
   // Panneau détruit (onglet changé, panneau remplacé ou replié…) : le texte non
   // enregistré n'est jamais abandonné en silence (C-a). En conflit ou en échec,
   // il est gardé dans le store (brouillon) et repris au remontage de la page ;
@@ -532,7 +578,15 @@
           </div>
         {/if}
 
-        <div class="editor" bind:this={host} data-testid="editor"></div>
+        <div
+          class="editor"
+          bind:this={host}
+          data-testid="editor"
+          data-file-drop="editor"
+          role="presentation"
+          ondragover={fileDragOver}
+          ondrop={fileDrop}
+        ></div>
 
         {#if isFolder && children.length}
           <div class="box">

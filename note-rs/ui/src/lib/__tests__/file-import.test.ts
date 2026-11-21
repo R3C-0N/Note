@@ -5,6 +5,7 @@ import { attachmentUrl, extensionOf, percentDecode, resolveAttachmentPath } from
 import { DEFAULT_ATTACHMENT_ICON, fileIcon } from "../fileIcon";
 import { DROP_ID_RE, modeOf, newDropId, postDroppedFiles } from "../fileDrop";
 import { type ImportReport, importReportText, importReportToast } from "../importReport";
+import type { ErrorKind } from "../api";
 
 describe("fileDrop", () => {
   afterEach(() => {
@@ -47,7 +48,7 @@ describe("fileDrop", () => {
 
 describe("importReport", () => {
   const ok = (name: string, warning: string | null = null) => ({ id: name, name, kind: "attachment" as const, warning });
-  const ko = (name: string, kind = "invalidImport", message = "déjà dans le workspace") => ({ name, kind, message });
+  const ko = (name: string, kind: ErrorKind = "invalidImport", message = "déjà dans le workspace") => ({ name, kind, message });
   const rep = (p: Partial<ImportReport>): ImportReport => ({ imported: [], failed: [], cancelled: false, ...p });
 
   it("sans échec ni avertissement ⇒ rien à afficher", () => {
@@ -80,7 +81,7 @@ describe("importReport", () => {
   });
 
   it("échec + avertissement + annulation dans un seul toast", () => {
-    const t = importReportToast(rep({ imported: [ok("a.pdf", "source non supprimée")], failed: [ko("x", "weird", "")], cancelled: true }));
+    const t = importReportToast(rep({ imported: [ok("a.pdf", "source non supprimée")], failed: [ko("x", "internal", "")], cancelled: true }));
     expect(t?.level).toBe("error");
     expect(t?.text).toBe("« x » non importé (échec). « a.pdf » importé, source non supprimée. Import annulé : 1 élément importé conservé.");
     expect(importReportToast(rep({ cancelled: true }))).toEqual({ level: "info", text: "Import annulé." });

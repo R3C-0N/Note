@@ -3,7 +3,7 @@
 //!
 //! Noms côté front (kebab-case dérivé du nom du type par tauri-specta) :
 //! `workspace-changed`, `workspace-updated`, `tree-changed`, `page-changed`,
-//! `pages-rewritten`, `store-warning`.
+//! `pages-rewritten`, `store-warning`, `import-progress`.
 
 use std::sync::Mutex;
 
@@ -73,8 +73,24 @@ pub struct PagesRewritten {
     pub ids: Vec<Uuid>,
 }
 
+/// Progression de la copie d'un fichier importé (`import_files` /
+/// `attach_files`), en octets. Au plus ~10 par seconde, plus un en fin de
+/// fichier (`done == total`). Nombres en `f64` : specta refuse les entiers
+/// 64 bits côté TypeScript (exacts jusqu'à 2^53 octets).
+#[derive(Debug, Clone, PartialEq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    pub workspace_id: Uuid,
+    pub drop_id: String,
+    /// Nom source du fichier (chemin depuis l'élément déposé pour le contenu
+    /// d'un dossier, ex. `Photos/a.png`).
+    pub file: String,
+    pub done: f64,
+    pub total: f64,
+}
+
 /// Événement applicatif, indépendant de Tauri.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {
     WorkspaceChanged(WorkspaceChanged),
     WorkspaceUpdated(WorkspaceUpdated),
@@ -82,6 +98,7 @@ pub enum AppEvent {
     PageChanged(PageChanged),
     PagesRewritten(PagesRewritten),
     StoreWarning(StoreWarning),
+    ImportProgress(ImportProgress),
 }
 
 /// Destination des événements (Tauri en production, collecteur en test).
@@ -140,6 +157,7 @@ impl<R: tauri::Runtime> EventSink for TauriSink<R> {
             AppEvent::PageChanged(e) => e.emit(&self.app),
             AppEvent::PagesRewritten(e) => e.emit(&self.app),
             AppEvent::StoreWarning(e) => e.emit(&self.app),
+            AppEvent::ImportProgress(e) => e.emit(&self.app),
         };
         if let Err(e) = res {
             eprintln!("note-app: émission d'événement impossible : {e}");

@@ -3,13 +3,13 @@
 //! session, relais du watcher, et non-régressions de la relecture.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use note_app_lib::config::{SessionState, Settings, TabState, Theme};
 use note_app_lib::dto::CommentAnchor;
 use note_app_lib::error::ErrorKind;
-use note_app_lib::events::{AppEvent, CollectingSink, PageChanged, StoreWarning, TreeChanged};
+use note_app_lib::events::{AppEvent, CollectingSink, EventSink, PageChanged, StoreWarning, TreeChanged};
 use note_app_lib::state::AppCore;
 use note_core::WatchOptions;
 use uuid::Uuid;
@@ -84,6 +84,7 @@ fn event_workspace(ev: &AppEvent) -> Option<Uuid> {
         AppEvent::PageChanged(p) => Some(p.workspace_id),
         AppEvent::PagesRewritten(p) => Some(p.workspace_id),
         AppEvent::StoreWarning(w) => w.workspace_id,
+        AppEvent::ImportProgress(p) => Some(p.workspace_id),
     }
 }
 
@@ -970,4 +971,239 @@ fn attachment_links_are_rewritten_and_announced() {
     assert_eq!(e.core.get_page(ws, source.meta.id).unwrap().content, "![photo](<Dossier/vacances.png>)");
     assert_eq!(e.core.outgoing_links(ws, source.meta.id).unwrap()[0].target, Some(moved.id));
     assert!(warnings(&e.sink.snapshot()).is_empty(), "{:?}", e.sink.snapshot());
+}
+
+// ------------------------------------------------------------------ import (lot 3)
+
+/// Dossier de sources à côté des workspaces (dans le même dossier temporaire).
+fn sources(e: &Env) -> PathBuf {
+    let dir = e.root.parent().unwrap().join("sources");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn tree_changes(events: &[AppEvent]) -> Vec<TreeChanged> {
+    events.iter().filter_map(|ev| if let AppEvent::TreeChanged(t) = ev { Some(t.clone()) } else { None }).collect()
+}
+
+/// Lot 3 : import via `AppCore` avec un registre rempli à la main (comme le
+/// handler WebView2), dépôt à usage unique, un seul `tree-changed`, progression.
+#[test]
+fn import_files_consumes_the_drop_and_reports() {
+    use note_app_lib::dto::{ImportMode, ImportedKind};
+    let e = env();
+    let ws = e.open("WS");
+    let src = sources(&e);
+    std::fs::write(src.join("photo.png"), vec![7u8; 1024 * 1024 + 10]).unwrap();
+    std::fs::write(src.join("Notes.md"), "notes").unwrap();
+    let ws_root = e.root.join("WS");
+    e.sink.take();
+
+    assert!(e.core.drops().insert("drop-1", vec![src.join("photo.png"), src.join("Notes.md"), ws_root.clone()]));
+    let r = e.core.import_files(ws, "drop-1", None, 0, ImportMode::Copy).unwrap();
+    assert!(!r.cancelled);
+    assert_eq!(r.imported.iter().map(|i| (i.name.as_str(), i.kind)).collect::<Vec<_>>(), [
+        ("photo.png", ImportedKind::Attachment),
+        ("Notes.md", ImportedKind::Page)
+    ]);
+    assert_eq!(r.failed.len(), 1);
+    assert_eq!(r.failed[0].kind, ErrorKind::InvalidImport, "{:?}", r.failed);
+    assert_eq!(titles(&e.core.tree(ws).unwrap()), ["photo.png", "Notes"]);
+    let events = e.sink.take();
+    assert_eq!(tree_changes(&events), [TreeChanged { workspace_id: ws, external: false }], "{events:?}");
+    let progress: Vec<_> = events
+        .iter()
+        .filter_map(|ev| if let AppEvent::ImportProgress(p) = ev { Some(p.clone()) } else { None })
+        .collect();
+    assert!(progress.iter().all(|p| p.workspace_id == ws && p.drop_id == "drop-1" && p.file == "photo.png"), "{progress:?}");
+    let last = progress.last().expect("progression émise");
+    assert_eq!((last.done, last.total), (1_048_586.0, 1_048_586.0));
+    assert!(warnings(&events).is_empty(), "{events:?}");
+
+    // Réutilisé, inconnu : `invalidInput`, rien n'est fait.
+    assert_eq!(e.core.import_files(ws, "drop-1", None, 0, ImportMode::Copy).unwrap_err().kind, ErrorKind::InvalidInput);
+    assert_eq!(e.core.import_files(ws, "inconnu", None, 0, ImportMode::Copy).unwrap_err().kind, ErrorKind::InvalidInput);
+    assert_eq!(e.core.import_files(ws, "../x", None, 0, ImportMode::Copy).unwrap_err().kind, ErrorKind::InvalidInput);
+
+    // Expiré (horloge avancée de 61 s).
+    assert!(e.core.drops().insert("drop-2", vec![src.join("photo.png")]));
+    let later = Instant::now() + Duration::from_secs(61);
+    e.core.drops().set_clock(Arc::new(move || later));
+    assert_eq!(e.core.import_files(ws, "drop-2", None, 0, ImportMode::Copy).unwrap_err().kind, ErrorKind::InvalidInput);
+    e.core.drops().set_clock(Arc::new(Instant::now));
+
+    // Autre workspace attendu : `workspaceChanged`, le dépôt n'est pas consommé.
+    assert!(e.core.drops().insert("drop-3", vec![src.join("photo.png")]));
+    let other = Uuid::new_v4();
+    assert_eq!(e.core.import_files(other, "drop-3", None, 0, ImportMode::Copy).unwrap_err().kind, ErrorKind::WorkspaceChanged);
+    let r = e.core.import_files(ws, "drop-3", None, 0, ImportMode::Copy).unwrap();
+    assert_eq!(r.imported[0].name, "photo (2).png");
+    assert!(e.sink.take().iter().all(|ev| event_workspace(ev) == Some(ws)));
+
+    // Rien d'importé : pas de `tree-changed`.
+    assert!(e.core.drops().insert("drop-4", vec![ws_root]));
+    let r = e.core.import_files(ws, "drop-4", None, 0, ImportMode::Copy).unwrap();
+    assert!(r.imported.is_empty() && r.failed.len() == 1);
+    assert!(tree_changes(&e.sink.take()).is_empty());
+}
+
+#[test]
+fn attach_files_returns_links_in_drop_order() {
+    use note_app_lib::dto::ImportMode;
+    let e = env();
+    let ws = e.open("WS");
+    let src = sources(&e);
+    std::fs::write(src.join("vue.png"), [1u8]).unwrap();
+    std::fs::write(src.join("rapport.pdf"), [2u8]).unwrap();
+    std::fs::write(src.join("Annexe.md"), "annexe").unwrap();
+    let folder = e.core.create_folder(ws, None, "Projet").unwrap();
+    let page = e.core.create_page(ws, Some(folder.meta.id), "Compte rendu").unwrap();
+    e.sink.take();
+    assert!(e.core.drops().insert("d", vec![src.join("rapport.pdf"), src.join("Annexe.md"), src.join("vue.png")]));
+    let r = e.core.attach_files(ws, "d", page.meta.id, ImportMode::Move).unwrap();
+    assert!(r.failed.is_empty(), "{:?}", r.failed);
+    assert_eq!(r.links, ["[rapport.pdf](<rapport.pdf>)", "[[Annexe]]", "![vue.png](<vue.png>)"]);
+    assert!(e.root.join("WS/Projet/rapport.pdf").is_file());
+    assert!(!src.join("rapport.pdf").exists() && !src.join("Annexe.md").exists(), "Maj : sources déplacées");
+    let kids = &e.core.tree(ws).unwrap()[0].children;
+    assert_eq!(titles(kids), ["Compte rendu", "rapport.pdf", "Annexe", "vue.png"]);
+    assert_eq!(tree_changes(&e.sink.take()).len(), 1);
+    // Page inconnue : toute la commande échoue (le dépôt est consommé).
+    assert!(e.core.drops().insert("d2", vec![src.join("vue.png")]));
+    assert_eq!(e.core.attach_files(ws, "d2", Uuid::new_v4(), ImportMode::Copy).unwrap_err().kind, ErrorKind::NotFound);
+}
+
+/// Puits qui bloque au premier `import-progress` jusqu'au signal du test :
+/// l'import est alors « en vol », verrou du workspace tenu en lecture.
+struct BlockingSink {
+    inner: CollectingSink,
+    started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl EventSink for BlockingSink {
+    fn emit(&self, event: AppEvent) {
+        let first = matches!(event, AppEvent::ImportProgress(_)) && self.started.lock().unwrap().is_some();
+        self.inner.emit(event);
+        if first {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+    }
+}
+
+struct Blocking {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    src: PathBuf,
+    sink: Arc<BlockingSink>,
+    core: Arc<AppCore>,
+    started: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+fn blocking_env() -> Blocking {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspaces");
+    let src = tmp.path().join("sources");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&src).unwrap();
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let sink = Arc::new(BlockingSink {
+        inner: CollectingSink::default(),
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let core = Arc::new(AppCore::with_watch_options(tmp.path().join("config"), sink.clone(), fast_watch()));
+    // 4 Mio : 4 blocs, l'annulation est vue au bloc suivant.
+    std::fs::write(src.join("gros.bin"), vec![3u8; 4 * 1024 * 1024]).unwrap();
+    std::fs::write(src.join("suivant.txt"), b"s").unwrap();
+    Blocking { _tmp: tmp, root, src, sink, core, started, release }
+}
+
+fn temp_left(dir: &Path) -> bool {
+    walk(dir).iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".~note-")))
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        }
+        out.push(p);
+    }
+    out
+}
+
+#[test]
+fn cancel_import_stops_a_running_import_without_the_workspace_lock() {
+    use note_app_lib::dto::ImportMode;
+    let b = blocking_env();
+    let ws = b.core.create_workspace(&s(&b.root.join("WS")), "WS").unwrap().id;
+    b.core.set_active_workspace(ws).unwrap();
+    assert!(b.core.drops().insert("long", vec![b.src.join("gros.bin"), b.src.join("suivant.txt")]));
+    let core = b.core.clone();
+    let worker = std::thread::spawn(move || core.import_files(ws, "long", None, 0, ImportMode::Copy));
+    b.started.recv_timeout(Duration::from_secs(10)).unwrap();
+    // L'import tient le verrou en lecture et attend : l'annulation passe quand même.
+    assert_eq!(b.core.cancel_import(Uuid::new_v4(), "long").unwrap_err().kind, ErrorKind::WorkspaceChanged);
+    assert_eq!(b.core.import_cancel_requested("long"), Some(false));
+    assert!(b.core.cancel_import(ws, "long").unwrap());
+    assert_eq!(b.core.import_cancel_requested("long"), Some(true));
+    b.release.send(()).unwrap();
+    let r = worker.join().unwrap().unwrap();
+    assert!(r.cancelled);
+    assert!(r.imported.is_empty() && r.failed.is_empty(), "{r:?}");
+    assert!(!temp_left(&b.root.join("WS")), "temporaire supprimé");
+    assert!(titles(&b.core.tree(ws).unwrap()).is_empty());
+    assert!(tree_changes(&b.sink.inner.take()).is_empty());
+    assert_eq!(b.core.import_cancel_requested("long"), None, "import terminé");
+    assert!(!b.core.cancel_import(ws, "long").unwrap(), "plus rien en cours");
+
+    // `cancel_import` arrivé avant l'import : l'import s'arrête d'emblée.
+    assert!(!b.core.cancel_import(ws, "avant").unwrap());
+    assert!(b.core.drops().insert("avant", vec![b.src.join("suivant.txt")]));
+    let r = b.core.import_files(ws, "avant", None, 0, ImportMode::Copy).unwrap();
+    assert!(r.cancelled && r.imported.is_empty());
+    assert_eq!(b.core.cancel_import(ws, "pas/valide").unwrap_err().kind, ErrorKind::InvalidInput);
+}
+
+/// Une bascule pendant un import l'annule, puis attend proprement la fin de
+/// l'import (verrou en lecture rendu) avant d'ouvrir l'autre workspace.
+#[test]
+fn switching_workspace_during_import_cancels_it() {
+    use note_app_lib::dto::ImportMode;
+    let b = blocking_env();
+    let a = b.core.create_workspace(&s(&b.root.join("A")), "A").unwrap().id;
+    let other = b.core.create_workspace(&s(&b.root.join("B")), "B").unwrap().id;
+    b.core.set_active_workspace(a).unwrap();
+    assert!(b.core.drops().insert("long", vec![b.src.join("gros.bin"), b.src.join("suivant.txt")]));
+    let core = b.core.clone();
+    let worker = std::thread::spawn(move || core.import_files(a, "long", None, 0, ImportMode::Copy));
+    b.started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let core = b.core.clone();
+    let switch = std::thread::spawn(move || core.set_active_workspace(other));
+    // La bascule lève le drapeau avant d'attendre le verrou en écriture.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while b.core.import_cancel_requested("long") != Some(true) {
+        assert!(Instant::now() < deadline, "import jamais annulé par la bascule");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!switch.is_finished(), "la bascule attend la fin de l'import");
+    b.release.send(()).unwrap();
+    let r = worker.join().unwrap().unwrap();
+    assert!(r.cancelled, "{r:?}");
+    assert!(r.imported.is_empty());
+    assert_eq!(switch.join().unwrap().unwrap().id, other);
+    assert_eq!(b.core.get_active_workspace().unwrap().unwrap().id, other);
+    // Aucune source supprimée, aucun temporaire laissé dans A.
+    assert!(b.src.join("gros.bin").exists() && b.src.join("suivant.txt").exists());
+    assert!(!temp_left(&b.root.join("A")));
 }

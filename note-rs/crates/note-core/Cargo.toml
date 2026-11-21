@@ -16,3 +16,9 @@ notify.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Import en Maj (`src/import.rs`) : suppression de la source par son handle
+# (`SetFileInformationByHandle`) et renommage sans remplacement (`MoveFileExW`).
+# Version déjà présente dans Cargo.lock (dépendance transitive).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

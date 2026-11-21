@@ -2,33 +2,12 @@
 // de fichiers depuis l'Explorateur ») : seulement les échecs, les avertissements
 // et l'annulation ; un import sans incident n'affiche rien.
 //
-// Types locaux PROVISOIRES, à remplacer par ceux des bindings (lot 4b) quand
-// les commandes `import_files` / `attach_files` existeront.
+// Types des bindings (`import_files` / `attach_files`) : `AttachReport` a la
+// même forme que `ImportReport`, plus `links`, et passe donc tel quel.
 
-export type ImportedKind = "page" | "attachment" | "folder";
+import type { ErrorKind, ImportFailure, ImportReport } from "./api";
 
-export interface ImportedItem {
-  id: string;
-  /** Nom final (après suffixe de collision). */
-  name: string;
-  kind: ImportedKind;
-  /** Ex. « source non supprimée » (Maj : copie réussie, source verrouillée). */
-  warning: string | null;
-}
-
-export interface FailedItem {
-  /** Nom source. */
-  name: string;
-  /** `ErrorKind` du backend (ex. `invalidImport`, `io`). */
-  kind: string;
-  message: string;
-}
-
-export interface ImportReport {
-  imported: ImportedItem[];
-  failed: FailedItem[];
-  cancelled: boolean;
-}
+export type { ImportedItem, ImportedKind, ImportFailure, ImportReport } from "./api";
 
 export interface ImportToast {
   /** Niveau du toast (`app.toast`) : `error` s'il y a un échec, sinon `warn` s'il y a un avertissement, sinon `info` (annulation seule). */
@@ -39,7 +18,7 @@ export interface ImportToast {
 /** Noms cités au plus dans une liste ; au-delà : « et N autres ». */
 const MAX_NAMES = 3;
 
-const KIND_LABEL: Record<string, string> = {
+const KIND_LABEL: Partial<Record<ErrorKind, string>> = {
   invalidImport: "source refusée",
   io: "erreur disque",
   pathTooLong: "chemin trop long",
@@ -56,14 +35,14 @@ function nameList(names: string[]): string {
   return rest > 0 ? `${shown} et ${rest} ${plural(rest, "autre", "autres")}` : shown;
 }
 
-function failureReason(f: FailedItem): string {
+function failureReason(f: ImportFailure): string {
   const label = KIND_LABEL[f.kind];
   const msg = f.message.trim();
   if (label && msg) return `${label} : ${msg}`;
   return label || msg || "échec";
 }
 
-/** Texte du toast, ou `null` si rien à signaler. */
+/** Texte du toast, ou `null` si rien à signaler (`AttachReport` accepté : même forme). */
 export function importReportToast(r: ImportReport): ImportToast | null {
   const lines: string[] = [];
 

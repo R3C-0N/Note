@@ -44,6 +44,10 @@ pub enum CoreError {
     /// Nom de fichier refusé (vide, réservé, extension interdite…).
     #[error("nom invalide: {0}")]
     InvalidName(String),
+    /// Source d'import refusée (le workspace lui-même, un dossier qui le
+    /// contient ou déjà dedans, lien symbolique ou jonction, nom réservé…).
+    #[error("import refusé: {0}")]
+    InvalidImport(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

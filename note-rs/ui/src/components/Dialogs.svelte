@@ -1,6 +1,7 @@
 <script lang="ts">
   // Confirmation et saisie (promesses de app.confirm / app.prompt) + notifications.
   import { app } from "../lib/app.svelte";
+  import { jobLabel, jobPercent } from "../lib/importJobs";
   import Svg from "./Svg.svelte";
 
   let value = $state("");
@@ -82,6 +83,35 @@
 {/if}
 
 <div class="toasts" aria-live="polite">
+  <!-- Imports en cours : un toast par dépôt, retiré à la fin (le récapitulatif suit). -->
+  {#each app.imports as j (j.dropId)}
+    {@const pct = jobPercent(j)}
+    <div class="toast fadein progress" role="group" aria-live="off" aria-label="Import en cours" data-testid="import-progress" data-drop-id={j.dropId}>
+      <div class="pbody">
+        <span class="pfile" title={j.file ?? undefined}>{jobLabel(j)}</span>
+        <div
+          class="bar"
+          class:indeterminate={pct === null}
+          role="progressbar"
+          aria-label="Progression de l'import"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={pct ?? undefined}
+          aria-valuetext={pct === null ? `en cours${j.file ? ` — ${j.file}` : ""}` : `${pct} %${j.file ? ` — ${j.file}` : ""}`}
+        >
+          <i style:width={pct === null ? undefined : `${pct}%`}></i>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="u btn sm"
+        class:inactive={j.cancelling}
+        aria-disabled={j.cancelling ? "true" : undefined}
+        aria-label={j.file ? `Annuler l'import de « ${j.file} »` : j.count > 1 ? `Annuler l'import de ${j.count} éléments` : "Annuler l'import"}
+        onclick={() => !j.cancelling && void app.cancelImport(j.dropId)}
+        data-testid="import-cancel">Annuler</button>
+    </div>
+  {/each}
   {#each app.toasts as t (t.id)}
     <div class="toast fadein {t.kind}" role="status">
       {#if t.kind !== "info"}<Svg name="warn" size={15} color={t.kind === "error" ? "var(--danger)" : "var(--comment-line)"} />{/if}
@@ -182,7 +212,8 @@
     background: var(--danger);
     color: #fff;
   }
-  .btn:disabled {
+  .btn:disabled,
+  .btn.inactive {
     opacity: 0.45;
     cursor: default;
   }
@@ -209,6 +240,54 @@
   }
   .toast span {
     flex: 1;
+  }
+  .toast.progress {
+    align-items: center;
+    padding: 10px 10px 10px 14px;
+  }
+  .pbody {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .pfile {
+    flex: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bar {
+    position: relative;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+  .bar i {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: 2px;
+    background: var(--accent);
+    transition: width 0.12s linear;
+  }
+  .bar.indeterminate i {
+    width: 35%;
+    animation: import-slide 1.1s ease-in-out infinite;
+  }
+  @keyframes import-slide {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(290%);
+    }
+  }
+  .btn.sm {
+    min-height: 30px;
+    padding: 0 12px;
+    font-size: 13px;
   }
   .x {
     width: 22px;

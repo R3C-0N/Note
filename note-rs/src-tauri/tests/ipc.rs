@@ -115,6 +115,38 @@ fn commands_end_to_end_through_mock_ipc() {
 
     // Argument manquant : erreur de Tauri (pas une AppError).
     assert!(invoke(&webview, "get_page", json!({ "expectedWorkspaceId": id })).is_err());
+
+    // Import (lot 3) : dépôt rangé à la main comme le ferait le handler WebView2.
+    let src = tmp.path().join("sources");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("photo.png"), [1u8, 2, 3]).unwrap();
+    std::fs::write(src.join("Annexe.md"), "annexe").unwrap();
+    let err = invoke(
+        &webview,
+        "import_files",
+        json!({ "expectedWorkspaceId": id, "dropId": "inconnu", "parentId": null, "index": 0, "mode": "copy" }),
+    )
+    .unwrap_err();
+    assert_eq!(err["kind"], "invalidInput", "{err}");
+    assert!(core.drops().insert("d1", vec![src.join("photo.png"), ws_dir.clone()]));
+    let report = invoke(
+        &webview,
+        "import_files",
+        json!({ "expectedWorkspaceId": id, "dropId": "d1", "parentId": null, "index": 0, "mode": "copy" }),
+    )
+    .unwrap();
+    assert_eq!(report["cancelled"], false);
+    assert_eq!(report["imported"][0]["name"], "photo.png");
+    assert_eq!(report["imported"][0]["kind"], "attachment");
+    assert_eq!(report["imported"][0]["warning"], Value::Null);
+    assert_eq!(report["failed"][0]["name"], "Mes notes");
+    assert_eq!(report["failed"][0]["kind"], "invalidImport", "{report}");
+    assert!(core.drops().insert("d2", vec![src.join("Annexe.md")]));
+    let report = invoke(&webview, "attach_files", json!({ "expectedWorkspaceId": id, "dropId": "d2", "pageId": pid, "mode": "move" })).unwrap();
+    assert_eq!(report["links"], json!(["[[Annexe]]"]), "{report}");
+    assert_eq!(report["imported"][0]["kind"], "page");
+    assert!(!src.join("Annexe.md").exists());
+    assert_eq!(invoke(&webview, "cancel_import", json!({ "expectedWorkspaceId": id, "dropId": "d2" })).unwrap(), false);
     core.shutdown();
 }
 
@@ -146,6 +178,16 @@ fn bindings_are_up_to_date() {
         "\"workspace-updated\"",
         "\"shuttingDown\"",
         "\"invalidPath\"",
+        "importFiles",
+        "attachFiles",
+        "cancelImport",
+        "dropId: string",
+        "\"import-progress\"",
+        "importProgress",
+        "\"invalidImport\"",
+        "export type ImportReport",
+        "export type AttachReport",
+        "export type ImportMode",
         "expectedWorkspaceId: string",
         "export type AppError",
     ] {

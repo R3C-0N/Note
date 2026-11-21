@@ -60,6 +60,30 @@ export const commands = {
 	 *  `movePage` / `reorder`, qui acceptent son id.
 	 */
 	deleteAttachment: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("delete_attachment", { expectedWorkspaceId, id }, options)),
+	/**
+	 *  Importe un dépôt de fichiers dans l'arbre (`dropId` rangé par le handler
+	 *  WebView2 ; jamais de chemin venant de la page) : `.md` ⇒ pages, autres
+	 *  fichiers ⇒ pièces jointes, dossiers ⇒ import récursif, sous `parentId` à la
+	 *  position `index`, dans l'ordre du dépôt. `mode` : `copy` (défaut) ou `move`
+	 *  (Maj). Chaque élément à part : `imported` / `failed` (`invalidImport` =
+	 *  source refusée), `cancelled` après `cancelImport`. `dropId` inconnu, expiré
+	 *  ou déjà consommé : `invalidInput` (rien n'est fait). Progression :
+	 *  `import-progress` ; un seul `tree-changed` à la fin.
+	 */
+	importFiles: (expectedWorkspaceId: string, dropId: string, parentId: string | null, index: number, mode: ImportMode, options?: InvokeOptions) => typedError<ImportReport, AppError>(__TAURI_INVOKE("import_files", { expectedWorkspaceId, dropId, parentId, index, mode }, options)),
+	/**
+	 *  Dépôt sur l'éditeur de la page `pageId` : pièces jointes copiées dans le
+	 *  dossier de son `.md` réel (page-dossier : dans son dossier), `.md` ⇒ pages
+	 *  sœurs en dernier ; `links` = liens à insérer au point de dépôt, un par
+	 *  élément importé, dans l'ordre du dépôt. Mêmes règles que `importFiles`.
+	 */
+	attachFiles: (expectedWorkspaceId: string, dropId: string, pageId: string, mode: ImportMode, options?: InvokeOptions) => typedError<AttachReport, AppError>(__TAURI_INVOKE("attach_files", { expectedWorkspaceId, dropId, pageId, mode }, options)),
+	/**
+	 *  Annule l'import `dropId` (fichier en cours abandonné, éléments déjà importés
+	 *  gardés ; en Maj, plus aucune source supprimée) : la commande d'import renvoie
+	 *  un rapport partiel. `true` si un import était en cours.
+	 */
+	cancelImport: (expectedWorkspaceId: string, dropId: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("cancel_import", { expectedWorkspaceId, dropId }, options)),
 	listFavorites: (expectedWorkspaceId: string, options?: InvokeOptions) => typedError<PageMeta[], AppError>(__TAURI_INVOKE("list_favorites", { expectedWorkspaceId }, options)),
 	/**  Bascule l'épingle ; renvoie le nouvel état. */
 	toggleFavorite: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("toggle_favorite", { expectedWorkspaceId, id }, options)),
@@ -103,6 +127,7 @@ export const commands = {
 
 /** Events */
 export const events = {
+	importProgress: makeEvent<ImportProgress, ImportProgress>("import-progress"),
 	pageChanged: makeEvent<PageChanged, PageChanged>("page-changed"),
 	pagesRewritten: makeEvent<PagesRewritten, PagesRewritten>("pages-rewritten"),
 	storeWarning: makeEvent<StoreWarning, StoreWarning>("store-warning"),
@@ -116,6 +141,21 @@ export const events = {
 export type AppError = {
 	kind: ErrorKind,
 	message: string,
+};
+
+/**
+ *  Rapport de `attach_files` : celui de l'import, plus les liens à insérer au
+ *  point de dépôt, un par élément importé, dans l'ordre du dépôt.
+ */
+export type AttachReport = {
+	imported: ImportedItem[],
+	failed: ImportFailure[],
+	cancelled: boolean,
+	/**
+	 *  `![nom](<chemin>)` (image), `[nom](<chemin>)` (autre fichier),
+	 *  `[[Titre]]` (page) ; un par ligne à l'insertion.
+	 */
+	links: string[],
 };
 
 /**  Propriétés d'un noeud « pièce jointe ». */
@@ -241,8 +281,14 @@ export type ErrorKind =
 "indexLocked" | 
 /**  Surveillance du dossier impossible. */
 "watch" | 
-/**  Argument invalide. */
+/**  Argument invalide (dont un `dropId` inconnu, expiré ou déjà consommé). */
 "invalidInput" | 
+/**
+ *  Source d'import refusée (le workspace lui-même, un dossier qui le
+ *  contient ou déjà dedans, lien symbolique ou jonction, nom réservé…) :
+ *  par fichier, dans `failed` du rapport d'import.
+ */
+"invalidImport" | 
 /**  Erreur interne (tâche annulée, panique, ...). */
 "internal";
 
@@ -251,6 +297,61 @@ export type Highlight = {
 	start: number,
 	end: number,
 };
+
+/**  Élément non importé. */
+export type ImportFailure = {
+	/**  Nom source (chemin depuis l'élément déposé pour le contenu d'un dossier). */
+	name: string,
+	/**  `invalidImport` (source refusée), `io`, `unsafeWrite`, `pathTooLong`… */
+	kind: ErrorKind,
+	message: string,
+};
+
+/**  Copie (défaut) ou déplacement (Maj enfoncée au relâché) d'un import. */
+export type ImportMode = "copy" | 
+/**  Copie vérifiée puis suppression de la source, fichier par fichier. */
+"move";
+
+/**
+ *  Progression de la copie d'un fichier importé (`import_files` /
+ *  `attach_files`), en octets. Au plus ~10 par seconde, plus un en fin de
+ *  fichier (`done == total`). Nombres en `f64` : specta refuse les entiers
+ *  64 bits côté TypeScript (exacts jusqu'à 2^53 octets).
+ */
+export type ImportProgress = {
+	workspaceId: string,
+	dropId: string,
+	/**
+	 *  Nom source du fichier (chemin depuis l'élément déposé pour le contenu
+	 *  d'un dossier, ex. `Photos/a.png`).
+	 */
+	file: string,
+	done: number | null,
+	total: number | null,
+};
+
+/**
+ *  Rapport de `import_files` : chaque élément à part, jamais de rollback.
+ *  Annulé (`cancel_import`) : `cancelled`, éléments non traités absents.
+ */
+export type ImportReport = {
+	imported: ImportedItem[],
+	failed: ImportFailure[],
+	cancelled: boolean,
+};
+
+/**  Élément importé (contenu des dossiers déposés compris). */
+export type ImportedItem = {
+	id: string,
+	/**  Nom final (après suffixe de collision), sans le chemin. */
+	name: string,
+	kind: ImportedKind,
+	/**  Ex. « source non supprimée » (Maj : copie réussie, source verrouillée). */
+	warning: string | null,
+};
+
+/**  Nature d'un élément importé. */
+export type ImportedKind = "page" | "attachment" | "folder";
 
 /**  Type de lien interne. */
 export type LinkKind = 
