@@ -141,9 +141,12 @@ export class MarkdownEditor {
       this.opts.onOpenLink(wl.dataset.wiki, "wiki", e.ctrlKey || e.metaKey);
       return true;
     }
+    // Image `![…](…)` : non gérée ici exprès. Le clic place le curseur et montre la syntaxe ;
+    // l'ouverture d'une pièce jointe passe par l'arbre ou un lien texte.
     const ln = el.closest<HTMLElement>(".cm-link");
     if (ln?.dataset.href && e.button === 0 && !/^[a-z]+:/i.test(ln.dataset.href)) {
       e.preventDefault();
+      if (e.detail > 1) return true; // double-clic : une seule ouverture
       this.opts.onOpenLink(ln.dataset.href, "markdown", e.ctrlKey || e.metaKey);
       return true;
     }

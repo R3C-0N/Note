@@ -294,3 +294,23 @@ describe("aperçu des images (mode Riche)", () => {
     expect(ed.view.dom.querySelector("img.cm-md-img")).not.toBeNull();
   });
 });
+
+describe("clic sur un lien (mode Riche)", () => {
+  const click = (ed: MarkdownEditor, detail: number) => {
+    const el = ed.view.dom.querySelector<HTMLElement>(".cm-link");
+    expect(el).not.toBeNull();
+    const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, detail });
+    el!.dispatchEvent(ev);
+    return ev;
+  };
+
+  it("simple clic ⇒ onOpenLink ; double-clic (detail 2) ⇒ ignoré, preventDefault conservé", () => {
+    const opened: string[] = [];
+    const { ed } = make("[b](<doc b.pdf>)" + "\n".repeat(2) + "texte", { onOpenLink: (h) => void opened.push(h) });
+    ed.view.dispatch({ selection: { anchor: ed.text.length } });
+    expect(click(ed, 1).defaultPrevented).toBe(true);
+    expect(opened).toEqual(["<doc b.pdf>"]);
+    expect(click(ed, 2).defaultPrevented).toBe(true);
+    expect(opened).toEqual(["<doc b.pdf>"]);
+  });
+});

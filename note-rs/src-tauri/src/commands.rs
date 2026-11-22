@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tauri::State;
 use uuid::Uuid;
 
+use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
     AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, ImportMode, ImportReport,
@@ -29,11 +30,14 @@ pub type FolderPicker = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 pub struct AppState {
     pub core: Arc<AppCore>,
     pub folder_picker: FolderPicker,
+    /// Ouverture avec l'application système / révélation dans l'Explorateur
+    /// (injectée : `tauri-plugin-opener` en production, enregistreur en test).
+    pub opener: Arc<dyn Opener>,
 }
 
 impl AppState {
-    pub fn new(core: Arc<AppCore>, folder_picker: FolderPicker) -> Self {
-        Self { core, folder_picker }
+    pub fn new(core: Arc<AppCore>, folder_picker: FolderPicker, opener: Arc<dyn Opener>) -> Self {
+        Self { core, folder_picker, opener }
     }
 }
 
@@ -262,6 +266,26 @@ pub async fn rename_attachment(
 #[specta::specta]
 pub async fn delete_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
     blocking(&state, move |c| c.delete_attachment(expected_workspace_id, id)).await
+}
+
+/// Ouvre la pièce jointe `id` avec l'application système. Seulement si son
+/// extension (nom normalisé : points et espaces finaux retirés, minuscules) est
+/// dans la liste blanche de Rust, sinon `invalidInput` : le front propose alors
+/// `revealAttachment`. Id inconnu ou fichier disparu : `notFound`.
+#[tauri::command]
+#[specta::specta]
+pub async fn open_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
+    let opener = Arc::clone(&state.opener);
+    blocking(&state, move |c| c.open_attachment(expected_workspace_id, id, opener.as_ref())).await
+}
+
+/// Ouvre l'Explorateur sur le dossier de la pièce jointe `id`, fichier
+/// sélectionné (toute extension). Id inconnu ou fichier disparu : `notFound`.
+#[tauri::command]
+#[specta::specta]
+pub async fn reveal_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
+    let opener = Arc::clone(&state.opener);
+    blocking(&state, move |c| c.reveal_attachment(expected_workspace_id, id, opener.as_ref())).await
 }
 
 /// Importe un dépôt de fichiers dans l'arbre (`dropId` rangé par le handler

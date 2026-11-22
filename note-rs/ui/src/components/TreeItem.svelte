@@ -73,7 +73,10 @@
     data-attachment=""
     data-drop={hint}
   >
-    <button type="button" class="u name pagebtn" class:root={depth === 0} title={node.title} onclick={() => app.activateAttachment(node.id)}>
+    <!-- Clic / Entrée (detail 0) : ouvrir ou afficher (décision 29). Le 2e clic d'un
+         double-clic (detail 2) est ignoré : une seule ouverture. Le clic qui suit un
+         glisser interne est avalé par le piège de TreeDrag. -->
+    <button type="button" class="u name pagebtn" class:root={depth === 0} title={node.title} onclick={(e) => e.detail <= 1 && void app.activateAttachment(node.id)}>
       <span class="pic" class:wide={depth === 0}><PageIcon icon={fileIcon(node.title)} size={depth === 0 ? 15 : 14} /></span>
       <span class="ell">{node.title}</span>
     </button>

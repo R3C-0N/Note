@@ -61,6 +61,18 @@ export const commands = {
 	 */
 	deleteAttachment: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("delete_attachment", { expectedWorkspaceId, id }, options)),
 	/**
+	 *  Ouvre la pièce jointe `id` avec l'application système. Seulement si son
+	 *  extension (nom normalisé : points et espaces finaux retirés, minuscules) est
+	 *  dans la liste blanche de Rust, sinon `invalidInput` : le front propose alors
+	 *  `revealAttachment`. Id inconnu ou fichier disparu : `notFound`.
+	 */
+	openAttachment: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("open_attachment", { expectedWorkspaceId, id }, options)),
+	/**
+	 *  Ouvre l'Explorateur sur le dossier de la pièce jointe `id`, fichier
+	 *  sélectionné (toute extension). Id inconnu ou fichier disparu : `notFound`.
+	 */
+	revealAttachment: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("reveal_attachment", { expectedWorkspaceId, id }, options)),
+	/**
 	 *  Importe un dépôt de fichiers dans l'arbre (`dropId` rangé par le handler
 	 *  WebView2 ; jamais de chemin venant de la page) : `.md` ⇒ pages, autres
 	 *  fichiers ⇒ pièces jointes, dossiers ⇒ import récursif, sous `parentId` à la

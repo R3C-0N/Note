@@ -248,6 +248,10 @@ mod tests {
         assert!(can_open("Photo.PNG"));
         assert!(can_open("rapport.pdf. . "));
         assert!(can_open("a.b.docx"));
+        assert!(can_open("x.PDF "));
+        assert!(!can_open("x.exe."));
+        assert!(!can_open("x.exe "));
+        assert!(!can_open("x.pdf.exe"));
         assert!(!can_open("dessin.svg"));
         assert!(!can_open("page.html"));
         assert!(!can_open("macro.docm"));

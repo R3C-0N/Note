@@ -7,6 +7,7 @@
 //! - contrat TypeScript généré par tauri-specta dans `note-rs/bindings/bindings.ts`
 //!   (`cargo run -p note-app --features export-bindings --bin export-bindings`).
 
+pub mod attachments;
 pub mod commands;
 pub mod config;
 pub mod drops;
@@ -57,6 +58,8 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::delete_page,
             commands::rename_attachment,
             commands::delete_attachment,
+            commands::open_attachment,
+            commands::reveal_attachment,
             commands::import_files,
             commands::attach_files,
             commands::cancel_import,
@@ -129,6 +132,24 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        // Aperçu des images des pages (`http://noteatt.localhost/<W>/<chemin>`) :
+        // lecture disque hors du fil de l'interface, au plus
+        // `MAX_CONCURRENT_PREVIEWS` à la fois (le jeton est obtenu avant
+        // d'occuper un fil bloquant) ; GET seulement, tout refus donne un 404.
+        .register_asynchronous_uri_scheme_protocol(attachments::SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _permit = attachments::preview_permit().await;
+                let response = tauri::async_runtime::spawn_blocking(move || {
+                    attachments::handle_request(request.method(), request.uri().path(), |path| {
+                        app.try_state::<AppState>().and_then(|state| state.core.preview_attachment(path))
+                    })
+                })
+                .await
+                .unwrap_or_else(|_| attachments::preview_response(None));
+                responder.respond(response);
+            });
+        })
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app);
@@ -139,7 +160,9 @@ pub fn run() {
                 use tauri_plugin_dialog::DialogExt;
                 handle.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok())
             });
-            app.manage(AppState::new(Arc::clone(&core), picker));
+            // Ouverture / révélation des pièces jointes : `tauri-plugin-opener`
+            // appelé côté Rust seulement (plugin non enregistré, aucune permission front).
+            app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(attachments::SystemOpener)));
             // Fichiers déposés depuis l'Explorateur : chemins rangés sous un `dropId`.
             #[cfg(windows)]
             webview_drop::install(app, Arc::clone(&core));

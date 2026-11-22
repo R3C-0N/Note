@@ -17,6 +17,7 @@ import type { DropSlot, WsDropPlan } from "./dnd";
 import { type DropMode, newDropId, postDroppedFiles } from "./fileDrop";
 import { type ImportJob, applyProgress, newJob } from "./importJobs";
 import { importReportToast } from "./importReport";
+import { linkedFileName } from "./linkTarget";
 import type { EditorMode } from "./markdown/editor";
 
 export interface Toast {
@@ -556,9 +557,22 @@ class AppState {
     if (!W) return;
     try {
       const target = await call(commands.resolveLink(W, fromId, raw));
+      const file = linkedFileName(raw);
       if (target) {
+        // Cible inconnue de l'arbre local (fichier ajouté depuis) : arbre relu d'abord.
+        if (!this.index.has(target)) {
+          await this.refreshTree();
+          if (this.W !== W) return; // workspace changé pendant la relecture
+        }
+        // Pièce jointe (décision 29) : ouverte ou affichée, jamais en onglet ni panneau.
+        if (this.isAttachment(target) || (file && !this.index.has(target))) return this.activateAttachment(target);
         if (newTab) this.openPage(target);
         else this.openPane(column, target);
+        return;
+      }
+      // Fichier (extension autre que .md) absent : pas de page à créer.
+      if (file) {
+        this.toast("error", `Fichier introuvable : ${file}`);
         return;
       }
       const title = raw.replace(/^\[\[|\]\]$/g, "").split("|")[0].split("#")[0].replace(/\.md$/i, "").trim();
@@ -895,12 +909,68 @@ class AppState {
 
   // ================================================================ pièces jointes
   /**
-   * Clic sur une pièce jointe de l'arbre. Point d'extension du lot 5b
-   * (décision 29) : ouvrir avec l'application système si `attachment.canOpen`,
-   * sinon l'afficher dans l'Explorateur. Sans effet pour l'instant.
+   * Clic sur une pièce jointe (arbre ou lien dans l'éditeur ; lot 5b,
+   * décision 29) : ouverte avec l'application système si `attachment.canOpen`,
+   * sinon affichée dans l'Explorateur.
    */
-  activateAttachment(id: string): void {
-    void id;
+  async activateAttachment(id: string): Promise<void> {
+    const info = this.index.get(id)?.attachment;
+    // Nœud inconnu de l'arbre local (lien vers une pièce jointe pas encore relue) :
+    // on tente l'ouverture, le backend fait foi (repli sur l'Explorateur si refusée).
+    // Verrou par id : un double-clic ne lance pas l'application deux fois.
+    if (this.attachmentBusy.has(id)) return;
+    this.attachmentBusy.add(id);
+    try {
+      if (info && !info.canOpen) return await this.revealAttachment(id);
+      return await this.openAttachment(id);
+    } finally {
+      this.attachmentBusy.delete(id);
+    }
+  }
+
+  private attachmentBusy = new Set<string>();
+
+  /**
+   * Ouvre la pièce jointe avec l'application système. Extension hors liste
+   * blanche ou chemin refusé (`invalidInput`) : repli sur l'Explorateur
+   * (décision 29) ; autres erreurs ⇒ toast.
+   */
+  async openAttachment(id: string): Promise<void> {
+    const W = this.W;
+    if (!W) return;
+    try {
+      await call(commands.openAttachment(W, id));
+    } catch (e) {
+      if (isKind(e, "invalidInput")) return this.revealAttachment(id);
+      await this.attachmentError(id, e, "ouvrir");
+    }
+  }
+
+  /** Affiche la pièce jointe dans l'Explorateur (fichier sélectionné). */
+  async revealAttachment(id: string): Promise<void> {
+    const W = this.W;
+    if (!W) return;
+    try {
+      await call(commands.revealAttachment(W, id));
+    } catch (e) {
+      await this.attachmentError(id, e, "afficher");
+    }
+  }
+
+  /**
+   * Erreur d'ouverture / d'affichage : fichier disparu ⇒ toast et arbre relu ;
+   * échec du système (`io`) ⇒ toast explicite ; le reste ⇒ `handle`.
+   */
+  private async attachmentError(id: string, e: unknown, verb: "ouvrir" | "afficher") {
+    const name = this.meta(id)?.title ?? "pièce jointe";
+    if (isKind(e, "notFound")) {
+      this.toast("error", `Fichier introuvable : ${name}`);
+      await this.refreshTree();
+    } else if (isKind(e, "io")) {
+      this.toast("error", `Impossible d'${verb} « ${name} » : ${e instanceof Error ? e.message : String(e)}`);
+    } else {
+      this.handle(e);
+    }
   }
 
   /**

@@ -2,9 +2,10 @@
 //! commande est invoquée comme le ferait le front (nom snake_case, arguments
 //! camelCase, erreur `{ kind, message }`), puis contrôle des bindings TypeScript.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use note_app_lib::attachments::Opener;
 use note_app_lib::commands::{AppState, FolderPicker};
 use note_app_lib::events::{AppEvent, EventSink, NoopSink, TauriSink, TreeChanged};
 use note_app_lib::state::AppCore;
@@ -30,6 +31,21 @@ fn invoke(webview: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Resul
     .map(|b| b.deserialize::<Value>().unwrap())
 }
 
+/// Opener simulé : enregistre les appels, n'ouvre rien.
+#[derive(Default)]
+struct RecordingOpener(Mutex<Vec<(&'static str, PathBuf)>>);
+
+impl Opener for RecordingOpener {
+    fn open(&self, path: &Path) -> Result<(), String> {
+        self.0.lock().unwrap().push(("open", path.to_path_buf()));
+        Ok(())
+    }
+    fn reveal(&self, path: &Path) -> Result<(), String> {
+        self.0.lock().unwrap().push(("reveal", path.to_path_buf()));
+        Ok(())
+    }
+}
+
 #[test]
 fn commands_end_to_end_through_mock_ipc() {
     let tmp = tempfile::tempdir().unwrap();
@@ -44,7 +60,8 @@ fn commands_end_to_end_through_mock_ipc() {
         .unwrap();
     // `setup` ne s'exécute qu'au `run` avec le runtime simulé : état géré directement.
     let core = Arc::new(AppCore::new(cfg, Arc::new(NoopSink)));
-    app.manage(AppState::new(Arc::clone(&core), picker));
+    let opener = Arc::new(RecordingOpener::default());
+    app.manage(AppState::new(Arc::clone(&core), picker, opener.clone()));
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
     assert_eq!(invoke(&webview, "list_workspaces", json!({})).unwrap(), json!([]));
@@ -147,7 +164,28 @@ fn commands_end_to_end_through_mock_ipc() {
     assert_eq!(report["imported"][0]["kind"], "page");
     assert!(!src.join("Annexe.md").exists());
     assert_eq!(invoke(&webview, "cancel_import", json!({ "expectedWorkspaceId": id, "dropId": "d2" })).unwrap(), false);
+
+    // Ouverture / révélation (lot 5a) : par id, jamais par chemin.
+    let att = report_id(&invoke(&webview, "get_tree", json!({ "expectedWorkspaceId": id })).unwrap(), "photo.png");
+    assert_eq!(invoke(&webview, "open_attachment", json!({ "expectedWorkspaceId": id, "id": att })).unwrap(), Value::Null);
+    assert_eq!(invoke(&webview, "reveal_attachment", json!({ "expectedWorkspaceId": id, "id": att })).unwrap(), Value::Null);
+    {
+        let calls = opener.0.lock().unwrap();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!((calls[0].0, calls[1].0), ("open", "reveal"));
+        assert!(calls[0].1.ends_with("photo.png") && calls[0].1 == calls[1].1, "{calls:?}");
+    }
+    let err = invoke(&webview, "open_attachment", json!({ "expectedWorkspaceId": id, "id": pid })).unwrap_err();
+    assert_eq!(err["kind"], "notFound", "{err}");
+    let err = invoke(&webview, "reveal_attachment", json!({ "expectedWorkspaceId": nobody, "id": att })).unwrap_err();
+    assert_eq!(err["kind"], "workspaceChanged", "{err}");
+    assert_eq!(opener.0.lock().unwrap().len(), 2);
     core.shutdown();
+}
+
+/// Id du noeud nommé `title` dans l'arbre (racine seulement).
+fn report_id(tree: &Value, title: &str) -> Value {
+    tree.as_array().unwrap().iter().find(|n| n["title"] == title).unwrap_or_else(|| panic!("{title} absent : {tree}"))["id"].clone()
 }
 
 /// Les bindings versionnés doivent correspondre au code.

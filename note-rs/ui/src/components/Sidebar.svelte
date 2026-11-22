@@ -3,6 +3,7 @@
   import { untrack } from "svelte";
   import { app } from "../lib/app.svelte";
   import type { TreeNode } from "../lib/api";
+  import { attachmentMenu } from "../lib/attachmentMenu";
   import { modeOf } from "../lib/fileDrop";
   import { fileIcon } from "../lib/fileIcon";
   import { shortAgo } from "../lib/time";
@@ -83,12 +84,13 @@
       menu = {
         x: e.clientX,
         y: e.clientY,
-        items: [
-          { label: "Renommer…", action: () => app.renameAttachmentPrompt(n.id) },
-          { label: "Déplacer vers", submenu: moveSubmenu(n) },
-          { separator: true, label: "" },
-          { label: "Supprimer…", danger: true, action: () => app.removeAttachment(n.id) },
-        ],
+        items: attachmentMenu(n.attachment, {
+          open: () => void app.openAttachment(n.id),
+          reveal: () => void app.revealAttachment(n.id),
+          rename: () => void app.renameAttachmentPrompt(n.id),
+          remove: () => void app.removeAttachment(n.id),
+          moveTargets: moveSubmenu(n),
+        }),
       };
       return;
     }

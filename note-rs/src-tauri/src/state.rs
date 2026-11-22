@@ -39,10 +39,11 @@ use std::time::{Duration, Instant};
 
 use note_core::{
     FsPageStore, ImportControl, ImportDest, PageStore, StoreOptions, WatchEvent, WatchOptions, Workspace, WorkspaceWatcher,
-    init_workspace, is_workspace, load_workspace, read_workspace, update_workspace,
+    can_open, init_workspace, is_workspace, load_workspace, read_workspace, update_workspace,
 };
 use uuid::Uuid;
 
+use crate::attachments::{Opener, PathRefusal, Preview, checked_canonical, display_path, parse_preview_path, read_preview};
 use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntry};
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
@@ -274,6 +275,13 @@ fn non_empty(value: &str, what: &str) -> AppResult<String> {
 
 fn unknown_workspace(id: Uuid) -> AppError {
     AppError::new(ErrorKind::UnknownWorkspace, format!("workspace inconnu : {id}"))
+}
+
+fn not_openable(name: &str) -> AppError {
+    AppError::new(
+        ErrorKind::InvalidInput,
+        format!("« {name} » ne s'ouvre pas depuis l'application : utiliser « Afficher dans l'Explorateur »"),
+    )
 }
 
 fn workspace_changed(expected: Uuid, actual: Option<Uuid>) -> AppError {
@@ -1019,6 +1027,70 @@ impl AppCore {
 
     pub fn delete_attachment(&self, ws: Uuid, id: Uuid) -> AppResult<()> {
         self.mutate(ws, true, |s| s.delete_attachment(id))
+    }
+
+    /// Chemin vérifié de la pièce jointe `id` du workspace actif `ws` : chemin
+    /// canonisé sous la racine canonisée, sans composant masqué (décisions 15
+    /// et 26), sans préfixe verbatim. `open` : extension (nom normalisé, nom
+    /// enregistré **et** nom canonique) dans la liste blanche d'ouverture, sinon
+    /// `invalidInput`. Id inconnu ou fichier disparu : `notFound` ; chemin qui
+    /// sort de la racine ou masqué : `invalidInput`.
+    fn attachment_path(&self, ws: Uuid, id: Uuid, open: bool) -> AppResult<PathBuf> {
+        self.with_active(ws, |active| {
+            let att = active.store.get_attachment(id)?;
+            if open && !can_open(&att.name) {
+                return Err(not_openable(&att.name));
+            }
+            let segments: Vec<&str> = att.relative_path.split('/').filter(|c| !c.is_empty()).collect();
+            let canon = checked_canonical(active.store.root(), &segments).map_err(|r| match r {
+                PathRefusal::Missing => AppError::new(ErrorKind::NotFound, format!("pièce jointe introuvable : {}", att.relative_path)),
+                PathRefusal::Forbidden => {
+                    AppError::new(ErrorKind::InvalidInput, format!("chemin refusé pour la pièce jointe : {}", att.relative_path))
+                }
+            })?;
+            if open && !canon.file_name().is_some_and(|n| can_open(&n.to_string_lossy())) {
+                return Err(not_openable(&att.name));
+            }
+            Ok(display_path(&canon))
+        })
+    }
+
+    /// Ouvre la pièce jointe `id` avec l'application système (décisions 15 et
+    /// 29) si son extension est dans la liste blanche, sinon `invalidInput`.
+    /// L'appel à `opener` se fait hors du verrou du workspace.
+    pub fn open_attachment(&self, ws: Uuid, id: Uuid, opener: &dyn Opener) -> AppResult<()> {
+        let path = self.attachment_path(ws, id, true)?;
+        opener.open(&path).map_err(|e| AppError::new(ErrorKind::Io, format!("ouverture impossible : {e}")))
+    }
+
+    /// Ouvre l'Explorateur sur le dossier de la pièce jointe `id`, fichier
+    /// sélectionné (toute extension).
+    pub fn reveal_attachment(&self, ws: Uuid, id: Uuid, opener: &dyn Opener) -> AppResult<()> {
+        let path = self.attachment_path(ws, id, false)?;
+        opener.reveal(&path).map_err(|e| AppError::new(ErrorKind::Io, format!("affichage dans l'Explorateur impossible : {e}")))
+    }
+
+    /// Protocole `noteatt` : image désignée par le chemin d'URL `uri_path`
+    /// (`/<workspaceId>/<segments encodés>`), lue seulement si `workspaceId`
+    /// est le workspace **actif** et que le chemin passe toutes les
+    /// vérifications de [`read_preview`]. `None` ⇒ 404. Ne déclenche aucune
+    /// ouverture de workspace : un workspace pas encore ouvert donne 404.
+    ///
+    /// `active` n'est tenu que le temps de copier la racine : la lecture (jusqu'à
+    /// 64 Mio) se fait **hors** du verrou et ne retarde ni une bascule ni la
+    /// fermeture. Une requête lancée juste avant une bascule peut donc encore
+    /// lire dans l'ancienne racine, avec toutes les vérifications de
+    /// [`read_preview`] : jamais un fichier de l'autre workspace.
+    pub fn preview_attachment(&self, uri_path: &str) -> Option<Preview> {
+        let (ws, segments) = parse_preview_path(uri_path)?;
+        if self.ensure_running().is_err() {
+            return None;
+        }
+        let root = {
+            let guard = read(&self.active);
+            guard.as_ref().filter(|a| a.id == ws)?.store.root().to_path_buf()
+        };
+        read_preview(&root, &segments)
     }
 
     pub fn favorites(&self, ws: Uuid) -> AppResult<Vec<PageMeta>> {

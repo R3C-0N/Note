@@ -41,8 +41,18 @@ note-search = { path = "../crates/note-search" }
 
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+# Ouverture d'une pièce jointe avec l'application système et « Afficher dans
+# l'Explorateur » : fonctions libres `open_path` / `reveal_item_in_dir` appelées
+# côté Rust seulement. Plugin **non enregistré** (`.plugin(...)` absent) : aucune
+# commande ni permission `opener:*` exposée au front.
+tauri-plugin-opener = "2"
 # Une seule instance (l'index tantivy d'un workspace n'a qu'un écrivain).
 tauri-plugin-single-instance = "2"
+# Chemin passé à l'application système : préfixe `\\?\` retiré seulement si la
+# forme Win32 désigne le même fichier. Version déjà tirée par tauri.
+dunce = "1.0.5"
+# Sémaphore des lectures d'aperçu `noteatt` (runtime déjà fourni par tauri).
+tokio = { version = "1", features = ["sync"] }
 
 # Contrat TypeScript. Versions épinglées (`=`) : specta v2 est encore en RC.
 specta = { version = "=2.0.0-rc.28", features = ["derive", "uuid", "chrono"] }
@@ -60,6 +70,9 @@ thiserror.workspace = true
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
 windows-core = "0.62"
+# `GetFinalPathNameByHandleW` : revérification du fichier réellement ouvert par
+# l'aperçu `noteatt`. Version déjà présente dans Cargo.lock.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile.workspace = true
