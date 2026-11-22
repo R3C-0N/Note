@@ -209,6 +209,15 @@
       const tree = unwrap(await call("get_tree", { expectedWorkspaceId: W }), "get_tree");
       return ok(r.status === "error" && r.error.kind === "workspaceChanged" && !tree.some((n) => n.title === "Ne doit pas exister"), r);
     });
+    await step("erreur typée : importFiles / attachFiles avec un dropId inconnu ⇒ invalidInput (rien n'est importé)", async () => {
+      const before = JSON.stringify(unwrap(await call("get_tree", { expectedWorkspaceId: W }), "get_tree"));
+      const dropId = "e2e-inconnu-0001";
+      const imp = await call("import_files", { expectedWorkspaceId: W, dropId, parentId: null, index: 0, mode: "copy" });
+      const att = await call("attach_files", { expectedWorkspaceId: W, dropId, pageId: ctx.q3.id, mode: "move" });
+      const after = JSON.stringify(unwrap(await call("get_tree", { expectedWorkspaceId: W }), "get_tree"));
+      return ok(imp.status === "error" && imp.error.kind === "invalidInput" && att.status === "error" && att.error.kind === "invalidInput" && before === after,
+        { importFiles: imp, attachFiles: att, treeUnchanged: before === after });
+    });
     await step("préparation suppression : dossier « Archive » + page « Old note »", async () => {
       ctx.archive = unwrap(await call("create_folder", { expectedWorkspaceId: W, parentId: null, title: "Archive" }), "create_folder");
       ctx.oldNote = unwrap(await call("create_page", { expectedWorkspaceId: W, parentId: ctx.archive.id, title: "Old note" }), "create_page");

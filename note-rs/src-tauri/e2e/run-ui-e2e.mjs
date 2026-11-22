@@ -7,9 +7,11 @@
 //
 // La configuration de l'utilisateur (%APPDATA% / %LOCALAPPDATA%\com.noteapp.desktop)
 // est mise de côté puis restaurée ; aucun process note-app ne reste. Code 0 si tout passe.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { CONFIG_DIRS, Cdp, NOTE_RS, build, closeApp, configGuard, findPageTarget, launch, log, noteAppPids, rmRetry, sleep, waitUiReady } from "./lib.mjs";
 
 const args = process.argv.slice(2);
@@ -22,6 +24,8 @@ const RUN_DIR = path.join(os.tmpdir(), `note-ui-e2e-${STAMP}`);
 const WS1 = path.join(RUN_DIR, "Notes perso");
 const WS2 = path.join(RUN_DIR, "Travail");
 const SHOTS = path.resolve(opt("--shots") || path.join(RUN_DIR, "captures"));
+// Fichiers « de l'Explorateur » déposés par les scénarios d'import (dossier temporaire du run).
+const SRC = path.join(RUN_DIR, "sources");
 
 const results = [];
 function record(phase, name, ok, detail) {
@@ -212,6 +216,52 @@ async function waitDisk(pred, timeoutMs = 6000) {
     if (v || Date.now() > end) return v;
     await sleep(150);
   }
+}
+
+// ---------------------------------------------------------------- dépôt de fichiers (Explorateur simulé)
+/** PNG valide w×h d'une seule couleur (décodable par la WebView : `naturalWidth` = w). */
+function png(w, h, [r, g, b]) {
+  const chunk = (type, data) => {
+    const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(td) >>> 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; // 8 bits par canal
+  ihdr[9] = 2; // RVB
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw.set([r, g, b], y * (w * 3 + 1) + 1 + x * 3);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+/** Mêmes octets (les deux fichiers existent). */
+const sameBytes = (a, b) => fs.existsSync(a) && fs.existsSync(b) && fs.readFileSync(a).equals(fs.readFileSync(b));
+const lf = (s) => s.replace(/\r\n/g, "\n");
+
+/**
+ * Dépôt de fichiers de l'Explorateur simulé par CDP `Input.dispatchDragEvent`
+ * (`data.files` = chemins absolus : la WebView2 en fait de vrais
+ * `ICoreWebView2File`, lus par le handler Rust). dragEnter, dragOver répétés
+ * pendant `hold` ms (dépliage au survol), `during()` puis drop au même point.
+ * `modifiers` 8 = Maj (déplacer).
+ */
+async function dropFiles(p, files, { modifiers = 0, hold = 0, during = null } = {}) {
+  const data = { items: [], files, dragOperationsMask: 1 | 16 };
+  const drag = (type) => cdp.send("Input.dispatchDragEvent", { type, x: p.x, y: p.y, data, modifiers }, 15000);
+  await drag("dragEnter");
+  const end = Date.now() + hold;
+  do {
+    await drag("dragOver");
+    await sleep(60);
+  } while (Date.now() < end);
+  const r = during ? await during() : undefined;
+  await drag("drop");
+  await sleep(300);
+  return r;
 }
 
 // ---------------------------------------------------------------- contenu de démonstration
@@ -969,12 +1019,324 @@ async function scenario(child) {
     return { ok: v && f, detail: { pane: v, file: !!f } };
   });
 
+  await importScenarios(step, ids);
+
   // Dernière frappe, fenêtre fermée tout de suite : l'autosave en attente doit partir (onCloseRequested).
   await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
   await key("End", CTRL);
   await type(" Fin.");
   const pendingAtClose = await ev(`document.querySelector(${J(MAIN)}).dataset.saveState`);
   return { pendingAtClose, before: body(q3File).body };
+}
+
+// ---------------------------------------------------------------- import de fichiers (lot 6)
+// Dépôts simulés par CDP `Input.dispatchDragEvent` (vrais `ICoreWebView2File`,
+// transport `note-drop:<id>` puis commande d'import) ; sources dans `SRC`
+// (dossier temporaire du run), vérifications sur le disque. `openAttachment` /
+// `revealAttachment` ne sont jamais déclenchés : un clic qui atteindrait une
+// pièce jointe de l'arbre est bloqué et compté (il lancerait une application).
+async function importScenarios(step, ids) {
+  const src = (...p) => path.join(SRC, ...p);
+  const ws1 = (...p) => path.join(WS1, ...p);
+  const W = ids.W;
+  const visible = (t) => `!!${treeRow(t)}`;
+  const toasts = () => ev(`[...document.querySelectorAll('[role="status"]')].map((t) => t.textContent.trim())`);
+  const closeToasts = async () => {
+    for (let i = 0; i < 6; i++) {
+      const p = await center(`document.querySelector('[aria-label="Fermer la notification"]')`);
+      if (!p) break;
+      await clickAt(p, { wait: 150 });
+    }
+  };
+  const ensureExpanded = async (title, open) => {
+    const sel = `document.querySelector('.row[data-node="${title}"] .name')`;
+    if ((await ev(`${sel}.getAttribute("aria-expanded")`)) !== String(open)) await click(sel);
+    await waitFor(`${sel}.getAttribute("aria-expanded") === "${open}"`);
+    await sleep(400);
+  };
+
+  // Sources « de l'Explorateur ».
+  const PDF = Buffer.concat([Buffer.from("%PDF-1.4\n"), crypto.randomBytes(300 * 1024)]);
+  const MOVED = Buffer.from("Fichier à déplacer (Maj).\r\n", "utf8");
+  fs.mkdirSync(src("Lot", "Sous"), { recursive: true });
+  fs.writeFileSync(src("rapport.pdf"), PDF);
+  fs.writeFileSync(src("Compte rendu.md"), "# Compte rendu\n\nImporté depuis l'Explorateur.\n");
+  fs.writeFileSync(src("deplace.txt"), MOVED);
+  fs.writeFileSync(src("Lot", "_index.md"), "Présentation du lot.\n");
+  fs.writeFileSync(src("Lot", "a.txt"), "contenu a\n");
+  fs.writeFileSync(src("Lot", "~$verrou.docx"), "verrou Office");
+  fs.writeFileSync(src("Lot", "Sous", "b.md"), "Sous-page du lot.\n");
+  fs.writeFileSync(src("~$x.docx"), "verrou Office");
+  fs.writeFileSync(src("photo.png"), png(40, 30, [220, 40, 40]));
+  fs.writeFileSync(src("notes.txt"), "notes jointes\n");
+  fs.writeFileSync(src("schema.png"), png(64, 48, [40, 90, 220]));
+
+  // Garde : un clic sur une ligne de pièce jointe ne doit jamais arriver (il l'ouvrirait).
+  // En capture sur `document` : APRÈS le piège à clic de TreeDrag (capture sur `window`).
+  await ev(`(() => { if (window.__attClicks) return; window.__attClicks = [];
+    document.addEventListener("click", (e) => { const r = e.target instanceof Element ? e.target.closest(".row[data-attachment]") : null;
+      if (r) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); window.__attClicks.push(r.dataset.node); } }, true); })()`);
+
+  // Préparation par l'IPC : dossier « Classeur » (une page dedans) et page « Galerie » à la racine.
+  const GAL_BODY = "Ligne un\nLigne deux\nLigne trois\n";
+  const prep = await ev(`(async () => {
+    const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+    const W = ${J(W)};
+    const classeur = await inv("create_folder", { expectedWorkspaceId: W, parentId: null, title: "Classeur" });
+    await inv("create_page", { expectedWorkspaceId: W, parentId: classeur.id, title: "Sommaire" });
+    const gal = await inv("create_page", { expectedWorkspaceId: W, parentId: null, title: "Galerie" });
+    await inv("update_content", { expectedWorkspaceId: W, id: gal.id, content: ${J(GAL_BODY)} });
+    return { classeur: classeur.id, galerie: gal.id };
+  })()`);
+  await waitFor(`${visible("Classeur")} && ${visible("Galerie")}`, 8000);
+  const galFile = ws1("Galerie.md");
+
+  await step("import : importFiles avec un dropId inconnu (IPC de la page) ⇒ invalidInput, rien d'importé", async () => {
+    const r = await ev(`window.__TAURI_INTERNALS__.invoke("import_files", { expectedWorkspaceId: ${J(W)}, dropId: "e2e-ui-inconnu", parentId: null, index: 0, mode: "copy" }).then(() => ({ resolved: true }), (e) => e)`);
+    return { ok: r && r.kind === "invalidInput", detail: r };
+  });
+
+  await step("import : « rapport.pdf » + « Compte rendu.md » déposés DANS « Classeur » replié ⇒ déplié ~400 ms après la première indication « dedans » ; copie à l'octet près, sources gardées ; .md ⇒ page (frontmatter complété) dans l'arbre", async () => {
+    await ensureExpanded("Classeur", false);
+    await closeToasts();
+    await ev(`(() => {
+      const row = document.querySelector('.row[data-node="Classeur"]'), name = row.querySelector(".name");
+      const t = (window.__unfold2 = { inside: null, expanded: null, expandedAtInside: null });
+      const look = () => {
+        if (t.inside === null && row.dataset.drop === "inside") { t.inside = performance.now(); t.expandedAtInside = name.getAttribute("aria-expanded") === "true"; }
+        if (t.expanded === null && name.getAttribute("aria-expanded") === "true") t.expanded = performance.now();
+        if (t.inside !== null && t.expanded !== null) mo.disconnect();
+      };
+      const mo = new MutationObserver(look);
+      mo.observe(row, { attributes: true, attributeFilter: ["data-drop"] });
+      mo.observe(name, { attributes: true, attributeFilter: ["aria-expanded"] });
+    })()`);
+    const p = await stableTreePoint("Classeur", "inside");
+    const hint = await dropFiles(p, [src("rapport.pdf"), src("Compte rendu.md")], {
+      hold: 900, during: () => ev(`document.querySelector('.row[data-node="Classeur"]')?.dataset.drop`),
+    });
+    const t = await waitFor(`(() => { const t = window.__unfold2; return t.inside !== null && t.expanded !== null ? t : null; })()`, 3000);
+    const unfoldMs = t ? Math.round(t.expanded - t.inside) : null;
+    const md = ws1("Classeur", "Compte rendu.md");
+    const copied = await waitDisk(() => sameBytes(src("rapport.pdf"), ws1("Classeur", "rapport.pdf")) && fs.existsSync(md), 10000);
+    const page = fs.existsSync(md) ? body(md) : { fm: "", body: "" };
+    const fmOk = /^id:\s*\S+/m.test(page.fm) && /^sortOrder:/m.test(page.fm) && /^createdAt:/m.test(page.fm);
+    const tree = await waitFor(`${visible("rapport.pdf")} && ${visible("Compte rendu")}`, 8000);
+    const kept = fs.existsSync(src("rapport.pdf")) && fs.existsSync(src("Compte rendu.md"));
+    return {
+      ok: hint === "inside" && t && t.expandedAtInside === false && unfoldMs >= 350 && unfoldMs < 1500 && !!copied && fmOk && lf(page.body).includes("Importé depuis l'Explorateur.") && tree && kept,
+      detail: { hint, unfoldMs, expandedAtInside: t?.expandedAtInside, copied: !!copied, fmOk, body: page.body.slice(0, 80), tree, sourcesKept: kept, toasts: await toasts() },
+    };
+  });
+
+  await step("import : « deplace.txt » déposé avec Maj (modifiers 8) ⇒ déplacé : copie identique dans « Classeur », source supprimée", async () => {
+    await closeToasts();
+    const p = await stableTreePoint("Classeur", "inside");
+    await dropFiles(p, [src("deplace.txt")], { modifiers: 8 });
+    const dst = ws1("Classeur", "deplace.txt");
+    const done = await waitDisk(() => fs.existsSync(dst) && fs.readFileSync(dst).equals(MOVED) && !fs.existsSync(src("deplace.txt")), 10000);
+    const tree = await waitFor(visible("deplace.txt"), 8000);
+    return { ok: !!done && tree, detail: { exact: fs.existsSync(dst) && fs.readFileSync(dst).equals(MOVED), sourceGone: !fs.existsSync(src("deplace.txt")), tree, toasts: await toasts() } };
+  });
+
+  await step("import : dossier « Lot » déposé ⇒ import récursif : _index.md repris (dossier-page), sous-dossier avec _index.md créé, .md ⇒ pages, autre fichier copié, ~$verrou ignoré sans bruit ; source gardée", async () => {
+    await closeToasts();
+    const p = await stableTreePoint("Classeur", "inside");
+    await dropFiles(p, [src("Lot")]);
+    const idx = ws1("Classeur", "Lot", "_index.md");
+    const ok = await waitDisk(() => fs.existsSync(idx) && fs.existsSync(ws1("Classeur", "Lot", "Sous", "b.md")) && sameBytes(src("Lot", "a.txt"), ws1("Classeur", "Lot", "a.txt")), 10000);
+    const lot = fs.existsSync(idx) ? body(idx) : { fm: "", body: "" };
+    const sousIdx = ws1("Classeur", "Lot", "Sous", "_index.md");
+    const sous = fs.existsSync(sousIdx) ? body(sousIdx) : { fm: "" };
+    const b = fs.existsSync(ws1("Classeur", "Lot", "Sous", "b.md")) ? body(ws1("Classeur", "Lot", "Sous", "b.md")) : { fm: "", body: "" };
+    const noLock = !fs.existsSync(ws1("Classeur", "Lot", "~$verrou.docx"));
+    const tree = await waitFor(visible("Lot"), 8000);
+    await sleep(500);
+    const t = await toasts();
+    const silent = !t.some((x) => x.includes("verrou"));
+    const kept = fs.existsSync(src("Lot", "_index.md")) && fs.existsSync(src("Lot", "Sous", "b.md"));
+    return {
+      ok: !!ok && /^isFolder:\s*true/m.test(lot.fm) && /^id:\s*\S+/m.test(lot.fm) && lf(lot.body).includes("Présentation du lot.") &&
+        /^isFolder:\s*true/m.test(sous.fm) && /^id:\s*\S+/m.test(b.fm) && lf(b.body).includes("Sous-page du lot.") && noLock && tree && silent && kept,
+      detail: { files: !!ok, lotFm: lot.fm, lotBody: lot.body.slice(0, 60), sousFm: sous.fm, bBody: b.body.slice(0, 40), noLock, tree, silent, sourceKept: kept, toasts: t },
+    };
+  });
+
+  await step("import : « rapport.pdf » déposé une 2e fois ⇒ collision ⇒ « rapport (2).pdf » (octets identiques), l'existant intact", async () => {
+    await closeToasts();
+    const p = await stableTreePoint("Classeur", "inside");
+    await dropFiles(p, [src("rapport.pdf")]);
+    const ok = await waitDisk(() => sameBytes(src("rapport.pdf"), ws1("Classeur", "rapport (2).pdf")), 10000);
+    const tree = await waitFor(visible("rapport (2).pdf"), 8000);
+    return { ok: !!ok && sameBytes(src("rapport.pdf"), ws1("Classeur", "rapport.pdf")) && tree, detail: { copy2: !!ok, tree, dir: fs.readdirSync(ws1("Classeur")) } };
+  });
+
+  await step("import : nom masqué « ~$x.docx » déposé directement ⇒ refusé (rien sur le disque) et signalé par un toast", async () => {
+    await closeToasts();
+    const p = await stableTreePoint("Classeur", "inside");
+    await dropFiles(p, [src("~$x.docx")]);
+    const toast = await waitFor(`[...document.querySelectorAll('[role="status"]')].map((t) => t.textContent.trim()).find((t) => t.includes("~$x.docx")) ?? null`, 8000);
+    const absent = !fs.existsSync(ws1("Classeur", "~$x.docx")) && fs.existsSync(src("~$x.docx"));
+    // « Classeur » et ce qui vient d'y être importé en haut de l'arbre visible.
+    await ev(`${treeRow("Classeur")}?.scrollIntoView({ block: "start" })`);
+    await shot("14-import.png", "import depuis l'Explorateur : fichiers, page .md, dossier récursif et copie « (2) » dans « Classeur » ; toast du nom masqué refusé", { keepToasts: true });
+    return { ok: !!toast && /non importé/.test(toast) && absent, detail: { toast, absent } };
+  });
+
+  await step("menu d'une pièce jointe : « Ouvrir » (pdf, liste blanche) et « Afficher dans l'Explorateur » proposés (non déclenchés)", async () => {
+    await closeToasts();
+    await click(`${treeRow("rapport.pdf")}`, { right: true });
+    const items = await waitFor(`(() => { const m = document.querySelector('[data-testid="context-menu"]'); return m ? [...m.querySelectorAll("button")].map((b) => b.textContent.trim()) : null; })()`);
+    await key("Escape");
+    const closed = await waitFor(`!document.querySelector('[data-testid="context-menu"]')`);
+    return { ok: items && items[0] === "Ouvrir" && items.includes("Afficher dans l'Explorateur") && items.some((i) => i.startsWith("Renommer")) && closed, detail: { items, closed } };
+  });
+
+  const GAL = 'section.main[data-page="Galerie"]';
+  /** Point au bout du texte de la ligne `text` de « Galerie » (dépôt ⇒ liens insérés sous cette ligne). */
+  const lineEnd = (text) => ev(`(() => {
+    const l = [...document.querySelectorAll(${J(GAL + " .cm-line")})].find((e) => e.textContent === ${J(text)}); if (!l) return null;
+    l.scrollIntoView({ block: "nearest" });
+    const r = document.createRange(); r.selectNodeContents(l); const b = r.getBoundingClientRect(), lr = l.getBoundingClientRect();
+    return { x: Math.min(b.right + 30, lr.right - 4), y: (lr.top + lr.bottom) / 2 }; })()`);
+
+  await step("éditeur : « photo.png » + « notes.txt » déposés au bout de « Ligne deux » ⇒ copiés dans le dossier de la page, liens ![…](<…>) / […](<…>) insérés sous cette ligne ; un Ctrl+Z retire tout (fichier .md = original)", async () => {
+    await closeToasts();
+    await click(`document.querySelector('.row[data-node="Galerie"] .name')`);
+    await waitFor(`document.querySelector(${J(GAL + " .cm-content")})?.textContent.includes("Ligne deux")`);
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    const before = body(galFile).body;
+    const p = await lineEnd("Ligne deux");
+    if (!p) throw new Error("ligne « Ligne deux » introuvable");
+    await dropFiles(p, [src("photo.png"), src("notes.txt")]);
+    const want = "Ligne un\nLigne deux\n![photo.png](<photo.png>)\n[notes.txt](<notes.txt>)\nLigne trois\n";
+    const inserted = await waitDisk(() => lf(body(galFile).body) === want, 8000);
+    const files = sameBytes(src("photo.png"), ws1("photo.png")) && sameBytes(src("notes.txt"), ws1("notes.txt"));
+    const afterDrop = body(galFile).body;
+    await ev(`document.querySelector(${J(GAL + " .cm-content")}).focus()`);
+    await key("z", CTRL);
+    const undone = await waitDisk(() => body(galFile).body === before, 6000);
+    const editor = await ev(`document.querySelector(${J(GAL + " .cm-content")}).textContent`);
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    return {
+      ok: !!inserted && files && !!undone && !editor.includes("photo.png") && !editor.includes("notes.txt"),
+      detail: { afterDrop: lf(afterDrop), files, undoneExact: !!undone, editor: editor.slice(0, 80), toasts: await toasts() },
+    };
+  });
+
+  await step("image : « schema.png » déposé au bout de « Ligne un » ⇒ affiché en mode Riche (img.cm-md-img, naturalWidth > 0 : protocole noteatt + CSP) ; syntaxe visible en mode Markdown ; .md identique à l'octet après les deux bascules", async () => {
+    await closeToasts();
+    const p = await lineEnd("Ligne un");
+    await dropFiles(p, [src("schema.png")]);
+    const linked = await waitDisk(() => lf(body(galFile).body).startsWith("Ligne un\n![schema.png](<schema.png>)\nLigne deux\n"), 8000);
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    await sleep(900); // autosave du dépôt passé : plus rien en attente
+    const shown = await waitFor(`(() => { const i = document.querySelector(${J(GAL + " img.cm-md-img")}); return i && i.complete && i.naturalWidth > 0 ? { src: i.getAttribute("src"), w: i.naturalWidth, h: i.naturalHeight, broken: i.classList.contains("cm-md-img-broken") } : null; })()`, 8000);
+    const bytes0 = fs.readFileSync(galFile);
+    await click(byText(`${GAL} .seg button`, "Markdown"));
+    const raw = await waitFor(`(() => { const c = document.querySelector(${J(GAL + " .cm-content")}); return c && c.closest(".cm-mode-markdown") && !document.querySelector(${J(GAL + " img.cm-md-img")}) ? c.textContent : null; })()`);
+    await click(byText(`${GAL} .seg button`, "Riche"));
+    const back = await waitFor(`(() => { const i = document.querySelector(${J(GAL + " img.cm-md-img")}); return !!i && i.naturalWidth > 0; })()`);
+    await sleep(1200);
+    const same = fs.readFileSync(galFile).equals(bytes0);
+    return {
+      ok: !!linked && shown && shown.w === 64 && shown.h === 48 && !shown.broken && /^http:\/\/noteatt\.localhost\//.test(shown.src) && raw && raw.includes("![schema.png](<schema.png>)") && back && same,
+      detail: { linked: !!linked, shown, rawHasSyntax: raw && raw.includes("![schema.png](<schema.png>)"), back, mdIdentical: same },
+    };
+  });
+
+  await step("clic (souris) sur l'image en mode Riche ⇒ place le curseur sur sa ligne (syntaxe visible), rien n'est ouvert ni modifié", async () => {
+    const bytes0 = fs.readFileSync(galFile);
+    const c = await center(`document.querySelector(${J(GAL + " img.cm-md-img")})`);
+    if (!c) throw new Error("image introuvable");
+    await clickAt(c, { wait: 500 });
+    const v = await ev(`(() => {
+      const s = document.querySelector(${J(GAL)});
+      const sel = getSelection(); const n = sel.anchorNode;
+      const line = n ? (n.nodeType === 1 ? n : n.parentElement).closest(".cm-line") : null;
+      return { focused: s.querySelector(".cm-editor").classList.contains("cm-focused"), img: !!s.querySelector("img.cm-md-img"), line: line ? line.textContent : null };
+    })()`);
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    const back = await waitFor(`(() => { const i = document.querySelector(${J(GAL + " img.cm-md-img")}); return !!i && i.naturalWidth > 0; })()`);
+    await sleep(800);
+    const same = fs.readFileSync(galFile).equals(bytes0);
+    const clicks = await ev(`window.__attClicks.slice()`);
+    return { ok: v.focused && !v.img && v.line === "![schema.png](<schema.png>)" && back && same && clicks.length === 0, detail: { ...v, imageBackAfterBlur: back, mdIdentical: same, attachmentClicks: clicks } };
+  });
+
+  await step("protocole noteatt : image du workspace servie ; refus (onerror) de .note/…, `..` (encodé ou non), un autre workspace, une extension hors liste (.exe)", async () => {
+    fs.writeFileSync(ws1(".note", "x.png"), png(8, 8, [0, 0, 0]));
+    fs.writeFileSync(path.join(RUN_DIR, "secret.png"), png(8, 8, [0, 0, 0]));
+    fs.writeFileSync(path.join(WS2, "photo.png"), png(8, 8, [0, 0, 0]));
+    fs.writeFileSync(ws1("outil.exe"), png(8, 8, [0, 0, 0]));
+    const O = "http://noteatt.localhost";
+    const urls = {
+      servie: `${O}/${W}/photo.png`,
+      dotNote: `${O}/${W}/.note/x.png`,
+      dotDotEncode: `${O}/${W}/..%2Fsecret.png`,
+      dotDot: `${O}/${W}/%2E%2E/secret.png`,
+      dotDotSousDossier: `${O}/${W}/Classeur/..%2F..%2Fsecret.png`,
+      autreWorkspace: `${O}/${ids.travail}/photo.png`,
+      exe: `${O}/${W}/outil.exe`,
+    };
+    const r = await ev(`(async (urls) => Object.fromEntries(await Promise.all(Object.entries(urls).map(([k, u]) => new Promise((res) => {
+      const i = new Image(); const t = setTimeout(() => res([k, "délai"]), 8000);
+      i.onload = () => { clearTimeout(t); res([k, "load:" + i.naturalWidth]); };
+      i.onerror = () => { clearTimeout(t); res([k, "error"]); };
+      i.src = u; })))))(${J(urls)})`);
+    const refused = Object.entries(r).filter(([k]) => k !== "servie");
+    return { ok: r.servie === "load:40" && refused.every(([, v]) => v === "error"), detail: r };
+  });
+
+  await step("menu d'une pièce jointe hors liste blanche (.exe) : pas d'« Ouvrir », seulement « Afficher dans l'Explorateur » (non déclenché)", async () => {
+    await waitFor(visible("outil.exe"), 8000);
+    await click(`${treeRow("outil.exe")}`, { right: true });
+    const items = await waitFor(`(() => { const m = document.querySelector('[data-testid="context-menu"]'); return m ? [...m.querySelectorAll("button")].map((b) => b.textContent.trim()) : null; })()`);
+    await key("Escape");
+    await waitFor(`!document.querySelector('[data-testid="context-menu"]')`);
+    return { ok: items && !items.includes("Ouvrir") && items[0] === "Afficher dans l'Explorateur", detail: items };
+  });
+
+  await step("pièce jointe glissée au pointeur dans l'arbre (« schema.png » ⇒ dans « Classeur ») ⇒ fichier déplacé, lien de « Galerie » réécrit sur le disque, image toujours affichée", async () => {
+    await closeToasts();
+    await dragTree("schema.png", "Classeur", "inside", { hold: 150 });
+    const moved = await waitDisk(() => fs.existsSync(ws1("Classeur", "schema.png")) && !fs.existsSync(ws1("schema.png")), 8000);
+    const link = await waitDisk(() => { const b = lf(body(galFile).body); return /!\[schema\.png\]\(<?Classeur\/schema\.png>?\)/.test(b) && b; }, 8000);
+    const img = await waitFor(`(() => { const i = document.querySelector(${J(GAL + " img.cm-md-img")}); return i && i.naturalWidth > 0 && /\\/Classeur\\/schema\\.png$/.test(i.getAttribute("src")) ? i.getAttribute("src") : null; })()`, 8000);
+    const clicks = await ev(`window.__attClicks.slice()`);
+    return { ok: !!moved && !!link && !!img && clicks.length === 0, detail: { moved: !!moved, link: link || lf(body(galFile).body), img, attachmentClicks: clicks } };
+  });
+
+  await step("dossier à pièces jointes seules (créé hors de l'app) : affiché, déplié, et RESTE déplié (même id) après l'ajout externe d'un fichier", async () => {
+    fs.mkdirSync(ws1("Annexes"));
+    fs.writeFileSync(ws1("Annexes", "a.txt"), "a\n");
+    const shown = await waitFor(visible("Annexes"), 8000);
+    await ensureExpanded("Annexes", true);
+    const id0 = await ev(`document.querySelector('.row[data-node="Annexes"]').dataset.id`);
+    const a = await waitFor(visible("a.txt"), 4000);
+    fs.writeFileSync(ws1("Annexes", "b.txt"), "b\n");
+    const b = await waitFor(visible("b.txt"), 8000);
+    await sleep(500);
+    const after = await ev(`(() => { const r = document.querySelector('.row[data-node="Annexes"]'); return r ? { id: r.dataset.id, expanded: r.querySelector(".name").getAttribute("aria-expanded") } : null; })()`);
+    return { ok: shown && a && b && after && after.id === id0 && after.expanded === "true", detail: { shown, a, b, id0, after } };
+  });
+
+  await step("fichier ajouté puis retiré hors de l'app (« externe.csv » à la racine) ⇒ arbre à jour", async () => {
+    fs.writeFileSync(ws1("externe.csv"), "a;b\n1;2\n");
+    const added = await waitFor(visible("externe.csv"), 8000);
+    fs.rmSync(ws1("externe.csv"));
+    const removed = await waitFor(`!${treeRow("externe.csv")}`, 8000);
+    return { ok: added && removed, detail: { added, removed } };
+  });
+
+  await step("aucun clic n'a atteint une pièce jointe pendant les scénarios d'import (rien n'a été ouvert)", async () => {
+    const clicks = await ev(`window.__attClicks.slice()`);
+    return { ok: clicks.length === 0, detail: clicks };
+  });
+
+  await closeToasts();
+  await click(byText('[role="tab"]', "Planning T3")); // la suite part de « Planning T3 »
+  return prep;
 }
 
 // ---------------------------------------------------------------- main
@@ -998,7 +1360,12 @@ async function main() {
     await cdp.send("Runtime.enable");
     await cdp.send("Page.enable");
     const end = await scenario(child);
-    if (cdp.console.length) log("console :\n  " + cdp.console.join("\n  "));
+    // Bruit connu : chaque message WebView2 `note-drop:<id>` est aussi lu par le handler IPC
+    // de Tauri, qui le rejette (« JSON error: expected ident… ») sans effet (README, « Points ouverts »).
+    const noise = cdp.console.filter((l) => /JSON error: expected ident/.test(l));
+    const other = cdp.console.filter((l) => !/JSON error: expected ident/.test(l));
+    if (noise.length) log(`console : ${noise.length} message(s) connu(s) « JSON error: expected ident… » (dépôts note-drop) filtré(s)`);
+    if (other.length) log("console :\n  " + other.join("\n  "));
     cdp.close();
     await closeApp(child, record, "fermeture");
     const q3 = body(path.join(WS1, "Projets", "Planning T3.md")).body;
@@ -1017,6 +1384,8 @@ async function main() {
     if (!KEEP) {
       await rmRetry(WS1);
       await rmRetry(WS2);
+      await rmRetry(SRC);
+      await rmRetry(path.join(RUN_DIR, "secret.png"));
       await rmRetry(exe);
     }
     fs.writeFileSync(path.join(RUN_DIR, "report.json"), JSON.stringify({ results }, null, 2));
