@@ -394,32 +394,61 @@
 
   // Position de la pilule, en coordonnées de la FENÊTRE (elle est en position fixe,
   // hors du découpage de `.scroll`) : `sel.rect` date de la dernière sélection ; le
-  // défilement de `.scroll` depuis est compensé. Bornage horizontal : FormatPill.
+  // défilement de `.scroll` ET le déplacement du panneau depuis (fenêtre
+  // redimensionnée, barre latérale repliée, panneau voisin ajouté ou fermé) sont
+  // compensés. Un changement de largeur de l'éditeur fait réémettre la sélection
+  // (CodeMirror, geometryChanged). Bornage horizontal : FormatPill.
+  /** Hauteur de la pilule (34 + 2×4) + son écart de 10 px avec la sélection. */
+  const PILL_ROOM = 52;
   let scrollTop = $state(0);
   let selScrollTop = 0;
+  let selOrigin = { left: 0, top: 0 }; // position de `.scroll` lors de la sélection
+  let layoutTick = $state(0);
   let following = $state(false);
   let followTimer: ReturnType<typeof setTimeout> | undefined;
+  function follow() {
+    // Pendant le défilement / la mise en page, la pilule colle à la sélection (pas de rebond).
+    following = true;
+    clearTimeout(followTimer);
+    followTimer = setTimeout(() => (following = false), 150);
+  }
   function onSel(info: SelectionInfo | null) {
     selScrollTop = scroller?.scrollTop ?? 0;
+    const r = scroller?.getBoundingClientRect();
+    selOrigin = { left: r?.left ?? 0, top: r?.top ?? 0 };
     scrollTop = selScrollTop;
     sel = info;
   }
   function onScroll() {
     if (!scroller) return;
     scrollTop = scroller.scrollTop;
-    // Pendant le défilement, la pilule colle à la sélection (pas de rebond).
-    following = true;
-    clearTimeout(followTimer);
-    followTimer = setTimeout(() => (following = false), 150);
+    follow();
   }
+  function onLayout() {
+    layoutTick++;
+    follow();
+  }
+  $effect(() => {
+    if (!scroller) return;
+    const ro = new ResizeObserver(onLayout);
+    ro.observe(scroller);
+    return () => ro.disconnect();
+  });
   const pill = $derived.by(() => {
+    void layoutTick;
     if (!sel || !scroller) return null;
     const r = scroller.getBoundingClientRect();
-    const dy = scrollTop - selScrollTop;
-    const top = sel.rect.top - dy;
+    const dx = r.left - selOrigin.left;
+    const dy = r.top - selOrigin.top - (scrollTop - selScrollTop);
+    const top = sel.rect.top + dy;
+    const bottom = sel.rect.bottom + dy;
+    const left = sel.rect.left + dx;
+    const right = sel.rect.right + dx;
     // Sélection sortie de la zone visible du panneau : pilule masquée.
-    if (sel.rect.bottom - dy < r.top || top > r.bottom) return null;
-    return { x: (sel.rect.left + sel.rect.right) / 2, y: top };
+    if (bottom < r.top || top > r.bottom || right < r.left || left > r.right) return null;
+    // Pas la place au-dessus (sous l'en-tête du panneau) : pilule SOUS la sélection.
+    const below = top - PILL_ROOM < r.top;
+    return { x: (left + right) / 2, y: below ? bottom : top, below };
   });
 
   function comment() {
@@ -507,6 +536,8 @@
 </script>
 
 <!-- Titre éditable : à droite de l'icône (variante « main »), sous l'icône (panneau empilé). -->
+<svelte:window onresize={onLayout} />
+
 {#snippet titleH1()}
   <h1
     bind:this={titleEl}
@@ -530,14 +561,21 @@
   <div class="head">
     <span class="crumb">{crumbText} /</span><span class="cur"><PageIcon icon={icon} folder={isFolder} size={13} /> {title}</span>
     <div class="tools">
-      <span class="save" role="status" data-testid="save-indicator">
+      <!-- Indicateur d'enregistrement. Page principale : testid, et seul « Enregistré »
+           est annoncé (zone role="status" toujours présente) ; « Enregistrement… »
+           reviendrait à chaque rafale de frappe. Panneau empilé : visuel seulement
+           (aria-hidden), pour ne pas doubler les annonces de la page principale. -->
+      <span class="save" data-testid={variant === "main" ? "save-indicator" : undefined} aria-hidden={variant === "main" ? undefined : "true"}>
         {#if saveState === "pending" || saveState === "saving"}
-          <span class="sv"><span class="dotp" aria-hidden="true"></span>Enregistrement…</span>
-        {:else if saved}
-          <span class="sv fadein"
-            ><svg class="savedchk" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.2l2.3 2.3 4.7-5"></path></svg>Enregistré</span
-          >
+          <span class="sv" aria-hidden="true"><span class="dotp"></span>Enregistrement…</span>
         {/if}
+        <span role={variant === "main" ? "status" : undefined} class="svs">
+          {#if saved && saveState === "idle"}
+            <span class="sv fadein"
+              ><svg class="savedchk" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.2l2.3 2.3 4.7-5"></path></svg>Enregistré</span
+            >
+          {/if}
+        </span>
       </span>
       {#if variant === "main"}
         <div role="group" aria-label="Mode de l'éditeur" class="seg">
@@ -583,7 +621,7 @@
           </button>
           {@render titleH1()}
           {#if picker}
-            <EmojiPicker style="top: 100px; left: 40px" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
+            <EmojiPicker style="top: calc(100% + 6px); left: 40px" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
           {/if}
         </div>
       {/if}
@@ -648,6 +686,7 @@
         <FormatPill
           x={pill.x}
           y={pill.y}
+          below={pill.below}
           follow={following}
           active={sel.active}
           onInline={(f) => editor?.format(f)}
@@ -714,6 +753,7 @@
     font-size: 12px;
     color: var(--muted);
   }
+  .svs,
   .sv {
     display: flex;
     align-items: center;

@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  /** Dernière largeur dépliée mesurée : les pilules suivantes sont bornées juste dès le premier rendu. */
+  let lastFull = 500;
+</script>
+
 <script lang="ts">
   // Pilule de mise en forme de la maquette, au-dessus de la sélection :
   // B I S lien surlignage, puis « ⋯ » qui déplie titres, listes, citation, code, commentaire.
@@ -12,6 +17,7 @@
     x,
     y,
     follow = false,
+    below = false,
     active,
     onInline,
     onLine,
@@ -19,8 +25,11 @@
   }: {
     /** Centre horizontal souhaité (px, fenêtre). */
     x: number;
-    /** Haut de la sélection (px, fenêtre) : la pilule se pose 10 px au-dessus. */
+    /** Haut de la sélection (px, fenêtre) : la pilule se pose 10 px au-dessus ;
+     *  avec `below`, bas de la sélection : la pilule se pose 10 px en dessous. */
     y: number;
+    /** Pas la place au-dessus (haut du panneau) : pilule sous la sélection. */
+    below?: boolean;
     /** Suivi du défilement : position appliquée sans la transition à rebond. */
     follow?: boolean;
     active: Record<InlineFormat, boolean>;
@@ -39,9 +48,15 @@
   let winW = $state(typeof window === "undefined" ? 1024 : window.innerWidth);
   // Largeur DÉPLIÉE (« ⋯ » survolé) : largeur repliée + contenu caché de `.more`.
   // Mesure de mise en page (offsetWidth), insensible au scale de l'animation d'entrée.
-  let full = $state(500);
+  let full = $state(lastFull);
+  // Premier positionnement sans la transition à rebond de left/top : la mesure
+  // (effet, avant l'affichage) peut corriger `left` près d'un bord.
+  let placed = $state(false);
   $effect(() => {
-    if (root && more) full = root.offsetWidth - more.offsetWidth + more.scrollWidth;
+    if (!root || !more) return;
+    full = lastFull = root.offsetWidth - more.offsetWidth + more.scrollWidth;
+    const id = requestAnimationFrame(() => requestAnimationFrame(() => (placed = true)));
+    return () => cancelAnimationFrame(id);
   });
   const left = $derived.by(() => {
     const half = full / 2;
@@ -52,11 +67,14 @@
 
   // Sortie de la maquette (pillOut, .14s ease-in) ; l'entrée (pillIn) est en CSS.
   function pillOut(_node: Element) {
+    const b = below;
     return {
       duration: motionReduced() ? 0 : 140,
       easing: cubicIn,
       css: (t: number) =>
-        `opacity: ${t}; transform: translate(-50%, calc(-100% - ${4 + 6 * t}px)) scale(${0.92 + 0.08 * t});`,
+        b
+          ? `opacity: ${t}; transform: translate(-50%, ${4 + 6 * t}px) scale(${0.92 + 0.08 * t});`
+          : `opacity: ${t}; transform: translate(-50%, calc(-100% - ${4 + 6 * t}px)) scale(${0.92 + 0.08 * t});`,
     };
   }
 </script>
@@ -67,7 +85,8 @@
   role="toolbar"
   aria-label="Mettre en forme la sélection"
   class="pill"
-  class:follow
+  class:follow={follow || !placed}
+  class:below
   style:left="{left}px"
   style:top="{y}px"
   onmousedown={keep}
@@ -131,6 +150,22 @@
   }
   .pill.follow {
     transition: none;
+  }
+  /* Sous la sélection (haut du panneau) : même entrée, vers le bas. */
+  @keyframes pillInBelow {
+    from {
+      opacity: 0;
+      transform: translate(-50%, 4px) scale(0.9);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, 10px) scale(1);
+    }
+  }
+  .pill.below {
+    transform: translate(-50%, 10px);
+    transform-origin: 50% 0;
+    animation-name: pillInBelow;
   }
   .pb {
     all: unset;
