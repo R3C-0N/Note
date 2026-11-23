@@ -141,6 +141,8 @@ class AppState {
    * page principale qui se monte (glissement inR / inL) : pas réactif.
    */
   slideDir: -1 | 0 | 1 = 0;
+  /** Page du panneau que l'utilisateur vient d'ouvrir (animation paneIn), pas réactif. */
+  paneEnter: string | null = null;
 
   // ---- réglages et préférences d'affichage
   settings = $state<Settings>({ ...DEFAULT_SETTINGS });
@@ -542,6 +544,9 @@ class AppState {
   openPane(fromColumn: number, id: string) {
     if (this.isAttachment(id)) return;
     this.tabs = T.openPane(this.tabs, fromColumn, id);
+    // Panneau ouvert par l'utilisateur : seul celui-ci s'élargit à son montage (paneIn).
+    this.paneEnter = id;
+    setTimeout(() => (this.paneEnter = null), 0);
     this.markOpened(id);
     this.scheduleSession();
   }
@@ -730,12 +735,15 @@ class AppState {
     if (title) await this.rename(id, title);
   }
 
-  async setIcon(id: string, icon: string) {
-    const W = this.W;
+  /**
+   * Change l'icône d'une page. `W` : espace où l'icône a été choisie (capturé au
+   * clic) ; l'arbre n'est relu que si c'est toujours l'espace actif.
+   */
+  async setIcon(id: string, icon: string, W: string | null = this.W) {
     if (!W) return;
     try {
       await call(commands.updateIcon(W, id, icon));
-      await this.refreshTree();
+      if (this.W === W) await this.refreshTree();
     } catch (e) {
       this.handle(e);
     }

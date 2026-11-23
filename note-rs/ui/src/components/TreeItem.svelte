@@ -4,7 +4,7 @@
   // Glisser-déposer : `drag` (contrôleur partagé, transmis récursivement) ; dépliage animé.
   import { onMount } from "svelte";
   import { app, motionReduced } from "../lib/app.svelte";
-  import { fly } from "../lib/fly";
+  import { saveThenFly } from "../lib/fly";
   import { DEFAULT_FOLDER_ICON, type TreeNode } from "../lib/api";
   import { fileIcon } from "../lib/fileIcon";
   import type { TreeDrag } from "../lib/treeDrag.svelte";
@@ -60,28 +60,33 @@
 
   // Maquette : l'emoji choisi vole de la grille jusqu'à l'icône du dossier, qui
   // rebondit à l'arrivée (les autres occurrences pulsent, voir PageIcon). L'icône
-  // n'est enregistrée qu'à l'arrivée ; tout de suite si les animations sont coupées.
+  // est enregistrée D'ABORD (au clic, dans l'espace du clic) ; la cible reste
+  // masquée pendant le vol et réapparaît à jour. Animations coupées : pas de vol.
   let emoBtn = $state<HTMLButtonElement | null>(null);
   let bouncing = $state(false);
   let bounceTimer: ReturnType<typeof setTimeout> | undefined;
   $effect(() => () => clearTimeout(bounceTimer));
 
+  function kickBounce() {
+    bouncing = false;
+    requestAnimationFrame(() => {
+      bouncing = true;
+      clearTimeout(bounceTimer);
+      bounceTimer = setTimeout(() => (bouncing = false), 450);
+    });
+  }
+
   function pickIcon(e: string, from?: DOMRect) {
     picker = false;
     const id = node.id;
+    const W = app.W;
     const reduced = motionReduced();
-    const land = () =>
-      void app.setIcon(id, e).then(() => {
-        if (reduced || !emoBtn) return;
-        bouncing = false;
-        requestAnimationFrame(() => {
-          bouncing = true;
-          clearTimeout(bounceTimer);
-          bounceTimer = setTimeout(() => (bouncing = false), 450);
-        });
-      });
-    if (!from) return land();
-    fly({ text: e, kind: "emoji", from, target: () => emoBtn, anchor: "c", fs0: 19, fs1: 16, hideTarget: true, reduced, done: land });
+    const save = () => app.setIcon(id, e, W);
+    if (!from || reduced) {
+      void save().then(() => !reduced && emoBtn && kickBounce());
+      return;
+    }
+    saveThenFly(save, { text: e, kind: "emoji", from, target: () => emoBtn, anchor: "c", fs0: 19, fs1: 16, hideTarget: true, done: () => emoBtn && kickBounce() });
   }
 </script>
 

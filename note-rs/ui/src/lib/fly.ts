@@ -47,6 +47,12 @@ export type FlyOptions = {
   c1?: string;
   /** Cible masquée pendant le vol (le fantôme la remplace). */
   hideTarget?: boolean;
+  /**
+   * Opération à attendre avant de rendre la cible (ex. l'enregistrement de l'icône,
+   * lancé AVANT le vol) : à l'arrivée, le fantôme reste posé sur la cible masquée
+   * jusqu'à ce qu'elle soit terminée, pour que la cible réapparaisse à jour.
+   */
+  hold?: Promise<unknown>;
   duration?: number;
   /** Animations coupées : rien ne vole, `done` tout de suite. */
   reduced?: boolean;
@@ -55,19 +61,56 @@ export type FlyOptions = {
 
 /** Images d'attente maximales d'une cible pas encore montée (≈ 330 ms à 60 i/s). */
 const MAX_WAIT_FRAMES = 20;
+/** Filet de sécurité (images suspendues, fenêtre masquée…) : vol terminé au plus tard après. */
+const SAFETY_MS = 4000;
+
+/**
+ * Masque un élément pendant un vol. Plusieurs vols peuvent viser la même cible :
+ * l'opacité d'origine est notée au premier seulement (attributs `data-fly-*`) et
+ * rendue au dernier (`showAfterFly`).
+ */
+export function hideForFly(el: HTMLElement) {
+  const n = Number(el.dataset.flyHidden ?? 0);
+  if (n === 0) el.dataset.flyOpacity = el.style.opacity;
+  el.dataset.flyHidden = String(n + 1);
+  el.style.opacity = "0";
+}
+
+export function showAfterFly(el: HTMLElement) {
+  const n = Number(el.dataset.flyHidden ?? 0);
+  if (n > 1) {
+    el.dataset.flyHidden = String(n - 1);
+    return;
+  }
+  el.style.opacity = el.dataset.flyOpacity ?? "";
+  delete el.dataset.flyHidden;
+  delete el.dataset.flyOpacity;
+}
+
+/**
+ * Enregistre d'abord, anime ensuite : `save` part tout de suite (une fermeture de
+ * fenêtre pendant le vol ne perd rien) ; la cible reste masquée jusqu'à la fin de
+ * l'enregistrement et réapparaît à jour.
+ */
+export function saveThenFly(save: () => Promise<unknown>, o: FlyOptions): () => void {
+  const hold = save();
+  return fly({ ...o, hold });
+}
 
 /** Lance un vol ; renvoie de quoi l'interrompre (`done` est alors appelé aussitôt). */
 export function fly(o: FlyOptions): () => void {
   let finished = false;
   let raf = 0;
   let ghost: HTMLSpanElement | null = null;
-  let hidden: { el: HTMLElement; opacity: string } | null = null;
+  let hidden: HTMLElement | null = null;
+  let safety: ReturnType<typeof setTimeout> | undefined;
   const finish = () => {
     if (finished) return;
     finished = true;
     if (raf) cancelAnimationFrame(raf);
+    clearTimeout(safety);
     ghost?.remove();
-    if (hidden) hidden.el.style.opacity = hidden.opacity;
+    if (hidden) showAfterFly(hidden);
     o.done();
   };
   if (o.reduced || typeof document === "undefined" || typeof requestAnimationFrame !== "function") {
@@ -75,12 +118,21 @@ export function fly(o: FlyOptions): () => void {
     return finish;
   }
   const dur = o.duration ?? 380;
+  safety = setTimeout(finish, dur + SAFETY_MS);
   const from = anchorOf(o.from, o.anchor);
   let start: number | null = null;
   let waited = 0;
   let fs1 = o.fs1 ?? o.fs0;
 
+  /** Arrivée : attendre `hold` (puis la mise à jour de l'interface) avant de rendre la cible. */
+  const land = () => {
+    if (!o.hold) return finish();
+    const after = () => setTimeout(finish, 0);
+    o.hold.then(after, after);
+  };
+
   const step = (now: number) => {
+    raf = 0;
     if (finished) return;
     const target = o.target();
     if (!target || !target.isConnected) {
@@ -101,8 +153,6 @@ export function fly(o: FlyOptions): () => void {
       ghost.textContent = o.text;
       const g = ghost.style;
       g.position = "fixed";
-      g.left = "0";
-      g.top = "0";
       g.zIndex = "1000";
       g.pointerEvents = "none";
       g.whiteSpace = "nowrap";
@@ -122,8 +172,8 @@ export function fly(o: FlyOptions): () => void {
       void ghost.offsetWidth; // couleur de départ prise en compte avant la transition
       g.color = o.c1 ?? cs.color;
       if (o.hideTarget) {
-        hidden = { el: target, opacity: target.style.opacity };
-        target.style.opacity = "0";
+        hidden = target;
+        hideForFly(target);
       }
     }
     const t = Math.min(1, (now - start) / dur);
@@ -135,7 +185,7 @@ export function fly(o: FlyOptions): () => void {
       ghost.style.fontSize = `${f.fontSize}px`;
     }
     if (t < 1) raf = requestAnimationFrame(step);
-    else finish();
+    else land();
   };
   raf = requestAnimationFrame(step);
   return finish;

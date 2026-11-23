@@ -3,47 +3,46 @@
   // par défaut du backend (glyphe Segoe de la zone privée Unicode).
   //
   // Maquette : quand l'icône d'une page change, toutes ses occurrences (onglet, fil
-  // d'Ariane, tuiles, arbre…) pulsent (pulse .45 s). Chaque occurrence est une
-  // instance de ce composant liée à sa page (listes à clé) : un changement de
-  // `icon` après le premier affichage est donc un changement d'icône de la page.
+  // d'Ariane, tuiles, arbre…) pulsent (pulse .45 s). Une instance pulse quand son
+  // `icon` change après le premier affichage ; si `pageId` est donné, seulement si
+  // c'est la même page (pas quand l'instance est réutilisée pour une autre page).
   import { untrack } from "svelte";
   import { isDefaultIcon } from "../lib/api";
   import { motionReduced } from "../lib/app.svelte";
   import Svg from "./Svg.svelte";
 
-  let { icon, folder = false, size = 16 }: { icon: string; folder?: boolean; size?: number } = $props();
+  let { icon, folder = false, size = 16, pageId }: { icon: string; folder?: boolean; size?: number; pageId?: string } = $props();
 
   const PULSE_MS = 480; // pulse (450 ms) + marge ; classe retirée ensuite (pas de reprise au réaffichage)
-  let shown = untrack(() => icon);
-  let pulse = $state(0);
+  let shown = untrack(() => ({ icon, pageId }));
+  let pulse = $state(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let raf = 0;
 
   $effect(() => {
-    const now = icon;
+    const now = { icon, pageId };
     untrack(() => {
-      if (now === shown) return;
+      const before = shown;
       shown = now;
-      if (motionReduced()) return;
-      pulse++;
-      clearTimeout(timer);
-      timer = setTimeout(() => (pulse = 0), PULSE_MS);
+      if (now.icon === before.icon || now.pageId !== before.pageId || motionReduced()) return;
+      // Classe retirée puis remise à l'image suivante : l'animation repart à chaque changement.
+      pulse = false;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        pulse = true;
+        clearTimeout(timer);
+        timer = setTimeout(() => (pulse = false), PULSE_MS);
+      });
     });
   });
-  $effect(() => () => clearTimeout(timer));
+  $effect(() => () => {
+    clearTimeout(timer);
+    cancelAnimationFrame(raf);
+  });
 </script>
 
-{#key pulse}
-  {#if isDefaultIcon(icon)}
-    <span class="ph" class:pulse={pulse > 0} style:width="{size}px" style:height="{size}px"><Svg name={folder ? "folder" : "page"} size={Math.round(size * 0.95)} color="var(--muted)" /></span>
-  {:else}
-    <span class="ico" class:pulse={pulse > 0} style:font-size="{size}px">{icon}</span>
-  {/if}
-{/key}
-
-<style>
-  .ph {
-    display: inline-grid;
-    place-content: center;
-    flex: 0 0 auto;
-  }
-</style>
+{#if isDefaultIcon(icon)}
+  <span class="ph" class:pulse style:width="{size}px" style:height="{size}px"><Svg name={folder ? "folder" : "page"} size={Math.round(size * 0.95)} color="var(--muted)" /></span>
+{:else}
+  <span class="ico" class:pulse style:font-size="{size}px">{icon}</span>
+{/if}

@@ -209,7 +209,7 @@
           <!-- Onglet en cours de fermeture : inerte, sans rôle (absent de l'arbre d'accessibilité). -->
           <div class="tab out" aria-hidden="true" inert style:--w="{it.width}px">
             <span class="u lbl">
-              <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} /></span>
+              <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} pageId={it.pageId} /></span>
               <span class="ell">{m?.title ?? "…"}</span>
             </span>
             <span class="u x"><Svg name="tab-close" size={16} color="var(--muted)" /></span>
@@ -227,7 +227,7 @@
             onauxclick={(e) => e.button === 1 && app.closeTab(i)}
           >
             <button type="button" role="tab" aria-selected={active} class="u lbl" title={m?.title} onclick={() => app.activateTab(i)}>
-              <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} /></span>
+              <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} pageId={it.pageId} /></span>
               <span class="ell">{m?.title ?? "…"}</span>
             </button>
             <button type="button" class="u x" aria-label="Fermer {m?.title ?? 'l’onglet'}" title="Fermer (Ctrl+W)" onclick={() => app.closeTab(i)}>

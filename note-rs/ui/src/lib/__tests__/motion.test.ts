@@ -1,7 +1,8 @@
+// @vitest-environment jsdom
 // Animations de la maquette « Panneaux — stacked panes » : logique pure.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { slideDirection } from "../app.svelte";
-import { anchorOf, easeOutCubic, flyFrame, fly } from "../fly";
+import { anchorOf, easeOutCubic, fly, flyFrame, hideForFly, saveThenFly, showAfterFly } from "../fly";
 
 describe("sens du glissement au changement d'onglet (inR / inL)", () => {
   const pages = ["a", "b", "c"];
@@ -59,5 +60,87 @@ describe("vols (fly.ts)", () => {
     expect(n).toBe(1);
     cancel();
     expect(n).toBe(1);
+  });
+});
+
+describe("vols : cible masquée et enregistrement d'abord", () => {
+  // Images pilotées à la main : `frame(t)` exécute les rappels en attente.
+  let queue: FrameRequestCallback[] = [];
+  const frame = (t: number) => {
+    const q = queue;
+    queue = [];
+    q.forEach((f) => f(t));
+  };
+  const stubFrames = () => {
+    queue = [];
+    vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => (queue.push(f), queue.length));
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+  };
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+  const box = { left: 0, top: 0, width: 10, height: 10 };
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+
+  it("masquage imbriqué : l'opacité d'origine est rendue par le dernier", () => {
+    const el = document.createElement("button");
+    el.style.opacity = "0.5";
+    hideForFly(el);
+    hideForFly(el);
+    expect(el.style.opacity).toBe("0");
+    showAfterFly(el);
+    expect(el.style.opacity).toBe("0");
+    showAfterFly(el);
+    expect(el.style.opacity).toBe("0.5");
+    expect(el.dataset.flyHidden).toBeUndefined();
+  });
+
+  it("deux vols successifs vers la même cible : opacité revenue à la fin", async () => {
+    stubFrames();
+    const el = document.createElement("button");
+    document.body.appendChild(el);
+    const done: number[] = [];
+    const o = { text: "🧭", kind: "emoji" as const, from: box, target: () => el, anchor: "c" as const, fs0: 19, hideTarget: true, duration: 100 };
+    fly({ ...o, done: () => done.push(1) });
+    frame(0); // 1er vol : cible masquée
+    fly({ ...o, done: () => done.push(2) });
+    frame(50); // 2e vol démarre pendant le 1er
+    expect(el.style.opacity).toBe("0");
+    frame(100); // fin du 1er
+    expect(done).toEqual([1]);
+    expect(el.style.opacity).toBe("0");
+    frame(150); // fin du 2e
+    expect(done).toEqual([1, 2]);
+    expect(el.style.opacity).toBe("");
+    expect(document.querySelectorAll(".fly-ghost").length).toBe(0);
+  });
+
+  it("l'enregistrement part au clic, avant toute image ; la cible reste masquée jusqu'à sa fin", async () => {
+    stubFrames();
+    const el = document.createElement("button");
+    document.body.appendChild(el);
+    let release!: () => void;
+    const save = vi.fn(() => new Promise<void>((r) => (release = r)));
+    let landed = false;
+    saveThenFly(save, { text: "🧭", kind: "emoji", from: box, target: () => el, anchor: "c", fs0: 19, hideTarget: true, duration: 100, done: () => (landed = true) });
+    expect(save).toHaveBeenCalledTimes(1); // tout de suite, pas à l'arrivée
+    frame(0);
+    frame(100); // arrivée, enregistrement pas fini
+    await tick();
+    expect(landed).toBe(false);
+    expect(el.style.opacity).toBe("0");
+    release();
+    await tick();
+    expect(landed).toBe(true);
+    expect(el.style.opacity).toBe("");
+  });
+
+  it("animations coupées : enregistré quand même, aussitôt", () => {
+    const save = vi.fn(() => Promise.resolve());
+    let landed = false;
+    saveThenFly(save, { text: "x", kind: "emoji", from: box, target: () => null, anchor: "c", fs0: 19, reduced: true, done: () => (landed = true) });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(landed).toBe(true);
   });
 });

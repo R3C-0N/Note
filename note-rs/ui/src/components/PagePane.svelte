@@ -14,7 +14,7 @@
   import { needsCheck, shouldKeepDraft } from "../lib/drafts";
   import { MarkdownEditor, type CursorState, type SelectionInfo } from "../lib/markdown/editor";
   import { editedLabel } from "../lib/time";
-  import { fly } from "../lib/fly";
+  import { fly, saveThenFly } from "../lib/fly";
   import { columnsOf } from "../lib/tabs";
   import EmojiPicker from "./EmojiPicker.svelte";
   import FormatPill from "./FormatPill.svelte";
@@ -44,10 +44,11 @@
   /** État de mise en forme au curseur (barre d'outils de la page principale). */
   let cursor = $state<CursorState | null>(null);
   let picker = $state(false);
-  // Animations d'entrée (maquette) : panneau empilé qui s'élargit (paneIn, contenu
-  // rogné jusqu'à la fin), contenu de la page principale qui glisse selon le sens
-  // du changement d'onglet (inR / inL, sinon simple fondu).
-  let entering = $state(untrack(() => variant === "stacked") && !motionReduced());
+  // Animations d'entrée (maquette) : panneau empilé que l'utilisateur vient d'ouvrir
+  // (app.paneEnter ; pas au changement d'onglet ni au chargement de session) qui
+  // s'élargit (paneIn, contenu rogné jusqu'à la fin) ; contenu de la page principale
+  // qui glisse selon le sens du changement d'onglet (inR / inL, sinon simple fondu).
+  let entering = $state(untrack(() => variant === "stacked" && app.paneEnter === pageId) && !motionReduced());
   const enterCls = untrack(() => (variant === "main" && app.slideDir ? (app.slideDir > 0 ? "inR" : "inL") : "fadein"));
   let host = $state<HTMLDivElement | null>(null);
   let scroller = $state<HTMLDivElement | null>(null);
@@ -473,19 +474,24 @@
     app.openComments(pageId);
   }
 
-  // Maquette : l'emoji choisi vole de la grille jusqu'à l'icône de la page (380 ms),
-  // qui est masquée pendant le vol ; l'icône est enregistrée à l'arrivée (tout de
-  // suite si les animations sont coupées, ou pour « Retirer »).
+  // Maquette : l'emoji choisi vole de la grille jusqu'à l'icône de la page (380 ms).
+  // L'icône est enregistrée D'ABORD (au clic, dans l'espace du clic : une fermeture
+  // de fenêtre pendant le vol ne perd rien) ; la cible reste masquée pendant le vol
+  // et réapparaît à jour, puis rebondit. Sans vol (« Retirer », animations coupées),
+  // le rebond suit la mise à jour de l'icône.
   let iconBtn = $state<HTMLButtonElement | null>(null);
   function setIcon(e: string, from?: DOMRect) {
     picker = false;
     const reduced = motionReduced();
-    const land = () => {
-      if (!reduced && e !== icon) bounceFor = e;
-      void app.setIcon(pageId, e);
-    };
-    if (!from) return land();
-    fly({ text: e, kind: "emoji", from, target: () => iconBtn, anchor: "c", fs0: 19, hideTarget: true, reduced, done: land });
+    const changed = e !== icon;
+    const W = app.W;
+    const save = () => app.setIcon(pageId, e, W);
+    if (!from || reduced) {
+      if (!reduced && changed) bounceFor = e;
+      void save();
+      return;
+    }
+    saveThenFly(save, { text: e, kind: "emoji", from, target: () => iconBtn, anchor: "c", fs0: 19, hideTarget: true, done: () => changed && kickBounce() });
   }
 
   // Maquette : le texte d'un lien suivi vole jusqu'au titre du panneau qu'il ouvre
@@ -545,11 +551,14 @@
     untrack(() => {
       if (bounceFor === null || now !== bounceFor) return;
       bounceFor = null;
-      bounce++;
-      clearTimeout(bounceTimer);
-      bounceTimer = setTimeout(() => (bounce = 0), BOUNCE_MS);
+      kickBounce();
     });
   });
+  function kickBounce() {
+    bounce++;
+    clearTimeout(bounceTimer);
+    bounceTimer = setTimeout(() => (bounce = 0), BOUNCE_MS);
+  }
   $effect(() => () => clearTimeout(bounceTimer));
 
   // Fichiers de l'Explorateur déposés sur l'éditeur (zone `data-file-drop="editor"`) :
@@ -710,7 +719,7 @@
       onRule={() => editor?.rule()}
     />
   {/if}
-  <div class="scroll" bind:this={scroller} onscroll={onScroll} onmousedowncapture={noteLink} onclickcapture={noteLink}>
+  <div class="scroll" bind:this={scroller} onscroll={onScroll} onmousedowncapture={noteLink} onclickcapture={noteLink} onkeydowncapture={() => (linkSrc = null)}>
     {#if missing}
       <div class="missing">
         <p>{missing}</p>

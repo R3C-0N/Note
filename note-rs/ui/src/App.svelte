@@ -66,12 +66,15 @@
 
   $effect.pre(() => {
     const open = navOpen;
+    // Session pas encore chargée (démarrage, changement d'espace) : repli ou dépliage
+    // restaurés tels quels, sans animation.
+    const ready = app.booted && !!app.ws && !app.switching;
     untrack(() => {
       const before = prevNavOpen;
       prevNavOpen = open;
       if (before === null || before === open) return;
       const gen = ++navGen;
-      if (motionReduced()) {
+      if (!ready || motionReduced()) {
         navLeaving = spineLeaving = navEntering = navMoving = false;
         return;
       }
@@ -83,6 +86,11 @@
       later(() => gen === navGen && ((navMoving = false), (navEntering = false)), NAV_MS);
     });
   });
+
+  /** Navigation montée par un dépliage : un seul fondu (celui de `.navlayer.enter`), pas aussi le `fadein` de Sidebar. */
+  function singleFade(layer: HTMLElement) {
+    if (navEntering) layer.querySelector<HTMLElement>(":scope > .nav")?.style.setProperty("animation", "none");
+  }
 
   // Sens du glissement de la page principale au changement d'onglet (inR / inL),
   // lu par PagePane à son montage, puis oublié.
@@ -109,18 +117,30 @@
   let prevCols: { active: number; ids: string[]; firstFull: number } | null = null;
   let ghostSeq = 0;
 
-  /** Copie inerte d'un panneau : sans identifiants (tests, data-page…), défilement noté. */
+  /**
+   * Copie inerte d'un panneau, que tests et sélecteurs écartent : racine `div`
+   * (plus de `section.pane-stacked` ; la classe reste pour le style), marquée
+   * `data-ghost`, sans identifiants (data-testid, data-page…) ni rôles ou libellés
+   * ARIA. Position de défilement notée pour la lui rendre.
+   */
+  const STRIP = new Set(["id", "role", "data-testid", "data-page", "data-col", "data-save-state", "data-id", "data-node"]);
   function ghostOf(el: HTMLElement): PaneGhost {
     const width = el.offsetWidth;
     const scrolls: [number, number, number][] = [];
     [el, ...el.querySelectorAll<HTMLElement>("*")].forEach((n, i) => {
       if (n.scrollTop || n.scrollLeft) scrolls.push([i, n.scrollTop, n.scrollLeft]);
     });
-    const node = el.cloneNode(true) as HTMLElement;
+    const copy = el.cloneNode(true) as HTMLElement;
+    const node = document.createElement("div");
+    node.className = copy.className;
+    node.append(...copy.childNodes);
     for (const n of [node, ...node.querySelectorAll<HTMLElement>("*")]) {
-      for (const a of ["id", "data-testid", "data-page", "data-col", "data-save-state"]) n.removeAttribute(a);
+      for (const a of [...n.attributes]) {
+        if (STRIP.has(a.name) || a.name.startsWith("aria-")) n.removeAttribute(a.name);
+      }
     }
     node.classList.remove("paneIn");
+    node.dataset.ghost = "";
     node.style.flex = `0 0 ${width}px`;
     node.style.width = `${width}px`;
     return { id: ++ghostSeq, node, width, scrolls };
@@ -193,9 +213,9 @@
   <WorkspacePicker />
 {:else if app.ws}
   <div class="shell">
-    <div class="navbox" class:clip={navMoving || !navOpen} style:flex-basis="{navOpen ? navWidth : 52}px">
+    <div class="navbox" class:moving={navMoving} class:clip={navMoving || !navOpen} style:flex-basis="{navOpen ? navWidth : 52}px">
       {#if navOpen || navLeaving}
-        <div class="navlayer" class:leave={!navOpen} class:enter={navOpen && navEntering} inert={!navOpen}>
+        <div class="navlayer" class:leave={!navOpen} class:enter={navOpen && navEntering} inert={!navOpen} use:singleFade>
           <Sidebar />
         </div>
       {/if}
@@ -231,7 +251,7 @@
           {/if}
         {/each}
         {#each paneGhosts as g (g.id)}
-          <div class="paneghost paneOut" style:width="{g.width}px" style:max-width="{g.width}px" inert aria-hidden="true" use:adopt={g}></div>
+          <div class="paneghost paneOut" data-ghost style:width="{g.width}px" style:max-width="{g.width}px" inert aria-hidden="true" use:adopt={g}></div>
         {/each}
         {#if app.commentsPage && cols.includes(app.commentsPage)}
           {#key app.commentsPage}<CommentsPanel pageId={app.commentsPage} />{/key}
@@ -276,6 +296,9 @@
     display: flex;
     background: var(--surface);
     border-radius: 14px;
+  }
+  /* Largeur animée seulement pendant un repli / dépliage (pas au chargement de session). */
+  .navbox.moving {
     transition: flex-basis 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .navbox.clip {
