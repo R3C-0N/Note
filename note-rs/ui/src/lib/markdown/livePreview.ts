@@ -7,7 +7,7 @@
 // refusée (syntaxe visible). Rien n'est réécrit tant que l'utilisateur ne tape
 // pas : fidélité à l'octet. Le mode « Markdown » montre la syntaxe brute.
 import { syntaxTree } from "@codemirror/language";
-import { type EditorState, Facet, type Range, StateEffect, StateField, RangeSetBuilder } from "@codemirror/state";
+import { type EditorState, Facet, Prec, type Range, StateEffect, StateField, RangeSetBuilder } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
 import { fencedCodeAt, inlineElements, linePrefix } from "./inline";
 
@@ -137,8 +137,16 @@ const hidden = Decoration.replace({});
 const bullet = Decoration.replace({ widget: new BulletWidget() });
 const rule = Decoration.replace({ widget: new RuleWidget() });
 const atomicMark = Decoration.mark({});
+/**
+ * Texte d'une tâche : élément de la ligne en flex, donc bloc. Fourni par une
+ * source de décorations à part, de précédence la plus basse (voir `richPreview`) :
+ * CodeMirror place les marques de plus basse précédence À L'EXTÉRIEUR. Dans un
+ * même ensemble, deux marques de même étendue s'imbriquent dans un ordre non
+ * garanti : `.cm-task-strike` se retrouvait parfois dehors, devenait le bloc
+ * flex, et son fond n'était plus qu'un trait au milieu de tout le paragraphe.
+ */
 const taskText = Decoration.mark({ class: "cm-task-text" });
-/** Dans `.cm-task-text` (élément de la ligne en flex, donc bloc) : span en ligne qui porte le barré, un fragment par ligne visuelle. */
+/** Dans `.cm-task-text` : span en ligne qui porte le barré, un fragment par ligne visuelle. */
 const taskStrike = Decoration.mark({ class: "cm-task-strike" });
 const mk = (cls: string, attrs?: Record<string, string>) => Decoration.mark({ class: cls, attributes: attrs });
 const lineDeco = (cls: string) => Decoration.line({ class: cls });
@@ -159,6 +167,8 @@ function touches(state: EditorState, focused: boolean, from: number, to: number)
 
 export interface RichBuild {
   decorations: DecorationSet;
+  /** `.cm-task-text` seul, fourni à part en précédence la plus basse (voir `taskText`). */
+  taskText: DecorationSet;
   /** Plages atomiques : marques cachées, widgets, préfixes de bloc. */
   atomic: DecorationSet;
   /** Marques cachées (invisibles), sous-ensemble de `atomic` sans les widgets. */
@@ -169,6 +179,7 @@ export function buildRich(view: EditorView): RichBuild {
   const { state } = view;
   const focused = view.hasFocus;
   const out: Range<Decoration>[] = [];
+  const taskTextR: Range<Decoration>[] = [];
   const atomic: Range<Decoration>[] = [];
   const hiddenR: Range<Decoration>[] = [];
   const doc = state.doc;
@@ -292,7 +303,10 @@ export function buildRich(view: EditorView): RichBuild {
           out.push(Decoration.replace({ widget: new CheckboxWidget(checked, seg.markTo - 3) }).range(seg.from, seg.to));
           atom(seg.from, seg.to);
           // Texte de la tâche : porte le barré animé (fond qui s'étend, voir le thème).
-          if (line.to > seg.to) out.push(taskText.range(seg.to, line.to), taskStrike.range(seg.to, line.to));
+          if (line.to > seg.to) {
+            taskTextR.push(taskText.range(seg.to, line.to));
+            out.push(taskStrike.range(seg.to, line.to));
+          }
         }
       }
     }
@@ -320,7 +334,7 @@ export function buildRich(view: EditorView): RichBuild {
       hide(el.close[0], el.close[1]);
     }
   }
-  return { decorations: Decoration.set(out, true), atomic: Decoration.set(atomic, true), hidden: Decoration.set(hiddenR, true) };
+  return { decorations: Decoration.set(out, true), taskText: Decoration.set(taskTextR, true), atomic: Decoration.set(atomic, true), hidden: Decoration.set(hiddenR, true) };
 }
 
 export function buildRichDecorations(view: EditorView): DecorationSet {
@@ -330,10 +344,11 @@ export function buildRichDecorations(view: EditorView): DecorationSet {
 export const richPreview = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    taskText: DecorationSet;
     atomic: DecorationSet;
     hidden: DecorationSet;
     constructor(view: EditorView) {
-      ({ decorations: this.decorations, atomic: this.atomic, hidden: this.hidden } = buildRich(view));
+      ({ decorations: this.decorations, taskText: this.taskText, atomic: this.atomic, hidden: this.hidden } = buildRich(view));
     }
     update(u: ViewUpdate) {
       if (
@@ -344,13 +359,17 @@ export const richPreview = ViewPlugin.fromClass(
         syntaxTree(u.startState) !== syntaxTree(u.state) ||
         u.startState.facet(imageUrlFacet) !== u.state.facet(imageUrlFacet)
       ) {
-        ({ decorations: this.decorations, atomic: this.atomic, hidden: this.hidden } = buildRich(u.view));
+        ({ decorations: this.decorations, taskText: this.taskText, atomic: this.atomic, hidden: this.hidden } = buildRich(u.view));
       }
     }
   },
   {
     decorations: (v) => v.decorations,
-    provide: (plugin) => EditorView.atomicRanges.of((view) => view.plugin(plugin)?.atomic ?? Decoration.none),
+    provide: (plugin) => [
+      EditorView.atomicRanges.of((view) => view.plugin(plugin)?.atomic ?? Decoration.none),
+      // Précédence la plus basse ⇒ `.cm-task-text` toujours à l'extérieur de `.cm-task-strike`.
+      Prec.lowest(EditorView.decorations.of((view) => view.plugin(plugin)?.taskText ?? Decoration.none)),
+    ],
   },
 );
 

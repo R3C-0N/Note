@@ -698,10 +698,13 @@ glissée sur un dossier replié ⇒ déplié ~400 ms après la première indicat
 `sortOrder`, lien Markdown d'une autre page réécrit, onglet et panneau toujours
 ouverts ; capture `13-glisser-deposer.png`) ;
 import de fichiers depuis l'Explorateur (lot 6, voir ci-dessous) ;
+tâche cochée sur plusieurs lignes visuelles (`.cm-task-strike` en ligne dans
+`.cm-task-text`, chaque ligne barrée, texte grisé comme une tâche d'une ligne,
+aucune transition si Animations « Jamais » ; capture `15-tache-multiligne-barree.png`) ;
 enfin une frappe non envoyée puis fermeture immédiate de la fenêtre ⇒ enregistrée. Captures PNG de la vraie
 fenêtre (`Page.captureScreenshot`) dans `--shots` (par défaut
-`%TEMP%\note-ui-e2e-<horodatage>\captures\`, `01-…` à `14-import.png`). Sortie :
-`== N/N OK` (**75** étapes au 22/11/2026, dont 17 pour l'import), code 0 si tout passe.
+`%TEMP%\note-ui-e2e-<horodatage>\captures\`, `01-…` à `15-tache-multiligne-barree.png`). Sortie :
+`== N/N OK` (**77** étapes au 23/11/2026, dont 17 pour l'import), code 0 si tout passe.
 
 **Import de fichiers (`importScenarios`).** Les dépôts sont simulés par CDP
 `Input.dispatchDragEvent` (`dragEnter`, `dragOver` répétés, `drop` ;

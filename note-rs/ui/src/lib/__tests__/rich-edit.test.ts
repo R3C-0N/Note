@@ -1281,6 +1281,25 @@ describe("barré des tâches sur plusieurs lignes visuelles", () => {
     expect(css).not.toMatch(/\.cm-task-text\s*\{[^}]*background/);
     expect(css).toMatch(/html\[data-motion="off"\][^{]*\.cm-task-strike[^{]*\{[^}]*transition:\s?none/);
   });
+
+  it("plusieurs tâches, longues ou non : sur chaque ligne, .cm-task-text est l'élément de la ligne et .cm-task-strike son seul enfant", () => {
+    // Avant : les deux marques, de même étendue dans le même ensemble, s'imbriquaient
+    // dans un ordre non garanti ; dès la 2e tâche, .cm-task-strike était dehors
+    // (bloc flex : un seul trait au milieu du paragraphe, entre les lignes).
+    const long = "Quand on ouvre la page d'accueil, le tableau n'affiche pas un chargement. Aussi, on se retrouve avec les données précédemment chargé mais quand on change de base";
+    const { view } = make(`- [x] Tu peux retirer le Hardware version\n- [x] ${long}\n- [ ] Sur la page d'accueil, **trier** les appareils\n- [x] [lien](u) fin\n`);
+    const lines = [...view.contentDOM.querySelectorAll(".cm-line.cm-md-task")];
+    expect(lines.length).toBe(4);
+    for (const line of lines) {
+      const text = [...line.children].find((c) => c.classList.contains("cm-task-text"));
+      expect(text, line.textContent!).toBeDefined();
+      expect(line.querySelector(":scope > .cm-task-strike"), line.textContent!).toBeNull();
+      expect(text!.children.length, line.textContent!).toBe(1);
+      expect(text!.firstElementChild!.classList.contains("cm-task-strike"), line.textContent!).toBe(true);
+      expect(text!.firstElementChild!.textContent).toBe(text!.textContent);
+    }
+    expect(lines[1].querySelector(".cm-task-strike")!.textContent).toBe(long);
+  });
 });
 
 describe("tâche dont le texte commence par un gras ou un lien", () => {

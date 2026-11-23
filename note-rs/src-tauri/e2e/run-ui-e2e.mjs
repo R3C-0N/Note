@@ -1021,6 +1021,48 @@ async function scenario(child) {
 
   await importScenarios(step, ids);
 
+  await step("tâche cochée sur plusieurs lignes visuelles : chaque ligne barrée en son milieu (span en ligne dans .cm-task-text), texte grisé comme une tâche d'une ligne", async () => {
+    const LONG = "Quand on ouvre la page d'accueil, le tableau n'affiche pas un chargement. Aussi, on se retrouve avec les données précédemment chargées mais quand on change de base, il faut tout recharger à la main avant de pouvoir continuer.";
+    const TASKS = `- [x] Retirer la version matérielle des certificats\n- [x] ${LONG}\n- [x] Trier les appareils « en cours » en premier\n- [ ] ${LONG}\n`;
+    await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+      const p = await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: "Tâches longues" });
+      await inv("update_content", { expectedWorkspaceId: ${J(ids.W)}, id: p.id, content: ${J(TASKS)} }); })()`);
+    await waitFor(`!!document.querySelector('[data-node="Tâches longues"] .name')`, 8000);
+    await click(`document.querySelector('[data-node="Tâches longues"] .name')`);
+    const TP = 'section[data-page="Tâches longues"]';
+    await waitFor(`document.querySelectorAll(${J(TP + " .cm-line.cm-md-task")}).length === 4`, 8000);
+    await sleep(900); // fin de l'animation du trait
+    const v = await ev(`[...document.querySelectorAll(${J(TP + " .cm-line.cm-md-task")})].map((line) => {
+      const text = [...line.children].find((c) => c.classList.contains("cm-task-text"));
+      const inner = text && text.firstElementChild;
+      const strike = line.querySelector(".cm-task-strike"); // mesuré même mal placé (diagnostic)
+      const s = strike ? getComputedStyle(strike) : null;
+      const rects = strike ? [...strike.getClientRects()].filter((r) => r.width > 1) : [];
+      return { done: line.classList.contains("cm-md-task-done"), textIsLineChild: !!text, strikeOutside: !!line.querySelector(":scope > .cm-task-strike"),
+        strikeInText: !!inner && inner === strike && text.children.length === 1,
+        display: s && s.display, bgSize: s && s.backgroundSize, breakClone: s && (s.boxDecorationBreak || s.webkitBoxDecorationBreak) === "clone",
+        color: getComputedStyle(line.querySelector(".cm-task-text") || line).color, visualLines: rects.length };
+    })`);
+    const single = v[0];
+    const checks = {
+      structure: v.length === 4 && v.every((t) => t.textIsLineChild && !t.strikeOutside && t.strikeInText && t.display === "inline" && t.breakClone),
+      wrapped: v[1]?.visualLines >= 2 && v[3]?.visualLines >= 2,
+      doneStruckAndGrey: [0, 1, 2].every((i) => v[i]?.done && v[i].bgSize === "100% 1.5px" && v[i].color === single.color),
+      openNotStruck: !!v[3] && !v[3].done && String(v[3].bgSize).startsWith("0%") && v[3].color !== single.color,
+    };
+    const ok = Object.values(checks).every(Boolean);
+    await shot("15-tache-multiligne-barree.png", "tâches cochées dont une sur plusieurs lignes : chaque ligne barrée, texte grisé");
+    // Animations « Jamais » : aucune transition sur le trait.
+    const off = await ev(`(() => { const h = document.documentElement, prev = h.dataset.motion; h.dataset.motion = "off";
+      const d = getComputedStyle(document.querySelector(${J(TP + " .cm-task-strike")})).transitionDuration;
+      if (prev === undefined) delete h.dataset.motion; else h.dataset.motion = prev; return d; })()`);
+    await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+    await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+    // 0s (thème) ou 0.01ms (règle globale d'app.css, « 1e-05s ») : coupée.
+    const offOk = typeof off === "string" && off.split(",").every((d) => parseFloat(d) <= 1e-5);
+    return { ok: ok && offOk, detail: { checks, motionOffTransition: off, colors: v.map((t) => t.color), outside: v.map((t) => t.strikeOutside), strike: v.map((t) => [t.display, t.bgSize, t.visualLines]) } };
+  });
+
   // Dernière frappe, fenêtre fermée tout de suite : l'autosave en attente doit partir (onCloseRequested).
   await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
   await key("End", CTRL);
