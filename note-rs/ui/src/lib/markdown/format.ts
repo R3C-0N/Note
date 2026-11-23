@@ -1,18 +1,12 @@
 // Commandes de mise en forme : elles n'écrivent que de la syntaxe Markdown
-// (jamais de HTML) et ne touchent qu'à la sélection ou à ses lignes.
+// et ne touchent qu'à la sélection ou à ses lignes. Sélection vide en mode
+// « Richtext » : le format est mis en attente (voir richEdit).
 import { EditorSelection, type EditorState, type TransactionSpec } from "@codemirror/state";
+import { type InlineFormat, WRAP } from "./inline";
+import { pendingField, toggleAtCursor } from "./richEdit";
 
-export type InlineFormat = "bold" | "italic" | "strike" | "highlight" | "code" | "wikilink";
+export type { InlineFormat } from "./inline";
 export type LineFormat = "h1" | "h2" | "bullet" | "task" | "quote";
-
-const WRAP: Record<InlineFormat, [string, string]> = {
-  bold: ["**", "**"],
-  italic: ["*", "*"],
-  strike: ["~~", "~~"],
-  highlight: ["==", "=="],
-  code: ["`", "`"],
-  wikilink: ["[[", "]]"],
-};
 
 /** Vrai si la sélection principale est déjà entourée de ce marqueur. */
 export function isWrapped(state: EditorState, fmt: InlineFormat): boolean {
@@ -42,6 +36,9 @@ export function isWrapped(state: EditorState, fmt: InlineFormat): boolean {
 export function toggleInline(state: EditorState, fmt: InlineFormat): TransactionSpec {
   const [open, close] = WRAP[fmt];
   const doc = state.doc;
+  if (state.selection.ranges.length === 1 && state.selection.main.empty && state.field(pendingField, false) !== undefined) {
+    return toggleAtCursor(state, fmt, open, close);
+  }
   return state.changeByRange((r) => {
     const before = doc.sliceString(Math.max(0, r.from - open.length), r.from);
     const after = doc.sliceString(r.to, Math.min(doc.length, r.to + close.length));

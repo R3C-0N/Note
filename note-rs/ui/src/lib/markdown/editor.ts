@@ -1,5 +1,6 @@
 // Éditeur Markdown (CodeMirror 6). Le document est toujours le texte exact du
-// fichier : les modes « Riche » et « Markdown » ne diffèrent que par l'affichage.
+// fichier : les modes « Richtext » et « Markdown » ne diffèrent que par
+// l'affichage et l'édition autour des marques (édition directe : richEdit).
 import { defaultKeymap, history, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
@@ -8,6 +9,7 @@ import { EditorView, keymap, placeholder } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { type InlineFormat, type LineFormat, isWrapped, toggleInline, toggleLine, toggleTaskAt } from "./format";
 import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, richPreview, setCommentRanges } from "./livePreview";
+import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
 
 export type EditorMode = "rich" | "markdown";
@@ -58,7 +60,7 @@ const mdHighlight = HighlightStyle.define([
   { tag: t.quote, color: "var(--text-2)" },
 ]);
 
-const FORMATS: InlineFormat[] = ["bold", "italic", "strike", "highlight", "code", "wikilink"];
+const FORMATS: InlineFormat[] = ["bold", "italic", "strike", "highlight", "code", "wikilink", "underline"];
 
 export class MarkdownEditor {
   readonly view: EditorView;
@@ -112,7 +114,7 @@ export class MarkdownEditor {
 
   private modeExt(mode: EditorMode): Extension {
     return mode === "rich"
-      ? [richPreview, EditorView.editorAttributes.of({ class: "cm-mode-rich" })]
+      ? [richPreview, richEditing(), EditorView.editorAttributes.of({ class: "cm-mode-rich" })]
       : [EditorView.editorAttributes.of({ class: "cm-mode-markdown" })];
   }
 

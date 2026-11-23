@@ -1,10 +1,15 @@
-// Mode « Riche » : le document reste le texte Markdown exact ; seules des
-// décorations masquent la syntaxe (`**`, `#`, `[[`…) hors de la ligne/du
-// segment où se trouve le curseur, et affichent cases à cocher, puces, liens.
-// Rien n'est réécrit tant que l'utilisateur ne tape pas : fidélité à l'octet.
+// Mode « Richtext » : le document reste le texte Markdown exact ; des
+// décorations masquent TOUJOURS la syntaxe (`**`, `#`, `[[`…), même sous le
+// curseur, et affichent cases à cocher, puces, liens. Les marques cachées sont
+// des plages atomiques (le curseur les saute) ; l'édition autour d'elles est
+// gérée par richEdit. Seules exceptions : les clôtures ``` d'un bloc de code,
+// visibles quand le curseur est dans le bloc, et une image dont l'URL est
+// refusée (syntaxe visible). Rien n'est réécrit tant que l'utilisateur ne tape
+// pas : fidélité à l'octet. Le mode « Markdown » montre la syntaxe brute.
 import { syntaxTree } from "@codemirror/language";
 import { type EditorState, Facet, type Range, StateEffect, StateField, RangeSetBuilder } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
+import { fencedCodeAt, inlineElements, linePrefix } from "./inline";
 
 // ---------------------------------------------------------------- widgets
 class CheckboxWidget extends WidgetType {
@@ -87,15 +92,16 @@ class ImageWidget extends WidgetType {
 const hidden = Decoration.replace({});
 const bullet = Decoration.replace({ widget: new BulletWidget() });
 const rule = Decoration.replace({ widget: new RuleWidget() });
+const atomicMark = Decoration.mark({});
 const mk = (cls: string, attrs?: Record<string, string>) => Decoration.mark({ class: cls, attributes: attrs });
 const lineDeco = (cls: string) => Decoration.line({ class: cls });
 
-const INLINE: Record<string, { cls: string; marks: string[] }> = {
-  Emphasis: { cls: "cm-md-em", marks: ["EmphasisMark"] },
-  StrongEmphasis: { cls: "cm-md-strong", marks: ["EmphasisMark"] },
-  Strikethrough: { cls: "cm-md-strike", marks: ["StrikethroughMark"] },
-  Highlight: { cls: "cm-md-hl", marks: ["HighlightMark"] },
-  InlineCode: { cls: "cm-md-code", marks: ["CodeMark"] },
+const INLINE_CLASS: Record<string, string> = {
+  italic: "cm-md-em",
+  bold: "cm-md-strong",
+  strike: "cm-md-strike",
+  highlight: "cm-md-hl",
+  code: "cm-md-code",
 };
 
 function touches(state: EditorState, focused: boolean, from: number, to: number): boolean {
@@ -104,27 +110,46 @@ function touches(state: EditorState, focused: boolean, from: number, to: number)
   return false;
 }
 
-function lineTouched(state: EditorState, focused: boolean, pos: number): boolean {
-  const line = state.doc.lineAt(pos);
-  return touches(state, focused, line.from, line.to);
+export interface RichBuild {
+  decorations: DecorationSet;
+  /** Plages atomiques : marques cachées, widgets, préfixes de bloc. */
+  atomic: DecorationSet;
+  /** Marques cachées (invisibles), sous-ensemble de `atomic` sans les widgets. */
+  hidden: DecorationSet;
 }
 
-export function buildRichDecorations(view: EditorView): DecorationSet {
+export function buildRich(view: EditorView): RichBuild {
   const { state } = view;
   const focused = view.hasFocus;
   const out: Range<Decoration>[] = [];
+  const atomic: Range<Decoration>[] = [];
+  const hiddenR: Range<Decoration>[] = [];
   const doc = state.doc;
+  const atom = (from: number, to: number) => {
+    if (to > from) atomic.push(atomicMark.range(from, to));
+  };
   // Un plugin ne peut pas remplacer un saut de ligne : masquer ligne par ligne
   // (ex. lien dont le titre est sur la ligne suivante).
   const hide = (from: number, to: number) => {
     for (let pos = from; pos < to; ) {
       const line = doc.lineAt(pos);
       const end = Math.min(to, line.to);
-      if (end > pos) out.push(hidden.range(pos, end));
+      if (end > pos) {
+        out.push(hidden.range(pos, end));
+        hiddenR.push(atomicMark.range(pos, end));
+        atom(pos, end);
+      }
       pos = line.to + 1;
     }
   };
+  const blocks: [number, number][] = []; // images remplacées : rien à décorer dedans
+  const inBlock = (from: number, to: number) => blocks.some(([a, b]) => from >= a && to <= b);
+  const seenLines = new Set<number>();
+  const seenFences = new Set<number>();
+  const seenEls = new Set<string>();
+
   for (const { from, to } of view.visibleRanges) {
+    // Structure : titres, citations, blocs de code, tâches, séparateurs, images.
     syntaxTree(state).iterate({
       from,
       to,
@@ -133,87 +158,31 @@ export function buildRichDecorations(view: EditorView): DecorationSet {
         const heading = /^ATXHeading(\d)$/.exec(name);
         if (heading) {
           out.push(lineDeco(`cm-md-h cm-md-h${heading[1]}`).range(doc.lineAt(node.from).from));
-          if (!lineTouched(state, focused, node.from)) {
-            const m = node.node.getChild("HeaderMark");
-            if (m) {
-              const end = Math.min(m.to + (doc.sliceString(m.to, m.to + 1) === " " ? 1 : 0), node.to);
-              if (end > m.from) hide(m.from, end);
-            }
-          }
           return;
-        }
-        const inl = INLINE[name];
-        if (inl) {
-          out.push(mk(inl.cls).range(node.from, node.to));
-          if (!touches(state, focused, node.from, node.to)) {
-            const c = node.node.cursor();
-            if (c.firstChild()) {
-              do {
-                if (inl.marks.includes(c.name)) hide(c.from, c.to);
-              } while (c.nextSibling());
-            }
-          }
-          return name !== "InlineCode";
-        }
-        if (name === "WikiLink") {
-          const raw = doc.sliceString(node.from, node.to);
-          out.push(mk("cm-wl", { "data-wiki": raw, title: raw.slice(2, -2) }).range(node.from, node.to));
-          if (!touches(state, focused, node.from, node.to)) {
-            hide(node.from, node.from + 2);
-            const bar = raw.indexOf("|");
-            if (bar > 2 && bar < raw.length - 3) hide(node.from + 2, node.from + bar + 1);
-            hide(node.to - 2, node.to);
-          }
-          return false;
         }
         if (name === "Image") {
           // Remplacée par l'image (protocole `noteatt`) hors du curseur ; la syntaxe
           // reste visible quand le curseur la touche, ou si l'URL est refusée.
           const resolve = state.facet(imageUrlFacet);
-          // Pas de widget : comportement d'avant (descente dans les enfants).
-          if (!resolve || touches(state, focused, node.from, node.to)) return;
-          if (doc.lineAt(node.from).number !== doc.lineAt(node.to).number) return; // un plugin ne remplace pas un saut de ligne
+          if (!resolve || touches(state, focused, node.from, node.to)) return false;
+          if (node.node.parent?.name === "Link") return false;
+          if (doc.lineAt(node.from).number !== doc.lineAt(node.to).number) return false; // un plugin ne remplace pas un saut de ligne
           const url = node.node.getChild("URL");
           const marks = node.node.getChildren("LinkMark");
-          if (!url || marks.length < 2) return;
+          if (!url || marks.length < 2) return false;
           const src = resolve(doc.sliceString(url.from, url.to));
-          if (!src) return;
+          if (!src) return false;
           const alt = doc.sliceString(marks[0].to, marks[1].from);
           out.push(Decoration.replace({ widget: new ImageWidget(src, alt) }).range(node.from, node.to));
-          return false;
-        }
-        if (name === "Link") {
-          const url = node.node.getChild("URL");
-          const marks = node.node.getChildren("LinkMark");
-          const href = url ? doc.sliceString(url.from, url.to) : "";
-          const labelEnd = marks[1] ? marks[1].from : node.to;
-          if (marks.length >= 2 && labelEnd > node.from) out.push(mk("cm-link", { "data-href": href }).range(node.from, labelEnd));
-          if (!touches(state, focused, node.from, node.to) && marks.length >= 2) {
-            hide(marks[0].from, marks[0].to);
-            hide(marks[1].from, node.to);
-          }
+          atom(node.from, node.to);
+          blocks.push([node.from, node.to]);
           return false;
         }
         if (name === "Task") {
           const tm = node.node.getChild("TaskMarker");
           if (!tm) return;
           const checked = /x/i.test(doc.sliceString(tm.from, tm.to));
-          const line = doc.lineAt(node.from);
-          out.push(lineDeco(checked ? "cm-md-task cm-md-task-done" : "cm-md-task").range(line.from));
-          const listMark = node.node.parent?.getChild("ListMark");
-          const start = listMark ? listMark.from : tm.from;
-          const end = Math.min(tm.to + (doc.sliceString(tm.to, tm.to + 1) === " " ? 1 : 0), line.to);
-          if (!touches(state, focused, start, tm.to)) {
-            out.push(Decoration.replace({ widget: new CheckboxWidget(checked, tm.from) }).range(start, end));
-          }
-          return;
-        }
-        if (name === "ListMark") {
-          const item = node.node.parent;
-          if (item?.getChild("Task")) return;
-          const inBullet = item?.parent?.name === "BulletList";
-          if (inBullet && !touches(state, focused, node.from, node.to + 1)) out.push(bullet.range(node.from, node.to));
-          else out.push(mk("cm-md-listmark").range(node.from, node.to));
+          out.push(lineDeco(checked ? "cm-md-task cm-md-task-done" : "cm-md-task").range(doc.lineAt(node.from).from));
           return;
         }
         if (name === "Blockquote") {
@@ -224,36 +193,85 @@ export function buildRichDecorations(view: EditorView): DecorationSet {
           }
           return;
         }
-        if (name === "QuoteMark") {
-          if (!lineTouched(state, focused, node.from)) {
-            const end = Math.min(node.to + (doc.sliceString(node.to, node.to + 1) === " " ? 1 : 0), doc.lineAt(node.from).to);
-            hide(node.from, end);
-          }
-          return;
-        }
         if (name === "FencedCode" || name === "CodeBlock") {
           for (let p = node.from; p <= node.to; ) {
             const line = doc.lineAt(p);
             out.push(lineDeco("cm-md-codeblock").range(line.from));
             p = line.to + 1;
           }
+          if (name === "FencedCode" && !seenFences.has(node.from)) {
+            seenFences.add(node.from);
+            // Clôtures ``` cachées tant que le curseur n'est pas dans le bloc.
+            const f = fencedCodeAt(state, node.from);
+            if (f && !touches(state, focused, f.from, f.to)) {
+              hide(f.openLine.from, f.openLine.to);
+              if (f.closeLine) hide(f.closeLine.from, f.closeLine.to);
+            }
+          }
           return false;
         }
         if (name === "HorizontalRule") {
-          if (!lineTouched(state, focused, node.from)) out.push(rule.range(node.from, node.to));
+          out.push(rule.range(node.from, node.to));
+          atom(node.from, node.to);
           return;
         }
       },
     });
+
+    // Préfixes de bloc : `# `, `> `, puces, numéros, cases à cocher.
+    for (let p = from; p <= to; ) {
+      const line = doc.lineAt(p);
+      p = line.to + 1;
+      if (seenLines.has(line.number)) continue;
+      seenLines.add(line.number);
+      for (const seg of linePrefix(state, line).segs) {
+        if (seg.kind === "heading" || seg.kind === "quote") hide(seg.from, seg.to);
+        else if (seg.kind === "bullet") {
+          out.push(bullet.range(seg.from, seg.markTo));
+          atom(seg.from, seg.to);
+        } else if (seg.kind === "ordered") {
+          out.push(mk("cm-md-listmark").range(seg.from, seg.markTo));
+          atom(seg.from, seg.to);
+        } else if (seg.kind === "task") {
+          const checked = /x/i.test(doc.sliceString(seg.markTo - 2, seg.markTo - 1));
+          out.push(Decoration.replace({ widget: new CheckboxWidget(checked, seg.markTo - 3) }).range(seg.from, seg.to));
+          atom(seg.from, seg.to);
+        }
+      }
+    }
+
+    // Éléments en ligne : marques cachées, style appliqué au contenu.
+    for (const el of inlineElements(state, from, to)) {
+      if (el.to < from || el.from > to || inBlock(el.from, el.to)) continue;
+      const key = `${el.kind}:${el.from}:${el.to}`;
+      if (seenEls.has(key)) continue;
+      seenEls.add(key);
+      if (el.kind === "link") {
+        if (el.close[0] > el.from) out.push(mk("cm-link", { "data-href": el.href ?? "" }).range(el.from, el.close[0]));
+      } else if (el.kind === "wikilink") {
+        const raw = doc.sliceString(el.from, el.to);
+        out.push(mk("cm-wl", { "data-wiki": raw, title: raw.slice(2, -2) }).range(el.from, el.to));
+      } else if (INLINE_CLASS[el.kind]) {
+        out.push(mk(INLINE_CLASS[el.kind]).range(el.from, el.to));
+      } else continue; // souligné / couleur : rendus au lot suivant
+      hide(el.open[0], el.open[1]);
+      hide(el.close[0], el.close[1]);
+    }
   }
-  return Decoration.set(out, true);
+  return { decorations: Decoration.set(out, true), atomic: Decoration.set(atomic, true), hidden: Decoration.set(hiddenR, true) };
+}
+
+export function buildRichDecorations(view: EditorView): DecorationSet {
+  return buildRich(view).decorations;
 }
 
 export const richPreview = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
+    atomic: DecorationSet;
+    hidden: DecorationSet;
     constructor(view: EditorView) {
-      this.decorations = buildRichDecorations(view);
+      ({ decorations: this.decorations, atomic: this.atomic, hidden: this.hidden } = buildRich(view));
     }
     update(u: ViewUpdate) {
       if (
@@ -264,11 +282,14 @@ export const richPreview = ViewPlugin.fromClass(
         syntaxTree(u.startState) !== syntaxTree(u.state) ||
         u.startState.facet(imageUrlFacet) !== u.state.facet(imageUrlFacet)
       ) {
-        this.decorations = buildRichDecorations(u.view);
+        ({ decorations: this.decorations, atomic: this.atomic, hidden: this.hidden } = buildRich(u.view));
       }
     }
   },
-  { decorations: (v) => v.decorations },
+  {
+    decorations: (v) => v.decorations,
+    provide: (plugin) => EditorView.atomicRanges.of((view) => view.plugin(plugin)?.atomic ?? Decoration.none),
+  },
 );
 
 // ---------------------------------------------------------------- commentaires

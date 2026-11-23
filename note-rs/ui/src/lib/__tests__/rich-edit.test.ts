@@ -1,0 +1,334 @@
+// @vitest-environment jsdom
+// Édition directe en mode « Richtext » : marques toujours cachées et atomiques,
+// Retour arrière / Suppr / Entrée autour des marques, formats en attente.
+import { cursorCharLeft, cursorCharRight } from "@codemirror/commands";
+import { EditorView, runScopeHandlers } from "@codemirror/view";
+import { afterEach, describe, expect, it } from "vitest";
+import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
+import { inlineElements } from "../markdown/inline";
+import { insertPending, pendingAt } from "../markdown/richEdit";
+
+const editors: MarkdownEditor[] = [];
+afterEach(() => {
+  editors.splice(0).forEach((e) => e.destroy());
+  document.body.innerHTML = "";
+});
+
+function make(doc: string, extra: Partial<EditorOptions> = {}) {
+  const parent = document.body.appendChild(document.createElement("div"));
+  const changes: string[] = [];
+  const ed = new MarkdownEditor(parent, {
+    doc,
+    mode: "rich",
+    spellcheck: true,
+    lang: "fr-FR",
+    defaultEol: "\n",
+    onChange: (t) => void changes.push(t),
+    onOpenLink: () => {},
+    onSelection: () => {},
+    onCommentClick: () => {},
+    ...extra,
+  });
+  editors.push(ed);
+  return { ed, view: ed.view, changes };
+}
+
+const at = (view: EditorView, pos: number, head = pos) => view.dispatch({ selection: { anchor: pos, head } });
+const head = (view: EditorView) => view.state.selection.main.head;
+const key = (view: EditorView, k: string) => runScopeHandlers(view, new KeyboardEvent("keydown", { key: k }), "editor");
+/** Frappe comme l'`inputHandler` de CodeMirror : formats en attente, sinon insertion « input.type ». */
+function type(view: EditorView, text: string) {
+  const r = view.state.selection.main;
+  if (insertPending(view, r.from, r.to, text)) return;
+  view.dispatch({ changes: { from: r.from, to: r.to, insert: text }, selection: { anchor: r.from + text.length }, userEvent: "input.type" });
+}
+const shown = (view: EditorView) => view.contentDOM.textContent ?? "";
+
+describe("marques toujours cachées en mode Richtext", () => {
+  const DOC = "Un **gras** et [[Note|alias]] et [lien](a.md)\n# Titre\n> cite\n- puce\n- [ ] tâche\n1. un";
+
+  it("le curseur dans un format, un lien, un titre ne réaffiche aucune syntaxe", () => {
+    const { view } = make(DOC);
+    view.focus();
+    for (const word of ["gras", "alias", "lien", "Titre", "cite", "puce", "tâche"]) {
+      at(view, DOC.indexOf(word) + 2);
+      const t = shown(view);
+      expect(t, word).not.toContain("**");
+      expect(t, word).not.toContain("[[");
+      expect(t, word).not.toContain("](a.md)");
+      expect(t, word).not.toContain("# ");
+      expect(t, word).not.toContain("> ");
+      expect(t, word).not.toContain("[ ]");
+    }
+    expect(view.dom.querySelectorAll(".cm-task-box").length).toBe(1);
+    expect(view.dom.querySelectorAll(".cm-bullet").length).toBe(1);
+  });
+
+  it("les marques sont des plages atomiques : le curseur les saute", () => {
+    const { view } = make("a **gras** b");
+    const ranges: [number, number][] = [];
+    for (const f of view.state.facet(EditorView.atomicRanges)) f(view).between(0, view.state.doc.length, (a, b) => void ranges.push([a, b]));
+    expect(ranges).toEqual(expect.arrayContaining([[2, 4], [8, 10]]));
+    at(view, 8); // fin de « gras », avant `**`
+    cursorCharRight(view);
+    expect(head(view)).toBe(10);
+    cursorCharLeft(view);
+    expect(head(view)).toBe(8);
+  });
+
+  it("mode Markdown : syntaxe brute, aucune plage atomique ni comportement spécial", () => {
+    const { ed, view } = make("a **gras** b");
+    ed.setOptions({ ...{ doc: "", spellcheck: true, lang: "fr-FR", onChange() {}, onOpenLink() {}, onSelection() {}, onCommentClick() {} }, mode: "markdown" });
+    expect(shown(view)).toContain("**gras**");
+    let n = 0;
+    for (const f of view.state.facet(EditorView.atomicRanges)) f(view).between(0, 12, () => void n++);
+    expect(n).toBe(0);
+    at(view, 10);
+    key(view, "Backspace");
+    expect(ed.text).toBe("a **gras* b");
+  });
+
+  it("clôtures ``` cachées hors du bloc, visibles quand le curseur y entre", () => {
+    const doc = "texte\n```js\ncode\n```\nfin";
+    const { ed, view } = make(doc);
+    view.focus();
+    at(view, 0);
+    expect(shown(view)).not.toContain("```");
+    at(view, doc.indexOf("code") + 1);
+    expect(shown(view)).toContain("```js");
+    at(view, doc.length);
+    expect(shown(view)).not.toContain("```");
+    expect(ed.text).toBe(doc);
+  });
+
+  it("aucune réécriture sans frappe (curseur promené partout, focus, bascules)", () => {
+    const doc = "# T\n\n**a** *b* ~~c~~ ==d== `e` [[f]] [g](h)\n- [x] i\n> j\n\n```\nk\n```\n---\n";
+    const { ed, view, changes } = make(doc);
+    view.focus();
+    for (let p = 0; p <= doc.length; p++) at(view, p);
+    expect(ed.text).toBe(doc);
+    expect(changes).toEqual([]);
+  });
+});
+
+describe("curseur jamais avant un préfixe caché", () => {
+  it("début de ligne d'un titre ⇒ début du contenu ; flèche gauche ⇒ ligne précédente", () => {
+    const doc = "avant\n# Titre";
+    const { view } = make(doc);
+    at(view, 6);
+    expect(head(view)).toBe(8);
+    cursorCharLeft(view);
+    expect(head(view)).toBe(5);
+    cursorCharRight(view);
+    expect(head(view)).toBe(8);
+  });
+  it("tâche et citation imbriquée", () => {
+    const { view } = make("- [ ] tâche\n> - x");
+    at(view, 0);
+    expect(head(view)).toBe(6);
+    at(view, 12);
+    expect(head(view)).toBe(16);
+  });
+});
+
+describe("Retour arrière et Suppr sautent les marques", () => {
+  it("après `**` : efface la dernière lettre du gras, curseur dans le gras", () => {
+    const { ed, view, changes } = make("a **gras** b");
+    at(view, 10);
+    expect(key(view, "Backspace")).toBe(true);
+    expect(ed.text).toBe("a **gra** b");
+    expect(head(view)).toBe(7);
+    type(view, "X");
+    expect(ed.text).toBe("a **graX** b");
+    expect(changes).toEqual(["a **gra** b", "a **graX** b"]);
+  });
+
+  it("dernier caractère d'un format effacé ⇒ marques retirées", () => {
+    const { ed, view } = make("a **x** b");
+    at(view, 5);
+    key(view, "Backspace");
+    expect(ed.text).toBe("a  b");
+    expect(head(view)).toBe(2);
+  });
+
+  it("Suppr devant `**` : efface le caractère suivant, curseur inchangé", () => {
+    const { ed, view } = make("a **gras** b");
+    at(view, 8);
+    key(view, "Delete");
+    expect(ed.text).toBe("a **gras**b");
+    expect(head(view)).toBe(8);
+  });
+
+  it("lien wiki et lien : la queue cachée `](url)` est sautée", () => {
+    const { ed, view } = make("[[Note]] et [lien](a.md)!");
+    at(view, "[[Note]] et [lien](a.md)".length);
+    key(view, "Backspace");
+    expect(ed.text).toBe("[[Note]] et [lie](a.md)!");
+    at(view, 8);
+    key(view, "Backspace");
+    expect(ed.text).toBe("[[Not]] et [lie](a.md)!");
+  });
+
+  it("début du contenu : retire le préfixe (titre, tâche, puce de citation)", () => {
+    const h = make("# Titre");
+    at(h.view, 2);
+    key(h.view, "Backspace");
+    expect(h.ed.text).toBe("Titre");
+    expect(head(h.view)).toBe(0);
+    const t = make("- [ ] tâche");
+    at(t.view, 6);
+    key(t.view, "Backspace");
+    expect(t.ed.text).toBe("tâche");
+    const q = make("> - x");
+    at(q.view, 4);
+    key(q.view, "Backspace");
+    expect(q.ed.text).toBe("> x");
+    const b = make("# **gras**");
+    at(b.view, 4);
+    key(b.view, "Backspace");
+    expect(b.ed.text).toBe("**gras**");
+  });
+
+  it("Suppr en fin de ligne : fusionne la ligne suivante sans son préfixe", () => {
+    const { ed, view } = make("abc\n# Titre");
+    at(view, 3);
+    key(view, "Delete");
+    expect(ed.text).toBe("abcTitre");
+    const l = make("**abc**\n- puce");
+    at(l.view, 5);
+    key(l.view, "Delete");
+    expect(l.ed.text).toBe("**abc**puce");
+  });
+
+  it("sélection à cheval sur un format : les marques restent en paire", () => {
+    const { ed, view } = make("a **gras** b");
+    at(view, 6, 11);
+    key(view, "Backspace");
+    expect(ed.text).toBe("a **gr**b");
+    expect(head(view)).toBe(6);
+    const t = make("a **gras** b");
+    at(t.view, 1, 6);
+    type(t.view, "Z");
+    expect(t.ed.text).toBe("aZ**as** b");
+  });
+
+  it("sélection de tout le contenu puis frappe : le texte tapé garde le format", () => {
+    const { ed, view } = make("a **gras** b");
+    at(view, 4, 8);
+    type(view, "neuf");
+    expect(ed.text).toBe("a **neuf** b");
+  });
+});
+
+describe("espaces en bord de format", () => {
+  it("espace tapée en fin de gras ⇒ hors des marques ; la frappe suivante rejoint le gras", () => {
+    const { ed, view } = make("a **gras** b");
+    at(view, 8);
+    type(view, " ");
+    expect(ed.text).toBe("a **gras**  b");
+    expect(head(view)).toBe(11);
+    type(view, "x");
+    expect(ed.text).toBe("a **gras x** b");
+    expect(head(view)).toBe(10);
+    expect(inlineElements(view.state, 0, ed.text.length).map((e) => e.kind)).toEqual(["bold"]);
+  });
+  it("espace en début de contenu ⇒ avant les marques ; contenu réduit à des espaces ⇒ marques retirées", () => {
+    const { ed, view } = make("**x**");
+    at(view, 2);
+    type(view, " ");
+    expect(ed.text).toBe(" **x**");
+    const e = make("a ~~x~~ b");
+    at(e.view, 4, 5);
+    type(e.view, " ");
+    expect(e.ed.text).toBe("a   b");
+  });
+  it("code et souligné ne sont pas concernés", () => {
+    const { ed, view } = make("`a` <u>b</u>");
+    at(view, 2);
+    type(view, " ");
+    expect(ed.text).toBe("`a ` <u>b</u>");
+  });
+});
+
+describe("formats en attente (sélection vide)", () => {
+  it("Ctrl+B puis frappe ⇒ **texte** avec le curseur à l'intérieur", () => {
+    const { ed, view, changes } = make("a b");
+    at(view, 2);
+    ed.format("bold");
+    expect(ed.text).toBe("a b");
+    expect(changes).toEqual([]);
+    expect(pendingAt(view.state).map((f) => f.kind)).toEqual(["bold"]);
+    type(view, "x");
+    expect(ed.text).toBe("a **x**b");
+    expect(head(view)).toBe(5);
+    type(view, "y");
+    expect(ed.text).toBe("a **xy**b");
+    expect(shown(view)).toBe("a xyb");
+  });
+  it("deux formats en attente, puis rebascule de l'un (retiré de l'attente)", () => {
+    const { ed, view } = make("");
+    ed.format("bold");
+    ed.format("italic");
+    ed.format("strike");
+    ed.format("strike");
+    expect(pendingAt(view.state).map((f) => f.kind)).toEqual(["bold", "italic"]);
+    type(view, "x");
+    expect(ed.text).toBe("***x***");
+    expect(head(view)).toBe(4);
+  });
+  it("espace tapée d'abord : écrite hors des marques, l'attente continue", () => {
+    const { ed, view } = make("a");
+    at(view, 1);
+    ed.format("italic");
+    type(view, " ");
+    type(view, "b");
+    expect(ed.text).toBe("a *b*");
+  });
+  it("déplacer le curseur annule l'attente", () => {
+    const { ed, view } = make("abc");
+    at(view, 1);
+    ed.format("bold");
+    at(view, 2);
+    expect(pendingAt(view.state)).toEqual([]);
+    type(view, "x");
+    expect(ed.text).toBe("abxc");
+  });
+  it("dans un gras : bord ⇒ sort du gras ; milieu ⇒ interrompt le gras pour la frappe", () => {
+    const { ed, view } = make("**abcd**");
+    at(view, 6);
+    ed.format("bold");
+    expect(head(view)).toBe(8);
+    expect(ed.text).toBe("**abcd**");
+    ed.format("bold"); // juste après le gras : y rentre
+    expect(head(view)).toBe(6);
+    at(view, 4);
+    ed.format("bold");
+    type(view, "x");
+    expect(ed.text).toBe("**ab**x**cd**");
+    expect(head(view)).toBe(7);
+    expect(inlineElements(view.state, 0, ed.text.length).map((e) => e.kind)).toEqual(["bold", "bold"]);
+  });
+});
+
+describe("Entrée", () => {
+  it("début d'un titre ⇒ ligne vide au-dessus, le titre reste un titre", () => {
+    const { ed, view } = make("# Titre");
+    at(view, 2);
+    key(view, "Enter");
+    expect(ed.text).toBe("\n# Titre");
+    expect(head(view)).toBe(3);
+  });
+  it("fin de gras en fin de ligne ⇒ coupe après les marques", () => {
+    const { ed, view } = make("a **gras**");
+    at(view, 8);
+    key(view, "Enter");
+    expect(ed.text).toBe("a **gras**\n");
+  });
+  it("liste : la puce suivante est créée (continuation Markdown)", () => {
+    const { ed, view } = make("- un");
+    at(view, 4);
+    key(view, "Enter");
+    expect(ed.text).toBe("- un\n- ");
+    expect(head(view)).toBe(7);
+  });
+});
