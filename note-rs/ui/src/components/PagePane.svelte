@@ -488,10 +488,13 @@
     const save = () => app.setIcon(pageId, e, W);
     if (!from || reduced) {
       if (!reduced && changed) bounceFor = e;
-      void save();
+      // Échec : rebond désarmé (sinon il partirait à un changement ultérieur vers `e`).
+      void save().then((ok) => {
+        if (!ok && bounceFor === e) bounceFor = null;
+      });
       return;
     }
-    saveThenFly(save, { text: e, kind: "emoji", from, target: () => iconBtn, anchor: "c", fs0: 19, hideTarget: true, done: () => changed && kickBounce() });
+    saveThenFly(save, { text: e, kind: "emoji", from, target: () => iconBtn, anchor: "c", fs0: 19, hideTarget: true, done: (saved) => saved && changed && kickBounce() });
   }
 
   // Maquette : le texte d'un lien suivi vole jusqu'au titre du panneau qu'il ouvre
@@ -555,6 +558,7 @@
     });
   });
   function kickBounce() {
+    if (!iconBtn?.isConnected) return; // panneau démonté (fin de vol tardive) : pas de minuteur orphelin
     bounce++;
     clearTimeout(bounceTimer);
     bounceTimer = setTimeout(() => (bounce = 0), BOUNCE_MS);

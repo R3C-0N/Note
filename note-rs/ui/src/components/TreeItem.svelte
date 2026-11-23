@@ -68,8 +68,10 @@
   $effect(() => () => clearTimeout(bounceTimer));
 
   function kickBounce() {
+    if (!emoBtn?.isConnected) return; // ligne démontée : pas de minuteur orphelin
     bouncing = false;
     requestAnimationFrame(() => {
+      if (!emoBtn?.isConnected) return;
       bouncing = true;
       clearTimeout(bounceTimer);
       bounceTimer = setTimeout(() => (bouncing = false), 450);
@@ -81,12 +83,14 @@
     const id = node.id;
     const W = app.W;
     const reduced = motionReduced();
+    // Rebond seulement si l'icône change vraiment et que l'enregistrement a réussi.
+    const changed = e !== node.icon;
     const save = () => app.setIcon(id, e, W);
     if (!from || reduced) {
-      void save().then(() => !reduced && emoBtn && kickBounce());
+      void save().then((ok) => ok && changed && !reduced && kickBounce());
       return;
     }
-    saveThenFly(save, { text: e, kind: "emoji", from, target: () => emoBtn, anchor: "c", fs0: 19, fs1: 16, hideTarget: true, done: () => emoBtn && kickBounce() });
+    saveThenFly(save, { text: e, kind: "emoji", from, target: () => emoBtn, anchor: "c", fs0: 19, fs1: 16, hideTarget: true, done: (saved) => saved && changed && kickBounce() });
   }
 </script>
 

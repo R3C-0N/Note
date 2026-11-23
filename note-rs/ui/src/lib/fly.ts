@@ -61,8 +61,14 @@ export type FlyOptions = {
 
 /** Images d'attente maximales d'une cible pas encore montée (≈ 330 ms à 60 i/s). */
 const MAX_WAIT_FRAMES = 20;
-/** Filet de sécurité (images suspendues, fenêtre masquée…) : vol terminé au plus tard après. */
-const SAFETY_MS = 4000;
+/** Filet de sécurité du trajet (images suspendues, fenêtre masquée…) : vol terminé au plus tard après. */
+export const SAFETY_MS = 4000;
+/**
+ * Attente maximale de `hold` une fois posé (enregistrement lent) : décomptée à
+ * l'arrivée seulement, pour que la cible ne réapparaisse pas avec l'ancienne icône
+ * tant que l'enregistrement a raisonnablement le temps de finir.
+ */
+export const HOLD_MAX_MS = 15000;
 
 /**
  * Masque un élément pendant un vol. Plusieurs vols peuvent viser la même cible :
@@ -91,10 +97,27 @@ export function showAfterFly(el: HTMLElement) {
  * Enregistre d'abord, anime ensuite : `save` part tout de suite (une fermeture de
  * fenêtre pendant le vol ne perd rien) ; la cible reste masquée jusqu'à la fin de
  * l'enregistrement et réapparaît à jour.
+ *
+ * `save` renvoie `true` si l'enregistrement a réussi ; `done(saved)` ne reçoit `true`
+ * que s'il a réussi avant la fin du vol (sinon : échec, rejet, cible disparue ou
+ * attente dépassée), pour ne rebondir que sur une icône réellement enregistrée.
+ * Un rejet de `save` est absorbé ici : jamais de rejet non géré, même si le vol
+ * s'est terminé avant.
  */
-export function saveThenFly(save: () => Promise<unknown>, o: FlyOptions): () => void {
-  const hold = save();
-  return fly({ ...o, hold });
+export function saveThenFly(
+  save: () => Promise<boolean>,
+  o: Omit<FlyOptions, "hold" | "done"> & { done: (saved: boolean) => void },
+): () => void {
+  let saved = false;
+  const hold = save().then(
+    (ok) => {
+      saved = ok === true;
+    },
+    () => {
+      saved = false;
+    },
+  );
+  return fly({ ...o, hold, done: () => o.done(saved) });
 }
 
 /** Lance un vol ; renvoie de quoi l'interrompre (`done` est alors appelé aussitôt). */
@@ -104,11 +127,15 @@ export function fly(o: FlyOptions): () => void {
   let ghost: HTMLSpanElement | null = null;
   let hidden: HTMLElement | null = null;
   let safety: ReturnType<typeof setTimeout> | undefined;
+  let holdLimit: ReturnType<typeof setTimeout> | undefined;
+  let settle: ReturnType<typeof setTimeout> | undefined;
   const finish = () => {
     if (finished) return;
     finished = true;
     if (raf) cancelAnimationFrame(raf);
     clearTimeout(safety);
+    clearTimeout(holdLimit);
+    clearTimeout(settle);
     ghost?.remove();
     if (hidden) showAfterFly(hidden);
     o.done();
@@ -124,10 +151,17 @@ export function fly(o: FlyOptions): () => void {
   let waited = 0;
   let fs1 = o.fs1 ?? o.fs0;
 
-  /** Arrivée : attendre `hold` (puis la mise à jour de l'interface) avant de rendre la cible. */
+  /**
+   * Arrivée : attendre `hold` (puis la mise à jour de l'interface) avant de rendre la
+   * cible. Le filet du trajet s'arrête ici ; l'attente a sa propre borne, plus large.
+   */
   const land = () => {
+    clearTimeout(safety);
     if (!o.hold) return finish();
-    const after = () => setTimeout(finish, 0);
+    holdLimit = setTimeout(finish, HOLD_MAX_MS);
+    const after = () => {
+      if (!finished) settle = setTimeout(finish, 0);
+    };
     o.hold.then(after, after);
   };
 

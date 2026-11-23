@@ -737,15 +737,18 @@ class AppState {
 
   /**
    * Change l'icône d'une page. `W` : espace où l'icône a été choisie (capturé au
-   * clic) ; l'arbre n'est relu que si c'est toujours l'espace actif.
+   * clic) ; l'arbre n'est relu que si c'est toujours l'espace actif. Renvoie `true`
+   * si tout a réussi (l'erreur éventuelle est signalée ici, pas relancée).
    */
-  async setIcon(id: string, icon: string, W: string | null = this.W) {
-    if (!W) return;
+  async setIcon(id: string, icon: string, W: string | null = this.W): Promise<boolean> {
+    if (!W) return false;
     try {
       await call(commands.updateIcon(W, id, icon));
       if (this.W === W) await this.refreshTree();
+      return true;
     } catch (e) {
       this.handle(e);
+      return false;
     }
   }
 
