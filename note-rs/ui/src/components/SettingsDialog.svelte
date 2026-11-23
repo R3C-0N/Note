@@ -45,7 +45,7 @@
       <div class="row">
         <div class="lbl"><span>Éditeur par défaut</span><small>Le fichier reste toujours du Markdown.</small></div>
         <div role="group" aria-label="Mode de l'éditeur" class="seg">
-          <button type="button" class="u" aria-pressed={app.mode === "rich"} onclick={() => app.setMode("rich")}>Riche</button>
+          <button type="button" class="u" aria-pressed={app.mode === "rich"} onclick={() => app.setMode("rich")}>Richtext</button>
           <button type="button" class="u" aria-pressed={app.mode === "markdown"} onclick={() => app.setMode("markdown")}>Markdown</button>
         </div>
       </div>

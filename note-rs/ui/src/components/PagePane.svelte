@@ -60,7 +60,7 @@
   const crumbText = $derived(crumbs.length ? crumbs.map((c) => c.title).join(" / ") : isFav ? "Épinglées" : (app.ws?.name ?? ""));
   const sources = $derived([...new Map(backlinks.map((b) => [b.source.id, b])).values()]);
   const children = $derived(isFolder ? (app.index.get(pageId)?.children ?? []) : []);
-  // Aperçu des images en mode « Riche » : chemins relatifs au `.md` de la page.
+  // Aperçu des images en mode « Richtext » : chemins relatifs au `.md` de la page.
   // Nouvelle fonction seulement si le chemin change (page déplacée / renommée) :
   // l'éditeur est alors reconfiguré (`setOptions` compare la référence).
   const relPath = $derived(meta?.relativePath ?? page?.relativePath ?? null);
@@ -481,6 +481,18 @@
   });
 </script>
 
+<!-- Titre éditable : à droite de l'icône (variante « main »), sous l'icône (panneau empilé). -->
+{#snippet titleH1()}
+  <h1
+    bind:this={titleEl}
+    contenteditable="plaintext-only"
+    spellcheck="false"
+    aria-label="Titre de la page"
+    onblur={commitTitle}
+    onkeydown={titleKey}
+  ></h1>
+{/snippet}
+
 <section
   class="pane"
   class:main={variant === "main"}
@@ -495,7 +507,7 @@
     <div class="tools">
       {#if variant === "main"}
         <div role="group" aria-label="Mode de l'éditeur" class="seg">
-          <button type="button" class="u" aria-pressed={app.mode === "rich"} onclick={() => app.setMode("rich")}>Riche</button>
+          <button type="button" class="u" aria-pressed={app.mode === "rich"} onclick={() => app.setMode("rich")}>Richtext</button>
           <button type="button" class="u" aria-pressed={app.mode === "markdown"} onclick={() => app.setMode("markdown")}>Markdown</button>
         </div>
       {/if}
@@ -535,8 +547,9 @@
           <button type="button" class="u bigicon" class:empty={isDefaultIcon(icon)} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" title="Changer l'icône">
             {#if isDefaultIcon(icon)}＋{:else}<span class="ico">{icon}</span>{/if}
           </button>
+          {@render titleH1()}
           {#if picker}
-            <EmojiPicker style="top: 104px; left: 40px" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
+            <EmojiPicker style="top: 100px; left: 40px" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
           {/if}
         </div>
       {/if}
@@ -554,15 +567,8 @@
               <EmojiPicker style="top: 48px; left: 0" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
             {/if}
           </div>
+          {@render titleH1()}
         {/if}
-        <h1
-          bind:this={titleEl}
-          contenteditable="plaintext-only"
-          spellcheck="false"
-          aria-label="Titre de la page"
-          onblur={commitTitle}
-          onkeydown={titleKey}
-        ></h1>
 
         {#if conflict}
           <div class="banner" role="alert" data-testid="conflict-banner">
@@ -721,9 +727,18 @@
   }
   .iconrow {
     position: relative;
-    padding: 36px 40px 0;
+    box-sizing: border-box;
+    max-width: 640px;
+    padding: 32px 40px 0;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .iconrow h1 {
+    min-width: 0;
   }
   .bigicon {
+    flex: 0 0 auto;
     width: 64px;
     height: 64px;
     border-radius: 14px;
