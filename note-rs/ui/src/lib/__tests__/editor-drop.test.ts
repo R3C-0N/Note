@@ -3,7 +3,7 @@
 // (dropPos / trackPos / insertLinks) et aperçu des images en mode « Riche ».
 import { undo } from "@codemirror/commands";
 import { EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type EditorOptions, MarkdownEditor, dropPos, insertLinks, trackPos } from "../markdown/editor";
 import { buildRichDecorations } from "../markdown/livePreview";
@@ -283,15 +283,36 @@ describe("aperçu des images (mode Riche)", () => {
     expect(heights).toEqual([240]);
   });
 
-  it("curseur sur l'image (éditeur focalisé) ⇒ syntaxe montrée", () => {
+  // Décision 20 révisée : l'image est un bloc (jamais sa syntaxe en mode riche).
+  it("curseur sur l'image (éditeur focalisé) ⇒ image toujours affichée, syntaxe jamais montrée", () => {
     const { ed } = make(DOC, { imageUrl: resolver });
     ed.view.focus();
     expect(ed.view.hasFocus).toBe(true);
     ed.view.dispatch({ selection: { anchor: DOC.indexOf("![Schéma]") + 3 } });
-    expect(ed.view.dom.querySelector("img.cm-md-img")).toBeNull();
-    expect(ed.view.contentDOM.textContent).toContain("![Schéma](<img/a b.png>)");
-    ed.view.dispatch({ selection: { anchor: 0 } });
     expect(ed.view.dom.querySelector("img.cm-md-img")).not.toBeNull();
+    expect(ed.view.contentDOM.textContent).not.toContain("![Schéma]");
+    expect(ed.text).toBe(DOC);
+  });
+
+  it("clic sur l'image ⇒ sélectionnée entière (même élément <img>), rien d'ouvert ni modifié ; Suppr ⇒ image et ligne retirées ; Ctrl+Z ⇒ rétablie", () => {
+    const opened: string[] = [];
+    const { ed, changes } = make(DOC, { imageUrl: resolver, onOpenLink: (h) => void opened.push(h) });
+    const img = ed.view.dom.querySelector<HTMLImageElement>("img.cm-md-img")!;
+    const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, detail: 1 });
+    img.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    const from = DOC.indexOf("![Schéma]");
+    const to = from + "![Schéma](<img/a b.png>)".length;
+    expect(ed.view.state.selection.main).toMatchObject({ from, to });
+    const after = ed.view.dom.querySelector<HTMLImageElement>("img.cm-md-img")!;
+    expect(after).toBe(img);
+    expect(after.classList.contains("cm-md-img-selected")).toBe(true);
+    expect(opened).toEqual([]);
+    expect(changes).toEqual([]);
+    runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Delete" }), "editor");
+    expect(ed.text).toBe(DOC.replace("![Schéma](<img/a b.png>)\n", ""));
+    undo(ed.view);
+    expect(ed.text).toBe(DOC);
   });
 });
 

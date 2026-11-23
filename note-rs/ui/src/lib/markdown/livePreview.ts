@@ -67,12 +67,27 @@ export const imageUrlFacet = Facet.define<ImageUrlResolver | null, ImageUrlResol
   combine: (values) => values.find((v) => v !== null) ?? null,
 });
 
+/**
+ * Image affichée comme un bloc : toujours rendue (même sous le curseur) ; un
+ * clic la sélectionne entière (`cm-md-img-selected`), Suppr la retire.
+ */
 class ImageWidget extends WidgetType {
-  constructor(readonly src: string, readonly alt: string) {
+  constructor(readonly src: string, readonly alt: string, readonly selected = false) {
     super();
   }
   eq(o: ImageWidget) {
-    return o.src === this.src && o.alt === this.alt;
+    return o.src === this.src && o.alt === this.alt && o.selected === this.selected;
+  }
+  /** Sélection changée : même élément (pas de rechargement de l'image). */
+  updateDOM(dom: HTMLElement, _view: EditorView, from: WidgetType) {
+    if (!(from instanceof ImageWidget) || from.src !== this.src || dom.tagName !== "IMG") return false;
+    (dom as HTMLImageElement).alt = this.alt;
+    dom.classList.toggle("cm-md-img-selected", this.selected);
+    return true;
+  }
+  /** Clic : géré par l'éditeur (sélection de l'image entière). */
+  ignoreEvent(e: Event) {
+    return e.type !== "mousedown";
   }
   /** Hauteur estimée avant chargement (mesure du défilement) : ~ moitié du `max-height` CSS. */
   get estimatedHeight() {
@@ -80,7 +95,7 @@ class ImageWidget extends WidgetType {
   }
   toDOM() {
     const img = document.createElement("img");
-    img.className = "cm-md-img";
+    img.className = this.selected ? "cm-md-img cm-md-img-selected" : "cm-md-img";
     img.src = this.src;
     img.alt = this.alt;
     img.draggable = false;
@@ -161,10 +176,10 @@ export function buildRich(view: EditorView): RichBuild {
           return;
         }
         if (name === "Image") {
-          // Remplacée par l'image (protocole `noteatt`) hors du curseur ; la syntaxe
-          // reste visible quand le curseur la touche, ou si l'URL est refusée.
+          // Remplacée par l'image (protocole `noteatt`), même sous le curseur (bloc
+          // atomique) ; syntaxe visible seulement si l'URL est refusée.
           const resolve = state.facet(imageUrlFacet);
-          if (!resolve || touches(state, focused, node.from, node.to)) return false;
+          if (!resolve) return false;
           if (node.node.parent?.name === "Link") return false;
           if (doc.lineAt(node.from).number !== doc.lineAt(node.to).number) return false; // un plugin ne remplace pas un saut de ligne
           const url = node.node.getChild("URL");
@@ -173,7 +188,8 @@ export function buildRich(view: EditorView): RichBuild {
           const src = resolve(doc.sliceString(url.from, url.to));
           if (!src) return false;
           const alt = doc.sliceString(marks[0].to, marks[1].from);
-          out.push(Decoration.replace({ widget: new ImageWidget(src, alt) }).range(node.from, node.to));
+          const selected = state.selection.ranges.some((r) => !r.empty && r.from <= node.from && r.to >= node.to);
+          out.push(Decoration.replace({ widget: new ImageWidget(src, alt, selected) }).range(node.from, node.to));
           atom(node.from, node.to);
           blocks.push([node.from, node.to]);
           return false;
@@ -303,6 +319,8 @@ export const richPreview = ViewPlugin.fromClass(
  */
 export const richTheme = EditorView.baseTheme({
   ".cm-md-u": { textDecoration: "underline", textUnderlineOffset: "2px" },
+  ".cm-md-img": { cursor: "default" },
+  ".cm-md-img-selected": { outline: "2px solid var(--accent, #0f7c80)", outlineOffset: "2px" },
 });
 
 // ---------------------------------------------------------------- commentaires

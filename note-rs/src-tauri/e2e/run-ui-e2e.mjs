@@ -745,13 +745,13 @@ async function scenario(child) {
     };
   });
 
-  await step("mode Markdown : texte brut (`**`, `- [x]`, `[[…]]`) visible ; retour en Riche", async () => {
+  await step("mode Markdown : texte brut (`**`, `- [x]`, `[[…]]`) visible ; retour en Richtext", async () => {
     await click(byText('[role="tab"]', "Planning T3"));
     await click(byText(`${MAIN} .seg button`, "Markdown"));
     const v = await waitFor(`(() => { const c = document.querySelector(${J(MAIN + " .cm-content")}); return c && c.closest(".cm-mode-markdown") ? c.textContent : null; })()`);
     await ev(`document.activeElement && document.activeElement.blur()`);
     await shot("09-mode-markdown.png", "mode Markdown : le texte exact du fichier (syntaxe visible)");
-    await click(byText(`${MAIN} .seg button`, "Riche"));
+    await click(byText(`${MAIN} .seg button`, "Richtext"));
     return { ok: v && v.includes("**livrer, puis élargir.**") && v.includes("- [x] Exporter") && v.includes("[[Note App]]"), detail: v && v.slice(0, 160) };
   });
 
@@ -1235,7 +1235,7 @@ async function importScenarios(step, ids) {
     const bytes0 = fs.readFileSync(galFile);
     await click(byText(`${GAL} .seg button`, "Markdown"));
     const raw = await waitFor(`(() => { const c = document.querySelector(${J(GAL + " .cm-content")}); return c && c.closest(".cm-mode-markdown") && !document.querySelector(${J(GAL + " img.cm-md-img")}) ? c.textContent : null; })()`);
-    await click(byText(`${GAL} .seg button`, "Riche"));
+    await click(byText(`${GAL} .seg button`, "Richtext"));
     const back = await waitFor(`(() => { const i = document.querySelector(${J(GAL + " img.cm-md-img")}); return !!i && i.naturalWidth > 0; })()`);
     await sleep(1200);
     const same = fs.readFileSync(galFile).equals(bytes0);
@@ -1245,23 +1245,26 @@ async function importScenarios(step, ids) {
     };
   });
 
-  await step("clic (souris) sur l'image en mode Riche ⇒ place le curseur sur sa ligne (syntaxe visible), rien n'est ouvert ni modifié", async () => {
+  // Décision 20 révisée : en mode Richtext, l'image est un bloc ; le clic la sélectionne
+  // entière (Suppr la retirerait), la syntaxe n'est jamais montrée.
+  await step("clic (souris) sur l'image en mode Richtext ⇒ image sélectionnée entière (cm-md-img-selected), syntaxe jamais montrée, rien n'est ouvert ni modifié", async () => {
     const bytes0 = fs.readFileSync(galFile);
     const c = await center(`document.querySelector(${J(GAL + " img.cm-md-img")})`);
     if (!c) throw new Error("image introuvable");
     await clickAt(c, { wait: 500 });
     const v = await ev(`(() => {
       const s = document.querySelector(${J(GAL)});
-      const sel = getSelection(); const n = sel.anchorNode;
-      const line = n ? (n.nodeType === 1 ? n : n.parentElement).closest(".cm-line") : null;
-      return { focused: s.querySelector(".cm-editor").classList.contains("cm-focused"), img: !!s.querySelector("img.cm-md-img"), line: line ? line.textContent : null };
+      const img = s.querySelector("img.cm-md-img");
+      const line = img ? img.closest(".cm-line") : null;
+      return { focused: s.querySelector(".cm-editor").classList.contains("cm-focused"), img: !!img, selected: !!img && img.classList.contains("cm-md-img-selected"),
+        line: line ? line.textContent : null, syntax: s.querySelector(".cm-content").textContent.includes("![schema.png]") };
     })()`);
     await ev(`document.activeElement && document.activeElement.blur()`);
     const back = await waitFor(`(() => { const i = document.querySelector(${J(GAL + " img.cm-md-img")}); return !!i && i.naturalWidth > 0; })()`);
     await sleep(800);
     const same = fs.readFileSync(galFile).equals(bytes0);
     const clicks = await ev(`window.__attClicks.slice()`);
-    return { ok: v.focused && !v.img && v.line === "![schema.png](<schema.png>)" && back && same && clicks.length === 0, detail: { ...v, imageBackAfterBlur: back, mdIdentical: same, attachmentClicks: clicks } };
+    return { ok: v.focused && v.img && v.selected && v.line === "" && !v.syntax && back && same && clicks.length === 0, detail: { ...v, imageBackAfterBlur: back, mdIdentical: same, attachmentClicks: clicks } };
   });
 
   await step("protocole noteatt : image du workspace servie ; refus (onerror) de .note/…, `..` (encodé ou non), un autre workspace, une extension hors liste (.exe)", async () => {

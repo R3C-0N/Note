@@ -382,3 +382,74 @@ describe("souligné, couleur et état au curseur (lot 2)", () => {
     expect(changes.length).toBe(4);
   });
 });
+
+describe("bulle de lien (lot 3)", () => {
+  const bubble = (view: EditorView) => view.dom.querySelector<HTMLElement>(".cm-link-bubble");
+  const input = (view: EditorView) => bubble(view)!.querySelector<HTMLInputElement>("input")!;
+  const enter = (el: HTMLElement) => el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  const btn = (view: EditorView, act: string) => bubble(view)!.querySelector<HTMLButtonElement>(`[data-act="${act}"]`)!;
+
+  it("curseur dans un lien ⇒ bulle avec l'adresse ; hors du lien ⇒ pas de bulle", () => {
+    const doc = "Voir [la spec](<Docs/Spec v2.md>) et [[Note App|l'app]].";
+    const { view } = make(doc);
+    at(view, 1);
+    expect(bubble(view)).toBeNull();
+    at(view, doc.indexOf("spec"));
+    expect(input(view).value).toBe("Docs/Spec v2.md");
+    at(view, doc.indexOf("l'app") + 1);
+    expect(input(view).value).toBe("Note App");
+    expect(input(view).placeholder).toBe("Page liée");
+  });
+
+  it("modifier l'adresse (Entrée) : seule l'URL change ; espace ⇒ <…>", () => {
+    const doc = "Voir [la spec](a.md) fin";
+    const { ed, view, changes } = make(doc);
+    at(view, doc.indexOf("spec"));
+    input(view).value = "Docs/Autre page.md";
+    enter(input(view));
+    expect(ed.text).toBe("Voir [la spec](<Docs/Autre page.md>) fin");
+    expect(changes).toHaveLength(1);
+    expect(shown(view)).toBe("Voir la spec fin");
+  });
+
+  it("lien wiki : changer la cible garde le texte affiché en alias", () => {
+    const { ed, view } = make("[[Note App]] et [[A|alias]]");
+    at(view, 3);
+    input(view).value = "Autre";
+    enter(input(view));
+    expect(ed.text).toBe("[[Autre|Note App]] et [[A|alias]]");
+    at(view, ed.text.indexOf("alias") + 1);
+    input(view).value = "B";
+    enter(input(view));
+    expect(ed.text).toBe("[[Autre|Note App]] et [[B|alias]]");
+  });
+
+  it("Retirer : le texte reste, la syntaxe du lien part ; Ouvrir : onOpenLink", () => {
+    const opened: string[] = [];
+    const { ed, view } = make("a [b](c.md) d", { onOpenLink: (raw, kind) => void opened.push(`${kind}:${raw}`) });
+    at(view, 3);
+    btn(view, "open").click();
+    expect(opened).toEqual(["markdown:c.md"]);
+    btn(view, "unlink").click();
+    expect(ed.text).toBe("a b d");
+    expect(bubble(view)).toBeNull();
+  });
+
+  it("link() : crée [sélection]() et la bulle s'ouvre, champ d'adresse focalisé", () => {
+    const { ed, view } = make("un mot");
+    at(view, 3, 6);
+    ed.link();
+    expect(ed.text).toBe("un [mot]()");
+    expect(bubble(view)).not.toBeNull();
+    expect(document.activeElement).toBe(input(view));
+    input(view).value = "https://exemple.fr";
+    enter(input(view));
+    expect(ed.text).toBe("un [mot](https://exemple.fr)");
+  });
+
+  it("mode Markdown : pas de bulle", () => {
+    const { view } = make("a [b](c.md)", { mode: "markdown" });
+    at(view, 3);
+    expect(bubble(view)).toBeNull();
+  });
+});

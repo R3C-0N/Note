@@ -3,9 +3,10 @@
 // l'affichage et l'édition autour des marques (édition directe : richEdit).
 import { defaultKeymap, history, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { Annotation, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
+import type { SyntaxNode } from "@lezer/common";
 import { tags as t } from "@lezer/highlight";
 import {
   type BlockKind,
@@ -22,6 +23,7 @@ import {
   toggleTaskAt,
 } from "./format";
 import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, richPreview, richTheme, setCommentRanges } from "./livePreview";
+import { insertLink, linkBubble, linkBubbleTheme, linkOpener } from "./linkBubble";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
 
@@ -136,7 +138,15 @@ export class MarkdownEditor {
 
   private modeExt(mode: EditorMode): Extension {
     return mode === "rich"
-      ? [richPreview, richEditing(), richTheme, EditorView.editorAttributes.of({ class: "cm-mode-rich" })]
+      ? [
+          richPreview,
+          richEditing(),
+          richTheme,
+          linkBubble,
+          linkBubbleTheme,
+          linkOpener.of((raw, kind) => this.opts.onOpenLink(raw, kind, false)),
+          EditorView.editorAttributes.of({ class: "cm-mode-rich" }),
+        ]
       : [EditorView.editorAttributes.of({ class: "cm-mode-markdown" })];
   }
 
@@ -165,8 +175,18 @@ export class MarkdownEditor {
       this.opts.onOpenLink(wl.dataset.wiki, "wiki", e.ctrlKey || e.metaKey);
       return true;
     }
-    // Image `![…](…)` : non gérée ici exprès. Le clic place le curseur et montre la syntaxe ;
-    // l'ouverture d'une pièce jointe passe par l'arbre ou un lien texte.
+    // Image `![…](…)` : un bloc. Le clic la sélectionne entière (Suppr la retire),
+    // n'ouvre rien ; l'ouverture d'une pièce jointe passe par l'arbre ou un lien texte.
+    const img = el.closest<HTMLElement>("img.cm-md-img");
+    if (rich && img && e.button === 0) {
+      const range = imageRangeAt(view, img);
+      if (range) {
+        e.preventDefault();
+        view.dispatch({ selection: { anchor: range.from, head: range.to }, userEvent: "select.pointer" });
+        view.focus();
+        return true;
+      }
+    }
     const ln = el.closest<HTMLElement>(".cm-link");
     if (ln?.dataset.href && e.button === 0 && !/^[a-z]+:/i.test(ln.dataset.href)) {
       e.preventDefault();
@@ -255,6 +275,15 @@ export class MarkdownEditor {
     return true;
   }
 
+  /** Crée un lien sur la sélection (voir `insertLink`) : la bulle de lien s'ouvre. */
+  link(): boolean {
+    if (this.view.state.readOnly) return false;
+    // Focus d'abord : la bulle qui s'ouvre prend ensuite le focus (champ d'adresse).
+    this.view.focus();
+    this.view.dispatch(insertLink(this.view.state));
+    return true;
+  }
+
   /** Type du bloc des lignes sélectionnées (voir `setBlock`). */
   block(kind: BlockKind): boolean {
     return this.run(setBlock(this.view.state, kind));
@@ -319,6 +348,20 @@ export class MarkdownEditor {
   destroy() {
     this.view.destroy();
   }
+}
+
+/** Plage `![…](…)` de l'image affichée par `img` (widget du mode riche). */
+function imageRangeAt(view: EditorView, img: HTMLElement): { from: number; to: number } | null {
+  let pos: number;
+  try {
+    pos = view.posAtDOM(img);
+  } catch {
+    return null;
+  }
+  for (let n: SyntaxNode | null = syntaxTree(view.state).resolve(pos, 1); n; n = n.parent) {
+    if (n.name === "Image") return { from: n.from, to: n.to };
+  }
+  return null;
 }
 
 // ------------------------------------------------------- dépôt de fichiers

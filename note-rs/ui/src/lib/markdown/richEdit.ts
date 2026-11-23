@@ -12,6 +12,7 @@
 //   avec le curseur à l'intérieur ;
 // - le curseur ne se place jamais avant un préfixe de bloc caché.
 import { insertNewlineContinueMarkup } from "@codemirror/lang-markdown";
+import { syntaxTree } from "@codemirror/language";
 import {
   Annotation,
   ChangeSet,
@@ -26,6 +27,7 @@ import {
   findClusterBreak,
 } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
+import type { SyntaxNode } from "@lezer/common";
 import { type InlineEl, type InlineKind, SPACE_SENSITIVE, inlineElements, linePrefix } from "./inline";
 import { richPreview } from "./livePreview";
 
@@ -215,6 +217,28 @@ export function richBackspace(view: EditorView): boolean {
     t = outOfAtomic(view, findClusterBreak(line.text, p - line.from, false) + line.from, false);
   }
   view.dispatch({ changes: { from: t, to: p }, selection: { anchor: t }, userEvent: "delete.backward", scrollIntoView: true });
+  return true;
+}
+
+/**
+ * Image sélectionnée (bloc) seule sur sa ligne : Suppr / Retour arrière
+ * retirent l'image et sa ligne. Autre sélection : `false`.
+ */
+export function deleteImageLine(view: EditorView): boolean {
+  const { state } = view;
+  if (state.readOnly || state.selection.ranges.length !== 1) return false;
+  const r = state.selection.main;
+  const doc = state.doc;
+  const line = doc.lineAt(r.from);
+  if (r.empty || r.from !== line.from || r.to !== line.to) return false;
+  let node: SyntaxNode | null = syntaxTree(state).resolve(r.from, 1);
+  while (node && !(node.name === "Image" && node.from === r.from)) node = node.parent;
+  if (!node || node.to !== r.to) return false;
+  let from = line.from;
+  let to = line.to;
+  if (line.number < doc.lines) to += 1;
+  else if (line.number > 1) from -= 1;
+  view.dispatch({ changes: { from, to }, selection: { anchor: from }, userEvent: "delete.selection", scrollIntoView: true });
   return true;
 }
 
@@ -417,6 +441,8 @@ export function richEditing(): Extension {
     EditorView.inputHandler.of((view, from, to, text) => insertPending(view, from, to, text)),
     Prec.highest(
       keymap.of([
+        { key: "Backspace", run: deleteImageLine },
+        { key: "Delete", run: deleteImageLine },
         { key: "Backspace", run: richBackspace },
         { key: "Delete", run: richDelete },
         { key: "Enter", run: richEnter },
