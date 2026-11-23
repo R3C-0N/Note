@@ -155,6 +155,65 @@ button:focus-visible {
 .picker {
   animation: grow 0.18s ease-out;
 }
+/* Maquette : contenu qui glisse selon le sens du changement d'onglet (8 px). */
+@keyframes inR {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes inL {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.inR {
+  animation: inR 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.inL {
+  animation: inL 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* Maquette : panneau empilé qui s'ouvre en s'élargissant (paneIn) et se replie
+   (paneOut, sur une copie inerte à largeur figée, voir App.svelte). */
+@keyframes paneIn {
+  from {
+    max-width: 0;
+    opacity: 0;
+    transform: translateX(32px);
+  }
+  55% {
+    opacity: 1;
+  }
+  to {
+    max-width: 900px;
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes paneOut {
+  to {
+    max-width: 0;
+    opacity: 0;
+    transform: translateX(24px);
+    margin-left: -8px;
+  }
+}
+.paneIn {
+  animation: paneIn 0.34s cubic-bezier(0.2, 0.8, 0.2, 1);
+  overflow: hidden;
+}
+.paneOut {
+  animation: paneOut 0.22s cubic-bezier(0.4, 0, 1, 1) forwards;
+}
 /* Glisser-déposer dans l'arbre (treeDrag.svelte.ts) : pas de sélection de texte, curseur. */
 html.dragging,
 html.dragging * {

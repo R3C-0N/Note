@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { app } from "./lib/app.svelte";
+  import { onMount, untrack } from "svelte";
+  import { app, motionReduced, slideDirection } from "./lib/app.svelte";
   import { columnsOf } from "./lib/tabs";
   import CommentsPanel from "./components/CommentsPanel.svelte";
   import Dialogs from "./components/Dialogs.svelte";
@@ -30,6 +30,137 @@
   const firstFull = $derived(Math.max(0, cols.length - 2));
   const navOpen = $derived(!(tab && tab.panes.length) && !app.sidebarCollapsed);
   const showPicker = $derived(app.booted && (!app.ws || app.pickerOpen));
+
+  // ---------------------------------------------------------------- animations
+  // Maquette « Panneaux — stacked panes ». Toutes coupées si motionReduced()
+  // (réglage « Jamais », ou « Système » + mouvement réduit de Windows).
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  function later(fn: () => void, ms: number) {
+    const t = setTimeout(() => {
+      timers.delete(t);
+      fn();
+    }, ms);
+    timers.add(t);
+  }
+  $effect(() => () => {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+  });
+
+  // Repli de la navigation vers son dos : un seul conteneur dont la largeur passe
+  // de celle de la barre latérale à 52 px (.32 s). Au repli, la navigation s'efface
+  // (.14 s) puis le dos apparaît (.18 s après .16 s) ; au dépliage, le dos s'efface
+  // (.1 s) et la navigation réapparaît (.2 s après .14 s). L'élément qui s'efface
+  // reste monté (inerte) le temps de son fondu seulement : ensuite, comme avant,
+  // un seul des deux existe (`data-testid="sidebar"` ou `"spine"`).
+  const NAV_FADE_MS = 150; // fondu de la navigation (140 ms) + marge
+  const SPINE_FADE_MS = 110; // fondu du dos (100 ms) + marge
+  const NAV_MS = 360; // changement de largeur (320 ms) + marge
+  const navWidth = $derived(Math.min(400, Math.max(232, app.sidebarWidth ?? 264))); // comme Sidebar
+  let navLeaving = $state(false);
+  let spineLeaving = $state(false);
+  let navEntering = $state(false);
+  let navMoving = $state(false);
+  let prevNavOpen: boolean | null = null;
+  let navGen = 0;
+
+  $effect.pre(() => {
+    const open = navOpen;
+    untrack(() => {
+      const before = prevNavOpen;
+      prevNavOpen = open;
+      if (before === null || before === open) return;
+      const gen = ++navGen;
+      if (motionReduced()) {
+        navLeaving = spineLeaving = navEntering = navMoving = false;
+        return;
+      }
+      navMoving = true;
+      navLeaving = !open;
+      spineLeaving = open;
+      navEntering = open;
+      later(() => gen === navGen && ((navLeaving = false), (spineLeaving = false)), open ? SPINE_FADE_MS : NAV_FADE_MS);
+      later(() => gen === navGen && ((navMoving = false), (navEntering = false)), NAV_MS);
+    });
+  });
+
+  // Sens du glissement de la page principale au changement d'onglet (inR / inL),
+  // lu par PagePane à son montage, puis oublié.
+  let prevTabs: { pages: string[]; active: number } | null = null;
+  $effect.pre(() => {
+    const pages = app.tabs.tabs.map((t) => t.pageId);
+    const active = app.tabs.active;
+    untrack(() => {
+      const before = prevTabs;
+      prevTabs = { pages, active };
+      app.slideDir = before && !motionReduced() ? slideDirection(before.pages, before.active, pages, active) : 0;
+      if (app.slideDir) setTimeout(() => (app.slideDir = 0), 0);
+    });
+  });
+
+  // Panneau empilé refermé : retiré tout de suite de l'état (envoi des
+  // modifications, session, seconde fermeture : rien ne change, comme les onglets
+  // de TabBar) ; une copie inerte du panneau, à largeur figée, se replie ~220 ms
+  // à sa place (paneOut).
+  const PANE_OUT_MS = 230; // paneOut (220 ms) + marge
+  type PaneGhost = { id: number; node: HTMLElement; width: number; scrolls: [number, number, number][] };
+  let colsEl = $state<HTMLDivElement | null>(null);
+  let paneGhosts = $state<PaneGhost[]>([]);
+  let prevCols: { active: number; ids: string[]; firstFull: number } | null = null;
+  let ghostSeq = 0;
+
+  /** Copie inerte d'un panneau : sans identifiants (tests, data-page…), défilement noté. */
+  function ghostOf(el: HTMLElement): PaneGhost {
+    const width = el.offsetWidth;
+    const scrolls: [number, number, number][] = [];
+    [el, ...el.querySelectorAll<HTMLElement>("*")].forEach((n, i) => {
+      if (n.scrollTop || n.scrollLeft) scrolls.push([i, n.scrollTop, n.scrollLeft]);
+    });
+    const node = el.cloneNode(true) as HTMLElement;
+    for (const n of [node, ...node.querySelectorAll<HTMLElement>("*")]) {
+      for (const a of ["id", "data-testid", "data-page", "data-col", "data-save-state"]) n.removeAttribute(a);
+    }
+    node.classList.remove("paneIn");
+    node.style.flex = `0 0 ${width}px`;
+    node.style.width = `${width}px`;
+    return { id: ++ghostSeq, node, width, scrolls };
+  }
+
+  /** Insère la copie et lui rend la position de défilement de l'original. */
+  function adopt(host: HTMLElement, g: PaneGhost) {
+    host.appendChild(g.node);
+    const all = [g.node, ...g.node.querySelectorAll<HTMLElement>("*")];
+    for (const [i, top, left] of g.scrolls) {
+      const n = all[i];
+      if (n) {
+        n.scrollTop = top;
+        n.scrollLeft = left;
+      }
+    }
+  }
+
+  // Avant la mise à jour du DOM : les panneaux refermés sont encore là.
+  $effect.pre(() => {
+    const ids = cols;
+    const ff = firstFull;
+    const active = app.tabs.active;
+    untrack(() => {
+      const before = prevCols;
+      prevCols = { active, ids: [...ids], firstFull: ff };
+      if (!before || !colsEl || motionReduced()) return;
+      // Même onglet, colonnes de droite retirées (la pile restante est un préfixe).
+      if (before.active !== active || ids.length >= before.ids.length || !ids.every((x, i) => before.ids[i] === x)) return;
+      const out: PaneGhost[] = [];
+      for (let k = Math.max(ids.length, before.firstFull); k < before.ids.length; k++) {
+        const el = colsEl.querySelector<HTMLElement>(`:scope > section[data-col="${k}"]`);
+        if (el) out.push(ghostOf(el));
+      }
+      if (!out.length) return;
+      paneGhosts = [...paneGhosts, ...out];
+      const gone = new Set(out.map((g) => g.id));
+      later(() => (paneGhosts = paneGhosts.filter((g) => !gone.has(g.id))), PANE_OUT_MS);
+    });
+  });
 
   function keydown(e: KeyboardEvent) {
     if (!app.ws || showPicker) return;
@@ -62,18 +193,32 @@
   <WorkspacePicker />
 {:else if app.ws}
   <div class="shell">
-    {#if navOpen}
-      <Sidebar />
-    {:else}
-      <button type="button" class="u spine fadein" onclick={() => app.expandSidebar()} aria-label="Déplier la navigation" data-testid="spine">
-        <WsAvatar name={app.ws.name} icon={app.ws.icon} />
-        <span class="vert">{app.ws.name} · Notes</span>
-      </button>
-    {/if}
+    <div class="navbox" class:clip={navMoving || !navOpen} style:flex-basis="{navOpen ? navWidth : 52}px">
+      {#if navOpen || navLeaving}
+        <div class="navlayer" class:leave={!navOpen} class:enter={navOpen && navEntering} inert={!navOpen}>
+          <Sidebar />
+        </div>
+      {/if}
+      {#if !navOpen || spineLeaving}
+        <button
+          type="button"
+          class="u spine"
+          class:leave={navOpen}
+          class:enter={!navOpen}
+          inert={navOpen}
+          onclick={() => app.expandSidebar()}
+          aria-label="Déplier la navigation"
+          data-testid="spine"
+        >
+          <WsAvatar name={app.ws.name} icon={app.ws.icon} />
+          <span class="vert">{app.ws.name} · Notes</span>
+        </button>
+      {/if}
+    </div>
 
     <div class="work">
       <TabBar />
-      <div class="cols">
+      <div class="cols" bind:this={colsEl}>
         {#each cols as id, i (id + ":" + i)}
           {#if i < firstFull}
             {@const m = app.meta(id)}
@@ -84,6 +229,9 @@
           {:else}
             <PagePane pageId={id} column={i} variant={i === 0 ? "main" : "stacked"} />
           {/if}
+        {/each}
+        {#each paneGhosts as g (g.id)}
+          <div class="paneghost paneOut" style:width="{g.width}px" style:max-width="{g.width}px" inert aria-hidden="true" use:adopt={g}></div>
         {/each}
         {#if app.commentsPage && cols.includes(app.commentsPage)}
           {#key app.commentsPage}<CommentsPanel pageId={app.commentsPage} />{/key}
@@ -118,8 +266,59 @@
     background: var(--bg);
     color: var(--text);
   }
+  /* Navigation et son dos dans un même conteneur dont la largeur s'anime. Contenu
+     rogné seulement pendant l'animation et replié (menus de la barre latérale libres). */
+  .navbox {
+    position: relative;
+    flex: 0 0 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    background: var(--surface);
+    border-radius: 14px;
+    transition: flex-basis 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .navbox.clip {
+    overflow: hidden;
+  }
+  .navlayer {
+    flex: 0 0 auto;
+    min-height: 0;
+    display: flex;
+  }
+  @keyframes navShow {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes navHide {
+    to {
+      opacity: 0;
+    }
+  }
+  .navlayer.enter {
+    animation: navShow 0.2s ease-out 0.14s both;
+  }
+  .navlayer.leave {
+    animation: navHide 0.14s ease-in forwards;
+  }
+  .spine.enter {
+    animation: navShow 0.18s ease-out 0.16s both;
+  }
+  .spine.leave {
+    animation: navHide 0.1s ease-in forwards;
+  }
+  .paneghost {
+    flex: 0 0 auto;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+    border-radius: 14px;
+  }
   .spine {
-    flex: 0 0 52px;
+    position: absolute;
+    inset: 0;
+    width: 52px;
     background: var(--surface);
     border-radius: 14px;
     display: flex;

@@ -89,6 +89,22 @@ export function motionReduced(): boolean {
   return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
+/**
+ * Sens du glissement du contenu au changement d'onglet (maquette : inR / inL) :
+ * 1 = le nouvel onglet était à droite de l'ancien, -1 = à gauche, 0 = pas de sens
+ * (même page, page remplacée sur place, premier affichage). Les onglets sont
+ * repérés par leur page : une fermeture qui active le voisin de droite donne 1.
+ */
+export function slideDirection(prevPages: readonly string[], prevActive: number, pages: readonly string[], active: number): -1 | 0 | 1 {
+  if (active < 0 || prevActive < 0) return 0;
+  const page = pages[active];
+  if (page === undefined || page === prevPages[prevActive]) return 0;
+  const was = prevPages.indexOf(page);
+  if (was >= 0) return was > prevActive ? 1 : -1;
+  // Page absente avant : nouvel onglet ajouté au bout (à droite), sinon remplacée sur place.
+  return pages.length > prevPages.length && active >= prevPages.length ? 1 : 0;
+}
+
 function loadMode(): EditorMode {
   try {
     return localStorage.getItem("note.editorMode") === "markdown" ? "markdown" : "rich";
@@ -120,6 +136,11 @@ class AppState {
   imports = $state<readonly ImportJob[]>([]);
   sidebarCollapsedOverride = $state<boolean | null>(null);
   sidebarWidth = $state<number | null>(null);
+  /**
+   * Sens du dernier changement d'onglet (`slideDirection`), lu une seule fois par la
+   * page principale qui se monte (glissement inR / inL) : pas réactif.
+   */
+  slideDir: -1 | 0 | 1 = 0;
 
   // ---- réglages et préférences d'affichage
   settings = $state<Settings>({ ...DEFAULT_SETTINGS });

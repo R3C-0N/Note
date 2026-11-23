@@ -1,7 +1,7 @@
 <script lang="ts">
   // Une colonne : la page de l'onglet (variant « main ») ou un panneau empilé (« stacked »).
   import { onDestroy, untrack } from "svelte";
-  import { app, type Draft } from "../lib/app.svelte";
+  import { app, motionReduced, type Draft } from "../lib/app.svelte";
   import { ApiError, call, commands, DEFAULT_FOLDER_ICON, DEFAULT_PAGE_ICON, errorText, isDefaultIcon, isKind } from "../lib/api";
   import type { ErrorKind } from "../lib/api";
   import type { Backlink, CommentThread, Page, PageMeta } from "../lib/api";
@@ -42,6 +42,11 @@
   /** État de mise en forme au curseur (barre d'outils de la page principale). */
   let cursor = $state<CursorState | null>(null);
   let picker = $state(false);
+  // Animations d'entrée (maquette) : panneau empilé qui s'élargit (paneIn, contenu
+  // rogné jusqu'à la fin), contenu de la page principale qui glisse selon le sens
+  // du changement d'onglet (inR / inL, sinon simple fondu).
+  let entering = $state(untrack(() => variant === "stacked") && !motionReduced());
+  const enterCls = untrack(() => (variant === "main" && app.slideDir ? (app.slideDir > 0 ? "inR" : "inL") : "fadein"));
   let host = $state<HTMLDivElement | null>(null);
   let scroller = $state<HTMLDivElement | null>(null);
   let titleEl = $state<HTMLHeadingElement | null>(null);
@@ -561,7 +566,9 @@
   class="pane"
   class:main={variant === "main"}
   class:pane-stacked={variant === "stacked"}
-  class:in={variant === "stacked"}
+  class:paneIn={entering}
+  onanimationend={(e) => e.target === e.currentTarget && (entering = false)}
+  data-col={column}
   aria-label={title}
   data-page={title}
   data-save-state={saveState}
@@ -635,7 +642,7 @@
       </div>
     {:else}
       {#if variant === "main"}
-        <div class="iconrow">
+        <div class="iconrow {enterCls}">
           <button type="button" class="u bigicon" class:empty={isDefaultIcon(icon)} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" title="Changer l'icône">
             {#if isDefaultIcon(icon)}＋{:else}<span class="ico">{icon}</span>{/if}
           </button>
@@ -645,7 +652,7 @@
           {/if}
         </div>
       {/if}
-      <article class="fadein">
+      <article class={enterCls}>
         <div class="edited">
           {page ? editedLabel(page.updatedAt) : ""}
         </div>
