@@ -4,7 +4,7 @@
 import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, type EditorState, type TransactionSpec } from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
-import { COLOR_CLOSE, COLOR_RE, type InlineFormat, WRAP, colorOpen, elementAround, fencedCodeAt, inlineElements, linePrefix } from "./inline";
+import { COLOR_CLOSE, COLOR_RE, type InlineEl, type InlineFormat, WRAP, colorOpen, elementAround, fencedCodeAt, inlineElements, linePrefix } from "./inline";
 import { pendingAt, pendingField, setPending, toggleAtCursor } from "./richEdit";
 
 export type { InlineFormat } from "./inline";
@@ -45,14 +45,21 @@ export function toggleInline(state: EditorState, fmt: InlineFormat): Transaction
     if (spansBlocks(state, r.from, r.to)) {
       // Plusieurs lignes ou préfixe de bloc sélectionné : une paire de marques par ligne, après le préfixe.
       const segs = contentSegments(state, r.from, r.to);
-      // Marques autour du segment, ou en bord du segment (sélection qui les englobe).
+      // Marques autour du segment ou en bord du segment (sélection qui les englobe,
+      // ou bornée d'un côté avant une marque cachée et de l'autre après).
       const marksOf = ([a, b]: [number, number]): { from: number; to: number }[] | null => {
-        if (doc.sliceString(Math.max(0, a - open.length), a) === open && doc.sliceString(b, b + close.length) === close) {
-          return [{ from: a - open.length, to: a }, { from: b, to: b + close.length }];
-        }
-        if (b - a >= open.length + close.length && doc.sliceString(a, a + open.length) === open && doc.sliceString(b - close.length, b) === close) {
-          return [{ from: a, to: a + open.length }, { from: b - close.length, to: b }];
-        }
+        const outO = a >= open.length && doc.sliceString(a - open.length, a) === open;
+        const outC = doc.sliceString(b, b + close.length) === close;
+        const inO = doc.sliceString(a, a + open.length) === open;
+        const inC = b - close.length >= a && doc.sliceString(b - close.length, b) === close;
+        const o = { from: a - open.length, to: a };
+        const c = { from: b, to: b + close.length };
+        const io = { from: a, to: a + open.length };
+        const ic = { from: b - close.length, to: b };
+        if (outO && outC) return [o, c];
+        if (inO && inC && b - a >= open.length + close.length) return [io, ic];
+        if (outO && inC) return [o, ic];
+        if (inO && outC && a + open.length <= b) return [io, c];
         return null;
       };
       const all = segs.length > 0 && segs.every((s) => marksOf(s) !== null);
@@ -137,7 +144,9 @@ function spansBlocks(state: EditorState, from: number, to: number): boolean {
 
 /**
  * Contenu de chaque ligne de `[from, to]` : après le préfixe de bloc, sans les
- * espaces de bord ; lignes vides et blocs de code exclus.
+ * espaces de bord ; seules les lignes de texte en ligne (paragraphe, titre,
+ * tâche) comptent : lignes vides, blocs de code, soulignements Setext,
+ * séparateurs, tableaux, blocs HTML exclus.
  */
 export function contentSegments(state: EditorState, from: number, to: number): [number, number][] {
   const doc = state.doc;
@@ -149,9 +158,20 @@ export function contentSegments(state: EditorState, from: number, to: number): [
     let b = Math.min(to, line.to);
     while (a < b && /\s/.test(doc.sliceString(a, a + 1))) a++;
     while (b > a && /\s/.test(doc.sliceString(b - 1, b))) b--;
-    if (b > a) out.push([a, b]);
+    if (b > a && isTextLine(state, n, a)) out.push([a, b]);
   }
   return out;
+}
+
+/** La ligne `n` porte-t-elle du texte en ligne à `pos` (paragraphe, titre, tâche) ? */
+function isTextLine(state: EditorState, n: number, pos: number): boolean {
+  for (let node: SyntaxNode | null = syntaxTree(state).resolve(pos, 1); node; node = node.parent) {
+    if (/^(Paragraph|ATXHeading\d|Task)$/.test(node.name)) return true;
+    // Titre Setext : son texte oui, sa ligne de soulignement (`===`, `---`) non.
+    if (/^SetextHeading\d$/.test(node.name)) return state.doc.lineAt(node.to).number !== n;
+    if (/^(HorizontalRule|Table|HTMLBlock|LinkReference|FencedCode|CodeBlock|CommentBlock|ProcessingInstructionBlock)$/.test(node.name)) return false;
+  }
+  return false;
 }
 
 /** Applique (ou retire s'il est déjà là) un préfixe de ligne à toutes les lignes sélectionnées. */
@@ -234,6 +254,16 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
     const filled = nums.filter((n) => doc.line(n).text.trim() !== "");
     if (filled.length) nums = filled;
   }
+  // Soulignement Setext (`===`, `---`) sélectionné : c'est le titre au-dessus qui est converti.
+  const mapped = new Set<number>();
+  for (const n of nums) {
+    const setext = setextAt(state, doc.line(n).from);
+    const under = setext ? doc.lineAt(setext.to).number : -1;
+    if (setext && under === n) {
+      for (let k = doc.lineAt(setext.from).number; k < under; k++) mapped.add(k);
+    } else mapped.add(n);
+  }
+  nums = [...mapped].sort((a, b) => a - b);
   const changes: { from: number; to?: number; insert?: string }[] = [];
   const fences = new Map<number, NonNullable<ReturnType<typeof fencedCodeAt>>>();
   const fenceLines = new Set<number>();
@@ -279,7 +309,11 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
         if (under.number === n) continue;
         if (!seenSetext.has(setext.from)) {
           seenSetext.add(setext.from);
-          changes.push({ from: under.from - 1, to: under.to });
+          // Ligne de texte juste après : une ligne vide l'empêche de rejoindre le
+          // paragraphe ou la citation (`> Titre\nx` absorberait `x`).
+          const next = under.number < doc.lines ? doc.line(under.number + 1) : null;
+          const keepGap = (kind === "paragraph" || kind === "quote") && next && next.text.trim() !== "";
+          changes.push(keepGap ? { from: under.from, to: under.to } : { from: under.from - 1, to: under.to });
         }
       }
       const pre = linePrefix(state, line);
@@ -301,26 +335,43 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
 /**
  * Insère un séparateur `---` sous la ligne du curseur (ligne vide avant si
  * besoin : sous un paragraphe, `---` en ferait un titre) ; curseur sur une
- * ligne vide après.
+ * ligne vide après (celle qui suit, si elle est déjà vide). Dans un bloc de
+ * code : après le bloc, que l'on ferme s'il ne l'était pas.
  */
 export function insertRule(state: EditorState): TransactionSpec {
   const doc = state.doc;
+  const br = state.lineBreak;
   let line = doc.lineAt(state.selection.main.to);
-  // Dans un bloc de code : séparateur après le bloc, pas dedans.
+  let close = "";
   for (let n: SyntaxNode | null = syntaxTree(state).resolve(line.from, 1); n; n = n.parent) {
     if (n.name === "FencedCode" || n.name === "CodeBlock") {
       line = doc.lineAt(n.to);
       if (n.name === "CodeBlock" && line.text.trim() === "" && line.number > 1) line = doc.line(line.number - 1);
+      const f = n.name === "FencedCode" ? fencedCodeAt(state, n.from) : null;
+      if (f && !f.closeLine) close = /^\s*(`{3,}|~{3,})/.exec(f.openLine.text)?.[1] ?? "```";
       break;
     }
   }
-  const br = state.lineBreak;
-  const empty = line.text.trim() === "";
-  const prevFilled = line.number > 1 && doc.line(line.number - 1).text.trim() !== "";
-  const at = empty ? line.from : line.to;
-  const before = empty ? (prevFilled ? br : "") : br + br;
-  const insert = before + "---" + br;
-  return { changes: { from: at, to: empty ? line.to : at, insert }, selection: { anchor: at + insert.length }, userEvent: "input.format" };
+  let at: number;
+  let to: number;
+  let before: string;
+  if (close) {
+    // Bloc jamais fermé : clôture après sa dernière ligne (sur sa ligne vide finale s'il en a une).
+    const last = line.text === "" && line.number > 1;
+    at = to = last ? line.from : line.to;
+    before = (last ? "" : br) + close + br + br;
+  } else {
+    const empty = line.text.trim() === "";
+    const prevFilled = line.number > 1 && doc.line(line.number - 1).text.trim() !== "";
+    at = empty ? line.from : line.to;
+    to = empty ? line.to : at;
+    before = empty ? (prevFilled ? br : "") : br + br;
+  }
+  const next = !close && line.number < doc.lines ? doc.line(line.number + 1) : null;
+  const nextBlank = !!next && next.text.trim() === "";
+  const insert = before + "---" + (nextBlank ? "" : br);
+  // Ligne vide déjà présente après : le curseur y va, aucune autre n'est ajoutée.
+  return { changes: { from: at, to, insert }, selection: { anchor: at + insert.length + (nextBlank ? 1 : 0) }, userEvent: "input.format" };
 }
 
 /**
@@ -348,29 +399,46 @@ export function setColor(state: EditorState, color: string | null): TransactionS
     return { effects: setPending.of({ pos: r.head, fmts: [...rest, { kind: "color", open: colorOpen(color), close: COLOR_CLOSE }] }) };
   }
   const els = inlineElements(state, r.from, r.to).filter((e) => e.kind === "color");
-  // Même plage déjà colorée : on change (ou retire) sa couleur.
-  const same = els.find((e) => (e.open[1] === r.from && e.close[0] === r.to) || (e.from === r.from && e.to === r.to));
-  if (same) {
-    if (color === null) return { changes: [{ from: same.open[0], to: same.open[1] }, { from: same.close[0], to: same.close[1] }] };
-    const changes = state.changes({ from: same.open[0], to: same.open[1], insert: colorOpen(color) });
-    return { changes, selection: state.selection.map(changes) };
-  }
-  // Couleurs entièrement dans la sélection : remplacées par la nouvelle.
   const changes: { from: number; to?: number; insert?: string }[] = [];
-  for (const e of els) {
-    if (e.from >= r.from && e.to <= r.to) changes.push({ from: e.open[0], to: e.open[1] }, { from: e.close[0], to: e.close[1] });
-  }
-  if (color !== null) {
-    const open = colorOpen(color);
-    // Plusieurs lignes ou préfixe sélectionné : une balise par ligne, après le préfixe.
-    const segs: [number, number][] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
-    for (const [a, b] of segs) changes.push({ from: a, insert: open }, { from: b, insert: COLOR_CLOSE });
-    const set = state.changes(changes);
-    return { changes: set, selection: EditorSelection.range(set.mapPos(r.from, 1), set.mapPos(r.to, -1)) };
+  const done = new Set<InlineEl>();
+  const drop = (e: InlineEl) => {
+    if (done.has(e)) return;
+    done.add(e);
+    changes.push({ from: e.open[0], to: e.open[1] }, { from: e.close[0], to: e.close[1] });
+  };
+  // Plusieurs lignes ou préfixe sélectionné : une balise par ligne, après le préfixe.
+  const segs: [number, number][] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
+  for (let [a, b] of segs) {
+    // Bornes ramenées dans les balises de couleur qui entourent le segment
+    // (sélection qui les englobe, ou qui finit après une balise fermante).
+    for (let again = true; again; ) {
+      again = false;
+      for (const e of els) {
+        const a2 = a === e.open[0] ? e.open[1] : a;
+        const b2 = b === e.close[1] ? e.close[0] : b;
+        if ((a2 !== a || b2 !== b) && e.open[1] <= a2 && b2 <= e.close[0] && a2 <= b2) {
+          [a, b] = [a2, b2];
+          again = true;
+        }
+      }
+    }
+    // Même texte déjà coloré : on change (ou retire) sa couleur ; couleurs à
+    // l'intérieur du segment : remplacées par la nouvelle.
+    const same = els.filter((e) => e.open[1] === a && e.close[0] === b);
+    for (const e of els) if (e.from >= a && e.to <= b) drop(e);
+    if (color === null) same.forEach(drop);
+    else if (same.length) {
+      const [keep, ...rest] = same;
+      if (!done.has(keep)) {
+        done.add(keep);
+        changes.push({ from: keep.open[0], to: keep.open[1], insert: colorOpen(color) });
+      }
+      rest.forEach(drop);
+    } else if (b > a) changes.push({ from: a, insert: colorOpen(color) }, { from: b, insert: COLOR_CLOSE });
   }
   if (!changes.length) return {};
   const set = state.changes(changes);
-  return { changes: set, selection: state.selection.map(set) };
+  return { changes: set, selection: EditorSelection.range(set.mapPos(r.from, 1), set.mapPos(r.to, -1)) };
 }
 
 /** État de mise en forme au curseur (ou sur la sélection) : publié à la barre d'outils. */

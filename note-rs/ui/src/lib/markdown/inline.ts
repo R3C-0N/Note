@@ -65,9 +65,23 @@ const LEAF_BLOCK = /^(Paragraph|ATXHeading\d|SetextHeading\d|TableCell|TableHead
 /** Élargissement maximal autour de la plage demandée (lignes), même dans un très long paragraphe. */
 const MAX_LINES = 40;
 
+/** Balise `<u>` / `<span …>` (ouvrante ou fermante) dans un texte. */
+const HTML_INLINE_TAG = /<\/?(u|span)[\s>]/i;
+const tagCache = new WeakMap<EditorState, Map<number, boolean>>();
+
+/** Le bloc `[from, to]` contient-il une balise `<u>` / `<span>` (résultat mis en cache par état) ? */
+function hasHtmlTags(state: EditorState, from: number, to: number): boolean {
+  let per = tagCache.get(state);
+  if (!per) tagCache.set(state, (per = new Map()));
+  let hit = per.get(from);
+  if (hit === undefined) per.set(from, (hit = HTML_INLINE_TAG.test(state.doc.sliceString(from, to))));
+  return hit;
+}
+
 /**
  * Bloc feuille (paragraphe, titre, cellule…) qui contient `pos`, borné à
- * `MAX_LINES` lignes de part et d'autre ; hors bloc feuille : la ligne.
+ * `MAX_LINES` lignes de part et d'autre (sauf s'il contient des balises
+ * `<u>` / `<span>` : entier, pour les apparier) ; hors bloc feuille : la ligne.
  */
 function leafBlock(state: EditorState, pos: number, side: -1 | 1) {
   const doc = state.doc;
@@ -77,6 +91,7 @@ function leafBlock(state: EditorState, pos: number, side: -1 | 1) {
   if (!node) return { from: line.from, to: line.to };
   const lo = doc.line(Math.max(1, line.number - MAX_LINES)).from;
   const hi = doc.line(Math.min(doc.lines, line.number + MAX_LINES)).to;
+  if ((node.from < lo || node.to > hi) && hasHtmlTags(state, node.from, node.to)) return { from: node.from, to: node.to };
   return { from: Math.max(node.from, lo), to: Math.min(node.to, hi) };
 }
 

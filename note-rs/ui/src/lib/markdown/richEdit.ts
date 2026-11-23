@@ -80,11 +80,26 @@ export function pendingAt(state: EditorState): PendingFmt[] {
 }
 
 /**
+ * Caractères de syntaxe Markdown en ligne : tapés avec un format en attente, ils
+ * casseraient les marques écrites autour (`***`) ou en ouvriraient d'autres.
+ */
+const MARK_CHARS = /[*_~=`\\<>[\]|!#]/g;
+/** Formats au contenu littéral (pas d'échappement possible) et caractères qui en sortiraient. */
+const LITERAL_STOP: Partial<Record<InlineKind, RegExp>> = { code: /`/, wikilink: /[[\]|]/ };
+
+/**
  * Insère `text` tapé au curseur en appliquant les formats en attente. Appelé par
  * l'`inputHandler` (et les tests) ; `false` : rien en attente, frappe normale.
+ *
+ * Règle des caractères de marque (`MARK_CHARS`) : ils sont échappés (`\*`,
+ * `\#`…, barre oblique cachée en mode riche) et le format est gardé. Exception
+ * de CommonMark : gras, italique, barré, surligné en attente collés à une
+ * lettre (`ab|`) ne peuvent pas commencer par une ponctuation : celle-ci est
+ * écrite (échappée si besoin) avant les marques et l'attente continue. Dans du
+ * code ou un lien wiki (contenu littéral) : écrits tels quels, sauf ceux qui
+ * fermeraient l'élément (`` ` ``, `[`, `]`, `|`) : l'attente est alors
+ * abandonnée et la frappe est normale.
  */
-const MARK_CHARS = /[*_~=`\\<>[\]|!#]/;
-
 export function insertPending(view: EditorView, from: number, to: number, text: string): boolean {
   const { state } = view;
   const p = state.field(pendingField, false);
@@ -95,9 +110,24 @@ export function insertPending(view: EditorView, from: number, to: number, text: 
     view.dispatch({ ...base, changes: { from, insert: text }, selection: { anchor: from + text.length }, effects: setPending.of({ ...p, pos: from + text.length }) });
     return true;
   }
-  // Caractère de marque Markdown tapé (`*`, `_`, `\`…) : il casserait les marques
-  // écrites autour ; l'attente est abandonnée, la frappe est normale.
-  if (MARK_CHARS.test(text)) return false;
+  const literal = p.fmts.find((f) => !f.remove && LITERAL_STOP[f.kind]);
+  if (literal) {
+    if (LITERAL_STOP[literal.kind]!.test(text)) return false;
+  } else {
+    // Juste après une lettre, `**` (`*`, `~~`, `==`) ne peut pas ouvrir devant une
+    // ponctuation (règle de flanc CommonMark : `ab**-**` n'est pas du gras) : la
+    // ponctuation est écrite avant les marques, comme une espace, l'attente continue.
+    const lead = /^[\p{P}\p{S}]+/u.exec(text)?.[0];
+    const prev = state.doc.sliceString(Math.max(0, from - 1), from);
+    if (lead && !p.rejoin && !p.fmts.some((f) => f.remove) && p.fmts.some((f) => SPACE_SENSITIVE.has(f.kind)) && /[\p{L}\p{N}]/u.test(prev)) {
+      const ins = lead.replace(MARK_CHARS, "\\$&");
+      view.dispatch({ ...base, changes: { from, insert: ins }, selection: { anchor: from + ins.length }, effects: setPending.of({ ...p, pos: from + ins.length }) });
+      const rest = text.slice(lead.length);
+      if (rest) insertPending(view, from + ins.length, from + ins.length, rest);
+      return true;
+    }
+    text = text.replace(MARK_CHARS, "\\$&");
+  }
   if (p.rejoin) {
     const { from: a, to: b } = p.rejoin;
     const close = state.doc.sliceString(a, b);
@@ -203,7 +233,8 @@ const single = (state: EditorState) => state.selection.ranges.length === 1 && st
 /** Retour arrière en mode riche (voir l'en-tête du module) ; `false` : comportement par défaut. */
 export function richBackspace(view: EditorView): boolean {
   const { state } = view;
-  if (state.readOnly || !single(state)) return false;
+  if (state.readOnly) return false;
+  if (!single(state)) return prefixBackspaceAll(view);
   const pos = state.selection.main.head;
   const line = state.doc.lineAt(pos);
   const pre = linePrefix(state, line);
@@ -216,9 +247,17 @@ export function richBackspace(view: EditorView): boolean {
     return true;
   }
   if (p === line.from && line.from > 0 && !pre.segs.length) {
-    // `**a**` puis `**b**` à la ligne : joindre sans coller les marques (`**a****b**` ne serait plus du gras).
+    // `**a**` puis `**b**` à la ligne : joindre sans coller les marques (`**a****b**`
+    // ne serait plus du gras) ; seulement si les deux marques sont du même caractère
+    // d'emphase ou de code (`<u>a</u><u>b</u>`, `**a**[b](x)` restent justes collés).
     const prevEnd = line.from - 1;
-    if (hiddenBefore(view, prevEnd) < prevEnd && hiddenAfter(view, line.from) > line.from) {
+    const glue = state.doc.sliceString(prevEnd - 1, prevEnd);
+    if (
+      /[*_~=`]/.test(glue) &&
+      state.doc.sliceString(line.from, line.from + 1) === glue &&
+      hiddenBefore(view, prevEnd) < prevEnd &&
+      hiddenAfter(view, line.from) > line.from
+    ) {
       view.dispatch({ changes: { from: prevEnd, to: line.from, insert: " " }, selection: { anchor: prevEnd + 1 }, userEvent: "delete.backward", scrollIntoView: true });
       return true;
     }
@@ -232,6 +271,31 @@ export function richBackspace(view: EditorView): boolean {
     t = outOfAtomic(view, findClusterBreak(line.text, p - line.from, false) + line.from, false);
   }
   view.dispatch({ changes: { from: t, to: p }, selection: { anchor: t }, userEvent: "delete.backward", scrollIntoView: true });
+  return true;
+}
+
+/**
+ * Plusieurs curseurs, chacun au début du contenu d'une ligne à préfixe (sur des
+ * lignes distinctes) : Retour arrière désindente ou retire le préfixe de chaque
+ * ligne, comme pour un seul curseur. Autre cas : `false` (comportement par défaut).
+ */
+function prefixBackspaceAll(view: EditorView): boolean {
+  const { state } = view;
+  const seen = new Set<number>();
+  for (const r of state.selection.ranges) {
+    const line = state.doc.lineAt(r.head);
+    const pre = linePrefix(state, line);
+    if (!r.empty || seen.has(line.number) || !pre.segs.length || r.head < pre.end || hiddenBefore(view, r.head) > pre.end) return false;
+    seen.add(line.number);
+  }
+  const spec = state.changeByRange((r) => {
+    const line = state.doc.lineAt(r.head);
+    const segs = linePrefix(state, line).segs;
+    const seg = segs[segs.length - 1];
+    const changes = state.changes(outdent(state, line, segs) ?? { from: seg.from, to: seg.to });
+    return { changes, range: EditorSelection.cursor(changes.mapPos(r.head, 1)) };
+  });
+  view.dispatch(state.update(spec, { userEvent: "delete.backward", scrollIntoView: true }));
   return true;
 }
 
@@ -302,6 +366,17 @@ export function richEnter(view: EditorView): boolean {
     if (out) {
       const changes = state.changes(out);
       view.dispatch({ changes, selection: { anchor: changes.mapPos(pos, 1) }, userEvent: "input", scrollIntoView: true });
+      return true;
+    }
+    const outer = pre.segs.slice(0, -1);
+    if (outer.length && outer.every((s) => s.kind === "quote")) {
+      // Liste dans une citation : on sort de la liste en restant dans la citation
+      // (`> - a` / `>` / `> ` : la ligne `>` sépare la liste du paragraphe suivant).
+      const qp = state.doc.sliceString(line.from, last.from);
+      const prev = line.number > 1 ? state.doc.line(line.number - 1) : null;
+      const gap = prev && /\S/.test(state.doc.sliceString(linePrefix(state, prev).end, prev.to)) ? qp.trimEnd() + state.lineBreak : "";
+      const insert = gap + qp;
+      view.dispatch({ changes: { from: line.from, to: line.to, insert }, selection: { anchor: line.from + insert.length }, userEvent: "input", scrollIntoView: true });
       return true;
     }
     // Ligne vide avant si la ligne précédente est du texte (sinon la suite s'y rattacherait).

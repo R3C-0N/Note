@@ -261,6 +261,13 @@ export function buildRich(view: EditorView): RichBuild {
           atom(node.from, node.to);
           return;
         }
+        if (name === "Escape") {
+          // `\*` : barre oblique cachée ; le couple est atomique (effacé d'un coup).
+          // Pas dans les marques cachées : Retour arrière / Suppr ne le sautent pas.
+          out.push(hidden.range(node.from, node.from + 1));
+          atom(node.from, node.to);
+          return false;
+        }
       },
     });
 

@@ -2,9 +2,11 @@
 // Édition directe en mode « Richtext » : marques toujours cachées et atomiques,
 // Retour arrière / Suppr / Entrée autour des marques, formats en attente.
 import { cursorCharLeft, cursorCharRight } from "@codemirror/commands";
+import { EditorSelection, EditorState, StateEffect } from "@codemirror/state";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { afterEach, describe, expect, it } from "vitest";
 import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
+import * as inlineModule from "../markdown/inline";
 import { inlineElements } from "../markdown/inline";
 import { insertPending, pendingAt } from "../markdown/richEdit";
 
@@ -550,13 +552,13 @@ describe("corrections après relecture (A à G)", () => {
     expect(g.ed.text).toBe("> **un**\n> **deux**\n```\ncode\n```");
   });
 
-  it("D : formats en attente puis caractère de marque ⇒ attente abandonnée, frappe normale", () => {
-    for (const [fmt, ch] of [["bold", "*"], ["bold", "\\"], ["italic", "_"], ["code", "`"]] as const) {
-      const { ed, view } = make("ab");
+  it("D : formats en attente puis caractère de marque ⇒ échappé, jamais de marques cassées (voir point 8)", () => {
+    for (const [fmt, ch, want] of [["bold", "*", "a **\\***"], ["bold", "\\", "a **\\\\**"], ["italic", "_", "a *\\_*"], ["code", "`", "a `"]] as const) {
+      const { ed, view } = make("a ");
       at(view, 2);
       ed.format(fmt);
       type(view, ch);
-      expect(ed.text, `${fmt} ${ch}`).toBe("ab" + ch);
+      expect(ed.text, `${fmt} ${ch}`).toBe(want);
     }
   });
 
@@ -656,5 +658,234 @@ describe("corrections après relecture (A à G)", () => {
     expect(blockAt(s.view.state)).toBe("h1");
     s.view.dispatch(setBlock(s.view.state, "h2"));
     expect(s.ed.text).toBe("## Titre\n\nfin");
+  });
+});
+
+describe("finition après relecture de 11ad619 (points 1 à 12)", () => {
+  const all = (view: EditorView) => at(view, 0, view.state.doc.length);
+
+  it("1 : format / couleur sur plusieurs blocs ⇒ lignes de structure exclues (Setext, séparateur, tableau)", () => {
+    const s = make("Titre\n===\ntexte");
+    all(s.view);
+    s.ed.format("bold");
+    expect(s.ed.text).toBe("**Titre**\n===\n**texte**");
+    const h = make("a\n\n---\n\nb");
+    all(h.view);
+    h.ed.format("bold");
+    expect(h.ed.text).toBe("**a**\n\n---\n\n**b**");
+    const t = make("| a | b |\n|---|---|\n| 1 | 2 |\n\nfin");
+    all(t.view);
+    t.ed.format("bold");
+    expect(t.ed.text).toBe("| a | b |\n|---|---|\n| 1 | 2 |\n\n**fin**");
+    const c = make("Titre\r\n---\r\ntexte"); // CRLF conservé
+    all(c.view);
+    c.ed.color("red");
+    expect(c.ed.text).toBe('<span style="color:red">Titre</span>\r\n---\r\n<span style="color:red">texte</span>');
+  });
+
+  it("2 : couleur appliquée deux fois puis retirée, segment par segment (paragraphes, liste) ; idem souligné", () => {
+    for (const [doc, red, blue] of [
+      ["a\n\nb", '<span style="color:red">a</span>\n\n<span style="color:red">b</span>', '<span style="color:blue">a</span>\n\n<span style="color:blue">b</span>'],
+      ["- a\n- b", '- <span style="color:red">a</span>\n- <span style="color:red">b</span>', '- <span style="color:blue">a</span>\n- <span style="color:blue">b</span>'],
+    ] as const) {
+      const { ed, view } = make(doc);
+      all(view);
+      ed.color("red");
+      expect(ed.text, doc).toBe(red);
+      ed.color("blue");
+      expect(ed.text, doc).toBe(blue);
+      ed.color(null);
+      expect(ed.text, doc).toBe(doc);
+      // Sélection de tout le document (bornes hors des balises) : même résultat.
+      all(view);
+      ed.color("red");
+      all(view);
+      ed.color(null);
+      expect(ed.text, doc).toBe(doc);
+    }
+    const u = make("a\n\nb");
+    all(u.view);
+    u.ed.format("underline");
+    expect(u.ed.text).toBe("<u>a</u>\n\n<u>b</u>");
+    at(u.view, 3, u.ed.text.length - 4); // de « a » (après <u>) à « b » (avant </u>)
+    u.ed.format("underline");
+    expect(u.ed.text).toBe("a\n\nb");
+  });
+
+  it("3 : balises HTML appariées au-delà de 40 lignes dans un même paragraphe", () => {
+    const lines = Array.from({ length: 100 }, (_, i) => `ligne ${i}`);
+    const doc = ["<u>debut", ...lines, "fin</u>"].join("\n");
+    const { ed, view } = make(doc);
+    const pos = doc.indexOf("ligne 50") + 3;
+    at(view, pos);
+    expect(ed.cursorState().marks.underline).toBe(true);
+    ed.format("underline");
+    type(view, "x");
+    expect(ed.text).toBe(doc.slice(0, pos) + "</u>x<u>" + doc.slice(pos));
+    expect(ed.text.split("<u>").length - 1).toBe(2);
+  });
+
+  it("4 : titre Setext ⇒ citation / paragraphe : la ligne suivante n'est pas absorbée", () => {
+    const q = make("Titre\n---\nx");
+    at(q.view, 2);
+    q.ed.block("quote");
+    expect(q.ed.text).toBe("> Titre\n\nx");
+    const p = make("Titre\r\n===\r\nx");
+    at(p.view, 2);
+    p.ed.block("paragraph");
+    expect(p.ed.text).toBe("Titre\r\n\r\nx");
+  });
+
+  it("5 : curseur sur le soulignement Setext ⇒ le titre est converti", () => {
+    const { ed, view } = make("Titre\n===\n\nfin");
+    at(view, 7);
+    ed.block("h2");
+    expect(ed.text).toBe("## Titre\n\nfin");
+  });
+
+  it("6 : Entrée sur une puce vide au milieu ⇒ paragraphe entre deux listes", () => {
+    const { ed, view } = make("- a\n- \n- c");
+    at(view, 6);
+    key(view, "Enter");
+    expect(ed.text).toBe("- a\n\n\n- c");
+    type(view, "X");
+    expect(ed.text).toBe("- a\n\nX\n- c");
+    expect(inlineModule.linePrefix(view.state, view.state.doc.line(3)).segs).toEqual([]);
+  });
+
+  it("7 : Entrée sur une puce vide dans une citation ⇒ sortie de liste, on reste dans la citation", () => {
+    const { ed, view } = make("> - a\n> - ");
+    at(view, ed.text.length);
+    key(view, "Enter");
+    expect(ed.text).toBe("> - a\n>\n> ");
+    expect(head(view)).toBe(ed.text.length);
+    type(view, "X");
+    expect(ed.text).toBe("> - a\n>\n> X");
+    expect(inlineModule.linePrefix(view.state, view.state.doc.line(3)).segs.map((s) => s.kind)).toEqual(["quote"]);
+  });
+
+  it("8 : format en attente puis caractère de marque ⇒ caractère échappé, le format est gardé", () => {
+    for (const ch of ["*", "_", "#", "!", "<", "|", "~", "=", "[", "\\", "`", ">", "]"]) {
+      const { ed, view } = make("a ");
+      at(view, 2);
+      ed.format("bold");
+      type(view, ch);
+      expect(ed.text, ch).toBe(`a **\\${ch}**`);
+      expect(shown(view), ch).toBe(`a ${ch}`);
+      expect(inlineElements(view.state, 0, ed.text.length).map((e) => e.kind), ch).toEqual(["bold"]);
+      type(view, "c");
+      expect(ed.text, ch).toBe(`a **\\${ch}c**`);
+    }
+    for (const ch of ["-", "(", "$"]) {
+      const { ed, view } = make("a ");
+      at(view, 2);
+      ed.format("bold");
+      type(view, ch);
+      expect(ed.text, ch).toBe(`a **${ch}**`);
+      expect(inlineElements(view.state, 0, ed.text.length).map((e) => e.kind), ch).toEqual(["bold"]);
+    }
+    // Collé à une lettre : `ab**-**` ne serait pas du gras (CommonMark) ⇒ ponctuation
+    // écrite avant les marques (échappée si besoin), le gras commence à la lettre suivante.
+    for (const [ch, want] of [["*", "ab\\***c**"], ["-", "ab-**c**"], ["#", "ab\\#**c**"]] as const) {
+      const { ed, view } = make("ab");
+      at(view, 2);
+      ed.format("bold");
+      type(view, ch);
+      expect(pendingAt(view.state).map((f) => f.kind), ch).toEqual(["bold"]);
+      type(view, "c");
+      expect(ed.text, ch).toBe(want);
+      expect(shown(view), ch).toBe(`ab${ch}c`);
+      expect(inlineElements(view.state, 0, ed.text.length).map((e) => e.kind), ch).toEqual(["bold"]);
+    }
+    // Code : contenu littéral (pas d'échappement) ; « ` » ne peut pas y entrer ⇒ attente abandonnée.
+    const c = make("ab");
+    at(c.view, 2);
+    c.ed.format("code");
+    type(c.view, "*");
+    expect(c.ed.text).toBe("ab`*`");
+    const d = make("ab");
+    at(d.view, 2);
+    d.ed.format("code");
+    type(d.view, "`");
+    expect(d.ed.text).toBe("ab`");
+  });
+
+  it("8 : caractère échappé : Retour arrière l'efface avec sa barre oblique", () => {
+    const { ed, view } = make("a ");
+    at(view, 2);
+    ed.format("bold");
+    type(view, "*");
+    type(view, "c");
+    expect(ed.text).toBe("a **\\*c**");
+    key(view, "Backspace");
+    expect(ed.text).toBe("a **\\***");
+    key(view, "Backspace");
+    expect(ed.text).toBe("a ");
+  });
+
+  it("9 : jonction par Retour arrière : espace seulement si les marques se colleraient", () => {
+    const u = make("<u>a</u>\n<u>b</u>");
+    at(u.view, 12);
+    key(u.view, "Backspace");
+    expect(u.ed.text).toBe("<u>a</u><u>b</u>");
+    const l = make("**a**\n[b](x)");
+    at(l.view, 7);
+    key(l.view, "Backspace");
+    expect(l.ed.text).toBe("**a**[b](x)");
+    const s = make("~~a~~\r\n~~b~~");
+    at(s.view, 8);
+    key(s.view, "Backspace");
+    expect(s.ed.text).toBe("~~a~~ ~~b~~");
+  });
+
+  it("10 : séparateur : bloc de code jamais fermé ⇒ fermé avant ; lignes vides existantes réutilisées", () => {
+    const f = make("```\nx");
+    at(f.view, 5);
+    f.ed.rule();
+    expect(f.ed.text).toBe("```\nx\n```\n\n---\n");
+    const p = make("p\n\nfin");
+    at(p.view, 1);
+    p.ed.rule();
+    expect(p.ed.text).toBe("p\n\n---\n\nfin");
+    expect(head(p.view)).toBe(7);
+    const e = make("p\nfin");
+    at(e.view, 1);
+    e.ed.rule();
+    expect(e.ed.text).toBe("p\n\n---\n\nfin");
+  });
+
+  it("11 : multi-curseurs : Retour arrière désindente chaque puce imbriquée", () => {
+    const doc = "- a\n  - b\n- c\n  - d";
+    const { ed, view } = make(doc);
+    const two = EditorSelection.create([EditorSelection.cursor(doc.indexOf("b")), EditorSelection.cursor(doc.indexOf("d"))], 1);
+    // L'éditeur n'active pas les sélections multiples : la sélection est ramenée au curseur principal.
+    view.dispatch({ selection: two });
+    expect(view.state.selection.ranges.length).toBe(1);
+    // Si on les active, chaque curseur est traité.
+    view.dispatch({ effects: StateEffect.appendConfig.of(EditorState.allowMultipleSelections.of(true)) });
+    view.dispatch({ selection: two });
+    expect(view.state.selection.ranges.length).toBe(2);
+    key(view, "Backspace");
+    expect(ed.text).toBe("- a\n- b\n- c\n- d");
+    expect(view.state.selection.ranges.map((r) => r.head)).toEqual([ed.text.indexOf("b"), ed.text.indexOf("d")]);
+  });
+
+  it("12 : clic ou curseur dans un lien : la bulle s'affiche sans prendre le focus", () => {
+    const doc = "Voir [la spec](https://exemple.fr) et [b](c.md) fin";
+    const { ed, view } = make(doc);
+    view.focus();
+    at(view, doc.indexOf("spec"));
+    expect(view.dom.querySelector(".cm-link-bubble")).not.toBeNull();
+    expect(document.activeElement).toBe(view.contentDOM);
+    view.dispatch({ selection: { anchor: doc.indexOf("[b]") + 1 }, userEvent: "select.pointer" });
+    expect(document.activeElement).toBe(view.contentDOM);
+    // Après une ouverture explicite (link()), revenir dans le lien ne redonne pas le focus au champ.
+    at(view, doc.indexOf("spec"));
+    ed.link();
+    expect(document.activeElement).not.toBe(view.contentDOM);
+    view.focus();
+    at(view, 1);
+    at(view, doc.indexOf("spec") + 1);
+    expect(document.activeElement).toBe(view.contentDOM);
   });
 });
