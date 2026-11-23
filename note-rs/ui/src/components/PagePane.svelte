@@ -473,8 +473,27 @@
 
   function setIcon(e: string) {
     picker = false;
+    if (!motionReduced() && e !== icon) bounceFor = e;
     void app.setIcon(pageId, e);
   }
+
+  // Maquette : l'icône choisie rebondit (bounce .42 s) quand elle arrive dans la
+  // page (les autres occurrences pulsent, voir PageIcon).
+  const BOUNCE_MS = 450;
+  let bounceFor: string | null = null;
+  let bounce = $state(0);
+  let bounceTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const now = icon;
+    untrack(() => {
+      if (bounceFor === null || now !== bounceFor) return;
+      bounceFor = null;
+      bounce++;
+      clearTimeout(bounceTimer);
+      bounceTimer = setTimeout(() => (bounce = 0), BOUNCE_MS);
+    });
+  });
+  $effect(() => () => clearTimeout(bounceTimer));
 
   // Fichiers de l'Explorateur déposés sur l'éditeur (zone `data-file-drop="editor"`) :
   // copiés à côté du `.md` (`app.attachDropped`, qui transmet les fichiers pendant
@@ -644,7 +663,7 @@
       {#if variant === "main"}
         <div class="iconrow {enterCls}">
           <button type="button" class="u bigicon" class:empty={isDefaultIcon(icon)} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" title="Changer l'icône">
-            {#if isDefaultIcon(icon)}＋{:else}<span class="ico">{icon}</span>{/if}
+            {#key bounce}{#if isDefaultIcon(icon)}<span class:bounce={bounce > 0}>＋</span>{:else}<span class="ico" class:bounce={bounce > 0}>{icon}</span>{/if}{/key}
           </button>
           {@render titleH1()}
           {#if picker}
@@ -659,7 +678,7 @@
         {#if variant === "stacked"}
           <div class="relative">
             <button type="button" class="u midicon" onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note">
-              {#if isDefaultIcon(icon)}<span class="plus">＋</span>{:else}<span class="ico">{icon}</span>{/if}
+              {#key bounce}{#if isDefaultIcon(icon)}<span class="plus" class:bounce={bounce > 0}>＋</span>{:else}<span class="ico" class:bounce={bounce > 0}>{icon}</span>{/if}{/key}
             </button>
             {#if picker}
               <EmojiPicker style="top: 48px; left: 0" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />

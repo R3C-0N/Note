@@ -28,7 +28,7 @@
   });
 </script>
 
-<div class="picker pop" role="dialog" aria-label="Choisir une icône" bind:this={root} {style} data-testid="emoji-picker">
+<div class="pickIn pop" role="dialog" aria-label="Choisir une icône" bind:this={root} {style} data-testid="emoji-picker">
   <div class="row">
     <label class="search">
       <Svg name="search" size={13} color="var(--muted)" />
@@ -113,6 +113,9 @@
     gap: 2px;
   }
   .emo {
+    transition:
+      background 0.12s,
+      transform 0.12s;
     height: 34px;
     border-radius: 8px;
     display: grid;
@@ -122,6 +125,9 @@
   .emo:hover,
   .emo:focus-visible {
     background: var(--hover);
+  }
+  .emo:active {
+    transform: scale(0.88);
   }
   .none {
     grid-column: 1 / -1;
