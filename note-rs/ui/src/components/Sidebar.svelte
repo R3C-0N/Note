@@ -1,6 +1,8 @@
 <script lang="ts">
   // Barre latérale de la maquette : workspace, recherche, récents, épinglées, arbre, « Nouvelle note ».
   import { untrack } from "svelte";
+  import { flip } from "svelte/animate";
+  import { scale } from "svelte/transition";
   import { app } from "../lib/app.svelte";
   import type { TreeNode } from "../lib/api";
   import { attachmentMenu } from "../lib/attachmentMenu";
@@ -16,6 +18,9 @@
   import TreeItem from "./TreeItem.svelte";
   import WorkspaceMenu from "./WorkspaceMenu.svelte";
   import WsAvatar from "./WsAvatar.svelte";
+
+  // Animations des tuiles « Récents » : coupées si html[data-motion="off"] (réglage « Animations »).
+  const motionMs = (ms: number) => (document.documentElement.dataset.motion === "off" ? 0 : ms);
 
   let wsMenu = $state(false);
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
@@ -145,7 +150,12 @@
       <div class="h">Récents</div>
       <div class="tiles">
         {#each app.recent as r (r.id)}
-          <button type="button" class="u tile" onclick={() => app.openPage(r.id)} title={r.title} data-recent={r.title}>
+          <button
+            type="button"
+            class="u tile"
+            animate:flip={{ duration: motionMs(320) }}
+            in:scale={{ start: 0.9, duration: motionMs(320) }}
+            onclick={() => app.openPage(r.id)} title={r.title} data-recent={r.title}>
             <span class="tic"><PageIcon icon={r.icon} folder={r.isFolder} size={20} /></span>
             <span class="tt">
               <span class="ttl">{r.title}</span>
@@ -306,9 +316,18 @@
     justify-content: space-between;
     gap: 6px;
     min-width: 0;
+    transition:
+      transform 0.12s ease-out,
+      background 0.15s;
   }
   .tile:hover {
     background: var(--tile-hover);
+  }
+  .tile:active {
+    transform: scale(0.97);
+  }
+  :global(html[data-motion="off"]) .tile {
+    transition: none;
   }
   .tic {
     display: flex;
