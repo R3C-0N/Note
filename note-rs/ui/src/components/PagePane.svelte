@@ -34,6 +34,7 @@
   let threads = $state<CommentThread[]>([]);
   let conflict = $state(false);
   let saveState = $state<AutosaveState>("idle");
+  let saved = $state(false);
   let saveError = $state<string | null>(null);
   let saveErrorKind: ErrorKind | null = null;
   let sel = $state<SelectionInfo | null>(null);
@@ -81,7 +82,12 @@
     },
     {
       delay: 700,
-      onStateChange: (s) => (saveState = s),
+      onStateChange: (s) => {
+        // « Enregistré » seulement après un envoi réussi de ce panneau, jusqu'à la frappe suivante.
+        if (s === "idle") saved = saveState === "saving" || saved;
+        else saved = false;
+        saveState = s;
+      },
       onError: (e) => {
         // C3 : l'espace actif a changé avant l'envoi : ne pas faire comme si c'était enregistré.
         if (isKind(e, "workspaceChanged")) {
@@ -524,6 +530,15 @@
   <div class="head">
     <span class="crumb">{crumbText} /</span><span class="cur"><PageIcon icon={icon} folder={isFolder} size={13} /> {title}</span>
     <div class="tools">
+      <span class="save" role="status" data-testid="save-indicator">
+        {#if saveState === "pending" || saveState === "saving"}
+          <span class="sv"><span class="dotp" aria-hidden="true"></span>Enregistrement…</span>
+        {:else if saved}
+          <span class="sv fadein"
+            ><svg class="savedchk" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.2l2.3 2.3 4.7-5"></path></svg>Enregistré</span
+          >
+        {/if}
+      </span>
       {#if variant === "main"}
         <div role="group" aria-label="Mode de l'éditeur" class="seg">
           <button type="button" class="u" aria-pressed={app.mode === "rich"} onclick={() => app.setMode("rich")}>Richtext</button>
@@ -575,7 +590,6 @@
       <article class="fadein">
         <div class="edited">
           {page ? editedLabel(page.updatedAt) : ""}
-          {#if saveState === "pending" || saveState === "saving"}<span class="st"> · Enregistrement…</span>{/if}
         </div>
         {#if variant === "stacked"}
           <div class="relative">
@@ -691,6 +705,62 @@
     align-items: center;
     gap: 4px;
   }
+  /* Indicateur d'enregistrement de la maquette (pastille qui pulse, coche qui se dessine). */
+  .save {
+    display: flex;
+    align-items: center;
+    min-width: 64px;
+    margin-right: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .sv {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  @keyframes pulseDot {
+    0%,
+    100% {
+      transform: scale(0.7);
+      opacity: 0.5;
+    }
+    50% {
+      transform: scale(1.15);
+      opacity: 1;
+    }
+  }
+  @keyframes draw {
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+  .dotp {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: pulseDot 1s ease-in-out infinite;
+  }
+  /* Animations coupées : pastille fixe plutôt qu'un clignotement à 0,01 ms. */
+  :global(html[data-motion="off"]) .dotp {
+    animation: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(html[data-motion="system"]) .dotp {
+      animation: none;
+    }
+  }
+  .savedchk path {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-dasharray: 12;
+    stroke-dashoffset: 12;
+    animation: draw 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) 0.05s forwards;
+  }
   .seg {
     display: flex;
     padding: 3px;
@@ -791,9 +861,6 @@
     font-size: 13px;
     color: var(--muted);
     min-height: 18px;
-  }
-  .st {
-    color: var(--accent);
   }
   .relative {
     position: relative;
