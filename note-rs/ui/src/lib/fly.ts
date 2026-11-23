@@ -1,0 +1,142 @@
+// « Vols » de la maquette « Panneaux — stacked panes » : un fantôme (copie du texte
+// ou de l'emoji) part d'un point et rejoint un élément cible en grossissant, avec
+// ralentissement cubique (380 ms). Utilisé pour :
+// - l'emoji choisi dans le sélecteur, qui vole jusqu'à l'icône de la page ;
+// - le texte d'un lien, qui vole jusqu'au titre du panneau qu'il ouvre.
+//
+// Le fantôme est en `position: fixed`, coordonnées de la fenêtre : la cible est
+// mesurée à chaque image (getBoundingClientRect), le vol suit donc un défilement,
+// un redimensionnement ou un panneau qui s'élargit (paneIn) pendant le trajet.
+// La cible peut n'exister qu'après quelques images (panneau en cours de montage) ;
+// introuvable, le vol se termine. `done` est appelé une seule fois, toujours.
+
+/** Ralentissement cubique de la maquette : 1 − (1 − t)³. */
+export function easeOutCubic(t: number): number {
+  const c = Math.min(1, Math.max(0, t));
+  return 1 - Math.pow(1 - c, 3);
+}
+
+export type Point = { x: number; y: number };
+export type Box = { left: number; top: number; width: number; height: number };
+
+/** Point d'accroche d'une boîte : centre (`c`) ou coin haut-gauche (`tl`). */
+export function anchorOf(b: Box, anchor: "c" | "tl"): Point {
+  return anchor === "c" ? { x: b.left + b.width / 2, y: b.top + b.height / 2 } : { x: b.left, y: b.top };
+}
+
+/** Position et taille de police du fantôme à l'instant `t` (0…1) du vol. */
+export function flyFrame(t: number, from: Point, to: Point, fs0: number, fs1: number): Point & { fontSize: number } {
+  const e = easeOutCubic(t);
+  return { x: from.x + (to.x - from.x) * e, y: from.y + (to.y - from.y) * e, fontSize: fs0 + (fs1 - fs0) * e };
+}
+
+export type FlyOptions = {
+  /** Texte (ou emoji) qui vole. */
+  text: string;
+  kind: "text" | "emoji";
+  /** Boîte de départ (coordonnées de la fenêtre). */
+  from: Box;
+  /** Élément d'arrivée, cherché à chaque image (peut apparaître en cours de vol). */
+  target: () => HTMLElement | null;
+  anchor: "c" | "tl";
+  fs0: number;
+  /** Taille d'arrivée ; par défaut celle de la cible (police calculée). */
+  fs1?: number;
+  /** Couleurs de départ et d'arrivée (par défaut : couleur de la cible). */
+  c0?: string;
+  c1?: string;
+  /** Cible masquée pendant le vol (le fantôme la remplace). */
+  hideTarget?: boolean;
+  duration?: number;
+  /** Animations coupées : rien ne vole, `done` tout de suite. */
+  reduced?: boolean;
+  done: () => void;
+};
+
+/** Images d'attente maximales d'une cible pas encore montée (≈ 330 ms à 60 i/s). */
+const MAX_WAIT_FRAMES = 20;
+
+/** Lance un vol ; renvoie de quoi l'interrompre (`done` est alors appelé aussitôt). */
+export function fly(o: FlyOptions): () => void {
+  let finished = false;
+  let raf = 0;
+  let ghost: HTMLSpanElement | null = null;
+  let hidden: { el: HTMLElement; opacity: string } | null = null;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (raf) cancelAnimationFrame(raf);
+    ghost?.remove();
+    if (hidden) hidden.el.style.opacity = hidden.opacity;
+    o.done();
+  };
+  if (o.reduced || typeof document === "undefined" || typeof requestAnimationFrame !== "function") {
+    finish();
+    return finish;
+  }
+  const dur = o.duration ?? 380;
+  const from = anchorOf(o.from, o.anchor);
+  let start: number | null = null;
+  let waited = 0;
+  let fs1 = o.fs1 ?? o.fs0;
+
+  const step = (now: number) => {
+    if (finished) return;
+    const target = o.target();
+    if (!target || !target.isConnected) {
+      if (start === null && waited++ < MAX_WAIT_FRAMES) {
+        raf = requestAnimationFrame(step);
+        return;
+      }
+      finish(); // cible disparue (panneau refermé, page changée…)
+      return;
+    }
+    if (start === null) {
+      start = now;
+      const cs = getComputedStyle(target);
+      fs1 = o.fs1 ?? (parseFloat(cs.fontSize) || o.fs0);
+      ghost = document.createElement("span");
+      ghost.setAttribute("aria-hidden", "true");
+      ghost.className = "fly-ghost" + (o.kind === "emoji" ? " ico" : "");
+      ghost.textContent = o.text;
+      const g = ghost.style;
+      g.position = "fixed";
+      g.left = "0";
+      g.top = "0";
+      g.zIndex = "1000";
+      g.pointerEvents = "none";
+      g.whiteSpace = "nowrap";
+      g.margin = "0";
+      g.lineHeight = o.kind === "emoji" ? "1" : "1.05";
+      if (o.kind === "text") {
+        g.fontWeight = "700";
+        g.letterSpacing = "-0.02em";
+      }
+      g.fontSize = `${o.fs0}px`;
+      g.transform = o.anchor === "c" ? "translate(-50%, -50%)" : "none";
+      g.color = o.c0 ?? cs.color;
+      g.transition = `color ${dur}ms ease`;
+      g.left = `${from.x}px`;
+      g.top = `${from.y}px`;
+      document.body.appendChild(ghost);
+      void ghost.offsetWidth; // couleur de départ prise en compte avant la transition
+      g.color = o.c1 ?? cs.color;
+      if (o.hideTarget) {
+        hidden = { el: target, opacity: target.style.opacity };
+        target.style.opacity = "0";
+      }
+    }
+    const t = Math.min(1, (now - start) / dur);
+    const to = anchorOf(target.getBoundingClientRect(), o.anchor);
+    const f = flyFrame(t, from, to, o.fs0, fs1);
+    if (ghost) {
+      ghost.style.left = `${f.x}px`;
+      ghost.style.top = `${f.y}px`;
+      ghost.style.fontSize = `${f.fontSize}px`;
+    }
+    if (t < 1) raf = requestAnimationFrame(step);
+    else finish();
+  };
+  raf = requestAnimationFrame(step);
+  return finish;
+}

@@ -3,7 +3,8 @@
   // ou pièce jointe (icône selon l'extension, nom complet ; ni icône modifiable ni chevron).
   // Glisser-déposer : `drag` (contrôleur partagé, transmis récursivement) ; dépliage animé.
   import { onMount } from "svelte";
-  import { app } from "../lib/app.svelte";
+  import { app, motionReduced } from "../lib/app.svelte";
+  import { fly } from "../lib/fly";
   import { DEFAULT_FOLDER_ICON, type TreeNode } from "../lib/api";
   import { fileIcon } from "../lib/fileIcon";
   import type { TreeDrag } from "../lib/treeDrag.svelte";
@@ -56,6 +57,32 @@
   function openClick(e: MouseEvent) {
     app.openPage(node.id, { newTab: e.ctrlKey ? true : undefined });
   }
+
+  // Maquette : l'emoji choisi vole de la grille jusqu'à l'icône du dossier, qui
+  // rebondit à l'arrivée (les autres occurrences pulsent, voir PageIcon). L'icône
+  // n'est enregistrée qu'à l'arrivée ; tout de suite si les animations sont coupées.
+  let emoBtn = $state<HTMLButtonElement | null>(null);
+  let bouncing = $state(false);
+  let bounceTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => () => clearTimeout(bounceTimer));
+
+  function pickIcon(e: string, from?: DOMRect) {
+    picker = false;
+    const id = node.id;
+    const reduced = motionReduced();
+    const land = () =>
+      void app.setIcon(id, e).then(() => {
+        if (reduced || !emoBtn) return;
+        bouncing = false;
+        requestAnimationFrame(() => {
+          bouncing = true;
+          clearTimeout(bounceTimer);
+          bounceTimer = setTimeout(() => (bouncing = false), 450);
+        });
+      });
+    if (!from) return land();
+    fly({ text: e, kind: "emoji", from, target: () => emoBtn, anchor: "c", fs0: 19, fs1: 16, hideTarget: true, reduced, done: land });
+  }
 </script>
 
 {#if node.attachment}
@@ -99,7 +126,7 @@
         data-id={node.id}
         data-drop={hint}
       >
-        <button type="button" class="u emobtn" onclick={() => (picker = !picker)} aria-label="Changer l'icône de {node.title}">
+        <button type="button" class="u emobtn" class:bounce={bouncing} bind:this={emoBtn} onclick={() => (picker = !picker)} aria-label="Changer l'icône de {node.title}">
           <PageIcon icon={node.icon} folder size={16} />
         </button>
         <button
@@ -121,7 +148,7 @@
       {#if picker}
         <EmojiPicker
           style="top: 38px; left: {depth * 22}px"
-          onPick={(e) => ((picker = false), app.setIcon(node.id, e))}
+          onPick={pickIcon}
           onRemove={() => ((picker = false), app.setIcon(node.id, DEFAULT_FOLDER_ICON))}
           onClose={() => (picker = false)}
         />

@@ -8,7 +8,7 @@
     onRemove,
     onClose,
     style = "",
-  }: { onPick: (e: string) => void; onRemove: () => void; onClose: () => void; style?: string } = $props();
+  }: { onPick: (e: string, from?: DOMRect) => void; onRemove: () => void; onClose: () => void; style?: string } = $props();
 
   let q = $state("");
   let list = $derived(filterEmojis(q));
@@ -41,7 +41,7 @@
   <div class="label">Suggestions</div>
   <div class="grid">
     {#each list as em (em.e)}
-      <button type="button" class="u emo ico" onclick={() => onPick(em.e)} aria-label={em.e}>{em.e}</button>
+      <button type="button" class="u emo ico" onclick={(ev) => onPick(em.e, ev.currentTarget.getBoundingClientRect())} aria-label={em.e}>{em.e}</button>
     {/each}
     {#if list.length === 0}<span class="none">Aucun résultat</span>{/if}
   </div>

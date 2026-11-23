@@ -14,6 +14,8 @@
   import { needsCheck, shouldKeepDraft } from "../lib/drafts";
   import { MarkdownEditor, type CursorState, type SelectionInfo } from "../lib/markdown/editor";
   import { editedLabel } from "../lib/time";
+  import { fly } from "../lib/fly";
+  import { columnsOf } from "../lib/tabs";
   import EmojiPicker from "./EmojiPicker.svelte";
   import FormatPill from "./FormatPill.svelte";
   import FormatToolbar from "./FormatToolbar.svelte";
@@ -214,7 +216,7 @@
       readOnly: untrack(() => app.switching),
       imageUrl: untrack(() => imageUrl),
       onChange: (text) => saver.schedule(text),
-      onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
+      onOpenLink: (raw, _kind, newTab) => openLink(raw, newTab),
       onSelection: onSel,
       onCursor: onCursor,
       onCommentClick: (id) => app.openComments(pageId, id),
@@ -263,7 +265,7 @@
       readOnly,
       imageUrl: img,
       onChange: (text) => saver.schedule(text),
-      onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
+      onOpenLink: (raw, _kind, newTab) => openLink(raw, newTab),
       onSelection: onSel,
       onCursor: onCursor,
       onCommentClick: (id) => app.openComments(pageId, id),
@@ -471,10 +473,65 @@
     app.openComments(pageId);
   }
 
-  function setIcon(e: string) {
+  // Maquette : l'emoji choisi vole de la grille jusqu'à l'icône de la page (380 ms),
+  // qui est masquée pendant le vol ; l'icône est enregistrée à l'arrivée (tout de
+  // suite si les animations sont coupées, ou pour « Retirer »).
+  let iconBtn = $state<HTMLButtonElement | null>(null);
+  function setIcon(e: string, from?: DOMRect) {
     picker = false;
-    if (!motionReduced() && e !== icon) bounceFor = e;
-    void app.setIcon(pageId, e);
+    const reduced = motionReduced();
+    const land = () => {
+      if (!reduced && e !== icon) bounceFor = e;
+      void app.setIcon(pageId, e);
+    };
+    if (!from) return land();
+    fly({ text: e, kind: "emoji", from, target: () => iconBtn, anchor: "c", fs0: 19, hideTarget: true, reduced, done: land });
+  }
+
+  // Maquette : le texte d'un lien suivi vole jusqu'au titre du panneau qu'il ouvre
+  // (taille et couleur du titre, 380 ms), titre masqué pendant le vol. Seulement si
+  // un nouveau panneau s'est ouvert à droite de cette colonne, dans le même onglet.
+  let linkSrc: { el: HTMLElement; at: number } | null = null;
+  function noteLink(e: Event) {
+    const el = (e.target as Element | null)?.closest?.<HTMLElement>(".cm-wl, .cm-link");
+    if (el) linkSrc = { el, at: performance.now() };
+  }
+  const nextColumn = () => (app.activeTab ? columnsOf(app.activeTab)[column + 1] : undefined);
+
+  function flyToPane(src: HTMLElement, text: string, before: string | undefined, tabBefore: number) {
+    if (!src.isConnected || !text || app.tabs.active !== tabBefore) return;
+    const after = nextColumn();
+    if (!after || after === before) return;
+    const cs = getComputedStyle(src);
+    fly({
+      text,
+      kind: "text",
+      from: src.getBoundingClientRect(),
+      target: () => document.querySelector<HTMLElement>(`.cols > section[data-col="${column + 1}"] h1`),
+      anchor: "tl",
+      fs0: parseFloat(cs.fontSize) || 17,
+      c0: cs.color,
+      hideTarget: true,
+      reduced: motionReduced(),
+      done: () => {},
+    });
+  }
+
+  async function openLink(raw: string, newTab: boolean) {
+    const src = !newTab && linkSrc && performance.now() - linkSrc.at < 1000 ? linkSrc.el : null;
+    linkSrc = null;
+    const before = nextColumn();
+    const tabBefore = app.tabs.active;
+    await app.followLink(pageId, column, raw, newTab);
+    if (src) flyToPane(src, src.textContent?.trim() ?? "", before, tabBefore);
+  }
+
+  function openFrom(e: MouseEvent, id: string, text: string) {
+    const src = e.currentTarget as HTMLElement;
+    const before = nextColumn();
+    const tabBefore = app.tabs.active;
+    app.openPane(column, id);
+    flyToPane(src, text, before, tabBefore);
   }
 
   // Maquette : l'icône choisie rebondit (bounce .42 s) quand elle arrive dans la
@@ -653,7 +710,7 @@
       onRule={() => editor?.rule()}
     />
   {/if}
-  <div class="scroll" bind:this={scroller} onscroll={onScroll}>
+  <div class="scroll" bind:this={scroller} onscroll={onScroll} onmousedowncapture={noteLink} onclickcapture={noteLink}>
     {#if missing}
       <div class="missing">
         <p>{missing}</p>
@@ -662,7 +719,7 @@
     {:else}
       {#if variant === "main"}
         <div class="iconrow {enterCls}">
-          <button type="button" class="u bigicon" class:empty={isDefaultIcon(icon)} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" title="Changer l'icône">
+          <button type="button" class="u bigicon" bind:this={iconBtn} class:empty={isDefaultIcon(icon)} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" title="Changer l'icône">
             {#key bounce}{#if isDefaultIcon(icon)}<span class:bounce={bounce > 0}>＋</span>{:else}<span class="ico" class:bounce={bounce > 0}>{icon}</span>{/if}{/key}
           </button>
           {@render titleH1()}
@@ -677,7 +734,7 @@
         </div>
         {#if variant === "stacked"}
           <div class="relative">
-            <button type="button" class="u midicon" onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note">
+            <button type="button" class="u midicon" bind:this={iconBtn} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note">
               {#key bounce}{#if isDefaultIcon(icon)}<span class="plus" class:bounce={bounce > 0}>＋</span>{:else}<span class="ico" class:bounce={bounce > 0}>{icon}</span>{/if}{/key}
             </button>
             {#if picker}
@@ -715,7 +772,7 @@
           <div class="box">
             <div class="bh">Dans ce dossier</div>
             {#each children as c (c.id)}
-              <button type="button" class="u bl" onclick={() => app.openPane(column, c.id)}><PageIcon icon={c.icon} folder={c.isFolder} size={13} /> {c.title}</button>
+              <button type="button" class="u bl" onclick={(e) => openFrom(e, c.id, c.title)}><PageIcon icon={c.icon} folder={c.isFolder} size={13} /> {c.title}</button>
             {/each}
           </div>
         {/if}
@@ -723,7 +780,7 @@
           <div class="box" data-testid="backlinks">
             <div class="bh">Lié depuis</div>
             {#each sources as b (b.source.id)}
-              <button type="button" class="u bl" title={b.context} onclick={() => app.openPane(column, b.source.id)}>{b.source.title}</button>
+              <button type="button" class="u bl" title={b.context} onclick={(e) => openFrom(e, b.source.id, b.source.title)}>{b.source.title}</button>
             {/each}
           </div>
         {/if}
