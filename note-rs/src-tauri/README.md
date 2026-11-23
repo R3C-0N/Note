@@ -26,7 +26,9 @@ cargo run -p note-app --features tauri/custom-protocol   # depuis note-rs/, apr�
 # Tests du front
 npm run check            # svelte-check (TypeScript + Svelte, avertissements = erreurs)
 npm test                 # vitest : autosave, onglets/panneaux, filtrage d'événements,
-                         # mise en forme Markdown, fidélité de l'éditeur (jsdom), dates…
+                         # mise en forme Markdown, fidélité de l'éditeur (jsdom), dates,
+                         # édition directe (rich-edit), barre d'outils (format-toolbar),
+                         # animations et vols (motion), monogrammes (monogram)…
 # Tests du backend (depuis note-rs/)
 cargo test --workspace   # dont l'IPC simulé (mock runtime) et bindings_are_up_to_date
 ```
@@ -50,7 +52,23 @@ téléchargés par la CLI Tauri au premier build.
 ```sh
 cd note-rs/ui
 npm run tauri build      # front + note-app en release + installateurs (~7 min à froid)
+
+# ou, avec un numéro de version (depuis la racine du dépôt) :
+node note-rs/build-installer.mjs --version 1.2.3
 ```
+
+Version courante : **1.0.0** (`a305539`). `build-installer.mjs` vérifie le
+numéro (`X.Y.Z`, contraintes du MSI : X et Y ≤ 255, Z ≤ 65535), l'écrit dans
+`src-tauri/tauri.conf.json`, `Cargo.toml` (`[workspace.package]`, donc tous les
+crates), `ui/package.json` et `ui/package-lock.json` (`Cargo.lock` suit au
+build), lance `npm ci` si `ui/node_modules` manque, puis `npm run tauri build`,
+et liste les installateurs produits. Les fichiers modifiés restent à committer
+avec la version publiée.
+
+Icône : **Monogramme N** (`113ab40`) — source `icons/app-icon.svg`, PNG 1024
+`icons/app-icon-source.png`, toutes les tailles (`.ico`, `.icns`, `Square*Logo`)
+régénérées par `tauri icon`. Le même dessin est repris dans l'interface (voir
+« Redesign »).
 
 Sortie (depuis `note-rs/`) :
 
@@ -116,11 +134,20 @@ WebView2) et les workspaces ne sont jamais touchés.
   (`homeDir()`, permission `core:path:default`) est abrégé en `~` ; rien
   d'autre (autres profils, `Public`, autres lecteurs). Info-bulle = chemin complet.
 - `src/lib/markdown/` : éditeur CodeMirror 6. Le document **est** le texte du
-  fichier : le mode « Riche » ne fait que masquer la syntaxe hors du curseur
-  (décorations), le mode « Markdown » l'affiche. Les mises en forme insèrent de
-  la syntaxe Markdown (`**`, `==`, `[[…]]`, `- [ ]`…), jamais de HTML ; tant
-  qu'on ne tape pas, le texte n'est pas réécrit (test `fidelity.test.ts`).
-  Extensions du parseur : `[[lien wiki]]`, `==surlignage==`.
+  fichier. Mode « Richtext » (libellé ; mode interne `rich`) : édition directe,
+  syntaxe **toujours** cachée, même sous le curseur (voir « Édition directe en
+  mode Richtext ») ; mode « Markdown » : syntaxe brute. Les mises en forme
+  écrivent de la syntaxe Markdown (`**`, `==`, `[[…]]`, `- [ ]`…), plus deux
+  balises HTML seulement : `<u>…</u>` (souligné) et
+  `<span style="color:…">…</span>` (couleur). Tant qu'on ne tape pas, le texte
+  n'est pas réécrit (test `fidelity.test.ts`). Extensions du parseur :
+  `[[lien wiki]]`, `==surlignage==`. Modules : `inline.ts` (analyse des éléments
+  en ligne et des préfixes de bloc), `livePreview.ts` (décorations),
+  `richEdit.ts` (comportement d'édition), `format.ts` (commandes),
+  `linkBubble.ts` (bulle de lien), `editor.ts` (`MarkdownEditor`).
+- Préférences du poste dans `localStorage` (pas dans `settings.json`) :
+  `note.editorMode` (`rich` | `markdown`) et `note.motion`
+  (`system` | `on` | `off`, voir décision 33).
 - `src/lib/tabs.ts` : onglets et panneaux empilés (`TabState` du backend).
 - Bindings : `$bindings` → `../bindings/bindings.ts` (alias Vite + `paths` TS ;
   `@tauri-apps/api` résolu depuis `ui/node_modules`).
@@ -165,8 +192,198 @@ débordement visible une fois le dépliage fini (`transitionend`, ou 300 ms de
 secours) ; ligne et enfants d'un dossier dans un même bloc (`.fnode`), pour
 un espacement de 1 px entre frères identique à tous les niveaux ;
 cascade des enfants (opacité .2s, translation .24s, délai 40 ms + i × 25 ms à
-l'ouverture, plafonné à i = 12 ; 0 à la fermeture). `prefers-reduced-motion:
-reduce` (app.css) ramène toutes les durées et tous les délais à .01ms.
+l'ouverture, plafonné à i = 12 ; 0 à la fermeture). Le réglage « Animations »
+(décision 33) ramène toutes les durées et tous les délais à .01ms quand il vaut
+« Jamais », ou « Système » avec le mouvement réduit de Windows
+(`prefers-reduced-motion: reduce`) ; par défaut (« Toujours ») ils sont gardés.
+
+### Redesign (23/11/2026)
+
+Reprise de la maquette « Panneaux — stacked panes » : **tous** ses éléments
+sont intégrés (barre de titre, onglets, en-tête de page, capsule et barre de
+mise en forme, édition directe, cases, panneaux, navigation, icônes, vols,
+tuiles Récents, monogrammes). Commits `9180a2e..173264c` (branche `develop`) :
+`a305539` (version 1.0.0, installeur), `113ab40` / `00882a9` / `50b5d81`
+(Monogramme N), `5c6fd1f` / `a11e540` / `3f95763` (en-tête de page, Richtext,
+Récents), `45c572d` / `8bd434d` / `604c87d` / `ab66cb2` (barre de titre,
+onglets), `c747d23` / `a849afd` / `c3038d2` (capsule, Animations, indicateur
+d'enregistrement), `e7317ce` / `daa049e` / `cf30b96` / `884ddd0` / `11ad619` /
+`e99ac72` / `173264c` (édition directe), `17ba3e0` / `075bf46` / `3476381`
+(barre d'outils), `bbfbf63` / `6f8f360` / `5656ab4` / `2fccde4` / `2df9a7f`
+(animations, vols).
+
+| Décision | Conséquence |
+|---|---|
+| 30. Édition « Richtext » **directe sur CodeMirror** (marques toujours cachées, plages atomiques, formats en attente) plutôt qu'un éditeur WYSIWYG (ProseMirror / Tiptap) | Le document reste le texte exact du fichier : **fidélité à l'octet conservée** (`fidelity.test.ts`, E2E). La règle « masquer la syntaxe hors du curseur » est **remplacée** : la syntaxe n'est plus jamais dévoilée en Richtext (seules exceptions : clôtures ` ``` ` d'un bloc de code quand le curseur est dedans, image dont l'URL est refusée). Règles d'édition : voir « Édition directe en mode Richtext ». |
+| 31. HTML autorisé dans les fichiers pour `<u>…</u>` et `<span style="color:…">…</span>` seulement (révision de la règle « pas de HTML ») | Balises cachées et atomiques en Richtext, texte rendu souligné / coloré ; visibles en Markdown. Couleur acceptée seulement si elle passe `COLOR_RE` (`inline.ts:46` : `#rgb`…`#rrggbbaa`, nom de 3 à 24 lettres, `rgb()` / `rgba()`, `var(--…)`) ; sinon rien n'est écrit et un `<span>` existant n'est pas coloré. Tout autre HTML reste du texte. **Conséquence** : ces balises apparaissent en clair dans les extraits de recherche (l'index et `snippet` lisent le texte brut, comme pour la syntaxe Markdown). |
+| 32. Libellés du sélecteur de mode « **Richtext** \| Markdown » | Modes internes (`rich` / `markdown`) et clé `note.editorMode` inchangés ; sélecteurs E2E `.seg button` « Richtext ». Le mot « Riche » n'apparaît plus dans l'interface. |
+| 33. Réglage **Animations** : Système / Toujours / Jamais, défaut **Toujours** (même si Windows réduit les animations) | Réglages > Apparence (`data-motion-choice`), mémorisé dans `localStorage` `note.motion` (`system` \| `on` \| `off`, valeur inconnue ⇒ `on`) et écrit sur `<html data-motion>`. `app.css` ramène durées et délais à .01ms pour `off`, et pour `system` sous `prefers-reduced-motion: reduce`. Les animations pilotées en JS (Svelte `out:`, FLIP, vols) consultent `motionReduced()` (`app.svelte.ts:84`). |
+| 34. **Barre d'outils fixe en plus de la capsule** ; image et tableau de la maquette omis | `FormatToolbar.svelte` sous l'en-tête de la page principale seulement ; la capsule reste sur une sélection. Image et tableau : pas d'API d'insertion. |
+| 35. **Croix d'onglets nettes, toujours visibles** | Glyphe de 8 px, trait de 2 px sur des pixels entiers (SVG 16 px dans un bouton 20×20), info-bulle « Fermer (Ctrl+W) ». |
+| 36. **Fenêtre sans cadre** : `"decorations": false` + `"shadow": true` dans `tauri.conf.json` (fenêtre `main`) ; `set_decorations` à l'exécution écarté | Boutons Réduire / Agrandir-Restaurer / Fermer dessinés par l'app (`WindowControls.svelte`, `role="group"` « Fenêtre »). **Snap Layouts perdu** (survol du bouton Agrandir). Permissions ajoutées : `core:window:allow-start-dragging`, `allow-minimize`, `allow-toggle-maximize`, `allow-close` (voir « Sécurité »). |
+| 37. Pastille d'espace : **initiale dessinée en monogramme** (style de l'icône) ; emoji conservé | `WsAvatar` affiche l'emoji choisi s'il y en a un, sinon l'initiale sans accent (É → E) dessinée par `Monogram.svelte` (glyphes A-Z et 0-9 de `lib/monogram.ts` : carré `#0A4F52`, traits blancs de 116 aux bouts arrondis, un accent `#7FD3D6`, absent dans la pastille) ; repli en texte hors A-Z / 0-9. `AppLogo` (écran de choix d'espace) réutilise le N. |
+| 20 *révisée*. Image en mode Richtext = **bloc** | Voir la décision 20 (import) : toujours affichée, même sous le curseur ; clic = image sélectionnée entière ; Suppr / Retour arrière = image retirée. |
+
+**Barre de titre et fenêtre** (`45c572d`, `ab66cb2`)
+
+- L'en-tête des onglets est la barre de titre : `data-tauri-drag-region="deep"`
+  (déplacement, double-clic = agrandir / restaurer), zone vide d'au moins 24 px,
+  boutons de fenêtre au coin haut-droit. Sur l'écran de choix d'espace
+  (`data-testid="workspace-picker"`), une bande de titre dans le flux, au-dessus
+  de la zone qui défile, porte les mêmes boutons.
+- Agrandir / Restaurer : l'icône suit `isMaximized()` (un seul appel par image
+  pendant un redimensionnement). Fermer = `close()`, donc `onCloseRequested`
+  (envoi des modifications en attente, confirmation) ; drapeau « fermeture en
+  cours » : un 2e `close()` ou Alt+F4 pendant l'envoi ou la confirmation est
+  ignoré.
+
+**Onglets** (`TabBar.svelte`, `data-testid="tabbar"` ; `8bd434d`, `604c87d`, `ab66cb2`)
+
+- Une seule ligne, onglets rétrécis jusqu'à 72 px (240 au plus) ; la barre
+  défile horizontalement (sans barre visible, molette verticale convertie),
+  l'onglet actif est ramené en vue, « + » reste hors de la zone qui défile.
+- Fond unique `.ind` qui glisse vers l'onglet actif (transform + largeur, .28s
+  `cubic-bezier(.2,.8,.2,1)`), recalé sans glissement au redimensionnement.
+  Ouverture `tabIn` .24s ; fermeture `tabOut` .18s sur un **fantôme inerte**
+  (sans rôle `tab`) gardé ~190 ms : l'onglet est retiré tout de suite de
+  `app.tabs` (envoi, session et seconde fermeture inchangés).
+- Clé stable par onglet (même page ouverte deux fois : le bon onglet se
+  replie) ; pas d'animation au chargement de session ni au changement d'espace.
+- Raccourcis inchangés (Ctrl+Tab, Ctrl+W, Ctrl+N, Ctrl+K, Ctrl+,) ; l'aide
+  « Ctrl+Tab pour changer » est retirée, remplacée par des info-bulles (onglet,
+  croix « Fermer (Ctrl+W) », « + » « Nouvelle note (Ctrl+N) »).
+
+**En-tête de page et enregistrement** (`5c6fd1f`, `a849afd`, `c3038d2`)
+
+- Page principale : icône 64 px et titre sur une même rangée, « Modifié… » en
+  tête de l'article ; sélecteur d'emoji (`data-testid="emoji-picker"`) posé sous
+  cette rangée. Panneau empilé : icône puis titre, comme avant.
+- Indicateur à gauche du sélecteur de mode : pendant l'envoi, pastille qui pulse
+  (1 s) et « Enregistrement… » ; après un envoi réussi, « Enregistré » avec une
+  coche qui se dessine (.3s), jusqu'à la frappe suivante. Page principale
+  seulement : `data-testid="save-indicator"` et `role="status"` (seul
+  « Enregistré » est annoncé) ; panneaux empilés : visuel seul (`aria-hidden`).
+
+**Capsule de mise en forme** (`FormatPill.svelte`, `data-testid="format-pill"` ; `c747d23`, `c3038d2`, `17ba3e0`)
+
+- En **position fixe** (coordonnées de la fenêtre) : n'est plus découpée par le
+  panneau ; suit le défilement, le redimensionnement de la fenêtre et du panneau
+  (`ResizeObserver` sur `.scroll`) ; masquée quand la sélection sort du panneau
+  (aussi en largeur) ; sélection juste sous le haut du panneau ⇒ capsule
+  **sous** la sélection ; reste dans la fenêtre, largeur dépliée mémorisée.
+- Boutons : Gras, Italique, Souligné, Barré, Lien vers une page, Surligner,
+  Commenter (`pill-comment`) ; « ⋯ » : Titre 1, Titre 2, puces, tâches,
+  Citation, Code (cascade).
+- Animations : entrée `pillIn` .22s, sortie `pillOut` .14s, glissement à rebond
+  de `left` / `top` (pas au premier positionnement ni pendant le défilement).
+
+**Barre d'outils** (`FormatToolbar.svelte`, `data-testid="format-toolbar"`, `role="toolbar"` ; `17ba3e0`, `075bf46`, `3476381`)
+
+- Style de bloc (Paragraphe, Titre 1 à 3, Citation, Bloc de code :
+  `block-select` + liste `block-menu`, `role="listbox"`) | B I U S | lien,
+  surlignage, couleur (`color-button` + `color-palette` : Rouge, Orange, Jaune,
+  Vert, Turquoise, Bleu, Violet, Gris, « Aucune ») | puces, numérotée, tâches |
+  citation, code, séparateur (`---`).
+- Active dans les deux modes (en Markdown, elle écrit la syntaxe). Boutons
+  enfoncés et libellé du menu suivent le curseur (`onCursor`, sélection vide
+  comprise) ; les boutons ne prennent pas le focus à la souris.
+- Clavier : *roving tabindex* (flèches, Début, Fin) ; menu de style : les
+  flèches l'ouvrent et déplacent la surbrillance, seuls Entrée / Espace / clic
+  appliquent ; palette : ←/→, ↑/↓ par rangée de 4 ; Échap dans la palette ⇒
+  focus au bouton Couleur, ailleurs ⇒ focus à l'éditeur. Bouton Couleur en
+  motif *disclosure* (`aria-controls`, pas d'`aria-haspopup`).
+- Grisée tant que le focus est dans l'éditeur d'une **autre colonne** (panneau
+  empilé) ; si elle se grise avec le focus dedans, focus rendu à l'éditeur.
+- Orange, jaune et gris assombris : contraste ≥ 3:1 sur `--bg` et `--surface`,
+  thèmes clair et sombre (testé dans `format-toolbar.test.ts`).
+
+**Panneaux, navigation, icônes, vols** (`bbfbf63`, `6f8f360`, `5656ab4`, `2fccde4`, `2df9a7f`)
+
+- Panneau empilé : `paneIn` .34s à l'ouverture **par l'utilisateur seulement**
+  (`app.paneEnter` ; ni au changement d'onglet ni au chargement) ; à la
+  fermeture, retrait immédiat de l'état et copie inerte à largeur figée
+  (`data-ghost`, sans rôle, libellé ARIA ni testid) qui se replie (`paneOut`
+  .22s).
+- Navigation (`data-testid="sidebar"`) et dos (`data-testid="spine"`) dans un
+  même conteneur dont la largeur s'anime (.32s), fondus croisés ; pas d'animation
+  tant que la session n'est pas chargée.
+- Contenu de la page principale qui glisse selon le sens du changement d'onglet
+  (`inR` / `inL` .22s, `slideDirection`).
+- Sélecteur d'emoji déplié depuis l'icône (`pickIn` .2s) ; emoji choisi qui
+  **vole** (`lib/fly.ts` : fantôme fixe, cible remesurée à chaque image,
+  `easeOutCubic`, 380 ms) jusqu'à l'icône de la page ou du dossier, masquée
+  pendant le vol (masquage compté `data-fly-*`). L'icône est enregistrée
+  **d'abord**, au clic, dans l'espace du clic (`app.setIcon(W, …)` renvoie
+  `true` si réussi) ; la cible reste masquée jusqu'à la fin de l'enregistrement
+  (borne 15 s, filet du trajet = durée + 4 s), puis rebondit (`bounce` .42s)
+  seulement si l'enregistrement a réussi et que l'icône change. Toutes les
+  occurrences de l'icône (onglet, fil d'Ariane, tuiles, arbre, dos) pulsent
+  (.45s) quand la même page change d'icône.
+- Texte d'un lien suivi (ou d'un « Lié depuis » / « Dans ce dossier ») qui vole
+  jusqu'au titre du panneau ouvert ; source oubliée si l'on tape entre-temps.
+- Tuiles Récents : FLIP au réordonnancement et apparition (`scale` .9 → 1,
+  320 ms), appui (.12s).
+- Tout est instantané si `motionReduced()`.
+
+### Édition directe en mode Richtext
+
+`richEdit.ts`, `inline.ts`, `livePreview.ts`, `format.ts`, `linkBubble.ts` ;
+tests `rich-edit.test.ts`, `markdown.test.ts`, `fidelity.test.ts`.
+
+- **Marques cachées et atomiques** (`EditorView.atomicRanges`) : le curseur les
+  saute ; il ne se place jamais avant un préfixe de bloc caché.
+- **Retour arrière / Suppr** sautent une marque cachée au lieu de l'effacer en
+  morceaux. En début de contenu, Retour arrière retire le préfixe de bloc
+  (titre, citation, puce, case) ; sur une puce imbriquée, il désindente
+  d'abord. Suppr en fin de ligne fusionne la ligne suivante sans son préfixe.
+  Jonction de deux formats (`**a**` / `**b**`) : une espace seulement si les
+  marques se colleraient (même caractère d'emphase ou de code). Plusieurs
+  curseurs : chaque préfixe est traité.
+- **Paires de marques** : une suppression à cheval sur un format garde la
+  paire ; un format vidé perd ses marques ; une espace en bord de gras, italique,
+  barré ou surligné passe hors des marques (`**a **` n'est pas du gras), la
+  frappe suivante rejoint le format.
+- **Formats en attente** : Ctrl+B (etc.) ou un bouton sans sélection, puis
+  frappe ⇒ `**texte**`, curseur à l'intérieur. Un caractère de marque tapé
+  (`*`, `_`, `` ` ``, `#`…) est **échappé** (`\*`, barre oblique cachée et
+  atomique) et le format est gardé ; `_` entre deux lettres n'est pas échappé ;
+  collée à une lettre, une ponctuation passe avant les marques (règle de flanc
+  CommonMark) ; dans un code ou un lien wiki, contenu littéral.
+- **Entrée** sur une puce vide : sortie de liste (dans une citation, on reste
+  dans la citation) ; sur une puce imbriquée vide : désindente d'abord. Préfixe
+  posé sur une ligne vide : curseur après le préfixe (« 1. A »).
+- **Plusieurs blocs** : format et couleur posés ligne par ligne, après le
+  préfixe (titres, listes, citations) ; blocs de code, soulignements Setext,
+  séparateurs, tableaux, blocs HTML et en-tête `--- … ---` exclus ; barre
+  oblique finale (saut de ligne dur) laissée hors des marques.
+- **Couleur et souligné partiels** : toutes les couleurs qui touchent la
+  sélection sont retirées (couches imbriquées comprises) ; sur une partie d'un
+  `<span>`, il est fermé puis rouvert autour d'elle (aussi à travers un saut de
+  ligne) ; souligné sur une partie d'un texte souligné : `<u>a</u>bc<u>d</u>`.
+- **Blocs** (`setBlock`) : paragraphe, H1-H3, citation (imbriquée gardée), bloc
+  de code ; un titre Setext est converti (curseur sur le soulignement compris,
+  ligne vide gardée avant la ligne suivante). Séparateur (`insertRule`) : jamais
+  dans un bloc de code, ferme d'abord un bloc jamais fermé (au niveau de la
+  citation ou de la liste), réutilise la ligne vide suivante.
+- **Bulle de lien** (`.cm-link-bubble`) : curseur dans `[texte](url)` ou
+  `[[Cible|alias]]` ⇒ champ « Adresse du lien » / « Page liée » (Entrée ou perte
+  du focus appliquent, Échap annule), « Ouvrir », « Retirer » ; focus du champ
+  seulement à l'ouverture par `link()` ; masquée hors focus.
+- **Image en bloc** (décision 20 révisée) : `img.cm-md-img` toujours affichée ;
+  clic ⇒ image sélectionnée entière (`cm-md-img-selected`, même `<img>`) ;
+  Suppr / Retour arrière sur une image seule sur sa ligne ⇒ image et ligne
+  retirées (`deleteImageLine`).
+- **Cases à cocher** : case 18 px rayon 5, coche SVG tracée
+  (`stroke-dashoffset` .22s après .06s), barré qui traverse le texte (.3s après
+  .12s), pression `scale(.88)` ; la bascule met à jour le même élément
+  (`updateDOM`) ; `aria-label` « Tâche faite » / « Tâche à faire ».
+- **Raccourcis** : Ctrl+B gras, Ctrl+I italique, Ctrl+E code, Ctrl+Maj+X barré,
+  Ctrl+Maj+H surlignage (`editor.ts:100-104`) ; pas de raccourci pour le
+  souligné.
+- **Performances** : éléments en ligne bornés au bloc feuille (40 lignes autour
+  du point), mis en cache par état ; balises `<u>` / `<span>` repérées par
+  balayage du texte et appariées dans tout le bloc (5 000 lignes avec une
+  balise : ~0,35 ms par appel).
 
 ### Import de fichiers depuis l'Explorateur (décisions du 21/11/2026)
 
@@ -186,9 +403,9 @@ que l'utilisateur a choisi de passer (voir « Points ouverts »).
 
 **Comportements du lot 5 (relecture)** :
 
-- **Clic sur une image affichée en mode « Riche »** : place le curseur (comportement
-  normal de CodeMirror, le widget `img.cm-md-img` n'a pas de gestionnaire de clic,
-  `livePreview.ts:76-84`) ; la ligne passe alors en syntaxe visible. L'image ne
+- **Clic sur une image affichée en mode « Richtext »** : *révisé le 23/11/2026
+  (`cf30b96`, décision 20 révisée)* : l'image est sélectionnée entière
+  (`cm-md-img-selected`), la syntaxe n'est jamais montrée. L'image ne
   s'ouvre **pas** depuis l'éditeur : l'ouverture passe par l'arbre ou par un lien
   texte `[…](…)` (décision de l'orchestrateur, 22/11/2026).
 - **Garde double-clic** : dans l'arbre, le 2e clic d'un double-clic (`e.detail` 2)
@@ -242,11 +459,11 @@ Maj, sauf mention contraire.
 | 17. Pièces jointes **mêlées aux pages et réordonnables** | `sortOrder` dans `.note/attachments.json`, `{ "<chemin relatif au workspace, séparateur />": { "sortOrder": n } }`, écrit de façon atomique comme `favorites.json` (`write_favorites`, `dotnote.rs:63-72`, par `atomic_write`, `fsutil.rs:305`). **Clé = chemin relatif**, mise à jour par l'app à chaque déplacement / renommage (de la pièce jointe ou d'un dossier parent) et suppression ; entrées orphelines jamais purgées au chargement ni au rescan, seulement à une écriture de l'app et si leur fichier est absent à ce moment (`store.rs:768`) ; une pièce jointe déplacée **hors de l'app** perd sa place (accepté : ordre par défaut d'une page sans `sortOrder`). L'id **uuid v5** (chemin relatif en minuscules, espace de noms fixe de l'app) n'est jamais stocké : recalculé au scan, il sert à la sélection, à `app.expanded` et au glisser interne. Feature `v5` ajoutée à `uuid` (`Cargo.toml:20`, fait). `children_sorted` (`store.rs:845`), `sibling_key` (`store.rs:333`) et `next_sort_order` (`store.rs:858`) traitent pages **et** pièces jointes ; `reorder` / `move_page` (`store.rs:76-78`) acceptent leurs ids. `renumber` (`store.rs:1023`, appelé par `reorder_op`, `store.rs:1568`, l.1581) parcourt l'ordre mêlé : il écrit d'abord le frontmatter des pages modifiées (comme aujourd'hui, une à une, arrêt à la première erreur d'E/S, `store.rs:1051`), **puis** `attachments.json` en une écriture. Échec sur une page : erreur renvoyée, `attachments.json` non écrit, pages déjà écrites gardent leur nouvel ordre. Échec sur `attachments.json` : erreur `io`, pages déjà renumérotées, ordre des pièces jointes relu depuis le disque (pas de divergence cache / disque). Dans les deux cas le front relit l'arbre ; l'ordre peut rester mêlé jusqu'au prochain glisser. |
 | 18. Échec **partiel** : chaque fichier à part | Un échec n'annule pas les autres (pas de rollback global). Rapport : `{ imported: [{ id, name, kind: "page" \| "attachment" \| "folder", warning: string \| null }], failed: [{ name, kind: ErrorKind, message }], cancelled: boolean }` (`name` = nom final pour `imported`, nom source pour `failed`). Le front affiche **un** toast récapitulatif des échecs et avertissements, puis relit l'arbre. |
 | 19. Gros fichiers : copie **par blocs, annulable, avec progression** | Copie dans un temporaire (`TMP_PREFIX`, ignoré par le scanner) par blocs, puis renommage. Progression : **nouvel événement** `import-progress` `{ workspaceId, dropId, file, done, total }` (octets), à ajouter à « Événements » et aux bindings au codage. `cancel_import(W, dropId)` supprime le temporaire en cours, **garde** les fichiers déjà importés (et, en Maj, n'en supprime plus aucune source) ; la commande d'import renvoie alors un rapport **partiel** (`cancelled: true`, fichiers non traités absents), pas une erreur. |
-| 20. Images **affichées en mode « Riche »**, dans cette tâche | Formats : `png`, `jpg` / `jpeg`, `gif`, `webp`, `svg`, `bmp`, `avif`. Widget CodeMirror (décoration de remplacement) pour `![…](chemin relatif)` (avec ou sans `<…>`), servi par le protocole de la décision 16 ; en mode « Markdown », la syntaxe reste visible. Le texte du fichier n'est jamais modifié par l'affichage (`fidelity.test.ts` ; E2E : `.md` identique à l'octet après Riche ⇒ Markdown ⇒ Riche). **Clic sur l'image** : place le curseur sur sa ligne (syntaxe visible), n'ouvre rien ; l'ouverture passe par l'arbre ou un lien texte (décision de l'orchestrateur, 22/11/2026 ; vérifié par l'E2E). |
+| 20. Images **affichées en mode « Richtext »**, dans cette tâche — *révisée le 23/11/2026 : l'image est un bloc* | Formats : `png`, `jpg` / `jpeg`, `gif`, `webp`, `svg`, `bmp`, `avif`. Widget CodeMirror (décoration de remplacement) pour `![…](chemin relatif)` (avec ou sans `<…>`), servi par le protocole de la décision 16 ; en mode « Markdown », la syntaxe reste visible. Le texte du fichier n'est jamais modifié par l'affichage (`fidelity.test.ts` ; E2E : `.md` identique à l'octet après Richtext ⇒ Markdown ⇒ Richtext). ~~Clic sur l'image : place le curseur sur sa ligne (syntaxe visible)~~ **Révision (`cf30b96`)** : image toujours affichée, même sous le curseur ; **clic** ⇒ image sélectionnée entière (`cm-md-img-selected`), syntaxe jamais montrée ; **Suppr / Retour arrière** ⇒ image et ligne retirées. Le clic n'ouvre toujours rien ; l'ouverture passe par l'arbre ou un lien texte (décision de l'orchestrateur, 22/11/2026 ; vérifié par l'E2E). |
 | 26. Fichiers cachés ou système de Windows, et noms commençant par `~$` (verrous Office) | Attributs `FILE_ATTRIBUTE_HIDDEN` / `FILE_ATTRIBUTE_SYSTEM` (ex. `desktop.ini`, `Thumbs.db`) ou nom `~$…` : **noms réservés** (voir « Vocabulaire ») : masqués dans l'arbre, ignorés à l'import d'un dossier (sans bruit), refusés en dépôt direct (`failed`, `invalidImport`) comme les autres noms réservés. Le watcher ne les retient pas : aucun `tree-changed` à leur ajout, retrait ou renommage. — décidé le 21/11/2026 (question 26) |
 | 27. Plafond de 16 dépôts en attente (décision 9) | Confirmé : **16** dépôts en attente, valeur retenue. Retiré des points ouverts. — décidé le 21/11/2026 (question 27) |
 | 28. Renommer une pièce jointe | Le nouveau nom remplace le **nom complet**, extension comprise. Le champ présélectionne le nom **sans** son extension ; un avertissement est affiché si l'extension change (`rename_attachment`). — décidé le 21/11/2026 (question 28) |
-| 29. Clic sur une pièce jointe (arbre ou lien dans l'éditeur) | Extension dans la liste blanche (décision 15) : ouverture avec l'application système (`open_attachment`). Sinon : « Afficher dans l'Explorateur » directement (`reveal_attachment`). Les deux actions restent dans le menu contextuel. — décidé le 21/11/2026 (question 29). *Codé (`b7d123c`)* : image affichée en mode « Riche » exclue (un clic y place le curseur, décision 20) ; double-clic = une seule ouverture ; lien vers un fichier absent (extension autre que `.md` : lettres ou chiffres, au moins une lettre) ⇒ « Fichier introuvable » (voir « Comportements du lot 5 » plus haut). |
+| 29. Clic sur une pièce jointe (arbre ou lien dans l'éditeur) | Extension dans la liste blanche (décision 15) : ouverture avec l'application système (`open_attachment`). Sinon : « Afficher dans l'Explorateur » directement (`reveal_attachment`). Les deux actions restent dans le menu contextuel. — décidé le 21/11/2026 (question 29). *Codé (`b7d123c`)* : image affichée en mode « Richtext » exclue (un clic la sélectionne, décision 20 révisée) ; double-clic = une seule ouverture ; lien vers un fichier absent (extension autre que `.md` : lettres ou chiffres, au moins une lettre) ⇒ « Fichier introuvable » (voir « Comportements du lot 5 » plus haut). |
 
 **Précisions de codage (lots 1a et 1b, `009257a`)**
 
@@ -428,7 +645,7 @@ Même isolation (configuration mise de côté puis restaurée ; workspaces dans
 (écran de choix d'espace), puis deux espaces (« Notes perso », « Travail ») et
 un contenu de démonstration créés par l'IPC ; l'interface suit par les
 événements. Ensuite tout passe par la souris et le clavier (`Input.*` de CDP) :
-déplier un dossier, ouvrir une page (onglet, fil d'Ariane, rendu riche),
+déplier un dossier, ouvrir une page (onglet, fil d'Ariane, rendu Richtext),
 sélection ⇒ pilule de mise en forme, Gras puis Ctrl+Z (fichier identique à
 l'octet), saisie ⇒ autosave débouncé, case à cocher, lien `[[…]]` ⇒ panneau
 empilé et « Lié depuis », commentaires (réponse, nouveau fil depuis la pilule),
@@ -484,10 +701,11 @@ ouverts » de l'import). Sources dans `%TEMP%\note-ui-e2e-<horodatage>\sources\`
   dossier de la page, `![photo.png](<photo.png>)` et `[notes.txt](<notes.txt>)`
   insérés sous cette ligne (`.md` comparé en entier) ; un Ctrl+Z ⇒ `.md`
   identique à l'original ;
-- image déposée ⇒ `img.cm-md-img` affichée en mode Riche (`naturalWidth` 64 :
+- image déposée ⇒ `img.cm-md-img` affichée en mode Richtext (`naturalWidth` 64 :
   protocole `noteatt` et CSP), syntaxe visible en mode Markdown, `.md` identique
-  à l'octet après les bascules ; clic souris sur l'image ⇒ curseur sur sa ligne
-  (syntaxe visible), rien d'ouvert ni d'écrit ;
+  à l'octet après les bascules ; clic souris sur l'image ⇒ image sélectionnée
+  entière (`cm-md-img-selected`), syntaxe jamais montrée, rien d'ouvert ni
+  d'écrit ;
 - protocole `noteatt` (`new Image()` dans la page) : image du workspace servie ;
   `onerror` pour `.note/x.png`, `..%2F`, `%2E%2E/`, un autre workspace, un `.exe` ;
 - pièce jointe glissée au pointeur dans un dossier ⇒ fichier déplacé, lien
@@ -517,7 +735,11 @@ autres affichés.
   (écoute des événements typés), `core:window:default` (lecture de l'état
   de la fenêtre : thème système, taille, focus) et `core:window:allow-destroy`
   (le front intercepte la fermeture pour envoyer l'autosave, puis détruit la
-  fenêtre), `core:path:default` (résolution de chemins, ici seulement
+  fenêtre), `core:window:allow-start-dragging`, `allow-minimize`,
+  `allow-toggle-maximize` et `allow-close` (barre de titre dessinée par l'app,
+  décision 36 : déplacement par `data-tauri-drag-region`, le double-clic passant
+  par `internal-toggle-maximize` de `core:window:default` ; `close()` déclenche
+  `onCloseRequested`), `core:path:default` (résolution de chemins, ici seulement
   `homeDir()` pour l'affichage ; aucun accès aux fichiers). Pas de `dialog:*` : le dialog
   n'est appelé que depuis Rust. Les commandes de l'app ne passent pas par l'ACL.
 - **Instance unique** (`tauri-plugin-single-instance`) : un second lancement
