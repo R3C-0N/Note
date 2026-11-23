@@ -126,8 +126,7 @@ export class MarkdownEditor {
       EditorView.domEventHandlers({
         mousedown: (e, view) => this.onMouseDown(e, view),
         click: (e) => {
-          const el = e.target as HTMLElement;
-          if (el.classList?.contains("cm-task-box")) e.preventDefault();
+          if (taskBoxOf(e.target)) e.preventDefault();
         },
       }),
     ];
@@ -160,8 +159,17 @@ export class MarkdownEditor {
 
   private onMouseDown(e: MouseEvent, view: EditorView): boolean {
     const el = e.target as HTMLElement;
-    if (el.classList?.contains("cm-task-box")) {
-      const pos = Number(el.dataset.pos);
+    const box = taskBoxOf(el);
+    if (box) {
+      // Pression visible (scale .88) jusqu'au relâchement, même si :active ne s'applique pas.
+      const wrap = box.closest<HTMLElement>(".cm-task");
+      wrap?.classList.add("cm-task-press");
+      const release = () => {
+        wrap?.classList.remove("cm-task-press");
+        window.removeEventListener("mouseup", release, true);
+      };
+      window.addEventListener("mouseup", release, true);
+      const pos = Number(box.dataset.pos);
       const spec = toggleTaskAt(view.state, pos);
       if (spec) view.dispatch(spec);
       e.preventDefault();
@@ -348,6 +356,15 @@ export class MarkdownEditor {
   destroy() {
     this.view.destroy();
   }
+}
+
+/** Case `input.cm-task-box` visée par un clic (sur elle, sa coche ou son conteneur `.cm-task`). */
+function taskBoxOf(target: EventTarget | null): HTMLInputElement | null {
+  const el = target as Element | null;
+  if (!el || typeof el.closest !== "function") return null;
+  const wrap = el.closest(".cm-task");
+  if (wrap) return wrap.querySelector<HTMLInputElement>("input.cm-task-box");
+  return el.classList.contains("cm-task-box") ? (el as HTMLInputElement) : null;
 }
 
 /** Plage `![…](…)` de l'image affichée par `img` (widget du mode riche). */

@@ -453,3 +453,52 @@ describe("bulle de lien (lot 3)", () => {
     expect(bubble(view)).toBeNull();
   });
 });
+
+describe("cases à cocher animées (lot 4)", () => {
+  const press = (el: Element) => {
+    const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 });
+    el.dispatchEvent(ev);
+    window.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    return ev;
+  };
+
+  it("case de la maquette : conteneur .cm-task, vraie case, coche SVG ; texte de la tâche dans .cm-task-text", () => {
+    const { view } = make("- [ ] Export PDF\n- [x] Recherche");
+    const tasks = view.dom.querySelectorAll(".cm-task");
+    expect(tasks.length).toBe(2);
+    expect(tasks[0].querySelector("input.cm-task-box")).not.toBeNull();
+    expect(tasks[0].querySelector("svg.cm-task-tick path")?.getAttribute("d")).toBe("M2.5 6.2l2.3 2.3 4.7-5");
+    expect([...view.dom.querySelectorAll(".cm-task-text")].map((e) => e.textContent)).toEqual(["Export PDF", "Recherche"]);
+    expect(view.dom.querySelectorAll("input.cm-task-box:checked").length).toBe(1);
+  });
+
+  it("clic : un seul caractère change ; même case et même texte (les transitions jouent), ligne marquée faite", () => {
+    const { ed, view, changes } = make("- [ ] Export PDF\nfin");
+    const box = view.dom.querySelector<HTMLInputElement>("input.cm-task-box")!;
+    const text = view.dom.querySelector(".cm-task-text")!;
+    expect(press(box).defaultPrevented).toBe(true);
+    expect(ed.text).toBe("- [x] Export PDF\nfin");
+    expect(changes).toEqual(["- [x] Export PDF\nfin"]);
+    expect(view.dom.querySelector("input.cm-task-box")).toBe(box);
+    expect(box.checked).toBe(true);
+    expect(view.dom.querySelector(".cm-task-text")).toBe(text);
+    expect(text.closest(".cm-line")!.classList.contains("cm-md-task-done")).toBe(true);
+    press(view.dom.querySelector("svg.cm-task-tick path")!); // clic sur la coche : même effet
+    expect(ed.text).toBe("- [ ] Export PDF\nfin");
+    expect(box.checked).toBe(false);
+  });
+
+  it("thème : coche tracée, barré animé, pression ; pas d'animation si html[data-motion=\"off\"]", () => {
+    make("- [ ] a");
+    const css = [
+      ...[...document.querySelectorAll("style")].map((s) => s.textContent ?? ""),
+      ...((document as Document & { adoptedStyleSheets?: CSSStyleSheet[] }).adoptedStyleSheets ?? []).flatMap((s) => [...s.cssRules].map((r) => r.cssText)),
+    ].join("\n");
+    expect(css).toMatch(/stroke-dashoffset/);
+    expect(css).toMatch(/\.22s cubic-bezier\(\.2,\s?\.8,\s?\.2,\s?1\) \.06s/);
+    expect(css).toMatch(/background-size \.3s cubic-bezier\(\.2,\s?\.8,\s?\.2,\s?1\) \.12s/);
+    expect(css).toMatch(/scale\(\.88\)/);
+    expect(css).toMatch(/border-radius:\s?5px/);
+    expect(css).toMatch(/html\[data-motion="off"\]/);
+  });
+});

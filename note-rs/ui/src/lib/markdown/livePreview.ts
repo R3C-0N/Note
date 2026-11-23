@@ -12,6 +12,14 @@ import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate
 import { fencedCodeAt, inlineElements, linePrefix } from "./inline";
 
 // ---------------------------------------------------------------- widgets
+const SVG = "http://www.w3.org/2000/svg";
+
+/**
+ * Case à cocher d'une tâche (maquette) : `<span class="cm-task">` contenant
+ * la vraie case `<input class="cb cm-task-box">` (dessinée par le thème) et
+ * la coche SVG tracée par `stroke-dashoffset`. Une bascule met à jour le même
+ * élément (`updateDOM`) : les transitions jouent.
+ */
 class CheckboxWidget extends WidgetType {
   constructor(readonly checked: boolean, readonly pos: number) {
     super();
@@ -19,14 +27,35 @@ class CheckboxWidget extends WidgetType {
   eq(o: CheckboxWidget) {
     return o.checked === this.checked && o.pos === this.pos;
   }
-  toDOM() {
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.className = "cb cm-task-box";
+  private sync(box: HTMLInputElement) {
     box.checked = this.checked;
     box.dataset.pos = String(this.pos);
     box.setAttribute("aria-label", this.checked ? "Tâche faite" : "Tâche à faire");
-    return box;
+  }
+  toDOM() {
+    const wrap = document.createElement("span");
+    wrap.className = "cm-task";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.className = "cb cm-task-box";
+    this.sync(box);
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("class", "cm-task-tick");
+    svg.setAttribute("viewBox", "0 0 12 12");
+    svg.setAttribute("width", "12");
+    svg.setAttribute("height", "12");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", "M2.5 6.2l2.3 2.3 4.7-5");
+    svg.appendChild(path);
+    wrap.append(box, svg);
+    return wrap;
+  }
+  updateDOM(dom: HTMLElement, _view: EditorView, from: WidgetType) {
+    const box = dom.querySelector<HTMLInputElement>("input.cm-task-box");
+    if (!(from instanceof CheckboxWidget) || !box) return false;
+    this.sync(box);
+    return true;
   }
   ignoreEvent() {
     return false;
@@ -108,6 +137,7 @@ const hidden = Decoration.replace({});
 const bullet = Decoration.replace({ widget: new BulletWidget() });
 const rule = Decoration.replace({ widget: new RuleWidget() });
 const atomicMark = Decoration.mark({});
+const taskText = Decoration.mark({ class: "cm-task-text" });
 const mk = (cls: string, attrs?: Record<string, string>) => Decoration.mark({ class: cls, attributes: attrs });
 const lineDeco = (cls: string) => Decoration.line({ class: cls });
 
@@ -252,6 +282,8 @@ export function buildRich(view: EditorView): RichBuild {
           const checked = /x/i.test(doc.sliceString(seg.markTo - 2, seg.markTo - 1));
           out.push(Decoration.replace({ widget: new CheckboxWidget(checked, seg.markTo - 3) }).range(seg.from, seg.to));
           atom(seg.from, seg.to);
+          // Texte de la tâche : porte le barré animé (fond qui s'étend, voir le thème).
+          if (line.to > seg.to) out.push(taskText.range(seg.to, line.to));
         }
       }
     }
@@ -321,6 +353,53 @@ export const richTheme = EditorView.baseTheme({
   ".cm-md-u": { textDecoration: "underline", textUnderlineOffset: "2px" },
   ".cm-md-img": { cursor: "default" },
   ".cm-md-img-selected": { outline: "2px solid var(--accent, #0f7c80)", outlineOffset: "2px" },
+
+  // Cases à cocher (maquette) : boîte 18 px rayon 5, coche tracée, barré qui
+  // traverse le texte. Aucune animation si html[data-motion="off"] (réglage
+  // « Animations ») ; prefers-reduced-motion : règle globale d'app.css.
+  ".cm-task": { position: "relative", display: "inline-flex", flex: "0 0 auto", width: "18px", height: "18px", verticalAlign: "middle" },
+  ".cm-task-box": {
+    appearance: "none",
+    WebkitAppearance: "none",
+    boxSizing: "border-box",
+    width: "18px",
+    height: "18px",
+    margin: "0",
+    borderRadius: "5px",
+    border: "1.5px solid #AEB6BE",
+    background: "transparent",
+    cursor: "pointer",
+    transition: "background .18s, border-color .18s, transform .15s",
+  },
+  ".cm-task-box:checked": { background: "var(--accent, #0F7C80)", borderColor: "var(--accent, #0F7C80)" },
+  ".cm-task-box:active, .cm-task-press .cm-task-box": { transform: "scale(.88)" },
+  ".cm-task-box:focus-visible": { outline: "2px solid var(--accent, #0F7C80)", outlineOffset: "2px" },
+  ".cm-task-tick": { position: "absolute", left: "3px", top: "3px", pointerEvents: "none" },
+  ".cm-task-tick path": {
+    fill: "none",
+    stroke: "#FFFFFF",
+    strokeWidth: "1.8",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    strokeDasharray: "12",
+    strokeDashoffset: "12",
+    transition: "stroke-dashoffset .22s cubic-bezier(.2,.8,.2,1) .06s",
+  },
+  ".cm-task-box:checked + .cm-task-tick path": { strokeDashoffset: "0" },
+  // Le barré d'app.css (text-decoration sur la ligne) est remplacé par le fond animé.
+  ".cm-line.cm-md-task.cm-md-task-done": { textDecoration: "none" },
+  ".cm-task-text": {
+    color: "var(--body, #2B3036)",
+    background: "linear-gradient(var(--muted, #5E6670), var(--muted, #5E6670)) no-repeat 0 58% / 0% 1.5px",
+    WebkitBoxDecorationBreak: "clone",
+    boxDecorationBreak: "clone",
+    transition: "background-size .3s cubic-bezier(.2,.8,.2,1) .12s, color .25s .1s",
+  },
+  ".cm-md-task-done .cm-task-text": { backgroundSize: "100% 1.5px", color: "var(--muted, #5E6670)" },
+  "html[data-motion=\"off\"] & .cm-task-box, html[data-motion=\"off\"] & .cm-task-tick path, html[data-motion=\"off\"] & .cm-task-text": {
+    transition: "none",
+  },
+  "html[data-motion=\"off\"] & .cm-task-box:active, html[data-motion=\"off\"] & .cm-task-press .cm-task-box": { transform: "none" },
 });
 
 // ---------------------------------------------------------------- commentaires
