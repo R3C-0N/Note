@@ -392,6 +392,7 @@ describe("bulle de lien (lot 3)", () => {
   it("curseur dans un lien ⇒ bulle avec l'adresse ; hors du lien ⇒ pas de bulle", () => {
     const doc = "Voir [la spec](<Docs/Spec v2.md>) et [[Note App|l'app]].";
     const { view } = make(doc);
+    view.focus(); // bulle montrée seulement éditeur focalisé
     at(view, 1);
     expect(bubble(view)).toBeNull();
     at(view, doc.indexOf("spec"));
@@ -404,6 +405,7 @@ describe("bulle de lien (lot 3)", () => {
   it("modifier l'adresse (Entrée) : seule l'URL change ; espace ⇒ <…>", () => {
     const doc = "Voir [la spec](a.md) fin";
     const { ed, view, changes } = make(doc);
+    view.focus();
     at(view, doc.indexOf("spec"));
     input(view).value = "Docs/Autre page.md";
     enter(input(view));
@@ -414,6 +416,7 @@ describe("bulle de lien (lot 3)", () => {
 
   it("lien wiki : changer la cible garde le texte affiché en alias", () => {
     const { ed, view } = make("[[Note App]] et [[A|alias]]");
+    view.focus();
     at(view, 3);
     input(view).value = "Autre";
     enter(input(view));
@@ -427,6 +430,7 @@ describe("bulle de lien (lot 3)", () => {
   it("Retirer : le texte reste, la syntaxe du lien part ; Ouvrir : onOpenLink", () => {
     const opened: string[] = [];
     const { ed, view } = make("a [b](c.md) d", { onOpenLink: (raw, kind) => void opened.push(`${kind}:${raw}`) });
+    view.focus();
     at(view, 3);
     btn(view, "open").click();
     expect(opened).toEqual(["markdown:c.md"]);
@@ -500,5 +504,157 @@ describe("cases à cocher animées (lot 4)", () => {
     expect(css).toMatch(/scale\(\.88\)/);
     expect(css).toMatch(/border-radius:\s?5px/);
     expect(css).toMatch(/html\[data-motion="off"\]/);
+  });
+});
+
+describe("corrections après relecture (A à G)", () => {
+  it("A : ligne vide + Liste numérotée / Puces / Titre puis frappe ⇒ le texte suit le préfixe", () => {
+    for (const [fmt, want] of [["ordered", "1. A"], ["bullet", "- A"], ["task", "- [ ] A"], ["quote", "> A"], ["h2", "## A"]] as const) {
+      const { ed, view } = make("");
+      ed.line(fmt);
+      type(view, "A");
+      expect(ed.text, fmt).toBe(want);
+    }
+    const b = make("");
+    b.ed.block("h1");
+    type(b.view, "A");
+    expect(b.ed.text).toBe("# A");
+  });
+
+  it("B : « - puce », Entrée, Entrée ⇒ sortie de liste ; Gras puis « G » ⇒ pas de marque de liste", () => {
+    const { ed, view } = make("- puce");
+    at(view, 6);
+    key(view, "Enter");
+    expect(ed.text).toBe("- puce\n- ");
+    key(view, "Enter");
+    expect(ed.text).toBe("- puce\n\n");
+    ed.format("bold");
+    type(view, "G");
+    expect(ed.text).toBe("- puce\n\n**G**");
+  });
+
+  it("C : mise en forme sur plusieurs blocs ⇒ une paire par ligne, après le préfixe", () => {
+    const { ed, view } = make("# Titre\n\ntexte");
+    at(view, 0, ed.text.length);
+    ed.color("red");
+    expect(ed.text).toBe('# <span style="color:red">Titre</span>\n\n<span style="color:red">texte</span>');
+    const u = make("- a\n- b");
+    at(u.view, 0, u.ed.text.length);
+    u.ed.format("underline");
+    expect(u.ed.text).toBe("- <u>a</u>\n- <u>b</u>");
+    u.ed.format("underline");
+    expect(u.ed.text).toBe("- a\n- b");
+    const g = make("> un\n> deux\n```\ncode\n```");
+    at(g.view, 0, g.ed.text.length);
+    g.ed.format("bold");
+    expect(g.ed.text).toBe("> **un**\n> **deux**\n```\ncode\n```");
+  });
+
+  it("D : formats en attente puis caractère de marque ⇒ attente abandonnée, frappe normale", () => {
+    for (const [fmt, ch] of [["bold", "*"], ["bold", "\\"], ["italic", "_"], ["code", "`"]] as const) {
+      const { ed, view } = make("ab");
+      at(view, 2);
+      ed.format(fmt);
+      type(view, ch);
+      expect(ed.text, `${fmt} ${ch}`).toBe("ab" + ch);
+    }
+  });
+
+  it("E : taper dans le texte d'un lien ne recrée pas la bulle ni ne lui donne le focus ; perte de focus ⇒ bulle masquée", async () => {
+    const { ed, view } = make("Voir [la spec](a.md) fin");
+    view.focus();
+    at(view, ed.text.indexOf("spec"));
+    const b1 = view.dom.querySelector(".cm-link-bubble");
+    expect(b1).not.toBeNull();
+    type(view, "X");
+    type(view, "Y");
+    expect(view.dom.querySelector(".cm-link-bubble")).toBe(b1);
+    expect(document.activeElement).toBe(view.contentDOM);
+    expect(ed.text).toBe("Voir [la XYspec](a.md) fin");
+    const out = document.body.appendChild(document.createElement("button"));
+    out.focus();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(view.dom.querySelector(".cm-link-bubble")).toBeNull();
+    expect(view.state.selection.main.head).toBe(ed.text.indexOf("spec")); // curseur toujours dans le lien
+    view.focus();
+    await new Promise((r) => setTimeout(r, 5));
+    at(view, ed.text.indexOf("spec")); // jsdom remet la sélection DOM au début au retour du focus
+    expect(view.dom.querySelector(".cm-link-bubble")).not.toBeNull();
+  });
+
+  it("E : l'adresse saisie est appliquée à la perte de focus du champ ; Échap annule", async () => {
+    const { ed, view } = make("un mot");
+    at(view, 3, 6);
+    ed.link();
+    const input = view.dom.querySelector<HTMLInputElement>(".cm-link-input")!;
+    expect(document.activeElement).toBe(input);
+    input.value = "b.md";
+    view.focus(); // le champ perd le focus
+    expect(ed.text).toBe("un [mot](b.md)");
+    await new Promise((r) => setTimeout(r, 5));
+    const again = view.dom.querySelector<HTMLInputElement>(".cm-link-input")!;
+    again.focus();
+    again.value = "zzz";
+    again.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(ed.text).toBe("un [mot](b.md)");
+  });
+
+  it("F : Retour arrière / Entrée au début d'une puce imbriquée vide ⇒ désindente d'abord", () => {
+    const { ed, view } = make("- a\n  - c");
+    at(view, ed.text.length - 1);
+    key(view, "Backspace");
+    expect(ed.text).toBe("- a\n- c");
+    key(view, "Backspace");
+    expect(ed.text).toBe("- a\nc");
+    const e = make("- a\n  - ");
+    at(e.view, e.ed.text.length);
+    key(e.view, "Enter");
+    expect(e.ed.text).toBe("- a\n- ");
+  });
+
+  it("G : éléments en ligne mis en cache par état et bornés dans un très long paragraphe", () => {
+    const doc = Array.from({ length: 5000 }, (_, i) => `> ligne **${i}**`).join("\n");
+    const { view } = make(doc);
+    const pos = doc.indexOf("ligne **2500**");
+    const els = inlineElements(view.state, pos, pos);
+    expect(inlineElements(view.state, pos, pos)).toBe(els);
+    expect(els.length).toBeLessThan(200);
+    expect(els.some((e) => doc.slice(e.from, e.to) === "**2500**")).toBe(true);
+  });
+
+  it("undo après une correction du filtre (espace sortie des marques) : un seul Ctrl+Z rétablit", async () => {
+    const { undo } = await import("@codemirror/commands");
+    const { ed, view } = make("a **gras** b");
+    at(view, 8);
+    type(view, " ");
+    expect(ed.text).toBe("a **gras**  b");
+    undo(view);
+    expect(ed.text).toBe("a **gras** b");
+    at(view, 5, 7);
+    key(view, "Backspace");
+    expect(ed.text).toBe("a **gs** b");
+    undo(view);
+    expect(ed.text).toBe("a **gras** b");
+  });
+
+  it("suggestions : jonction **a** / **b** ; séparateur hors d'un bloc de code ; citation imbriquée ; titre Setext", async () => {
+    const j = make("**a**\n**b**");
+    at(j.view, 8);
+    key(j.view, "Backspace");
+    expect(j.ed.text).toBe("**a** **b**");
+    const r = make("```\ncode\n```\nfin");
+    at(r.view, 5);
+    r.ed.rule();
+    expect(r.ed.text).toBe("```\ncode\n```\n\n---\n\nfin");
+    const { blockAt, setBlock } = await import("../markdown/format");
+    const q = make("> > x");
+    at(q.view, 5);
+    q.ed.block("quote");
+    expect(q.ed.text).toBe("> > x");
+    const s = make("Titre\n===\n\nfin");
+    at(s.view, 2);
+    expect(blockAt(s.view.state)).toBe("h1");
+    s.view.dispatch(setBlock(s.view.state, "h2"));
+    expect(s.ed.text).toBe("## Titre\n\nfin");
   });
 });

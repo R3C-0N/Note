@@ -61,22 +61,47 @@ const EMPH: Record<string, { kind: InlineFormat; mark: string }> = {
   InlineCode: { kind: "code", mark: "CodeMark" },
 };
 
-/** Début du bloc de premier niveau qui contient `pos` (paragraphe, titre, liste…). */
-function topBlock(state: EditorState, pos: number, side: -1 | 1) {
-  let node = syntaxTree(state).resolve(pos, side);
-  while (node.parent && node.parent.name !== "Document") node = node.parent;
-  return node.name === "Document" ? { from: pos, to: pos } : { from: node.from, to: node.to };
-}
+const LEAF_BLOCK = /^(Paragraph|ATXHeading\d|SetextHeading\d|TableCell|TableHeader|TableRow)$/;
+/** Élargissement maximal autour de la plage demandée (lignes), même dans un très long paragraphe. */
+const MAX_LINES = 40;
 
 /**
- * Éléments en ligne qui touchent `[from, to]` (plage élargie aux blocs qui la
- * contiennent, pour apparier les balises HTML). Les images (`![…](…)`) n'en
- * font pas partie : ce sont des blocs (voir livePreview).
+ * Bloc feuille (paragraphe, titre, cellule…) qui contient `pos`, borné à
+ * `MAX_LINES` lignes de part et d'autre ; hors bloc feuille : la ligne.
+ */
+function leafBlock(state: EditorState, pos: number, side: -1 | 1) {
+  const doc = state.doc;
+  let node: SyntaxNode | null = syntaxTree(state).resolve(pos, side);
+  while (node && !LEAF_BLOCK.test(node.name)) node = node.parent;
+  const line = doc.lineAt(pos);
+  if (!node) return { from: line.from, to: line.to };
+  const lo = doc.line(Math.max(1, line.number - MAX_LINES)).from;
+  const hi = doc.line(Math.min(doc.lines, line.number + MAX_LINES)).to;
+  return { from: Math.max(node.from, lo), to: Math.min(node.to, hi) };
+}
+
+const cache = new WeakMap<EditorState, Map<string, InlineEl[]>>();
+
+/**
+ * Éléments en ligne qui touchent `[from, to]` (plage élargie aux blocs feuilles
+ * qui la contiennent, bornée, pour apparier les balises HTML ; mis en cache
+ * par état). Les images (`![…](…)`) n'en font pas partie : ce sont des blocs
+ * (voir livePreview).
  */
 export function inlineElements(state: EditorState, from: number, to: number): InlineEl[] {
+  const a = Math.min(from, leafBlock(state, from, 1).from);
+  const b = Math.max(to, leafBlock(state, to, -1).to);
+  let per = cache.get(state);
+  if (!per) cache.set(state, (per = new Map()));
+  const k = `${a}:${b}`;
+  let hit = per.get(k);
+  if (!hit) per.set(k, (hit = scanInline(state, a, b)));
+  return hit;
+}
+
+function scanInline(state: EditorState, a: number, b: number): InlineEl[] {
   const doc = state.doc;
-  const a = topBlock(state, from, 1).from;
-  const b = Math.max(to, topBlock(state, to, -1).to);
+  const from = a;
   const out: InlineEl[] = [];
   const tags: { from: number; to: number; parent: number }[] = [];
   syntaxTree(state).iterate({

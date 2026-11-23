@@ -42,6 +42,30 @@ export function toggleInline(state: EditorState, fmt: InlineFormat): Transaction
     return toggleAtCursor(state, fmt, open, close);
   }
   return state.changeByRange((r) => {
+    if (spansBlocks(state, r.from, r.to)) {
+      // Plusieurs lignes ou préfixe de bloc sélectionné : une paire de marques par ligne, après le préfixe.
+      const segs = contentSegments(state, r.from, r.to);
+      // Marques autour du segment, ou en bord du segment (sélection qui les englobe).
+      const marksOf = ([a, b]: [number, number]): { from: number; to: number }[] | null => {
+        if (doc.sliceString(Math.max(0, a - open.length), a) === open && doc.sliceString(b, b + close.length) === close) {
+          return [{ from: a - open.length, to: a }, { from: b, to: b + close.length }];
+        }
+        if (b - a >= open.length + close.length && doc.sliceString(a, a + open.length) === open && doc.sliceString(b - close.length, b) === close) {
+          return [{ from: a, to: a + open.length }, { from: b - close.length, to: b }];
+        }
+        return null;
+      };
+      const all = segs.length > 0 && segs.every((s) => marksOf(s) !== null);
+      const list = all
+        ? segs.flatMap((s) => marksOf(s)!)
+        : segs.filter((s) => !marksOf(s)).flatMap(([a, b]) => [
+            { from: a, insert: open },
+            { from: b, insert: close },
+          ]);
+      const set = state.changes(list);
+      // Sélection élargie aux marques de bord : un second appui les retire.
+      return { changes: list, range: EditorSelection.range(set.mapPos(r.from, -1), set.mapPos(r.to, 1)) };
+    }
     const before = doc.sliceString(Math.max(0, r.from - open.length), r.from);
     const after = doc.sliceString(r.to, Math.min(doc.length, r.to + close.length));
     const inner = doc.sliceString(r.from, r.to);
@@ -104,6 +128,32 @@ function selectedLines(state: EditorState): number[] {
   return [...lines].sort((a, b) => a - b);
 }
 
+/** La plage couvre plusieurs lignes, ou un préfixe de bloc (`# `, `- `…) : mise en forme ligne par ligne. */
+function spansBlocks(state: EditorState, from: number, to: number): boolean {
+  if (from === to) return false;
+  const line = state.doc.lineAt(from);
+  return to > line.to || from < linePrefix(state, line).end;
+}
+
+/**
+ * Contenu de chaque ligne de `[from, to]` : après le préfixe de bloc, sans les
+ * espaces de bord ; lignes vides et blocs de code exclus.
+ */
+export function contentSegments(state: EditorState, from: number, to: number): [number, number][] {
+  const doc = state.doc;
+  const out: [number, number][] = [];
+  for (let n = doc.lineAt(from).number; n <= doc.lineAt(to).number; n++) {
+    const line = doc.line(n);
+    if (inCode(state, line.from) || inCode(state, Math.max(line.from, line.to - 1))) continue;
+    let a = Math.max(from, linePrefix(state, line).end);
+    let b = Math.min(to, line.to);
+    while (a < b && /\s/.test(doc.sliceString(a, a + 1))) a++;
+    while (b > a && /\s/.test(doc.sliceString(b - 1, b))) b--;
+    if (b > a) out.push([a, b]);
+  }
+  return out;
+}
+
 /** Applique (ou retire s'il est déjà là) un préfixe de ligne à toutes les lignes sélectionnées. */
 export function toggleLine(state: EditorState, fmt: LineFormat): TransactionSpec {
   const nums = selectedLines(state);
@@ -115,7 +165,8 @@ export function toggleLine(state: EditorState, fmt: LineFormat): TransactionSpec
     return { from: line.from, to: line.from + (cur ? cur.length : 0), insert: LINE_PREFIX[fmt](i) };
   });
   const set = state.changes(changes);
-  return { changes: set, selection: state.selection.map(set) };
+  // Curseur après le préfixe inséré (ligne vide : la frappe suit « 1. »).
+  return { changes: set, selection: state.selection.map(set, 1) };
 }
 
 function matchPrefix(text: string): string | null {
@@ -133,6 +184,15 @@ export type InlineMark = InlineFormat | "link";
 
 const INLINE_MARKS: InlineMark[] = ["bold", "italic", "underline", "strike", "highlight", "code", "wikilink", "link"];
 
+/** Titre Setext (texte souligné par `===` ou `---`) qui contient `pos`. */
+function setextAt(state: EditorState, pos: number): { level: number; from: number; to: number } | null {
+  for (let n: SyntaxNode | null = syntaxTree(state).resolve(pos, 1); n; n = n.parent) {
+    const m = /^SetextHeading(\d)$/.exec(n.name);
+    if (m) return { level: Number(m[1]), from: n.from, to: n.to };
+  }
+  return null;
+}
+
 function inCode(state: EditorState, pos: number): boolean {
   for (let n: SyntaxNode | null = syntaxTree(state).resolve(pos, 1); n; n = n.parent) {
     if (n.name === "FencedCode" || n.name === "CodeBlock") return true;
@@ -144,6 +204,8 @@ function inCode(state: EditorState, pos: number): boolean {
 export function blockAt(state: EditorState, pos = state.selection.main.head): BlockKind {
   const line = state.doc.lineAt(pos);
   if (inCode(state, line.from) || inCode(state, Math.max(line.from, line.to - 1))) return "code";
+  const setext = setextAt(state, line.from);
+  if (setext) return setext.level === 1 ? "h1" : "h2";
   const pre = linePrefix(state, line);
   const h = pre.segs.find((s) => s.kind === "heading");
   if (h) return h.level === 1 ? "h1" : h.level === 2 ? "h2" : "h3";
@@ -198,6 +260,7 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
     changes.push({ from: first.from, insert: "```" + state.lineBreak }, { from: last.to, insert: state.lineBreak + "```" });
   } else {
     const prefix = BLOCK_PREFIX[kind];
+    const seenSetext = new Set<number>();
     for (const f of fences.values()) {
       changes.push({ from: f.openLine.from, to: Math.min(doc.length, f.openLine.to + 1) });
       if (f.closeLine) changes.push({ from: Math.max(f.openLine.to + 1, f.closeLine.from - 1), to: f.closeLine.to });
@@ -209,13 +272,30 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
         if (prefix) changes.push({ from: line.from, insert: prefix });
         continue;
       }
+      const setext = setextAt(state, line.from);
+      if (setext) {
+        // Titre Setext : son soulignement (`===`, `---`) part, le préfixe le remplace.
+        const under = doc.lineAt(setext.to);
+        if (under.number === n) continue;
+        if (!seenSetext.has(setext.from)) {
+          seenSetext.add(setext.from);
+          changes.push({ from: under.from - 1, to: under.to });
+        }
+      }
       const pre = linePrefix(state, line);
+      const quotes = pre.segs.filter((sg) => sg.kind === "quote");
+      if (kind === "quote" && quotes.length) {
+        // Déjà une citation (imbriquée ou non) : on garde ses `>`, on retire le reste du préfixe.
+        const qEnd = quotes[quotes.length - 1].to;
+        if (pre.end > qEnd) changes.push({ from: qEnd, to: pre.end });
+        continue;
+      }
       const from = pre.segs.length ? pre.segs[0].from : line.from;
       if (doc.sliceString(from, pre.end) !== prefix) changes.push({ from, to: pre.end, insert: prefix });
     }
   }
   const set = state.changes(changes);
-  return { changes: set, selection: state.selection.map(set), userEvent: "input.format" };
+  return { changes: set, selection: state.selection.map(set, 1), userEvent: "input.format" };
 }
 
 /**
@@ -225,7 +305,15 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
  */
 export function insertRule(state: EditorState): TransactionSpec {
   const doc = state.doc;
-  const line = doc.lineAt(state.selection.main.to);
+  let line = doc.lineAt(state.selection.main.to);
+  // Dans un bloc de code : séparateur après le bloc, pas dedans.
+  for (let n: SyntaxNode | null = syntaxTree(state).resolve(line.from, 1); n; n = n.parent) {
+    if (n.name === "FencedCode" || n.name === "CodeBlock") {
+      line = doc.lineAt(n.to);
+      if (n.name === "CodeBlock" && line.text.trim() === "" && line.number > 1) line = doc.line(line.number - 1);
+      break;
+    }
+  }
   const br = state.lineBreak;
   const empty = line.text.trim() === "";
   const prevFilled = line.number > 1 && doc.line(line.number - 1).text.trim() !== "";
@@ -274,7 +362,9 @@ export function setColor(state: EditorState, color: string | null): TransactionS
   }
   if (color !== null) {
     const open = colorOpen(color);
-    changes.push({ from: r.from, insert: open }, { from: r.to, insert: COLOR_CLOSE });
+    // Plusieurs lignes ou préfixe sélectionné : une balise par ligne, après le préfixe.
+    const segs: [number, number][] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
+    for (const [a, b] of segs) changes.push({ from: a, insert: open }, { from: b, insert: COLOR_CLOSE });
     const set = state.changes(changes);
     return { changes: set, selection: EditorSelection.range(set.mapPos(r.from, 1), set.mapPos(r.to, -1)) };
   }

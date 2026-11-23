@@ -23,7 +23,7 @@ import {
   toggleTaskAt,
 } from "./format";
 import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, richPreview, richTheme, setCommentRanges } from "./livePreview";
-import { insertLink, linkBubble, linkBubbleTheme, linkOpener } from "./linkBubble";
+import { insertLink, linkBubble, linkBubbleFocus, linkBubbleTheme, linkOpener, openLinkBubble } from "./linkBubble";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
 
@@ -142,6 +142,7 @@ export class MarkdownEditor {
           richEditing(),
           richTheme,
           linkBubble,
+          linkBubbleFocus,
           linkBubbleTheme,
           linkOpener.of((raw, kind) => this.opts.onOpenLink(raw, kind, false)),
           EditorView.editorAttributes.of({ class: "cm-mode-rich" }),
@@ -289,6 +290,7 @@ export class MarkdownEditor {
     // Focus d'abord : la bulle qui s'ouvre prend ensuite le focus (champ d'adresse).
     this.view.focus();
     this.view.dispatch(insertLink(this.view.state));
+    this.view.dispatch({ effects: openLinkBubble.of(null) });
     return true;
   }
 

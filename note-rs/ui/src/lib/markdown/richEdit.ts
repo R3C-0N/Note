@@ -19,6 +19,7 @@ import {
   EditorSelection,
   EditorState,
   type Extension,
+  type Line,
   Prec,
   StateEffect,
   StateField,
@@ -28,7 +29,7 @@ import {
 } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
-import { type InlineEl, type InlineKind, SPACE_SENSITIVE, inlineElements, linePrefix } from "./inline";
+import { type InlineEl, type InlineKind, type PrefixSeg, SPACE_SENSITIVE, inlineElements, linePrefix } from "./inline";
 import { richPreview } from "./livePreview";
 
 // ------------------------------------------------------- formats en attente
@@ -82,6 +83,8 @@ export function pendingAt(state: EditorState): PendingFmt[] {
  * Insère `text` tapé au curseur en appliquant les formats en attente. Appelé par
  * l'`inputHandler` (et les tests) ; `false` : rien en attente, frappe normale.
  */
+const MARK_CHARS = /[*_~=`\\<>[\]|!#]/;
+
 export function insertPending(view: EditorView, from: number, to: number, text: string): boolean {
   const { state } = view;
   const p = state.field(pendingField, false);
@@ -92,6 +95,9 @@ export function insertPending(view: EditorView, from: number, to: number, text: 
     view.dispatch({ ...base, changes: { from, insert: text }, selection: { anchor: from + text.length }, effects: setPending.of({ ...p, pos: from + text.length }) });
     return true;
   }
+  // Caractère de marque Markdown tapé (`*`, `_`, `\`…) : il casserait les marques
+  // écrites autour ; l'attente est abandonnée, la frappe est normale.
+  if (MARK_CHARS.test(text)) return false;
   if (p.rejoin) {
     const { from: a, to: b } = p.rejoin;
     const close = state.doc.sliceString(a, b);
@@ -203,10 +209,19 @@ export function richBackspace(view: EditorView): boolean {
   const pre = linePrefix(state, line);
   const p = Math.max(hiddenBefore(view, pos), pre.end);
   if (pre.segs.length && p <= pre.end && pos >= pre.end) {
+    // Puce imbriquée : désindenter d'abord ; sinon retirer le préfixe le plus intérieur.
     const seg = pre.segs[pre.segs.length - 1];
-    const changes = state.changes({ from: seg.from, to: seg.to });
+    const changes = state.changes(outdent(state, line, pre.segs) ?? { from: seg.from, to: seg.to });
     view.dispatch({ changes, selection: { anchor: changes.mapPos(pos, 1) }, userEvent: "delete.backward", scrollIntoView: true });
     return true;
+  }
+  if (p === line.from && line.from > 0 && !pre.segs.length) {
+    // `**a**` puis `**b**` à la ligne : joindre sans coller les marques (`**a****b**` ne serait plus du gras).
+    const prevEnd = line.from - 1;
+    if (hiddenBefore(view, prevEnd) < prevEnd && hiddenAfter(view, line.from) > line.from) {
+      view.dispatch({ changes: { from: prevEnd, to: line.from, insert: " " }, selection: { anchor: prevEnd + 1 }, userEvent: "delete.backward", scrollIntoView: true });
+      return true;
+    }
   }
   if (p === pos) return false;
   let t: number;
@@ -281,6 +296,21 @@ export function richEnter(view: EditorView): boolean {
     view.dispatch({ changes: { from: line.from, insert: state.lineBreak }, selection: { anchor: pos + 1 }, userEvent: "input", scrollIntoView: true });
     return true;
   }
+  if (last && LIST_KINDS.has(last.kind) && pos >= pre.end && !/\S/.test(state.doc.sliceString(pre.end, line.to))) {
+    // Puce vide : Entrée sort de la liste (désindente d'abord une puce imbriquée).
+    const out = outdent(state, line, pre.segs);
+    if (out) {
+      const changes = state.changes(out);
+      view.dispatch({ changes, selection: { anchor: changes.mapPos(pos, 1) }, userEvent: "input", scrollIntoView: true });
+      return true;
+    }
+    // Ligne vide avant si la ligne précédente est du texte (sinon la suite s'y rattacherait).
+    const prev = line.number > 1 ? state.doc.line(line.number - 1) : null;
+    const gap = prev && /\S/.test(prev.text) ? state.lineBreak : "";
+    const changes = state.changes({ from: last.from, to: line.to, insert: gap });
+    view.dispatch({ changes, selection: { anchor: last.from + gap.length }, userEvent: "input", scrollIntoView: true });
+    return true;
+  }
   const end = hiddenAfter(view, pos);
   let to = pos;
   if (end === line.to && end > pos) to = end;
@@ -288,6 +318,38 @@ export function richEnter(view: EditorView): boolean {
   if (to === pos) return false;
   view.dispatch({ selection: { anchor: to } });
   return insertNewlineContinueMarkup(view);
+}
+
+const LIST_KINDS: ReadonlySet<string> = new Set(["bullet", "ordered", "task"]);
+
+/**
+ * Désindentation d'une puce imbriquée (`  - c` ⇒ `- c`) : au niveau de la puce
+ * parente la plus proche au-dessus. `null` : pas de puce indentée.
+ */
+function outdent(state: EditorState, line: Line, segs: PrefixSeg[]): { from: number; to: number } | null {
+  const seg = segs[segs.length - 1];
+  if (!LIST_KINDS.has(seg.kind)) return null;
+  const start = segs.length > 1 ? segs[segs.length - 2].to : line.from;
+  const indent = seg.from - start;
+  if (indent <= 0) return null;
+  let target = 0;
+  for (let n = line.number - 1, seen = 0; n >= 1 && seen < 500; n--, seen++) {
+    const l = state.doc.line(n);
+    if (!/\S/.test(l.text)) continue;
+    const ps = linePrefix(state, l).segs;
+    const li = ps.length ? ps[ps.length - 1] : null;
+    if (!li || !LIST_KINDS.has(li.kind)) {
+      if (l.from + (l.text.length - l.text.trimStart().length) === l.from) break;
+      continue;
+    }
+    const lStart = ps.length > 1 ? ps[ps.length - 2].to : l.from;
+    const ind = li.from - lStart;
+    if (ind < indent) {
+      target = ind;
+      break;
+    }
+  }
+  return { from: start + target, to: start + indent };
 }
 
 // ------------------------------------------------------- filtres de transaction
@@ -436,8 +498,9 @@ const cursorFilter = EditorState.transactionFilter.of((tr) => {
 export function richEditing(): Extension {
   return [
     pendingField,
-    editFilter,
+    // Filtres appliqués du dernier au premier : le curseur est replacé en dernier.
     cursorFilter,
+    editFilter,
     EditorView.inputHandler.of((view, from, to, text) => insertPending(view, from, to, text)),
     Prec.highest(
       keymap.of([

@@ -3,9 +3,9 @@
 // modifier l'adresse (ou la cible), d'ouvrir le lien ou de le retirer — la
 // syntaxe du lien restant cachée dans le texte.
 import { syntaxTree } from "@codemirror/language";
-import { type EditorState, Facet, StateField, type TransactionSpec } from "@codemirror/state";
-import { EditorView, type Tooltip, showTooltip } from "@codemirror/view";
-import { inlineElements } from "./inline";
+import { type EditorState, Facet, StateEffect, StateField, type TransactionSpec } from "@codemirror/state";
+import { EditorView, type Tooltip, ViewPlugin, showTooltip } from "@codemirror/view";
+import { type InlineEl, inlineElements } from "./inline";
 
 export interface LinkAt {
   kind: "link" | "wikilink";
@@ -30,7 +30,16 @@ export function linkAt(state: EditorState): LinkAt | null {
   const el = inlineElements(state, r.from, r.to)
     .filter((e) => (e.kind === "link" || e.kind === "wikilink") && e.open[1] <= r.from && r.to <= e.close[0])
     .sort((x, y) => y.from - x.from)[0];
-  if (!el) return null;
+  return el ? linkOf(state, el) : null;
+}
+
+/** Lien qui commence exactement à `from` (indépendant de la sélection), ou `null`. */
+export function linkStartingAt(state: EditorState, from: number): LinkAt | null {
+  const el = inlineElements(state, from, from).find((e) => (e.kind === "link" || e.kind === "wikilink") && e.from === from);
+  return el ? linkOf(state, el) : null;
+}
+
+function linkOf(state: EditorState, el: InlineEl): LinkAt | null {
   const doc = state.doc;
   const label = doc.sliceString(el.open[1], el.close[0]);
   if (el.kind === "wikilink") {
@@ -63,8 +72,8 @@ export function linkAt(state: EditorState): LinkAt | null {
  * alias : le texte affiché est gardé en alias. `null` : pas de lien, ou cible
  * wiki vide.
  */
-export function setLinkTarget(state: EditorState, value: string): TransactionSpec | null {
-  const l = linkAt(state);
+export function setLinkTarget(state: EditorState, value: string, at?: number): TransactionSpec | null {
+  const l = at === undefined ? linkAt(state) : linkStartingAt(state, at);
   if (!l) return null;
   const v = value.trim();
   let insert: string;
@@ -117,7 +126,12 @@ export const linkOpener = Facet.define<(raw: string, kind: "wiki" | "markdown") 
   combine: (v) => v[0] ?? null,
 });
 
-function bubble(l: LinkAt): Tooltip {
+/** Ouvre la bulle du lien sous le curseur en lui donnant le focus (création par `link()`). */
+export const openLinkBubble = StateEffect.define<null>();
+/** Éditeur (ou bulle) focalisé : la bulle n'est montrée que dans ce cas. */
+const setBubbleShown = StateEffect.define<boolean>();
+
+function bubble(l: LinkAt, focus: boolean): Tooltip {
   return {
     pos: l.from,
     above: false,
@@ -145,22 +159,30 @@ function bubble(l: LinkAt): Tooltip {
       };
       const open = button("open", "Ouvrir", "Ouvrir le lien");
       const remove = button("unlink", "Retirer", "Retirer le lien (garder le texte)");
+      // Adresse appliquée une fois : Entrée, ou perte de focus du champ ; Échap annule.
+      let done = false;
       const apply = () => {
-        const spec = setLinkTarget(view.state, input.value);
+        if (done || !view.dom.isConnected) return;
+        done = true;
+        if (input.value.trim() === l.target) return;
+        const spec = setLinkTarget(view.state, input.value, l.from);
         if (spec) view.dispatch(spec);
-        view.focus();
       };
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
           e.preventDefault();
           apply();
+          view.focus();
         } else if (e.key === "Escape") {
           e.preventDefault();
+          done = true;
           view.focus();
         }
       });
+      input.addEventListener("focus", () => (done = false));
+      input.addEventListener("blur", apply);
       open.addEventListener("click", () => {
-        const cur = linkAt(view.state);
+        const cur = linkStartingAt(view.state, l.from);
         const opener = view.state.facet(linkOpener);
         if (!cur || !opener) return;
         opener(cur.kind === "wikilink" ? view.state.sliceDoc(cur.from, cur.to) : view.state.sliceDoc(cur.tFrom, cur.tTo), cur.kind === "wikilink" ? "wiki" : "markdown");
@@ -174,33 +196,87 @@ function bubble(l: LinkAt): Tooltip {
       return {
         dom,
         mount() {
-          if (!l.target) input.focus();
+          if (focus) input.focus();
         },
       };
     },
   };
 }
 
-const key = (l: LinkAt | null) => (l ? `${l.kind}:${l.from}:${l.to}:${l.target}` : "");
+// Clé sans la fin du lien : taper dans son texte ne recrée pas la bulle.
+const key = (l: LinkAt | null) => (l ? `${l.kind}:${l.from}:${l.target}` : "");
 
-/** Bulle affichée tant que le curseur est dans un lien. */
-export const linkBubble = StateField.define<{ key: string; tooltip: Tooltip | null }>({
+interface BubbleState {
+  key: string;
+  link: LinkAt | null;
+  tooltip: Tooltip | null;
+  shown: boolean;
+}
+
+/**
+ * Bulle affichée tant que le curseur est dans un lien et que l'éditeur (ou la
+ * bulle) a le focus. Le champ ne prend le focus qu'à l'ouverture explicite
+ * (`openLinkBubble`, par `MarkdownEditor.link()`).
+ */
+export const linkBubble = StateField.define<BubbleState>({
   create: (state) => {
     const l = linkAt(state);
-    return { key: key(l), tooltip: l ? bubble(l) : null };
+    return { key: key(l), link: l, tooltip: l ? bubble(l, false) : null, shown: false };
   },
   update(value, tr) {
-    if (!tr.docChanged && !tr.selection) return value;
+    let shown = value.shown;
+    let focus = false;
+    for (const e of tr.effects) {
+      if (e.is(setBubbleShown)) shown = e.value;
+      if (e.is(openLinkBubble)) focus = shown = true;
+    }
+    // Bulle remontrée : nouvel objet (le précédent a été détruit à son masquage).
+    const reshown = shown && !value.shown;
+    if (!tr.docChanged && !tr.selection && !focus) {
+      if (shown === value.shown) return value;
+      return { ...value, shown, tooltip: reshown && value.link ? bubble(value.link, false) : value.tooltip };
+    }
     const l = linkAt(tr.state);
     const k = key(l);
-    if (k === value.key) return value;
-    return { key: k, tooltip: l ? bubble(l) : null };
+    if (k === value.key && !focus && !reshown) return { ...value, link: l, shown };
+    return { key: k, link: l, tooltip: l ? bubble(l, focus) : null, shown };
   },
-  provide: (f) => showTooltip.from(f, (v) => v.tooltip),
+  provide: (f) => showTooltip.from(f, (v) => (v.shown ? v.tooltip : null)),
 });
 
+/** Suit le focus de l'éditeur et de la bulle (qui est dans `view.dom`). */
+export const linkBubbleFocus = ViewPlugin.fromClass(
+  class {
+    private timer = 0;
+    private readonly onIn = () => this.sync();
+    private readonly onOut = () => this.later();
+    private later() {
+      clearTimeout(this.timer);
+      // Le focus passe peut-être de l'éditeur à la bulle : attendre qu'il soit posé.
+      this.timer = window.setTimeout(() => this.sync(), 0);
+    }
+    constructor(readonly view: EditorView) {
+      view.dom.addEventListener("focusin", this.onIn);
+      view.dom.addEventListener("focusout", this.onOut);
+      if (view.dom.contains(document.activeElement)) queueMicrotask(() => this.sync());
+    }
+    sync() {
+      const v = this.view;
+      if (!v.dom.isConnected) return;
+      const inside = v.dom.contains(v.dom.ownerDocument.activeElement);
+      if (v.state.field(linkBubble, false)?.shown !== inside) v.dispatch({ effects: setBubbleShown.of(inside) });
+    }
+    destroy() {
+      clearTimeout(this.timer);
+      this.view.dom.removeEventListener("focusin", this.onIn);
+      this.view.dom.removeEventListener("focusout", this.onOut);
+    }
+  },
+);
+
+
 export const linkBubbleTheme = EditorView.baseTheme({
-  ".cm-tooltip:has(> .cm-link-bubble)": { border: "none", background: "transparent" },
+  ".cm-tooltip.cm-link-bubble": { border: "none", background: "var(--surface, #fff)" },
   ".cm-link-bubble": {
     display: "flex",
     alignItems: "center",
