@@ -3,7 +3,7 @@
   import { untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { scale } from "svelte/transition";
-  import { app } from "../lib/app.svelte";
+  import { app, motionReduced } from "../lib/app.svelte";
   import type { TreeNode } from "../lib/api";
   import { attachmentMenu } from "../lib/attachmentMenu";
   import { modeOf } from "../lib/fileDrop";
@@ -20,7 +20,7 @@
   import WsAvatar from "./WsAvatar.svelte";
 
   // Animations des tuiles « Récents » : coupées si html[data-motion="off"] (réglage « Animations »).
-  const motionMs = (ms: number) => (document.documentElement.dataset.motion === "off" ? 0 : ms);
+  const motionMs = (ms: number) => (motionReduced() ? 0 : ms);
 
   let wsMenu = $state(false);
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
