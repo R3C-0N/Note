@@ -1,19 +1,28 @@
 <script lang="ts">
   // Pilule de mise en forme de la maquette, au-dessus de la sélection :
   // B I S lien surlignage, puis « ⋯ » qui déplie titres, listes, citation, code, commentaire.
+  // Position FIXE (coordonnées de la fenêtre) : posée dans le conteneur défilant
+  // (overflow: auto), elle y serait découpée, et passerait « sous » la barre latérale.
+  import { cubicIn } from "svelte/easing";
+  import { motionReduced } from "../lib/app.svelte";
   import type { InlineFormat, LineFormat } from "../lib/markdown/format";
   import Svg from "./Svg.svelte";
 
   let {
     x,
     y,
+    follow = false,
     active,
     onInline,
     onLine,
     onComment,
   }: {
+    /** Centre horizontal souhaité (px, fenêtre). */
     x: number;
+    /** Haut de la sélection (px, fenêtre) : la pilule se pose 10 px au-dessus. */
     y: number;
+    /** Suivi du défilement : position appliquée sans la transition à rebond. */
+    follow?: boolean;
     active: Record<InlineFormat, boolean>;
     onInline: (f: InlineFormat) => void;
     onLine: (f: LineFormat) => void;
@@ -22,16 +31,58 @@
 
   // Ne pas voler le focus de l'éditeur (la sélection doit rester).
   const keep = (e: MouseEvent) => e.preventDefault();
+
+  /** Marge minimale entre la pilule et les bords de la fenêtre. */
+  const MARGIN = 8;
+  let root = $state<HTMLElement | null>(null);
+  let more = $state<HTMLElement | null>(null);
+  let winW = $state(typeof window === "undefined" ? 1024 : window.innerWidth);
+  // Largeur DÉPLIÉE (« ⋯ » survolé) : largeur repliée + contenu caché de `.more`.
+  // Mesure de mise en page (offsetWidth), insensible au scale de l'animation d'entrée.
+  let full = $state(500);
+  $effect(() => {
+    if (root && more) full = root.offsetWidth - more.offsetWidth + more.scrollWidth;
+  });
+  const left = $derived.by(() => {
+    const half = full / 2;
+    const min = MARGIN + half;
+    const max = winW - MARGIN - half;
+    return max < min ? winW / 2 : Math.min(Math.max(x, min), max);
+  });
+
+  // Sortie de la maquette (pillOut, .14s ease-in) ; l'entrée (pillIn) est en CSS.
+  function pillOut(_node: Element) {
+    return {
+      duration: motionReduced() ? 0 : 140,
+      easing: cubicIn,
+      css: (t: number) =>
+        `opacity: ${t}; transform: translate(-50%, calc(-100% - ${4 + 6 * t}px)) scale(${0.92 + 0.08 * t});`,
+    };
+  }
 </script>
 
-<span role="toolbar" aria-label="Mettre en forme la sélection" class="pill" style:left="{x}px" style:top="{y}px" onmousedown={keep} tabindex="-1" data-testid="format-pill">
+<svelte:window bind:innerWidth={winW} />
+
+<span
+  role="toolbar"
+  aria-label="Mettre en forme la sélection"
+  class="pill"
+  class:follow
+  style:left="{left}px"
+  style:top="{y}px"
+  onmousedown={keep}
+  tabindex="-1"
+  data-testid="format-pill"
+  bind:this={root}
+  out:pillOut
+>
   <button type="button" class="pb" class:on={active.bold} aria-label="Gras" aria-pressed={active.bold} style="font-weight: 700" onclick={() => onInline("bold")}>B</button>
   <button type="button" class="pb" class:on={active.italic} aria-label="Italique" aria-pressed={active.italic} style="font-style: italic" onclick={() => onInline("italic")}>I</button>
   <button type="button" class="pb" class:on={active.strike} aria-label="Barré" aria-pressed={active.strike} style="text-decoration: line-through" onclick={() => onInline("strike")}>S</button>
   <button type="button" class="pb" class:on={active.wikilink} aria-label="Lien vers une page" onclick={() => onInline("wikilink")}><Svg name="link" size={15} color="var(--pill-text)" /></button>
   <button type="button" class="pb" class:on={active.highlight} aria-label="Surligner" onclick={() => onInline("highlight")}><span class="sw" aria-hidden="true"></span></button>
   <span class="morewrap">
-    <span class="more">
+    <span class="more" bind:this={more}>
       <span class="sep" aria-hidden="true"></span>
       <button type="button" class="pb" aria-label="Titre 1" style="font-weight: 700; font-size: 13px" onclick={() => onLine("h1")}>H1</button>
       <button type="button" class="pb" aria-label="Titre 2" style="font-weight: 700; font-size: 13px" onclick={() => onLine("h2")}>H2</button>
@@ -47,9 +98,21 @@
 </span>
 
 <style>
+  /* Animations de la maquette (pill2, pillIn, cascade de « .more »). */
+  @keyframes pillIn {
+    from {
+      opacity: 0;
+      transform: translate(-50%, calc(-100% - 4px)) scale(0.9);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, calc(-100% - 10px)) scale(1);
+    }
+  }
   .pill {
-    position: absolute;
-    transform: translate(-50%, -100%);
+    position: fixed;
+    transform: translate(-50%, calc(-100% - 10px));
+    transform-origin: 50% 100%;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -58,9 +121,16 @@
     background: var(--pill);
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
     white-space: nowrap;
-    animation: popup 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
-    z-index: 20;
+    animation: pillIn 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition:
+      left 0.45s cubic-bezier(0.34, 1.45, 0.64, 1),
+      top 0.45s cubic-bezier(0.34, 1.45, 0.64, 1);
+    /* Au-dessus des panneaux et de la barre latérale, sous les menus (40+) et dialogues. */
+    z-index: 35;
     outline: none;
+  }
+  .pill.follow {
+    transition: none;
   }
   .pb {
     all: unset;
@@ -75,6 +145,7 @@
     color: var(--pill-text);
     font-size: 14px;
     font-family: var(--font);
+    transition: background 0.12s;
   }
   .pb:hover,
   .pb:focus-visible {
@@ -108,6 +179,24 @@
       max-width 0.35s cubic-bezier(0.2, 0.8, 0.2, 1),
       opacity 0.2s;
   }
+  /* Cascade : chaque élément entre de la gauche, 15 ms après le précédent. */
+  .more > * {
+    opacity: 0;
+    transform: translateX(-6px);
+    transition:
+      opacity 0.18s,
+      transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1),
+      background 0.12s;
+  }
+  .more > :nth-child(2) { transition-delay: 15ms; }
+  .more > :nth-child(3) { transition-delay: 30ms; }
+  .more > :nth-child(4) { transition-delay: 45ms; }
+  .more > :nth-child(5) { transition-delay: 60ms; }
+  .more > :nth-child(6) { transition-delay: 75ms; }
+  .more > :nth-child(7) { transition-delay: 90ms; }
+  .more > :nth-child(8) { transition-delay: 105ms; }
+  .more > :nth-child(9) { transition-delay: 120ms; }
+  .more > :nth-child(10) { transition-delay: 135ms; }
   .morewrap {
     display: flex;
     align-items: center;
@@ -116,6 +205,11 @@
   .morewrap:focus-within .more {
     max-width: 420px;
     opacity: 1;
+  }
+  .morewrap:hover .more > *,
+  .morewrap:focus-within .more > * {
+    opacity: 1;
+    transform: none;
   }
   .morewrap:hover .dots,
   .morewrap:focus-within .dots {

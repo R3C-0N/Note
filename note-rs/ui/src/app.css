@@ -165,11 +165,22 @@ html.dragging.drag-refuse,
 html.dragging.drag-refuse * {
   cursor: not-allowed !important;
 }
-/* Mouvement réduit (réglage de Windows) : animations et transitions quasi instantanées. */
+/* Réglage « Animations » (`<html data-motion>`, voir app.svelte.ts) : « Jamais » (off)
+   les rend quasi instantanées ; « Système » (system) suit le mouvement réduit de
+   Windows ; « Toujours » (on, défaut) les garde. Les transitions pilotées en JS
+   consultent `motionReduced()`. */
+html[data-motion="off"] *,
+html[data-motion="off"] *::before,
+html[data-motion="off"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0.01ms !important;
+}
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  html[data-motion="system"] *,
+  html[data-motion="system"] *::before,
+  html[data-motion="system"] *::after {
     animation-duration: 0.01ms !important;
     animation-delay: 0.01ms !important;
     transition-duration: 0.01ms !important;

@@ -201,7 +201,7 @@
       imageUrl: untrack(() => imageUrl),
       onChange: (text) => saver.schedule(text),
       onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
-      onSelection: (info) => (sel = info),
+      onSelection: onSel,
       onCommentClick: (id) => app.openComments(pageId, id),
     });
     if (draft) adoptDraft(draft, false);
@@ -249,7 +249,7 @@
       imageUrl: img,
       onChange: (text) => saver.schedule(text),
       onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
-      onSelection: (info) => (sel = info),
+      onSelection: onSel,
       onCommentClick: (id) => app.openComments(pageId, id),
     });
   });
@@ -386,16 +386,34 @@
     }
   }
 
-  // Position de la pilule (coordonnées du conteneur défilant).
+  // Position de la pilule, en coordonnées de la FENÊTRE (elle est en position fixe,
+  // hors du découpage de `.scroll`) : `sel.rect` date de la dernière sélection ; le
+  // défilement de `.scroll` depuis est compensé. Bornage horizontal : FormatPill.
+  let scrollTop = $state(0);
+  let selScrollTop = 0;
+  let following = $state(false);
+  let followTimer: ReturnType<typeof setTimeout> | undefined;
+  function onSel(info: SelectionInfo | null) {
+    selScrollTop = scroller?.scrollTop ?? 0;
+    scrollTop = selScrollTop;
+    sel = info;
+  }
+  function onScroll() {
+    if (!scroller) return;
+    scrollTop = scroller.scrollTop;
+    // Pendant le défilement, la pilule colle à la sélection (pas de rebond).
+    following = true;
+    clearTimeout(followTimer);
+    followTimer = setTimeout(() => (following = false), 150);
+  }
   const pill = $derived.by(() => {
     if (!sel || !scroller) return null;
     const r = scroller.getBoundingClientRect();
-    const x = (sel.rect.left + sel.rect.right) / 2 - r.left;
-    const half = 120;
-    return {
-      x: Math.min(Math.max(x, half), Math.max(half, r.width - half)),
-      y: sel.rect.top - r.top + scroller.scrollTop - 12,
-    };
+    const dy = scrollTop - selScrollTop;
+    const top = sel.rect.top - dy;
+    // Sélection sortie de la zone visible du panneau : pilule masquée.
+    if (sel.rect.bottom - dy < r.top || top > r.bottom) return null;
+    return { x: (sel.rect.left + sel.rect.right) / 2, y: top };
   });
 
   function comment() {
@@ -447,6 +465,7 @@
   // il est gardé dans le store (brouillon) et repris au remontage de la page ;
   // sinon il est envoyé, et gardé de même si l'envoi échoue.
   onDestroy(() => {
+    clearTimeout(followTimer);
     const local = editor?.text ?? null;
     const sameWs = app.W === W;
     const keep = (error: string | null) => {
@@ -535,7 +554,7 @@
     </div>
   </div>
 
-  <div class="scroll" bind:this={scroller}>
+  <div class="scroll" bind:this={scroller} onscroll={onScroll}>
     {#if missing}
       <div class="missing">
         <p>{missing}</p>
@@ -615,6 +634,7 @@
         <FormatPill
           x={pill.x}
           y={pill.y}
+          follow={following}
           active={sel.active}
           onInline={(f) => editor?.format(f)}
           onLine={(f) => editor?.line(f)}

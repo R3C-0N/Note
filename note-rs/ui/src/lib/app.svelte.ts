@@ -60,6 +60,35 @@ export const DROP_UNAVAILABLE = "Import impossible : les fichiers déposés n'on
 
 const DEFAULT_SETTINGS: Settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false };
 
+/** Réglage « Animations » : `system` suit Windows (prefers-reduced-motion), `on` toujours, `off` jamais. */
+export type Motion = "system" | "on" | "off";
+
+function loadMotion(): Motion {
+  try {
+    const v = localStorage.getItem("note.motion");
+    return v === "system" || v === "off" ? v : "on";
+  } catch {
+    return "on";
+  }
+}
+
+/** Écrit le réglage sur `<html data-motion>` : app.css s'en sert pour couper les animations. */
+function applyMotion(m: Motion) {
+  if (typeof document !== "undefined") document.documentElement.dataset.motion = m;
+}
+
+/**
+ * Animations coupées (« Jamais », ou « Système » avec le mouvement réduit de Windows) :
+ * pour les transitions pilotées en JS (Svelte `out:`…), que la règle CSS globale n'atteint pas.
+ */
+export function motionReduced(): boolean {
+  if (typeof document === "undefined") return false;
+  const m = document.documentElement.dataset.motion;
+  if (m === "off") return true;
+  if (m !== "system") return false;
+  return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 function loadMode(): EditorMode {
   try {
     return localStorage.getItem("note.editorMode") === "markdown" ? "markdown" : "rich";
@@ -95,6 +124,8 @@ class AppState {
   // ---- réglages et préférences d'affichage
   settings = $state<Settings>({ ...DEFAULT_SETTINGS });
   mode = $state<EditorMode>(loadMode());
+  /** Animations (réglage local, comme le mode d'édition) ; défaut « Toujours ». */
+  motion = $state<Motion>(loadMotion());
   systemDark = $state(false);
   /** Dossier personnel de l'utilisateur courant (affichage des chemins en ~), `null` si inconnu. */
   home = $state<string | null>(null);
@@ -1076,6 +1107,16 @@ class AppState {
     }
   }
 
+  setMotion(m: Motion) {
+    this.motion = m;
+    applyMotion(m);
+    try {
+      localStorage.setItem("note.motion", m);
+    } catch {
+      /* stockage indisponible */
+    }
+  }
+
   setMode(m: EditorMode) {
     this.mode = m;
     try {
@@ -1232,4 +1273,5 @@ class AppState {
 }
 
 export const app = new AppState();
+applyMotion(app.motion);
 export { ApiError };

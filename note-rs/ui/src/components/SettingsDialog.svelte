@@ -1,6 +1,6 @@
 <script lang="ts">
   // Réglages : thème, correcteur orthographique, barre latérale, espace de travail.
-  import { app } from "../lib/app.svelte";
+  import { app, type Motion } from "../lib/app.svelte";
   import type { Theme } from "../lib/api";
   import { displayPath } from "../lib/search";
   import Svg from "./Svg.svelte";
@@ -9,6 +9,11 @@
     { v: "system", label: "Système" },
     { v: "light", label: "Clair" },
     { v: "dark", label: "Sombre" },
+  ];
+  const MOTIONS: { v: Motion; label: string }[] = [
+    { v: "system", label: "Système" },
+    { v: "on", label: "Toujours" },
+    { v: "off", label: "Jamais" },
   ];
   const LANGS = [
     { v: "fr-FR", label: "Français (France)" },
@@ -47,6 +52,14 @@
         <div role="group" aria-label="Mode de l'éditeur" class="seg">
           <button type="button" class="u" aria-pressed={app.mode === "rich"} onclick={() => app.setMode("rich")}>Richtext</button>
           <button type="button" class="u" aria-pressed={app.mode === "markdown"} onclick={() => app.setMode("markdown")}>Markdown</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="lbl"><span>Animations</span><small>« Système » suit le réglage « Effets d'animation » de Windows.</small></div>
+        <div role="group" aria-label="Animations" class="seg">
+          {#each MOTIONS as m}
+            <button type="button" class="u" aria-pressed={app.motion === m.v} onclick={() => app.setMotion(m.v)} data-motion-choice={m.v}>{m.label}</button>
+          {/each}
         </div>
       </div>
       <label class="row">
