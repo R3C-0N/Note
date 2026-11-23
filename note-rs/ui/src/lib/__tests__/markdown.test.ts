@@ -85,7 +85,7 @@ describe("mise en forme : Markdown pur, sélection seulement", () => {
 
 // ------------------------------------------- API de la barre d'outils (lot 2)
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { activeMarks, blockAt, cursorState, insertRule, listAt, setBlock, setColor } from "../markdown/format";
+import { activeMarks, blockAt, cursorState, htmlMarkWork, insertRule, listAt, setBlock, setColor } from "../markdown/format";
 import { inlineElements } from "../markdown/inline";
 import { pendingField, pendingAt } from "../markdown/richEdit";
 
@@ -267,5 +267,30 @@ describe("coût de inlineElements dans un très long paragraphe (balises HTML)",
     const p = scan(plain);
     expect(p.els.some((e) => e.kind === "underline")).toBe(false);
     expect(Math.max(...p.spans)).toBeLessThanOrEqual(p.bound);
+  });
+});
+
+describe("coût de htmlMark (souligné / couleur) dans un grand paragraphe", () => {
+  /** Travail (atomes, pas de boucle) d'un souligné et d'une couleur sur tout un paragraphe de `n` lignes. */
+  function work(n: number) {
+    const lines = Array.from({ length: n }, (_, i) => (i % 3 ? `ligne **${i}** fin` : `<u>ligne ${i}</u> et <span style="color:red">x</span>`));
+    const doc = lines.join("\n");
+    const s = md(doc, 0, doc.length);
+    htmlMarkWork.steps = 0;
+    const u = s.update(toggleInline(s, "underline")).state;
+    const steps = htmlMarkWork.steps;
+    setColor(s, "blue");
+    return { u: steps, c: htmlMarkWork.steps - steps, text: u.doc.toString() };
+  }
+
+  it("linéaire : deux fois plus de lignes ⇒ au plus ~deux fois plus de travail (mesure structurelle, sans durée)", () => {
+    const a = work(500);
+    const b = work(1000);
+    expect(a.text.startsWith("<u>ligne 0")).toBe(true);
+    expect(a.u).toBeGreaterThan(0);
+    expect(b.u / a.u).toBeLessThan(2.3);
+    expect(b.c / a.c).toBeLessThan(2.3);
+    // Et borné par la taille du texte (pas de facteur « nombre de lignes »).
+    expect(b.u).toBeLessThan(b.text.length * 12);
   });
 });

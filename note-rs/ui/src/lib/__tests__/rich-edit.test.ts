@@ -1031,7 +1031,11 @@ describe("souligné et couleur : arbre seulement, sans empilement ni balises cro
     const e = make(String.raw`\<u>AB</u> CD`);
     sel(e.view, e.ed.text, "AB", "AB");
     e.ed.format("underline");
+    // Le `</u>` orphelin du fichier reste tel quel (aucune perte de texte) et
+    // n'est apparié à rien : le `<u>` posé se ferme sur le `</u>` posé.
     expect(e.ed.text).toBe(String.raw`\<u><u>AB</u></u> CD`);
+    const ue = inlineElements(e.view.state, 0, e.ed.text.length).filter((x) => x.kind === "underline");
+    expect(ue.map((x) => e.ed.text.slice(x.open[1], x.close[0]))).toEqual(["AB"]);
     e.ed.format("underline");
     expect(e.ed.text).toBe(String.raw`\<u>AB</u> CD`);
   });
@@ -1108,5 +1112,144 @@ describe("souligné et couleur : arbre seulement, sans empilement ni balises cro
     sel(n.view, n.ed.text, "cd", "cd");
     n.ed.color("red");
     expect(n.ed.text).toBe(`${RED}abcd</span>`);
+  });
+});
+
+describe("focus reçu pendant une mise à jour de la vue", () => {
+  it("focusin pendant EditorView.update : aucune exception, bulle de lien mise à jour ensuite", async () => {
+    const { ViewPlugin } = await import("@codemirror/view");
+    const { linkBubble } = await import("../markdown/linkBubble");
+    const doc = "a [lien](x.md) b";
+    const { view } = make(doc);
+    const errors: unknown[] = [];
+    const outside = document.body.appendChild(document.createElement("input"));
+    let refocus = false;
+    // Comme `updateSelection` de CodeMirror : le focus revient pendant la mise à jour.
+    const plugin = ViewPlugin.define((v) => ({
+      update() {
+        if (refocus) {
+          refocus = false;
+          v.contentDOM.focus();
+        }
+      },
+    }));
+    view.dispatch({ effects: StateEffect.appendConfig.of([plugin, EditorView.exceptionSink.of((e) => void errors.push(e))]) });
+    view.focus();
+    at(view, doc.indexOf("lien") + 2);
+    await new Promise((r) => setTimeout(r, 0));
+    outside.focus();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(view.state.field(linkBubble).shown).toBe(false);
+    refocus = true;
+    at(view, doc.indexOf("lien") + 1);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(errors.map(String)).toEqual([]);
+    expect(view.state.field(linkBubble).shown).toBe(true);
+  });
+});
+
+describe("souligné et couleur : liens, gras, balises orphelines, barre d'outils", () => {
+  const RED = '<span style="color:red">';
+  const BLUE = '<span style="color:blue">';
+  const all = (view: EditorView) => at(view, 0, view.state.doc.length);
+  /** Contenu de chaque élément `kind` reconnu (balises posées bien appariées). */
+  const contents = (view: EditorView, kind: "underline" | "color") =>
+    inlineElements(view.state, 0, view.state.doc.length)
+      .filter((x) => x.kind === kind)
+      .map((x) => view.state.doc.sliceString(x.open[1], x.close[0]));
+  const count = (text: string, re: RegExp) => text.match(re)?.length ?? 0;
+
+  it("sélection qui coupe un lien, un gras, un lien wiki : balises dedans et dehors, jamais à cheval", () => {
+    const l = make("a [lnk](http://x) z");
+    at(l.view, 0, 5);
+    l.ed.format("underline");
+    expect(l.ed.text).toBe("<u>a </u>[<u>ln</u>k](http://x) z");
+    expect(contents(l.view, "underline")).toEqual(["a ", "ln"]);
+    expect(shown(l.view)).toBe("a lnk z");
+    const b = make("ab **cd** ef");
+    at(b.view, 1, 7);
+    b.ed.color("red");
+    expect(b.ed.text).toBe(`a${RED}b </span>**${RED}cd</span>** ef`);
+    expect(contents(b.view, "color")).toEqual(["b ", "cd"]);
+    // Lien wiki : jamais coupé ; une partie sélectionnée le laisse tel quel.
+    const w = make("a [[Note|alias]] b");
+    at(w.view, 0, 6);
+    w.ed.format("underline");
+    expect(w.ed.text).toBe("<u>a </u>[[Note|alias]] b");
+    all(w.view);
+    w.ed.format("underline");
+    expect(w.ed.text).toBe("<u>a [[Note|alias]] b</u>");
+    // Lien entièrement sélectionné : englobé.
+    const e = make("a [lnk](http://x) z");
+    all(e.view);
+    e.ed.format("underline");
+    expect(e.ed.text).toBe("<u>a [lnk](http://x) z</u>");
+  });
+
+  it("balises orphelines dans la zone : jamais appariées aux balises posées", () => {
+    const u = make("abc</u> d");
+    all(u.view);
+    u.ed.format("underline");
+    expect(u.ed.text).toBe("<u>abc</u></u><u> d</u>");
+    expect(contents(u.view, "underline")).toEqual(["abc", " d"]);
+    const o = make(`${RED}abc def`);
+    all(o.view);
+    o.ed.color("blue");
+    expect(o.ed.text).toBe(`${RED}${BLUE}abc def</span>`);
+    expect(contents(o.view, "color")).toEqual(["abc def"]);
+    const c = make("abc</span> def");
+    all(c.view);
+    c.ed.color("blue");
+    expect(c.ed.text).toBe(`${BLUE}abc</span></span>${BLUE} def</span>`);
+    expect(contents(c.view, "color")).toEqual(["abc", " def"]);
+    // Span non reconnu (autres attributs) : ses balises bornent la plage.
+    const s = make('<span class="x" style="color:red">ab</span>cd');
+    all(s.view);
+    s.ed.color("blue");
+    expect(s.ed.text).toBe(`<span class="x" style="color:red">${BLUE}ab</span></span>${BLUE}cd</span>`);
+    expect(contents(s.view, "color")).toEqual(["ab", "cd"]);
+    expect(count(s.ed.text, /<span\b/g)).toBe(count(s.ed.text, /<\/span>/g));
+  });
+
+  it("barre d'outils : souligné / couleur actifs ssi tout le texte sélectionné l'est (même prédicat que l'appui)", () => {
+    const a = make("<u>AB</u>");
+    at(a.view, 0, 9);
+    expect(a.ed.cursorState().marks.underline).toBe(true);
+    a.ed.format("underline");
+    expect(a.ed.text).toBe("AB");
+    expect(a.ed.cursorState().marks.underline).toBe(false);
+    const b = make("<u>a</u><u>b</u>");
+    all(b.view);
+    expect(b.ed.cursorState().marks.underline).toBe(true);
+    const c = make("<U>AB</U> c");
+    all(c.view);
+    expect(c.ed.cursorState().marks.underline).toBe(false);
+    c.ed.format("underline");
+    expect(c.ed.text).toBe("<u>AB c</u>");
+    expect(c.ed.cursorState().marks.underline).toBe(true);
+    const e = make(String.raw`\<u>AB</u> CD`);
+    at(e.view, 0, e.ed.text.length);
+    expect(e.ed.cursorState().marks.underline).toBe(false);
+    const r = make(`${RED}a</span>${RED}b</span>`);
+    all(r.view);
+    expect(r.ed.cursorState().color).toBe("red");
+    const m = make(`${RED}a</span>b`);
+    all(m.view);
+    expect(m.ed.cursorState().color).toBeNull();
+  });
+
+  it("même couleur à la casse, aux espaces ou à la forme #rgb près : rien ; paire de substitution jamais coupée", () => {
+    for (const open of ['<span style="COLOR:Red">', '<span style="color: red;">', '<span style="color:#F00">']) {
+      const doc = `${open}abcdef</span>`;
+      const { ed, view, changes } = make(doc);
+      at(view, doc.indexOf("cd"), doc.indexOf("cd") + 2);
+      ed.color(open.includes("#") ? "#ff0000" : "red");
+      expect(ed.text, open).toBe(doc);
+      expect(changes, open).toEqual([]);
+    }
+    const s = make("a\u{1F600}b");
+    at(s.view, 2, 4); // milieu de la paire de substitution ⇒ caractère entier
+    s.ed.format("underline");
+    expect(s.ed.text).toBe("a<u>\u{1F600}b</u>");
   });
 });

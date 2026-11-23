@@ -248,7 +248,16 @@ export const linkBubble = StateField.define<BubbleState>({
 export const linkBubbleFocus = ViewPlugin.fromClass(
   class {
     private timer = 0;
-    private readonly onIn = () => this.sync();
+    // `focusin` peut partir pendant une mise à jour de la vue (son
+    // `updateSelection` redonne le focus) : un dispatch à ce moment lèverait
+    // « Calls to EditorView.update are not allowed while an update is in
+    // progress ». Différé alors en microtâche (fin de la mise à jour) ; `sync`
+    // relit l'état au moment d'agir : rien n'est perdu. Sinon immédiat.
+    private readonly onIn = () => {
+      // `updateState` (interne à CodeMirror) : 0 = au repos ; absent ⇒ immédiat.
+      if ((this.view as unknown as { updateState?: number }).updateState) queueMicrotask(() => this.sync());
+      else this.sync();
+    };
     private readonly onOut = () => this.later();
     private later() {
       clearTimeout(this.timer);

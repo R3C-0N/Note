@@ -420,52 +420,71 @@ export function setColor(state: EditorState, color: string | null): TransactionS
 }
 
 type Seg = [number, number];
-/** Valeur d'un format HTML sur un caractère : clé (couleur en minuscules, `u`) et balises à écrire. */
-type Val = { key: string; open: string; close: string } | null;
-/** Morceau de la zone réécrite : balise du type traité (`e`, retirée), balise de l'autre type (`o`), texte (`x`). */
-type Atom = { from: number; to: number; t: "e" | "o" | "x"; partner: number; cur: Val; nv: Val };
+/** Valeur d'un format HTML sur un caractère : clé (couleur normalisée, `u`), balises à écrire, couleur affichée. */
+type Val = { key: string; open: string; close: string; color?: string } | null;
+/**
+ * Morceau de la zone réécrite : balise du type traité (`e`, retirée), marque
+ * d'un autre élément en ligne (`o` : balise de l'autre type, `**`, `[`,
+ * `](url)`…, appariée à `partner`), balise `<u>` / `<span>` orpheline ou non
+ * reconnue (`b` : jamais dans une plage, pour qu'aucune balise posée ne s'y
+ * apparie), texte (`x`).
+ */
+type Atom = { from: number; to: number; t: "e" | "o" | "b" | "x"; partner: number; cur: Val; nv: Val; sel: boolean };
 
-/** Nœuds jamais coupés par une balise (rien n'est écrit dans du code, un échappement…). */
-const ATOMIC = /^(InlineCode|Escape|Entity|HTMLTag|Autolink|Comment|ProcessingInstruction)$/;
+/** Nœuds jamais coupés par une balise : code, échappement, lien wiki, image… */
+const ATOMIC = /^(InlineCode|Escape|Entity|HTMLTag|Autolink|Comment|ProcessingInstruction|WikiLink|Image)$/;
+const HTML_UNDERLINE_OR_SPAN = /^<\/?(?:u|span)\b/i;
+/** Éléments dont les marques bornent les plages (balises posées dedans ou dehors, jamais à cheval). */
+const MARKDOWN_KINDS = new Set(["bold", "italic", "strike", "highlight", "link"]);
+
+/** Couleur comparée sans la casse ni les espaces, `#rgb` = `#rrggbb`. */
+function colorKey(color: string): string {
+  const k = color.toLowerCase().replace(/\s+/g, "");
+  const m = /^#([0-9a-f])([0-9a-f])([0-9a-f])([0-9a-f])?$/.exec(k);
+  return m ? "#" + m.slice(1).filter(Boolean).map((h) => h + h).join("") : k;
+}
+
+/** Travail de `htmlZone` / `htmlMark` (atomes et pas de boucle) : test de coût structurel. */
+export const htmlMarkWork = { steps: 0 };
 
 /**
- * Pose, retire ou remplace un format HTML (`<u>` ou `<span style="color:…">`)
- * sur les segments `segs`, d'après les éléments appariés de l'arbre
- * (`inlineElements` : rien dans du code ni d'échappé) — jamais d'après le texte.
- * La zone touchée (éléments du type qui touchent ou chevauchent les segments)
- * est recalculée caractère par caractère puis réécrite en plages maximales :
- * pas d'empilement (`<u>a<u>b</u>c</u>`), spans adjacents de même couleur
- * fusionnés, aucune balise croisée (une plage qui ne contient qu'une balise
- * d'un élément de l'autre type est coupée à cette balise). Seules des balises
- * sont écrites ou retirées, le texte n'est jamais touché ; zone inchangée ⇒
- * aucun changement. `set` : `true` = bascule du souligné (retiré si tout le
- * texte des segments l'est déjà), sinon couleur (`null` : retirée). `null` si
- * les segments ne contiennent aucun texte.
+ * Zone touchée par un format HTML sur `segs`, découpée en atomes : éléments
+ * du type (`<u>` ou couleur) qui touchent les segments puis tous ceux qui
+ * chevauchent la zone, nœuds atomiques à cheval sur ses bords. Bornes des
+ * segments alignées sur les caractères (paires de substitution). Linéaire en
+ * taille de zone (segments et éléments parcourus dans l'ordre).
  */
-function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "color", segs: Seg[], set: true | string | null): { changes: ChangeSet; range: SelectionRange } | null {
+function htmlZone(state: EditorState, r: SelectionRange, kind: "underline" | "color", segs: Seg[]) {
   const doc = state.doc;
-  segs = segs.filter(([a, b]) => b > a);
+  const code = (p: number) => doc.sliceString(p, p + 1).charCodeAt(0);
+  const midPair = (p: number) => p > 0 && p < doc.length && code(p) >= 0xdc00 && code(p) <= 0xdfff && code(p - 1) >= 0xd800 && code(p - 1) <= 0xdbff;
+  segs = segs.map(([a, b]): Seg => [midPair(a) ? a - 1 : a, midPair(b) ? b + 1 : b]).filter(([a, b]) => b > a);
   if (!segs.length) return null;
   const lo = segs[0][0];
   const hi = segs[segs.length - 1][1];
   const els = inlineElements(state, Math.min(r.from, lo), Math.max(r.to, hi));
   const mine = els.filter((e) => e.kind === kind);
-  const other = els.filter((e) => e.kind === (kind === "underline" ? "color" : "underline"));
-  // Zone : éléments du type qui touchent un segment, puis tous ceux qui la
-  // chevauchent, et les nœuds atomiques à cheval sur ses bords.
-  const E = new Set<InlineEl>(mine.filter((e) => segs.some(([a, b]) => e.to >= a && e.from <= b)));
+  const otherHtml = kind === "underline" ? "color" : "underline";
+  const other = els.filter((e) => e.kind === otherHtml || MARKDOWN_KINDS.has(e.kind));
+  // Éléments du type qui touchent un segment (segments et éléments triés).
+  const E = new Set<InlineEl>();
+  let si = 0;
+  for (const e of mine) {
+    while (si < segs.length && segs[si][1] < e.from) si++, htmlMarkWork.steps++;
+    for (let k = si; k < segs.length && segs[k][0] <= e.to; k++, htmlMarkWork.steps++) {
+      if (e.to >= segs[k][0] && e.from <= segs[k][1]) {
+        E.add(e);
+        break;
+      }
+    }
+  }
   let A = lo;
   let B = hi;
   for (const e of E) [A, B] = [Math.min(A, e.from), Math.max(B, e.to)];
-  const tags = new Map<number, { to: number; t: "e" | "o"; partner: number }>();
-  for (const e of other) {
-    tags.set(e.open[0], { to: e.open[1], t: "o", partner: e.close[0] });
-    tags.set(e.close[0], { to: e.close[1], t: "o", partner: e.open[0] });
-  }
-  const atomic = new Map<number, number>();
   for (let grow = true; grow; ) {
     grow = false;
     for (const e of mine) {
+      htmlMarkWork.steps++;
       if (!E.has(e) && e.from < B && e.to > A) {
         E.add(e);
         [A, B] = [Math.min(A, e.from), Math.max(B, e.to)];
@@ -477,53 +496,122 @@ function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "co
       to: B,
       enter: (n) => {
         if (!ATOMIC.test(n.name)) return;
-        if (!tags.has(n.from) && ![...E].some((e) => e.open[0] === n.from || e.close[0] === n.from)) atomic.set(n.from, n.to);
-        if (n.from < A || n.to > B) {
-          [A, B] = [Math.min(A, n.from), Math.max(B, n.to)];
-          grow = true;
-        }
+        if (n.from < A || n.to > B) [A, B, grow] = [Math.min(A, n.from), Math.max(B, n.to), true];
         return false;
       },
     });
+  }
+  const tags = new Map<number, { to: number; t: "e" | "o" | "b"; partner: number }>();
+  for (const e of other) {
+    tags.set(e.open[0], { to: e.open[1], t: "o", partner: e.close[0] });
+    tags.set(e.close[0], { to: e.close[1], t: "o", partner: e.open[0] });
   }
   for (const e of E) {
     tags.set(e.open[0], { to: e.open[1], t: "e", partner: e.close[0] });
     tags.set(e.close[0], { to: e.close[1], t: "e", partner: e.open[0] });
   }
-  const valOf = (e: InlineEl): Val => ({ key: kind === "color" ? (e.color ?? "").toLowerCase() : "u", open: doc.sliceString(...e.open), close: doc.sliceString(...e.close) });
+  const atomic = new Map<number, number>();
+  syntaxTree(state).iterate({
+    from: A,
+    to: B,
+    enter: (n) => {
+      if (!ATOMIC.test(n.name)) return;
+      htmlMarkWork.steps++;
+      if (!tags.has(n.from)) {
+        atomic.set(n.from, n.to);
+        // `<u>` / `<span>` sans paire (ou span non reconnu) : jamais dans une plage.
+        if (n.name === "HTMLTag" && HTML_UNDERLINE_OR_SPAN.test(doc.sliceString(n.from, Math.min(n.to, n.from + 6)))) {
+          tags.set(n.from, { to: n.to, t: "b", partner: -1 });
+        }
+      }
+      return false;
+    },
+  });
+  const valOf = (e: InlineEl): Val =>
+    kind === "color"
+      ? { key: colorKey(e.color ?? ""), open: doc.sliceString(...e.open), close: doc.sliceString(...e.close), color: e.color }
+      : { key: "u", open: doc.sliceString(...e.open), close: doc.sliceString(...e.close) };
+  // Balayage : éléments du type ouverts (triés par fin de balise ouvrante), segments.
+  const byOpen = [...E].sort((x, y) => x.open[1] - y.open[1]);
+  let ei = 0;
+  let active: InlineEl[] = [];
+  si = 0;
   const atoms: Atom[] = [];
+  const zone = doc.sliceString(A, B);
   for (let pos = A; pos < B; ) {
+    htmlMarkWork.steps++;
     const tag = tags.get(pos);
-    const to = tag ? tag.to : Math.max(pos + 1, atomic.get(pos) ?? 0);
+    const c = zone.charCodeAt(pos - A);
+    const to = tag ? tag.to : Math.max(atomic.get(pos) ?? 0, pos + (c >= 0xd800 && c <= 0xdbff && pos + 1 < B ? 2 : 1));
+    while (ei < byOpen.length && byOpen[ei].open[1] <= pos) active.push(byOpen[ei++]), htmlMarkWork.steps++;
+    if (active.length) active = active.filter((e) => (htmlMarkWork.steps++, e.close[0] >= to));
     let cur: Val = null;
     if (!tag) {
       // Élément du type le plus intérieur qui contient ce texte.
       let best: InlineEl | null = null;
-      for (const e of E) if (e.open[1] <= pos && to <= e.close[0] && (!best || e.open[0] > best.open[0])) best = e;
+      for (const e of active) if (!best || e.open[0] > best.open[0]) best = e;
       cur = best && valOf(best);
     }
-    atoms.push({ from: pos, to, t: tag ? tag.t : "x", partner: tag ? tag.partner : -1, cur, nv: cur });
+    while (si < segs.length && segs[si][1] <= pos) si++, htmlMarkWork.steps++;
+    const sel = si < segs.length && segs[si][0] <= pos && to <= segs[si][1];
+    atoms.push({ from: pos, to, t: tag ? tag.t : "x", partner: tag ? tag.partner : -1, cur, nv: cur, sel });
     pos = to;
   }
-  // Texte entièrement dans un segment : nouvelle valeur ; entre deux segments
-  // (sauts de ligne, préfixes de bloc) : plus de format.
-  const inSeg = (x: Atom) => segs.some(([a, b]) => a <= x.from && x.to <= b);
-  const text = atoms.filter((x) => x.t === "x" && inSeg(x));
+  return { atoms, A, B, lo, hi };
+}
+
+/** Valeur commune à tout le texte de la sélection (`null` sinon) : même prédicat que `htmlMark`, pour la barre d'outils. */
+function htmlCovered(state: EditorState, r: SelectionRange, kind: "underline" | "color"): Val {
+  const segs: Seg[] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
+  const z = htmlZone(state, r, kind, segs);
+  const text = z ? z.atoms.filter((x) => x.t === "x" && x.sel) : [];
+  if (!text.length || !text.every((x) => x.cur && x.cur.key === text[0].cur!.key)) return null;
+  return text[0].cur;
+}
+
+/**
+ * Pose, retire ou remplace un format HTML (`<u>` ou `<span style="color:…">`)
+ * sur les segments `segs`, d'après les éléments appariés de l'arbre
+ * (`inlineElements` : rien dans du code ni d'échappé) — jamais d'après le texte.
+ * La zone touchée est recalculée caractère par caractère puis réécrite en
+ * plages maximales : pas d'empilement (`<u>a<u>b</u>c</u>`), spans adjacents
+ * de même couleur fusionnés, aucune balise croisée : une plage qui ne
+ * contiendrait qu'une marque d'un autre élément (balise de l'autre type,
+ * `**`, `[` d'un lien…) est coupée à cette marque, et les balises orphelines
+ * ne sont jamais dans une plage. Seules des balises sont écrites ou retirées,
+ * le texte n'est jamais touché ; zone inchangée ⇒ aucun changement. `set` :
+ * `true` = bascule du souligné (retiré si tout le texte des segments l'est
+ * déjà), sinon couleur (`null` : retirée). `null` si les segments ne
+ * contiennent aucun texte.
+ */
+function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "color", segs: Seg[], set: true | string | null): { changes: ChangeSet; range: SelectionRange } | null {
+  const doc = state.doc;
+  const z = htmlZone(state, r, kind, segs);
+  if (!z) return null;
+  const { atoms, A, B, lo, hi } = z;
+  const text = atoms.filter((x) => x.t === "x" && x.sel);
   if (!text.length) return null;
   let nv: Val;
   if (set === true) nv = text.every((x) => x.cur) ? null : { key: "u", open: WRAP.underline[0], close: WRAP.underline[1] };
-  else nv = set === null ? null : { key: set.toLowerCase(), open: colorOpen(set), close: COLOR_CLOSE };
+  else nv = set === null ? null : { key: colorKey(set), open: colorOpen(set), close: COLOR_CLOSE, color: set };
   for (const x of atoms) {
     if (x.t !== "x") continue;
-    if (inSeg(x)) x.nv = nv;
+    // Texte des segments : nouvelle valeur ; entre deux segments (sauts de
+    // ligne, préfixes de bloc) : plus de format.
+    if (x.sel) x.nv = nv;
     else if (lo <= x.from && x.to <= hi) x.nv = null;
   }
-  // Plages maximales de même valeur (balises de l'autre type comprises).
+  // Plages maximales de même valeur (marques d'autres éléments comprises).
   const K = atoms.filter((x) => x.t !== "e");
   const idx = new Map(K.map((x, i) => [x.from, i]));
   const opens: string[] = K.map(() => "");
   const closes: string[] = K.map(() => "");
+  const inside = (x: Atom, a: number, b: number) => {
+    const p = idx.get(x.partner);
+    return x.t === "o" && p !== undefined && a <= p && p <= b;
+  };
   for (let i = 0; i < K.length; ) {
+    htmlMarkWork.steps++;
     const v = K[i].nv;
     if (K[i].t !== "x" || !v) {
       i++;
@@ -532,31 +620,33 @@ function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "co
     let s = i;
     let e = i;
     for (let j = i + 1; j < K.length; j++) {
+      htmlMarkWork.steps++;
       if (K[j].t === "o") continue;
-      if (K[j].nv?.key !== v.key) break;
+      if (K[j].t === "b" || K[j].nv?.key !== v.key) break;
       e = j;
     }
     i = e + 1;
-    const inside = (x: Atom, a: number, b: number) => {
-      const p = idx.get(x.partner);
-      return p !== undefined && a <= p && p <= b;
-    };
-    // Balises de l'autre type collées au bord, dont l'élément est dans la plage : englobées.
+    // Marques collées au bord dont l'élément est dans la plage : englobées.
     for (let grow = true; grow; ) {
       grow = false;
-      if (s > 0 && K[s - 1].t === "o" && inside(K[s - 1], s, e)) [s, grow] = [s - 1, true];
-      if (e + 1 < K.length && K[e + 1].t === "o" && inside(K[e + 1], s, e)) [e, grow] = [e + 1, true];
+      if (s > 0 && inside(K[s - 1], s, e)) [s, grow] = [s - 1, true];
+      if (e + 1 < K.length && inside(K[e + 1], s, e)) [e, grow] = [e + 1, true];
     }
-    // Coupée à chaque balise dont l'élément sort de la plage : HTML bien imbriqué.
+    // Coupée à chaque marque dont l'élément sort de la plage : HTML bien imbriqué.
     let a = s;
+    let first = -1;
+    let last = -1;
     for (let k = s; k <= e + 1; k++) {
-      if (k <= e && !(K[k].t === "o" && !inside(K[k], s, e))) continue;
-      const xs = K.slice(a, k).filter((x) => x.t === "x");
-      if (xs.length) {
-        opens[a] += xs[0].nv!.open;
-        closes[k - 1] = xs[xs.length - 1].nv!.close + closes[k - 1];
+      htmlMarkWork.steps++;
+      if (k <= e && (K[k].t === "x" || inside(K[k], s, e))) {
+        if (K[k].t === "x") [first, last] = [first < 0 ? k : first, k];
+        continue;
       }
-      a = k + 1;
+      if (first >= 0) {
+        opens[a] += K[first].nv!.open;
+        closes[k - 1] = K[last].nv!.close + closes[k - 1];
+      }
+      [a, first, last] = [k + 1, -1, -1];
     }
   }
   // Seuls les intervalles entre deux morceaux gardés changent (balises retirées / posées).
@@ -565,7 +655,7 @@ function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "co
     const from = k > 0 ? K[k - 1].to : A;
     const to = k < K.length ? K[k].from : B;
     const insert = (k > 0 ? closes[k - 1] : "") + (k < K.length ? opens[k] : "");
-    if (doc.sliceString(from, to) !== insert) changes.push({ from, to, insert });
+    if (to - from !== insert.length || doc.sliceString(from, to) !== insert) changes.push({ from, to, insert });
   }
   const cs = state.changes(changes);
   const a = cs.mapPos(r.from, 1);
@@ -590,9 +680,14 @@ export function activeMarks(state: EditorState): { marks: Record<InlineMark, boo
   const r = state.selection.main;
   const els = inlineElements(state, r.from, r.to).filter((e) => e.open[1] <= r.from && r.to <= e.close[0]);
   const marks = Object.fromEntries(INLINE_MARKS.map((k) => [k, els.some((e) => e.kind === k)])) as Record<InlineMark, boolean>;
-  // Souligné : balises HTML, d'après l'arbre seulement (ni `\<u>` échappé ni code).
-  if (!r.empty) for (const k of INLINE_MARKS) if (k !== "link" && k !== "underline" && !marks[k] && isWrapped(state, k)) marks[k] = true;
   let color = els.filter((e) => e.kind === "color").sort((x, y) => y.from - x.from)[0]?.color ?? null;
+  if (!r.empty) {
+    for (const k of INLINE_MARKS) if (k !== "link" && k !== "underline" && !marks[k] && isWrapped(state, k)) marks[k] = true;
+    // Souligné et couleur : même prédicat que `htmlMark` (tout le texte de la
+    // sélection couvert, d'après l'arbre : ni `\<u>` échappé ni code).
+    marks.underline = htmlCovered(state, r, "underline") !== null;
+    color = htmlCovered(state, r, "color")?.color ?? null;
+  }
   for (const f of pendingAt(state)) {
     if (f.kind === "color") color = f.remove ? null : (/color:([^"]+)"/.exec(f.open)?.[1] ?? null);
     else marks[f.kind as InlineMark] = !f.remove;

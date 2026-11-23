@@ -366,10 +366,18 @@ tests `rich-edit.test.ts`, `markdown.test.ts`, `fidelity.test.ts`.
   d'empilement, `a<u>b</u>c` ⇒ `<u>abc</u>`) ; partie d'un texte souligné :
   `<u>a</u>bc<u>d</u>`. Couleur : remplace toutes celles de la sélection
   (couches imbriquées comprises), spans adjacents de même couleur fusionnés,
-  même couleur sur une partie d'un span de même couleur ⇒ rien. HTML toujours
-  bien imbriqué : une plage qui ne contiendrait qu'une balise d'un élément de
-  l'autre type est coupée à cette balise (`<u><span>ABCD</span></u>`, souligné
-  retiré sur BC ⇒ `<span><u>A</u>BC<u>D</u></span>`).
+  même couleur sur une partie d'un span de même couleur ⇒ rien (couleurs
+  comparées sans casse ni espaces, `#f00` = `#ff0000`). HTML toujours bien
+  imbriqué : une plage qui ne contiendrait qu'une marque d'un autre élément
+  (balise de l'autre type, `**`, `[` / `](url)` d'un lien) est coupée à cette
+  marque, balises posées dedans et dehors (`a [lnk](x)`, sélection `a ln` ⇒
+  `<u>a </u>[<u>ln</u>k](x)` ; `<u><span>ABCD</span></u>`, souligné retiré sur
+  BC ⇒ `<span><u>A</u>BC<u>D</u></span>`) ; code, lien wiki, image et
+  échappement ne sont jamais coupés (partie sélectionnée : laissés tels quels).
+  Balise `<u>` / `<span>` orpheline (ou span non reconnu) : jamais dans une
+  plage, gardée telle quelle, aucune balise posée ne s'y apparie. Barre
+  d'outils : souligné et couleur actifs selon le même prédicat (tout le texte
+  sélectionné porte le format).
 - **Blocs** (`setBlock`) : paragraphe, H1-H3, citation (imbriquée gardée), bloc
   de code ; un titre Setext est converti (curseur sur le soulignement compris,
   ligne vide gardée avant la ligne suivante). Séparateur (`insertRule`) : jamais

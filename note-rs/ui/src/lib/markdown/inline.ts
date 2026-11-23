@@ -255,6 +255,9 @@ export interface PrefixSeg {
  */
 export function linePrefix(state: EditorState, line: Line): { end: number; segs: PrefixSeg[] } {
   const doc = state.doc;
+  // Pas de marque possible (titre, citation, puce, numéro) en tête de ligne :
+  // pas de parcours de l'arbre (coûteux ligne par ligne dans un long paragraphe).
+  if (!/^\s*[#>*+\-\d]/.test(line.text)) return { end: line.from, segs: [] };
   const marks: PrefixSeg[] = [];
   syntaxTree(state).iterate({
     from: line.from,
