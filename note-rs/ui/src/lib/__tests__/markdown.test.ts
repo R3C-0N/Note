@@ -1,4 +1,4 @@
-import { ensureSyntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorState, type TransactionSpec } from "@codemirror/state";
 import { GFM, parser as base } from "@lezer/markdown";
 import { describe, expect, it } from "vitest";
@@ -230,28 +230,42 @@ describe("coût de inlineElements dans un très long paragraphe (balises HTML)",
   const lines = Array.from({ length: 5000 }, (_, i) => `ligne **${i}**`);
   const plain = lines.join("\n");
   const tagged = ["<u>debut", ...lines, "fin</u>"].join("\n");
-  /** Durée moyenne d'un appel sur des états neufs (le cache est par état). */
-  function cost(doc: string) {
-    let s = md(doc, 0);
+  /**
+   * Appel sur un état neuf (le cache est par état), en relevant les plages
+   * parcourues dans l'arbre (`Tree.iterate`) : mesure structurelle, insensible
+   * à la charge de la machine.
+   */
+  function scan(doc: string) {
     const pos = doc.indexOf("ligne **2500**") + 3;
-    let total = 0;
-    for (let i = 0; i < 12; i++) {
-      s = apply(s, { changes: { from: pos, insert: "x" } });
-      const t0 = performance.now();
-      inlineElements(s, pos, pos);
-      if (i >= 2) total += performance.now() - t0;
+    const s = apply(md(doc, 0), { changes: { from: pos, insert: "x" } });
+    const spans: number[] = [];
+    const tree = syntaxTree(s);
+    const proto = Object.getPrototypeOf(tree) as { iterate: (spec: { from?: number; to?: number }, ...a: unknown[]) => unknown };
+    const orig = proto.iterate;
+    proto.iterate = function (this: unknown, spec: { from?: number; to?: number }, ...rest: unknown[]) {
+      spans.push((spec.to ?? s.doc.length) - (spec.from ?? 0));
+      return orig.call(this, spec, ...rest);
+    };
+    let els: ReturnType<typeof inlineElements> = [];
+    try {
+      els = inlineElements(s, pos, pos);
+    } finally {
+      proto.iterate = orig;
     }
-    return { s, pos, ms: total / 10 };
+    // Analyse bornée : 40 lignes de part et d'autre du point (MAX_LINES, inline.ts).
+    const line = s.doc.lineAt(pos).number;
+    const bound = s.doc.line(Math.min(s.doc.lines, line + 40)).to - s.doc.line(Math.max(1, line - 40)).from;
+    return { els, spans, bound };
   }
 
-  it("balises appariées sans analyser tout le bloc : éléments bornés, coût proche du cas sans balise", () => {
-    const t = cost(tagged);
-    const els = inlineElements(t.s, t.pos, t.pos);
-    expect(els.some((e) => e.kind === "underline" && e.from === 0)).toBe(true);
-    expect(els.filter((e) => e.kind === "bold").length).toBeLessThan(200);
-    const p = cost(plain);
-    expect(inlineElements(p.s, p.pos, p.pos).some((e) => e.kind === "underline")).toBe(false);
-    // Large marge (machine chargée) : avant, ~6 à 15 fois plus cher qu'un bloc sans balise.
-    expect(t.ms).toBeLessThan(p.ms * 4 + 3);
+  it("balises appariées sans analyser tout le bloc : éléments et parcours de l'arbre bornés", () => {
+    const t = scan(tagged);
+    expect(t.els.some((e) => e.kind === "underline" && e.from === 0)).toBe(true);
+    expect(t.els.filter((e) => e.kind === "bold").length).toBeLessThanOrEqual(81);
+    expect(t.spans.length).toBeGreaterThan(0);
+    expect(Math.max(...t.spans)).toBeLessThanOrEqual(t.bound);
+    const p = scan(plain);
+    expect(p.els.some((e) => e.kind === "underline")).toBe(false);
+    expect(Math.max(...p.spans)).toBeLessThanOrEqual(p.bound);
   });
 });

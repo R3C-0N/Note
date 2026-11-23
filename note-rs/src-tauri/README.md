@@ -354,12 +354,22 @@ tests `rich-edit.test.ts`, `markdown.test.ts`, `fidelity.test.ts`.
   posé sur une ligne vide : curseur après le préfixe (« 1. A »).
 - **Plusieurs blocs** : format et couleur posés ligne par ligne, après le
   préfixe (titres, listes, citations) ; blocs de code, soulignements Setext,
-  séparateurs, tableaux, blocs HTML et en-tête `--- … ---` exclus ; barre
-  oblique finale (saut de ligne dur) laissée hors des marques.
-- **Couleur et souligné partiels** : toutes les couleurs qui touchent la
-  sélection sont retirées (couches imbriquées comprises) ; sur une partie d'un
-  `<span>`, il est fermé puis rouvert autour d'elle (aussi à travers un saut de
-  ligne) ; souligné sur une partie d'un texte souligné : `<u>a</u>bc<u>d</u>`.
+  séparateurs, tableaux et blocs HTML exclus ; barre oblique finale (saut de
+  ligne dur) laissée hors des marques. Le frontmatter n'atteint jamais
+  l'éditeur (retiré par note-core, `frontmatter.rs` `parse`) : un `---` en
+  ligne 1 est une règle.
+- **Couleur et souligné** (`htmlMark`, `format.ts`) : d'après les balises
+  appariées de l'arbre seulement (jamais dans du code ni après `\`). La zone
+  touchée est recalculée caractère par caractère puis réécrite en plages
+  maximales ; seules des balises changent, jamais le texte. Souligné : retiré
+  si tout le texte sélectionné l'est, sinon un seul `<u>` sur l'union (pas
+  d'empilement, `a<u>b</u>c` ⇒ `<u>abc</u>`) ; partie d'un texte souligné :
+  `<u>a</u>bc<u>d</u>`. Couleur : remplace toutes celles de la sélection
+  (couches imbriquées comprises), spans adjacents de même couleur fusionnés,
+  même couleur sur une partie d'un span de même couleur ⇒ rien. HTML toujours
+  bien imbriqué : une plage qui ne contiendrait qu'une balise d'un élément de
+  l'autre type est coupée à cette balise (`<u><span>ABCD</span></u>`, souligné
+  retiré sur BC ⇒ `<span><u>A</u>BC<u>D</u></span>`).
 - **Blocs** (`setBlock`) : paragraphe, H1-H3, citation (imbriquée gardée), bloc
   de code ; un titre Setext est converti (curseur sur le soulignement compris,
   ligne vide gardée avant la ligne suivante). Séparateur (`insertRule`) : jamais
@@ -382,8 +392,9 @@ tests `rich-edit.test.ts`, `markdown.test.ts`, `fidelity.test.ts`.
   souligné.
 - **Performances** : éléments en ligne bornés au bloc feuille (40 lignes autour
   du point), mis en cache par état ; balises `<u>` / `<span>` repérées par
-  balayage du texte et appariées dans tout le bloc (5 000 lignes avec une
-  balise : ~0,35 ms par appel).
+  balayage du texte et appariées dans tout le bloc ; le test vérifie que le
+  parcours de l'arbre reste borné à ces 81 lignes (paragraphe de 5 000 lignes),
+  sans mesure de temps.
 
 ### Import de fichiers depuis l'Explorateur (décisions du 21/11/2026)
 

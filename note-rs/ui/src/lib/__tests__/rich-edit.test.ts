@@ -948,10 +948,12 @@ describe("dernière passe après relecture de e99ac72", () => {
     at(s.view, 3);
     s.ed.block("h2");
     expect(s.ed.text).toBe("## Titre\n\nfin");
-    const f = make("---\ntitle: x\n---\n\ntexte");
+    // Le frontmatter n'atteint jamais l'éditeur (retiré par note-core) : `---`
+    // en ligne 1 est une règle, le texte qui suit est mis en forme.
+    const f = make("---\n\nA\n\nB\n\n---\n\nC");
     at(f.view, 0, f.view.state.doc.length);
     f.ed.format("bold");
-    expect(f.ed.text).toBe("---\ntitle: x\n---\n\n**texte**");
+    expect(f.ed.text).toBe("---\n\n**A**\n\n**B**\n\n---\n\n**C**");
     const BS = "\\";
     const h = make(`ab${BS}\ncd`); // saut de ligne dur
     at(h.view, 0, h.view.state.doc.length);
@@ -984,5 +986,127 @@ describe("dernière passe après relecture de e99ac72", () => {
     at(d.view, 1);
     key(d.view, "Delete");
     expect(d.ed.text).toBe("ab");
+  });
+});
+
+describe("souligné et couleur : arbre seulement, sans empilement ni balises croisées", () => {
+  const RED = '<span style="color:red">';
+  const BLUE = '<span style="color:blue">';
+  const sel = (view: EditorView, text: string, a: string, b: string) => at(view, text.indexOf(a), text.indexOf(b) + b.length);
+  const all = (view: EditorView) => at(view, 0, view.state.doc.length);
+  /** Balises `<u>` / `<span>` bien imbriquées (pile par nom). */
+  function nested(text: string): boolean {
+    const stack: string[] = [];
+    for (const m of text.matchAll(/<(\/?)(u|span)\b[^<>]*>/g)) {
+      if (!m[1]) stack.push(m[2]);
+      else if (stack.pop() !== m[2]) return false;
+    }
+    return stack.length === 0;
+  }
+
+  it("deux <u> sur une ligne, tout sélectionné : un seul <u>, puis retiré (plus de `A</u> and <u>C`) ; un Ctrl+Z par appui", async () => {
+    const { undo } = await import("@codemirror/commands");
+    const { ed, view } = make("<u>A</u> and <u>C</u>");
+    all(view);
+    ed.format("underline");
+    expect(ed.text).toBe("<u>A and C</u>");
+    ed.format("underline");
+    expect(ed.text).toBe("A and C");
+    undo(view);
+    expect(ed.text).toBe("<u>A and C</u>");
+    undo(view);
+    expect(ed.text).toBe("<u>A</u> and <u>C</u>");
+  });
+
+  it("<u> dans du code ou échappé : jamais pris pour une balise", () => {
+    const c = make("`<u>AB</u>`");
+    sel(c.view, c.ed.text, "AB", "AB");
+    c.ed.format("underline");
+    expect(c.ed.text).toBe("`<u>AB</u>`");
+    expect(c.changes).toEqual([]);
+    const c2 = make("x `<u>AB</u>` y");
+    all(c2.view);
+    c2.ed.format("underline");
+    expect(c2.ed.text).toBe("<u>x `<u>AB</u>` y</u>");
+    const e = make(String.raw`\<u>AB</u> CD`);
+    sel(e.view, e.ed.text, "AB", "AB");
+    e.ed.format("underline");
+    expect(e.ed.text).toBe(String.raw`\<u><u>AB</u></u> CD`);
+    e.ed.format("underline");
+    expect(e.ed.text).toBe(String.raw`\<u>AB</u> CD`);
+  });
+
+  it("ajout sur un texte qui contient déjà <u>, ou à cheval : un seul <u> sur l'union", () => {
+    const a = make("a<u>b</u>c");
+    all(a.view);
+    a.ed.format("underline");
+    expect(a.ed.text).toBe("<u>abc</u>");
+    a.ed.format("underline");
+    expect(a.ed.text).toBe("abc");
+    const p = make("<u>AB</u>CD");
+    sel(p.view, p.ed.text, "B", "C");
+    p.ed.format("underline");
+    expect(p.ed.text).toBe("<u>ABC</u>D");
+    const q = make("AB<u>CD</u>");
+    sel(q.view, q.ed.text, "B", "C");
+    q.ed.format("underline");
+    expect(q.ed.text).toBe("A<u>BCD</u>");
+    const m = make("a <u>b</u>\nc");
+    all(m.view);
+    m.ed.format("underline");
+    expect(m.ed.text).toBe("<u>a b</u>\n<u>c</u>");
+  });
+
+  it("<u> et <span> imbriqués : retrait partiel de l'un ou de l'autre, HTML bien imbriqué", () => {
+    const doc = `<u>${RED}ABCD</span></u>`;
+    const u = make(doc);
+    sel(u.view, u.ed.text, "BC", "BC");
+    u.ed.format("underline");
+    expect(u.ed.text).toBe(`${RED}<u>A</u>BC<u>D</u></span>`);
+    expect(nested(u.ed.text)).toBe(true);
+    const c = make(doc);
+    sel(c.view, c.ed.text, "BC", "BC");
+    c.ed.color(null);
+    expect(c.ed.text).toBe(`<u>${RED}A</span>BC${RED}D</span></u>`);
+    const b = make(doc);
+    sel(b.view, b.ed.text, "BC", "BC");
+    b.ed.color("blue");
+    expect(b.ed.text).toBe(`<u>${RED}A</span>${BLUE}BC</span>${RED}D</span></u>`);
+    const i = make(`${RED}<u>ABCD</u></span>`);
+    sel(i.view, i.ed.text, "BC", "BC");
+    i.ed.color(null);
+    expect(i.ed.text).toBe(`<u>${RED}A</span>BC${RED}D</span></u>`);
+    expect(nested(i.ed.text)).toBe(true);
+    // Ajout à cheval sur un élément de l'autre type : coupé à sa balise.
+    const x = make(`${RED}AB</span>CD`);
+    sel(x.view, x.ed.text, "B", "C");
+    x.ed.format("underline");
+    expect(x.ed.text).toBe(`${RED}A<u>B</u></span><u>C</u>D`);
+    const y = make(`A<u>BC</u>D`);
+    sel(y.view, y.ed.text, "A", "B");
+    y.ed.color("red");
+    expect(y.ed.text).toBe(`${RED}A</span><u>${RED}B</span>C</u>D`);
+    for (const t of [x.ed.text, y.ed.text]) expect(nested(t), t).toBe(true);
+    // Élément de l'autre type entièrement dans la sélection : englobé.
+    const z = make(`${RED}a</span><u>b</u>`);
+    all(z.view);
+    z.ed.format("underline");
+    expect(z.ed.text).toBe(`<u>${RED}a</span>b</u>`);
+  });
+
+  it("même couleur sur une partie d'un span de même couleur : rien ; spans adjacents de même couleur fusionnés", () => {
+    const s = make(`${RED}abcdef</span>`);
+    sel(s.view, s.ed.text, "cd", "cd");
+    s.ed.color("red");
+    expect(s.ed.text).toBe(`${RED}abcdef</span>`);
+    expect(s.changes).toEqual([]);
+    const m = make(`${RED}ab</span>cd`);
+    sel(m.view, m.ed.text, "cd", "cd");
+    m.ed.color("red");
+    expect(m.ed.text).toBe(`${RED}abcd</span>`);
+    const n = make(`${RED}ab</span>${BLUE}cd</span>`);
+    sel(n.view, n.ed.text, "cd", "cd");
+    n.ed.color("red");
+    expect(n.ed.text).toBe(`${RED}abcd</span>`);
   });
 });

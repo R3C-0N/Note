@@ -2,7 +2,7 @@
 // et ne touchent qu'à la sélection ou à ses lignes. Sélection vide en mode
 // « Richtext » : le format est mis en attente (voir richEdit).
 import { syntaxTree } from "@codemirror/language";
-import { EditorSelection, type EditorState, type TransactionSpec } from "@codemirror/state";
+import { type ChangeSet, EditorSelection, type EditorState, type SelectionRange, type TransactionSpec } from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
 import { COLOR_CLOSE, COLOR_RE, type InlineEl, type InlineFormat, WRAP, colorOpen, elementAround, fencedCodeAt, inlineElements, linePrefix } from "./inline";
 import { pendingAt, pendingField, setPending, toggleAtCursor } from "./richEdit";
@@ -62,21 +62,8 @@ export function toggleInline(state: EditorState, fmt: InlineFormat): Transaction
         if (inO && outC && a + open.length <= b) return [io, c];
         return null;
       };
-      if (fmt === "underline") {
-        // Balises HTML : retirées (fermées / rouvertes) si chaque segment est déjà souligné.
-        const els = inlineElements(state, r.from, r.to).filter((e) => e.kind === "underline");
-        const snapped = segs.map((s) => snapIn(s, els));
-        const u = unwrapHtml(doc, els, snapped);
-        const list: Change[] =
-          snapped.length && u.covered.every(Boolean)
-            ? [...u.left, ...u.right]
-            : snapped.filter((_, i) => !u.covered[i]).flatMap(([a, b]) => [
-                { from: a, insert: open },
-                { from: b, insert: close },
-              ]);
-        const set = state.changes(list);
-        return { changes: list, range: EditorSelection.range(set.mapPos(r.from, -1), set.mapPos(r.to, 1)) };
-      }
+      // Balises HTML : retirées si chaque segment est déjà souligné, sinon posées.
+      if (fmt === "underline") return htmlMark(state, r, "underline", segs, true) ?? { range: r };
       const all = segs.length > 0 && segs.every((s) => marksOf(s) !== null);
       const list = all
         ? segs.flatMap((s) => marksOf(s)!)
@@ -88,6 +75,9 @@ export function toggleInline(state: EditorState, fmt: InlineFormat): Transaction
       // Sélection élargie aux marques de bord : un second appui les retire.
       return { changes: list, range: EditorSelection.range(set.mapPos(r.from, -1), set.mapPos(r.to, 1)) };
     }
+    // Souligné : d'après l'arbre seulement (balises appariées, rien dans du code
+    // ni d'échappé), jamais d'après le texte autour de la sélection.
+    if (fmt === "underline" && !r.empty) return htmlMark(state, r, "underline", [[r.from, r.to]], true) ?? { range: r };
     const before = doc.sliceString(Math.max(0, r.from - open.length), r.from);
     const after = doc.sliceString(r.to, Math.min(doc.length, r.to + close.length));
     const inner = doc.sliceString(r.from, r.to);
@@ -105,16 +95,6 @@ export function toggleInline(state: EditorState, fmt: InlineFormat): Transaction
         changes: { from: r.from, to: r.to, insert: inner.slice(open.length, inner.length - close.length) },
         range: EditorSelection.range(r.from, r.to - open.length - close.length),
       };
-    }
-    if (fmt === "underline" && !r.empty) {
-      // Partie d'un texte déjà souligné : fermé avant, rouvert après (`<u>a</u>bc<u>d</u>`).
-      const els = inlineElements(state, r.from, r.to).filter((e) => e.kind === "underline");
-      const seg = snapIn([r.from, r.to], els);
-      const u = unwrapHtml(doc, els, [seg]);
-      if (u.covered[0]) {
-        const set = state.changes([...u.left, ...u.right]);
-        return { changes: set, range: EditorSelection.range(set.mapPos(r.from, 1), set.mapPos(r.to, -1)) };
-      }
     }
     return {
       changes: [
@@ -171,15 +151,15 @@ function spansBlocks(state: EditorState, from: number, to: number): boolean {
  * Contenu de chaque ligne de `[from, to]` : après le préfixe de bloc, sans les
  * espaces de bord ; seules les lignes de texte en ligne (paragraphe, titre,
  * tâche) comptent : lignes vides, blocs de code, soulignements Setext,
- * séparateurs, tableaux, blocs HTML, en-tête `---` … `---` exclus. Une barre
+ * séparateurs, tableaux, blocs HTML exclus (le frontmatter n'atteint jamais
+ * l'éditeur : note-core le retire, `frontmatter.rs` `parse`). Une barre
  * oblique finale non échappée (saut de ligne dur `texte\`) reste hors du
  * segment : elle échapperait la marque fermante.
  */
 export function contentSegments(state: EditorState, from: number, to: number): [number, number][] {
   const doc = state.doc;
   const out: [number, number][] = [];
-  const front = frontMatterEnd(state);
-  for (let n = Math.max(doc.lineAt(from).number, front + 1); n <= doc.lineAt(to).number; n++) {
+  for (let n = doc.lineAt(from).number; n <= doc.lineAt(to).number; n++) {
     const line = doc.line(n);
     if (inCode(state, line.from) || inCode(state, Math.max(line.from, line.to - 1))) continue;
     let a = Math.max(from, linePrefix(state, line).end);
@@ -190,17 +170,6 @@ export function contentSegments(state: EditorState, from: number, to: number): [
     if (b > a && isTextLine(state, n, a)) out.push([a, b]);
   }
   return out;
-}
-
-/** Dernière ligne d'un en-tête de métadonnées (`---` en ligne 1 … `---` ou `...`), 0 sans en-tête. */
-function frontMatterEnd(state: EditorState): number {
-  const doc = state.doc;
-  if (doc.lines < 2 || doc.line(1).text.trimEnd() !== "---") return 0;
-  for (let n = 2; n <= Math.min(doc.lines, 200); n++) {
-    const t = doc.line(n).text.trimEnd();
-    if (t === "---" || t === "...") return n;
-  }
-  return 0;
 }
 
 /** La ligne `n` porte-t-elle du texte en ligne à `pos` (paragraphe, titre, tâche) ? */
@@ -443,75 +412,165 @@ export function setColor(state: EditorState, color: string | null): TransactionS
     }
     return { effects: setPending.of({ pos: r.head, fmts: [...rest, { kind: "color", open: colorOpen(color), close: COLOR_CLOSE }] }) };
   }
-  const els = inlineElements(state, r.from, r.to).filter((e) => e.kind === "color");
   // Plusieurs lignes ou préfixe sélectionné : une balise par ligne, après le préfixe.
-  const segs = (spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to] as Seg]).map((s) => snapIn(s, els));
-  // Toutes les couleurs qui touchent la sélection en sont retirées (fermées /
-  // rouvertes autour d'une partie), puis la nouvelle couleur entoure chaque segment.
-  const { left, right } = unwrapHtml(doc, els, segs);
-  const wraps: Change[] = color === null ? [] : segs.filter(([a, b]) => b > a).flatMap(([a, b]) => [
-    { from: a, insert: colorOpen(color) },
-    { from: b, insert: COLOR_CLOSE },
-  ]);
-  const changes = [...left, ...wraps, ...right];
-  if (!changes.length) return {};
-  const set = state.changes(changes);
-  return { changes: set, selection: EditorSelection.range(set.mapPos(r.from, 1), set.mapPos(r.to, -1)) };
+  const segs: Seg[] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
+  const res = htmlMark(state, r, "color", segs, color);
+  if (!res || res.changes.empty) return {};
+  return { changes: res.changes, selection: res.range };
 }
 
 type Seg = [number, number];
-type Change = { from: number; to?: number; insert?: string };
+/** Valeur d'un format HTML sur un caractère : clé (couleur en minuscules, `u`) et balises à écrire. */
+type Val = { key: string; open: string; close: string } | null;
+/** Morceau de la zone réécrite : balise du type traité (`e`, retirée), balise de l'autre type (`o`), texte (`x`). */
+type Atom = { from: number; to: number; t: "e" | "o" | "x"; partner: number; cur: Val; nv: Val };
 
-/** Bornes du segment ramenées dans les balises des éléments `els` qui l'entourent (sélection qui les englobe). */
-function snapIn([a, b]: Seg, els: InlineEl[]): Seg {
-  for (let again = true; again; ) {
-    again = false;
-    for (const e of els) {
-      const a2 = a === e.open[0] ? e.open[1] : a;
-      const b2 = b === e.close[1] ? e.close[0] : b;
-      if ((a2 !== a || b2 !== b) && e.open[1] <= a2 && b2 <= e.close[0] && a2 <= b2) {
-        [a, b] = [a2, b2];
-        again = true;
-      }
-    }
-  }
-  return [a, b];
-}
-
-/** Rien de visible entre `from` et `to` : seulement des balises HTML. */
-const onlyTags = (doc: EditorState["doc"], from: number, to: number) => /^(<[^<>]*>)*$/.test(doc.sliceString(from, to));
+/** Nœuds jamais coupés par une balise (rien n'est écrit dans du code, un échappement…). */
+const ATOMIC = /^(InlineCode|Escape|Entity|HTMLTag|Autolink|Comment|ProcessingInstruction)$/;
 
 /**
- * Retire les éléments HTML `els` (`<u>`, `<span>`) des segments : élément
- * entièrement dans un segment ⇒ balises retirées ; élément qui couvre une
- * partie ⇒ fermé avant elle et rouvert après (balise retirée si la partie
- * touche son bord). `left` : changements au début des parties (avant une
- * nouvelle balise ouvrante), `right` : à leur fin. `covered[i]` : le segment
- * `i` est entièrement dans au moins un élément.
+ * Pose, retire ou remplace un format HTML (`<u>` ou `<span style="color:…">`)
+ * sur les segments `segs`, d'après les éléments appariés de l'arbre
+ * (`inlineElements` : rien dans du code ni d'échappé) — jamais d'après le texte.
+ * La zone touchée (éléments du type qui touchent ou chevauchent les segments)
+ * est recalculée caractère par caractère puis réécrite en plages maximales :
+ * pas d'empilement (`<u>a<u>b</u>c</u>`), spans adjacents de même couleur
+ * fusionnés, aucune balise croisée (une plage qui ne contient qu'une balise
+ * d'un élément de l'autre type est coupée à cette balise). Seules des balises
+ * sont écrites ou retirées, le texte n'est jamais touché ; zone inchangée ⇒
+ * aucun changement. `set` : `true` = bascule du souligné (retiré si tout le
+ * texte des segments l'est déjà), sinon couleur (`null` : retirée). `null` si
+ * les segments ne contiennent aucun texte.
  */
-function unwrapHtml(doc: EditorState["doc"], els: InlineEl[], segs: Seg[]): { left: Change[]; right: Change[]; covered: boolean[] } {
-  const left: Change[] = [];
-  const right: Change[] = [];
-  const covered = segs.map(() => false);
-  for (const e of els) {
-    if (segs.some(([a, b]) => e.from >= a && e.to <= b)) {
-      left.push({ from: e.open[0], to: e.open[1] });
-      right.push({ from: e.close[0], to: e.close[1] });
+function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "color", segs: Seg[], set: true | string | null): { changes: ChangeSet; range: SelectionRange } | null {
+  const doc = state.doc;
+  segs = segs.filter(([a, b]) => b > a);
+  if (!segs.length) return null;
+  const lo = segs[0][0];
+  const hi = segs[segs.length - 1][1];
+  const els = inlineElements(state, Math.min(r.from, lo), Math.max(r.to, hi));
+  const mine = els.filter((e) => e.kind === kind);
+  const other = els.filter((e) => e.kind === (kind === "underline" ? "color" : "underline"));
+  // Zone : éléments du type qui touchent un segment, puis tous ceux qui la
+  // chevauchent, et les nœuds atomiques à cheval sur ses bords.
+  const E = new Set<InlineEl>(mine.filter((e) => segs.some(([a, b]) => e.to >= a && e.from <= b)));
+  let A = lo;
+  let B = hi;
+  for (const e of E) [A, B] = [Math.min(A, e.from), Math.max(B, e.to)];
+  const tags = new Map<number, { to: number; t: "e" | "o"; partner: number }>();
+  for (const e of other) {
+    tags.set(e.open[0], { to: e.open[1], t: "o", partner: e.close[0] });
+    tags.set(e.close[0], { to: e.close[1], t: "o", partner: e.open[0] });
+  }
+  const atomic = new Map<number, number>();
+  for (let grow = true; grow; ) {
+    grow = false;
+    for (const e of mine) {
+      if (!E.has(e) && e.from < B && e.to > A) {
+        E.add(e);
+        [A, B] = [Math.min(A, e.from), Math.max(B, e.to)];
+        grow = true;
+      }
+    }
+    syntaxTree(state).iterate({
+      from: A,
+      to: B,
+      enter: (n) => {
+        if (!ATOMIC.test(n.name)) return;
+        if (!tags.has(n.from) && ![...E].some((e) => e.open[0] === n.from || e.close[0] === n.from)) atomic.set(n.from, n.to);
+        if (n.from < A || n.to > B) {
+          [A, B] = [Math.min(A, n.from), Math.max(B, n.to)];
+          grow = true;
+        }
+        return false;
+      },
+    });
+  }
+  for (const e of E) {
+    tags.set(e.open[0], { to: e.open[1], t: "e", partner: e.close[0] });
+    tags.set(e.close[0], { to: e.close[1], t: "e", partner: e.open[0] });
+  }
+  const valOf = (e: InlineEl): Val => ({ key: kind === "color" ? (e.color ?? "").toLowerCase() : "u", open: doc.sliceString(...e.open), close: doc.sliceString(...e.close) });
+  const atoms: Atom[] = [];
+  for (let pos = A; pos < B; ) {
+    const tag = tags.get(pos);
+    const to = tag ? tag.to : Math.max(pos + 1, atomic.get(pos) ?? 0);
+    let cur: Val = null;
+    if (!tag) {
+      // Élément du type le plus intérieur qui contient ce texte.
+      let best: InlineEl | null = null;
+      for (const e of E) if (e.open[1] <= pos && to <= e.close[0] && (!best || e.open[0] > best.open[0])) best = e;
+      cur = best && valOf(best);
+    }
+    atoms.push({ from: pos, to, t: tag ? tag.t : "x", partner: tag ? tag.partner : -1, cur, nv: cur });
+    pos = to;
+  }
+  // Texte entièrement dans un segment : nouvelle valeur ; entre deux segments
+  // (sauts de ligne, préfixes de bloc) : plus de format.
+  const inSeg = (x: Atom) => segs.some(([a, b]) => a <= x.from && x.to <= b);
+  const text = atoms.filter((x) => x.t === "x" && inSeg(x));
+  if (!text.length) return null;
+  let nv: Val;
+  if (set === true) nv = text.every((x) => x.cur) ? null : { key: "u", open: WRAP.underline[0], close: WRAP.underline[1] };
+  else nv = set === null ? null : { key: set.toLowerCase(), open: colorOpen(set), close: COLOR_CLOSE };
+  for (const x of atoms) {
+    if (x.t !== "x") continue;
+    if (inSeg(x)) x.nv = nv;
+    else if (lo <= x.from && x.to <= hi) x.nv = null;
+  }
+  // Plages maximales de même valeur (balises de l'autre type comprises).
+  const K = atoms.filter((x) => x.t !== "e");
+  const idx = new Map(K.map((x, i) => [x.from, i]));
+  const opens: string[] = K.map(() => "");
+  const closes: string[] = K.map(() => "");
+  for (let i = 0; i < K.length; ) {
+    const v = K[i].nv;
+    if (K[i].t !== "x" || !v) {
+      i++;
       continue;
     }
-    let A = Infinity;
-    let B = -Infinity;
-    segs.forEach(([a, b], i) => {
-      if (e.open[1] >= b || e.close[0] <= a) return;
-      if (e.open[1] <= a && b <= e.close[0]) covered[i] = true;
-      A = Math.min(A, Math.max(a, e.open[1]));
-      B = Math.max(B, Math.min(b, e.close[0]));
-    });
-    if (A > B) continue;
-    left.push(onlyTags(doc, e.open[1], A) ? { from: e.open[0], to: e.open[1] } : { from: A, insert: doc.sliceString(...e.close) });
-    right.push(onlyTags(doc, B, e.close[0]) ? { from: e.close[0], to: e.close[1] } : { from: B, insert: doc.sliceString(...e.open) });
+    let s = i;
+    let e = i;
+    for (let j = i + 1; j < K.length; j++) {
+      if (K[j].t === "o") continue;
+      if (K[j].nv?.key !== v.key) break;
+      e = j;
+    }
+    i = e + 1;
+    const inside = (x: Atom, a: number, b: number) => {
+      const p = idx.get(x.partner);
+      return p !== undefined && a <= p && p <= b;
+    };
+    // Balises de l'autre type collées au bord, dont l'élément est dans la plage : englobées.
+    for (let grow = true; grow; ) {
+      grow = false;
+      if (s > 0 && K[s - 1].t === "o" && inside(K[s - 1], s, e)) [s, grow] = [s - 1, true];
+      if (e + 1 < K.length && K[e + 1].t === "o" && inside(K[e + 1], s, e)) [e, grow] = [e + 1, true];
+    }
+    // Coupée à chaque balise dont l'élément sort de la plage : HTML bien imbriqué.
+    let a = s;
+    for (let k = s; k <= e + 1; k++) {
+      if (k <= e && !(K[k].t === "o" && !inside(K[k], s, e))) continue;
+      const xs = K.slice(a, k).filter((x) => x.t === "x");
+      if (xs.length) {
+        opens[a] += xs[0].nv!.open;
+        closes[k - 1] = xs[xs.length - 1].nv!.close + closes[k - 1];
+      }
+      a = k + 1;
+    }
   }
-  return { left, right, covered };
+  // Seuls les intervalles entre deux morceaux gardés changent (balises retirées / posées).
+  const changes: { from: number; to: number; insert: string }[] = [];
+  for (let k = 0; k <= K.length; k++) {
+    const from = k > 0 ? K[k - 1].to : A;
+    const to = k < K.length ? K[k].from : B;
+    const insert = (k > 0 ? closes[k - 1] : "") + (k < K.length ? opens[k] : "");
+    if (doc.sliceString(from, to) !== insert) changes.push({ from, to, insert });
+  }
+  const cs = state.changes(changes);
+  const a = cs.mapPos(r.from, 1);
+  const b = cs.mapPos(r.to, -1);
+  return { changes: cs, range: EditorSelection.range(Math.min(a, b), Math.max(a, b)) };
 }
 
 /** État de mise en forme au curseur (ou sur la sélection) : publié à la barre d'outils. */
@@ -531,7 +590,8 @@ export function activeMarks(state: EditorState): { marks: Record<InlineMark, boo
   const r = state.selection.main;
   const els = inlineElements(state, r.from, r.to).filter((e) => e.open[1] <= r.from && r.to <= e.close[0]);
   const marks = Object.fromEntries(INLINE_MARKS.map((k) => [k, els.some((e) => e.kind === k)])) as Record<InlineMark, boolean>;
-  if (!r.empty) for (const k of INLINE_MARKS) if (k !== "link" && !marks[k] && isWrapped(state, k)) marks[k] = true;
+  // Souligné : balises HTML, d'après l'arbre seulement (ni `\<u>` échappé ni code).
+  if (!r.empty) for (const k of INLINE_MARKS) if (k !== "link" && k !== "underline" && !marks[k] && isWrapped(state, k)) marks[k] = true;
   let color = els.filter((e) => e.kind === "color").sort((x, y) => y.from - x.from)[0]?.color ?? null;
   for (const f of pendingAt(state)) {
     if (f.kind === "color") color = f.remove ? null : (/color:([^"]+)"/.exec(f.open)?.[1] ?? null);
