@@ -367,7 +367,13 @@ tests `rich-edit.test.ts`, `markdown.test.ts`, `fidelity.test.ts`.
   `<u>a</u>bc<u>d</u>`. Couleur : remplace toutes celles de la sélection
   (couches imbriquées comprises), spans adjacents de même couleur fusionnés,
   même couleur sur une partie d'un span de même couleur ⇒ rien (couleurs
-  comparées sans casse ni espaces, `#f00` = `#ff0000`). HTML toujours bien
+  comparées sans casse ni espaces, `#f00` = `#ff0000` ; texte déjà de cette
+  couleur : sa balise d'origine est gardée, `color:Red` n'est pas réécrit en
+  `color:red`). Sélection qui commence ou finit dans une marque (mode
+  Markdown : `b*` dans `a **b** d`, `b](u` dans `a [b](u) d`) : la borne est
+  élargie à toute la marque (`alignToMarks`), jamais de balise écrite dedans
+  (`b*` ⇒ `a **<u>b</u>** d`, `*b** d` ⇒ `a <u>**b** d</u>`) ; sélection
+  entièrement dans une marque ⇒ rien. HTML toujours bien
   imbriqué : une plage qui ne contiendrait qu'une marque d'un autre élément
   (balise de l'autre type, `**`, `[` / `](url)` d'un lien) est coupée à cette
   marque, balises posées dedans et dehors (`a [lnk](x)`, sélection `a ln` ⇒
@@ -396,7 +402,10 @@ tests `rich-edit.test.ts`, `markdown.test.ts`, `fidelity.test.ts`.
   .12s) sur chaque ligne visuelle d'une tâche longue (fond porté par
   `.cm-task-strike`, en ligne dans `.cm-task-text` qui est un élément flex,
   `box-decoration-break: clone`), pression `scale(.88)` ; la bascule met à jour le même élément
-  (`updateDOM`) ; `aria-label` « Tâche faite » / « Tâche à faire ».
+  (`updateDOM`) ; `aria-label` « Tâche faite » / « Tâche à faire ». Ligne de
+  tâche en flex **sans `gap`** (les tampons de widget de CodeMirror et les
+  marques cachées en tête du texte sont des éléments flex) : case alignée sur
+  le texte des paragraphes, écart de 12 px porté par la case (`app.css`).
 - **Raccourcis** : Ctrl+B gras, Ctrl+I italique, Ctrl+E code, Ctrl+Maj+X barré,
   Ctrl+Maj+H surlignage (`editor.ts:100-104`) ; pas de raccourci pour le
   souligné.

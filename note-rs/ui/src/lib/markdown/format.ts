@@ -2,7 +2,7 @@
 // et ne touchent qu'à la sélection ou à ses lignes. Sélection vide en mode
 // « Richtext » : le format est mis en attente (voir richEdit).
 import { syntaxTree } from "@codemirror/language";
-import { type ChangeSet, EditorSelection, type EditorState, type SelectionRange, type TransactionSpec } from "@codemirror/state";
+import { type ChangeSet, EditorSelection, type EditorState, Facet, type SelectionRange, type TransactionSpec } from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
 import { COLOR_CLOSE, COLOR_RE, type InlineEl, type InlineFormat, WRAP, colorOpen, elementAround, fencedCodeAt, inlineElements, linePrefix } from "./inline";
 import { pendingAt, pendingField, setPending, toggleAtCursor } from "./richEdit";
@@ -444,15 +444,51 @@ function colorKey(color: string): string {
   return m ? "#" + m.slice(1).filter(Boolean).map((h) => h + h).join("") : k;
 }
 
-/** Travail de `htmlZone` / `htmlMark` (atomes et pas de boucle) : test de coût structurel. */
-export const htmlMarkWork = { steps: 0 };
+/**
+ * Sonde de coût, pour les tests seulement (aucune en production) : reçoit le
+ * travail (atomes et pas de boucle) de chaque `htmlZone` / `htmlMark`. Le
+ * compte est local à l'appel ; la sonde n'est lue qu'une fois, à la fin.
+ */
+export const htmlWorkProbe = Facet.define<(steps: number) => void>();
+
+/**
+ * Bornes de segments alignées sur les marques d'éléments en ligne (`**`, `[`,
+ * `](url)`, balises…) : une borne à l'intérieur d'une marque est élargie à
+ * toute la marque (en mode Markdown, la sélection peut commencer ou finir
+ * dans `**`). Élargir plutôt que rétrécir : la marque prise en partie l'est
+ * en entier, et un élément dont les deux marques sont alors dans la plage est
+ * englobé (`*b** d` dans `a **b** d` ⇒ tout le gras), sinon la plage est
+ * coupée à la marque comme d'habitude. Une borne n'est donc jamais dans une
+ * marque : aucune balise écrite dedans. Segments et marques parcourus dans
+ * l'ordre (marques disjointes) ; segments qui se rejoignent fusionnés.
+ */
+function alignToMarks(segs: Seg[], els: InlineEl[]): Seg[] {
+  const marks = els.flatMap((e) => [e.open, e.close]).filter(([f, t]) => t > f);
+  if (!marks.length) return segs;
+  marks.sort((x, y) => x[0] - y[0]);
+  let mi = 0;
+  const widen = (p: number, side: -1 | 1) => {
+    while (mi < marks.length && marks[mi][1] <= p) mi++;
+    for (let k = mi; k < marks.length && marks[k][0] < p; k++) if (p < marks[k][1]) return side < 0 ? marks[k][0] : marks[k][1];
+    return p;
+  };
+  const out: Seg[] = [];
+  for (const [a, b] of segs) {
+    const s: Seg = [widen(a, -1), widen(b, 1)];
+    const prev = out[out.length - 1];
+    if (prev && s[0] <= prev[1]) prev[1] = Math.max(prev[1], s[1]);
+    else out.push(s);
+  }
+  return out;
+}
 
 /**
  * Zone touchée par un format HTML sur `segs`, découpée en atomes : éléments
  * du type (`<u>` ou couleur) qui touchent les segments puis tous ceux qui
  * chevauchent la zone, nœuds atomiques à cheval sur ses bords. Bornes des
- * segments alignées sur les caractères (paires de substitution). Linéaire en
- * taille de zone (segments et éléments parcourus dans l'ordre).
+ * segments alignées sur les caractères (paires de substitution) et sur les
+ * marques (`alignToMarks`). Linéaire en taille de zone (segments et éléments
+ * parcourus dans l'ordre).
  */
 function htmlZone(state: EditorState, r: SelectionRange, kind: "underline" | "color", segs: Seg[]) {
   const doc = state.doc;
@@ -460,9 +496,11 @@ function htmlZone(state: EditorState, r: SelectionRange, kind: "underline" | "co
   const midPair = (p: number) => p > 0 && p < doc.length && code(p) >= 0xdc00 && code(p) <= 0xdfff && code(p - 1) >= 0xd800 && code(p - 1) <= 0xdbff;
   segs = segs.map(([a, b]): Seg => [midPair(a) ? a - 1 : a, midPair(b) ? b + 1 : b]).filter(([a, b]) => b > a);
   if (!segs.length) return null;
+  const els = inlineElements(state, Math.min(r.from, segs[0][0]), Math.max(r.to, segs[segs.length - 1][1]));
+  segs = alignToMarks(segs, els);
+  let steps = segs.length;
   const lo = segs[0][0];
   const hi = segs[segs.length - 1][1];
-  const els = inlineElements(state, Math.min(r.from, lo), Math.max(r.to, hi));
   const mine = els.filter((e) => e.kind === kind);
   const otherHtml = kind === "underline" ? "color" : "underline";
   const other = els.filter((e) => e.kind === otherHtml || MARKDOWN_KINDS.has(e.kind));
@@ -470,8 +508,8 @@ function htmlZone(state: EditorState, r: SelectionRange, kind: "underline" | "co
   const E = new Set<InlineEl>();
   let si = 0;
   for (const e of mine) {
-    while (si < segs.length && segs[si][1] < e.from) si++, htmlMarkWork.steps++;
-    for (let k = si; k < segs.length && segs[k][0] <= e.to; k++, htmlMarkWork.steps++) {
+    while (si < segs.length && segs[si][1] < e.from) si++, steps++;
+    for (let k = si; k < segs.length && segs[k][0] <= e.to; k++, steps++) {
       if (e.to >= segs[k][0] && e.from <= segs[k][1]) {
         E.add(e);
         break;
@@ -484,7 +522,7 @@ function htmlZone(state: EditorState, r: SelectionRange, kind: "underline" | "co
   for (let grow = true; grow; ) {
     grow = false;
     for (const e of mine) {
-      htmlMarkWork.steps++;
+      steps++;
       if (!E.has(e) && e.from < B && e.to > A) {
         E.add(e);
         [A, B] = [Math.min(A, e.from), Math.max(B, e.to)];
@@ -516,7 +554,7 @@ function htmlZone(state: EditorState, r: SelectionRange, kind: "underline" | "co
     to: B,
     enter: (n) => {
       if (!ATOMIC.test(n.name)) return;
-      htmlMarkWork.steps++;
+      steps++;
       if (!tags.has(n.from)) {
         atomic.set(n.from, n.to);
         // `<u>` / `<span>` sans paire (ou span non reconnu) : jamais dans une plage.
@@ -539,12 +577,12 @@ function htmlZone(state: EditorState, r: SelectionRange, kind: "underline" | "co
   const atoms: Atom[] = [];
   const zone = doc.sliceString(A, B);
   for (let pos = A; pos < B; ) {
-    htmlMarkWork.steps++;
+    steps++;
     const tag = tags.get(pos);
     const c = zone.charCodeAt(pos - A);
     const to = tag ? tag.to : Math.max(atomic.get(pos) ?? 0, pos + (c >= 0xd800 && c <= 0xdbff && pos + 1 < B ? 2 : 1));
-    while (ei < byOpen.length && byOpen[ei].open[1] <= pos) active.push(byOpen[ei++]), htmlMarkWork.steps++;
-    if (active.length) active = active.filter((e) => (htmlMarkWork.steps++, e.close[0] >= to));
+    while (ei < byOpen.length && byOpen[ei].open[1] <= pos) active.push(byOpen[ei++]), steps++;
+    if (active.length) active = active.filter((e) => (steps++, e.close[0] >= to));
     let cur: Val = null;
     if (!tag) {
       // Élément du type le plus intérieur qui contient ce texte.
@@ -552,18 +590,24 @@ function htmlZone(state: EditorState, r: SelectionRange, kind: "underline" | "co
       for (const e of active) if (!best || e.open[0] > best.open[0]) best = e;
       cur = best && valOf(best);
     }
-    while (si < segs.length && segs[si][1] <= pos) si++, htmlMarkWork.steps++;
+    while (si < segs.length && segs[si][1] <= pos) si++, steps++;
     const sel = si < segs.length && segs[si][0] <= pos && to <= segs[si][1];
     atoms.push({ from: pos, to, t: tag ? tag.t : "x", partner: tag ? tag.partner : -1, cur, nv: cur, sel });
     pos = to;
   }
-  return { atoms, A, B, lo, hi };
+  return { atoms, A, B, lo, hi, steps };
+}
+
+/** Travail rapporté à la sonde de coût (tests). */
+function report(state: EditorState, steps: number) {
+  for (const f of state.facet(htmlWorkProbe)) f(steps);
 }
 
 /** Valeur commune à tout le texte de la sélection (`null` sinon) : même prédicat que `htmlMark`, pour la barre d'outils. */
 function htmlCovered(state: EditorState, r: SelectionRange, kind: "underline" | "color"): Val {
   const segs: Seg[] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
   const z = htmlZone(state, r, kind, segs);
+  if (z) report(state, z.steps);
   const text = z ? z.atoms.filter((x) => x.t === "x" && x.sel) : [];
   if (!text.length || !text.every((x) => x.cur && x.cur.key === text[0].cur!.key)) return null;
   return text[0].cur;
@@ -589,16 +633,21 @@ function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "co
   const z = htmlZone(state, r, kind, segs);
   if (!z) return null;
   const { atoms, A, B, lo, hi } = z;
+  let steps = z.steps;
   const text = atoms.filter((x) => x.t === "x" && x.sel);
-  if (!text.length) return null;
+  if (!text.length) {
+    report(state, steps);
+    return null;
+  }
   let nv: Val;
   if (set === true) nv = text.every((x) => x.cur) ? null : { key: "u", open: WRAP.underline[0], close: WRAP.underline[1] };
   else nv = set === null ? null : { key: colorKey(set), open: colorOpen(set), close: COLOR_CLOSE, color: set };
   for (const x of atoms) {
     if (x.t !== "x") continue;
-    // Texte des segments : nouvelle valeur ; entre deux segments (sauts de
-    // ligne, préfixes de bloc) : plus de format.
-    if (x.sel) x.nv = nv;
+    // Texte des segments : nouvelle valeur (couleur déjà la même à la casse
+    // ou aux espaces près : balise d'origine gardée) ; entre deux segments
+    // (sauts de ligne, préfixes de bloc) : plus de format.
+    if (x.sel) x.nv = kind === "color" && nv && x.cur?.key === nv.key ? x.cur : nv;
     else if (lo <= x.from && x.to <= hi) x.nv = null;
   }
   // Plages maximales de même valeur (marques d'autres éléments comprises).
@@ -611,7 +660,7 @@ function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "co
     return x.t === "o" && p !== undefined && a <= p && p <= b;
   };
   for (let i = 0; i < K.length; ) {
-    htmlMarkWork.steps++;
+    steps++;
     const v = K[i].nv;
     if (K[i].t !== "x" || !v) {
       i++;
@@ -620,7 +669,7 @@ function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "co
     let s = i;
     let e = i;
     for (let j = i + 1; j < K.length; j++) {
-      htmlMarkWork.steps++;
+      steps++;
       if (K[j].t === "o") continue;
       if (K[j].t === "b" || K[j].nv?.key !== v.key) break;
       e = j;
@@ -637,7 +686,7 @@ function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "co
     let first = -1;
     let last = -1;
     for (let k = s; k <= e + 1; k++) {
-      htmlMarkWork.steps++;
+      steps++;
       if (k <= e && (K[k].t === "x" || inside(K[k], s, e))) {
         if (K[k].t === "x") [first, last] = [first < 0 ? k : first, k];
         continue;
@@ -657,6 +706,12 @@ function htmlMark(state: EditorState, r: SelectionRange, kind: "underline" | "co
     const insert = (k > 0 ? closes[k - 1] : "") + (k < K.length ? opens[k] : "");
     if (to - from !== insert.length || doc.sliceString(from, to) !== insert) changes.push({ from, to, insert });
   }
+  report(state, steps);
+  // Garde : jamais d'intervalle à l'envers ni de chevauchement (une borne
+  // restée dans une marque lèverait une RangeError) ⇒ aucun changement.
+  for (let k = 0, end = A; k < changes.length; end = changes[k++].to) {
+    if (changes[k].from > changes[k].to || changes[k].from < end) return null;
+  }
   const cs = state.changes(changes);
   const a = cs.mapPos(r.from, 1);
   const b = cs.mapPos(r.to, -1);
@@ -675,8 +730,21 @@ export interface CursorState {
   empty: boolean;
 }
 
-/** Formats actifs : contenu d'un élément qui couvre toute la sélection, ou formats en attente. */
-export function activeMarks(state: EditorState): { marks: Record<InlineMark, boolean>; color: string | null } {
+type Marks = { marks: Record<InlineMark, boolean>; color: string | null };
+const marksCache = new WeakMap<EditorState, Marks>();
+
+/**
+ * Formats actifs : contenu d'un élément qui couvre toute la sélection, ou
+ * formats en attente. Mis en cache par état (le souligné et la couleur
+ * recalculent chacun une zone, voir `htmlCovered`).
+ */
+export function activeMarks(state: EditorState): Marks {
+  let hit = marksCache.get(state);
+  if (!hit) marksCache.set(state, (hit = computeMarks(state)));
+  return { marks: { ...hit.marks }, color: hit.color };
+}
+
+function computeMarks(state: EditorState): Marks {
   const r = state.selection.main;
   const els = inlineElements(state, r.from, r.to).filter((e) => e.open[1] <= r.from && r.to <= e.close[0]);
   const marks = Object.fromEntries(INLINE_MARKS.map((k) => [k, els.some((e) => e.kind === k)])) as Record<InlineMark, boolean>;

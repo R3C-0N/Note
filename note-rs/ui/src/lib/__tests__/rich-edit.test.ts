@@ -1282,3 +1282,37 @@ describe("barré des tâches sur plusieurs lignes visuelles", () => {
     expect(css).toMatch(/html\[data-motion="off"\][^{]*\.cm-task-strike[^{]*\{[^}]*transition:\s?none/);
   });
 });
+
+describe("tâche dont le texte commence par un gras ou un lien", () => {
+  it("un seul .cm-task-text > .cm-task-strike sur tout le texte, gras / lien dedans ; marque cachée hors du texte", () => {
+    for (const [doc, text, inner] of [
+      ["- [x] **gras** suite\nfin", "gras suite", ".cm-md-strong"],
+      ["- [x] [lien](u) suite\nfin", "lien suite", ".cm-link"],
+      ["- [ ] *it* **b** [l](u)\nfin", "it b l", ".cm-md-em"],
+    ] as const) {
+      const { view } = make(doc);
+      const line = view.contentDOM.querySelector(".cm-line")!;
+      const texts = line.querySelectorAll(".cm-task-text");
+      expect(texts.length, doc).toBe(1);
+      const strikes = line.querySelectorAll(".cm-task-strike");
+      expect(strikes.length, doc).toBe(1);
+      expect(strikes[0].parentElement, doc).toBe(texts[0]);
+      expect(strikes[0].textContent, doc).toBe(text);
+      expect(strikes[0].querySelector(inner), doc).not.toBeNull();
+      expect(line.textContent, doc).toBe(text); // marques cachées
+    }
+  });
+
+  it("ligne de tâche en flex sans `gap` (tampons de widget et marques cachées : autant d'éléments flex) ; écart porté par la case", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const css = readFileSync(resolve(process.cwd(), "src/app.css"), "utf8"); // vitest lancé depuis ui/
+    const rule = (sel: string) => {
+      const at = css.indexOf(`\n${sel} {`);
+      return at < 0 ? "" : css.slice(at, css.indexOf("}", at));
+    };
+    expect(rule(".cm-mode-rich .cm-md-task")).toMatch(/display:\s*flex/);
+    expect(rule(".cm-mode-rich .cm-md-task")).not.toMatch(/\bgap\s*:/);
+    expect(rule(".cm-mode-rich .cm-md-task > .cm-task")).toMatch(/margin-right:\s*12px/);
+  });
+});

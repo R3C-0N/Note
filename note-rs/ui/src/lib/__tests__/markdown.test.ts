@@ -85,7 +85,7 @@ describe("mise en forme : Markdown pur, sélection seulement", () => {
 
 // ------------------------------------------- API de la barre d'outils (lot 2)
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { activeMarks, blockAt, cursorState, htmlMarkWork, insertRule, listAt, setBlock, setColor } from "../markdown/format";
+import { activeMarks, blockAt, cursorState, htmlWorkProbe, insertRule, listAt, setBlock, setColor } from "../markdown/format";
 import { inlineElements } from "../markdown/inline";
 import { pendingField, pendingAt } from "../markdown/richEdit";
 
@@ -94,6 +94,13 @@ const md = (doc: string, from: number, to = from, rich = true) =>
     doc,
     selection: { anchor: from, head: to },
     extensions: [markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight] }), ...(rich ? [pendingField] : [])],
+  }));
+/** Comme `md`, avec la sonde de coût de `htmlZone` / `htmlMark` (rien de tel en production). */
+const probed = (doc: string, from: number, to: number, probe: (steps: number) => void) =>
+  parsed(EditorState.create({
+    doc,
+    selection: { anchor: from, head: to },
+    extensions: [markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight] }), pendingField, htmlWorkProbe.of(probe)],
   }));
 
 describe("blocs : blockAt, listAt, setBlock", () => {
@@ -275,12 +282,12 @@ describe("coût de htmlMark (souligné / couleur) dans un grand paragraphe", () 
   function work(n: number) {
     const lines = Array.from({ length: n }, (_, i) => (i % 3 ? `ligne **${i}** fin` : `<u>ligne ${i}</u> et <span style="color:red">x</span>`));
     const doc = lines.join("\n");
-    const s = md(doc, 0, doc.length);
-    htmlMarkWork.steps = 0;
+    let steps = 0;
+    const s = probed(doc, 0, doc.length, (n) => void (steps += n));
     const u = s.update(toggleInline(s, "underline")).state;
-    const steps = htmlMarkWork.steps;
+    const us = steps;
     setColor(s, "blue");
-    return { u: steps, c: htmlMarkWork.steps - steps, text: u.doc.toString() };
+    return { u: us, c: steps - us, text: u.doc.toString() };
   }
 
   it("linéaire : deux fois plus de lignes ⇒ au plus ~deux fois plus de travail (mesure structurelle, sans durée)", () => {
@@ -292,5 +299,106 @@ describe("coût de htmlMark (souligné / couleur) dans un grand paragraphe", () 
     expect(b.c / a.c).toBeLessThan(2.3);
     // Et borné par la taille du texte (pas de facteur « nombre de lignes »).
     expect(b.u).toBeLessThan(b.text.length * 12);
+  });
+});
+
+describe("mode Markdown : sélection qui commence ou finit dans une marque (souligné, couleur)", () => {
+  const RED = '<span style="color:red">';
+  const KINDS = [
+    ["gras", "**", "**"],
+    ["italique", "*", "*"],
+    ["barré", "~~", "~~"],
+    ["surligné", "==", "=="],
+    ["lien", "[", "](u)"],
+  ] as const;
+  type Fmt = { name: string; open: string; close: string };
+  /** Applique le souligné ou la couleur sur `[a, b]` en mode Markdown (pas d'édition directe) ; jamais d'exception. */
+  const run = (doc: string, a: number, b: number, fmt: Fmt) => {
+    const s = md(doc, a, b, false);
+    const spec = fmt.name === "u" ? toggleInline(s, "underline") : setColor(s, "red");
+    return apply(s, spec).doc.toString();
+  };
+  const U: Fmt = { name: "u", open: "<u>", close: "</u>" };
+  const C: Fmt = { name: "red", open: RED, close: "</span>" };
+
+  it("cas relevés : plus de RangeError ni de marque cassée", () => {
+    expect(run("a **b** d", 4, 6, U)).toBe("a **<u>b</u>** d"); // `b*`
+    expect(run("a **b** d", 0, 3, U)).toBe("<u>a </u>**b** d"); // `a *`
+    expect(run("a [b](u) d", 3, 7, U)).toBe("a [<u>b</u>](u) d"); // `b](u`
+    expect(run("a [b](u) d", 0, 6, U)).toBe("<u>a [b](u)</u> d"); // `a [b](`
+    expect(run("a **b** d", 3, 5, U)).toBe("a **<u>b</u>** d"); // `*b`
+    expect(run("a **b** d", 3, 9, U)).toBe("a <u>**b** d</u>"); // `*b** d` : gras englobé
+    expect(run("a **b** d", 4, 6, C)).toBe(`a **${RED}b</span>** d`);
+    expect(run("a [b](u) d", 0, 6, C)).toBe(`${RED}a [b](u)</span> d`);
+  });
+
+  it("gras, italique, barré, surligné, lien : chaque borne dans la marque ouvrante ou fermante, aux deux bords ; sélection dans une marque : rien", () => {
+    for (const [kind, o, c] of KINDS) {
+      const doc = `a ${o}bc${c} d`;
+      const oF = 2;
+      const oT = oF + o.length;
+      const cF = oT + 2;
+      const cT = cF + c.length;
+      // Positions strictement dans la marque ; marque d'un caractère : borne qui la prend tout juste.
+      const inO = o.length > 1 ? [oF + 1] : [oF];
+      const inC = c.length > 1 ? [cF + 1, cT - 1] : [cT];
+      for (const f of [U, C]) {
+        const w = (x: string) => f.open + x + f.close;
+        for (const p of inO) {
+          const at = `${kind} ${f.name} ouvrante ${p}`;
+          expect(run(doc, 0, p, f), at).toBe(`${w("a ")}${o}bc${c} d`);
+          expect(run(doc, p, cF - 1, f), at).toBe(`a ${o}${w("b")}c${c} d`);
+          // Les deux marques prises : comme une sélection de `**bc**` (texte seul formaté).
+          for (const q of inC) expect(run(doc, p, q, f), `${at} ⇒ ${q}`).toBe(`a ${o}${w("bc")}${c} d`);
+          // Jusqu'au texte d'après : l'élément entier est englobé.
+          expect(run(doc, p, doc.length, f), at).toBe(`a ${w(`${o}bc${c} d`)}`);
+        }
+        for (const q of inC) {
+          const at = `${kind} ${f.name} fermante ${q}`;
+          expect(run(doc, oT + 1, q, f), at).toBe(`a ${o}b${w("c")}${c} d`);
+          expect(run(doc, q, doc.length, f), at).toBe(`a ${o}bc${c}${w(" d")}`);
+        }
+        // Sélection entièrement dans une marque (ou réduite à elle) : aucun changement.
+        for (const [x, y] of [[oF, oT], [cF, cT], ...(c.length > 2 ? [[cF + 1, cT - 1]] : []), ...(o.length > 1 ? [[oF + 1, oT]] : [])]) {
+          expect(run(doc, x, y, f), `${kind} ${f.name} dans la marque ${x}-${y}`).toBe(doc);
+        }
+      }
+      // L'élément reste reconnu après coup (marque jamais coupée).
+      const after = md(run(doc, oF + (o.length > 1 ? 1 : 0), cF - 1, U), 0);
+      expect(inlineElements(after, 0, after.doc.length).some((e) => e.kind === (kind === "lien" ? "link" : kind === "gras" ? "bold" : kind === "italique" ? "italic" : kind === "barré" ? "strike" : "highlight")), kind).toBe(true);
+    }
+  });
+});
+
+describe("même couleur à la casse ou aux espaces près : balise d'origine gardée", () => {
+  it("sélection du début de la plage, ou de toute la plage : aucun changement", () => {
+    for (const open of ['<span style="color:Red">', '<span style="COLOR: red;">', '<span style="color:#F00">']) {
+      const doc = `${open}abcdef</span> g`;
+      const a = doc.indexOf("abcdef");
+      for (const [x, y] of [[a, a + 2], [a, a + 6], [0, doc.length - 2]]) {
+        const s = md(doc, x, y);
+        expect(setColor(s, open.includes("#") ? "#ff0000" : "red"), `${open} ${x}-${y}`).toEqual({});
+      }
+    }
+    // Une autre couleur remplace bien la balise.
+    const s = md('<span style="color:Red">abcdef</span>', 24, 26);
+    expect(apply(s, setColor(s, "blue")).doc.toString()).toBe('<span style="color:blue">ab</span><span style="color:Red">cdef</span>');
+  });
+});
+
+describe("activeMarks : souligné et couleur calculés une fois par état", () => {
+  it("second appel sur le même état : aucune zone recalculée, résultat identique et non partagé", () => {
+    const doc = 'a <u>bc</u> <span style="color:red">de</span>';
+    let calls = 0;
+    const s = probed(doc, 0, doc.length, () => void calls++);
+    const first = activeMarks(s);
+    expect(calls).toBe(2); // une zone pour le souligné, une pour la couleur
+    first.marks.underline = !first.marks.underline;
+    expect(activeMarks(s)).toEqual({ ...first, marks: { ...first.marks, underline: !first.marks.underline } });
+    cursorState(s);
+    expect(calls).toBe(2);
+    // Nouvel état (sélection changée) : recalcul.
+    activeMarks(s.update({ selection: { anchor: 0, head: 3 } }).state);
+    expect(calls).toBe(4);
   });
 });

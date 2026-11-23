@@ -398,12 +398,18 @@ html[data-motion="off"] *::after {
   padding-left: 14px !important;
   color: var(--text-2);
 }
+/* Pas de `gap` : chaque tampon de widget de CodeMirror (`img.cm-widgetBuffer`,
+   autour de la case) et chaque marque cachée (`**`, `[` en tête du texte) est
+   un élément flex de plus ; un `gap` décalait la case de 12 px et le texte de
+   24 px (60 px derrière un gras ou un lien). L'écart est porté par la case. */
 .cm-mode-rich .cm-md-task {
   font-size: 16px;
   padding: 7px 0 !important;
   display: flex;
   align-items: center;
-  gap: 12px;
+}
+.cm-mode-rich .cm-md-task > .cm-task {
+  margin-right: 12px;
 }
 .cm-mode-rich .cm-md-task-done {
   color: var(--muted);
