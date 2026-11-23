@@ -65,25 +65,40 @@ const LEAF_BLOCK = /^(Paragraph|ATXHeading\d|SetextHeading\d|TableCell|TableHead
 /** Élargissement maximal autour de la plage demandée (lignes), même dans un très long paragraphe. */
 const MAX_LINES = 40;
 
-/** Balise `<u>` / `<span …>` (ouvrante ou fermante) dans un texte. */
-const HTML_INLINE_TAG = /<\/?(u|span)[\s>]/i;
-const tagCache = new WeakMap<EditorState, Map<number, boolean>>();
+type Tag = { from: number; to: number; parent: number };
 
-/** Le bloc `[from, to]` contient-il une balise `<u>` / `<span>` (résultat mis en cache par état) ? */
-function hasHtmlTags(state: EditorState, from: number, to: number): boolean {
+/** Balise `<u>` / `<span …>` (ouvrante ou fermante) dans un texte. */
+const HTML_INLINE_TAG = /<\/?(?:u|span)\b[^<>]*>/gi;
+const tagCache = new WeakMap<EditorState, Map<number, Tag[]>>();
+
+/**
+ * Balises `<u>` / `<span>` d'un bloc feuille : repérées par un balayage du
+ * texte (pas de l'arbre : rapide même sur 5 000 lignes), confirmées dans
+ * l'arbre (`HTMLTag` : rien dans du code) ; mis en cache par état.
+ */
+function blockTags(state: EditorState, from: number, to: number): Tag[] {
   let per = tagCache.get(state);
   if (!per) tagCache.set(state, (per = new Map()));
   let hit = per.get(from);
-  if (hit === undefined) per.set(from, (hit = HTML_INLINE_TAG.test(state.doc.sliceString(from, to))));
+  if (hit) return hit;
+  hit = [];
+  const tree = syntaxTree(state);
+  for (const m of state.doc.sliceString(from, to).matchAll(HTML_INLINE_TAG)) {
+    const pos = from + m.index;
+    let n: SyntaxNode | null = tree.resolve(pos, 1);
+    while (n && n.name !== "HTMLTag" && n.from === pos) n = n.parent;
+    if (n?.name === "HTMLTag" && n.from === pos) hit.push({ from: n.from, to: n.to, parent: n.parent?.from ?? -1 });
+  }
+  per.set(from, hit);
   return hit;
 }
 
 /**
  * Bloc feuille (paragraphe, titre, cellule…) qui contient `pos`, borné à
- * `MAX_LINES` lignes de part et d'autre (sauf s'il contient des balises
- * `<u>` / `<span>` : entier, pour les apparier) ; hors bloc feuille : la ligne.
+ * `MAX_LINES` lignes de part et d'autre ; hors bloc feuille : la ligne.
+ * `block` : le bloc entier, quand il a été tronqué.
  */
-function leafBlock(state: EditorState, pos: number, side: -1 | 1) {
+function leafBlock(state: EditorState, pos: number, side: -1 | 1): { from: number; to: number; block?: { from: number; to: number } } {
   const doc = state.doc;
   let node: SyntaxNode | null = syntaxTree(state).resolve(pos, side);
   while (node && !LEAF_BLOCK.test(node.name)) node = node.parent;
@@ -91,34 +106,42 @@ function leafBlock(state: EditorState, pos: number, side: -1 | 1) {
   if (!node) return { from: line.from, to: line.to };
   const lo = doc.line(Math.max(1, line.number - MAX_LINES)).from;
   const hi = doc.line(Math.min(doc.lines, line.number + MAX_LINES)).to;
-  if ((node.from < lo || node.to > hi) && hasHtmlTags(state, node.from, node.to)) return { from: node.from, to: node.to };
-  return { from: Math.max(node.from, lo), to: Math.min(node.to, hi) };
+  const cut = node.from < lo || node.to > hi;
+  return { from: Math.max(node.from, lo), to: Math.min(node.to, hi), block: cut ? { from: node.from, to: node.to } : undefined };
 }
 
 const cache = new WeakMap<EditorState, Map<string, InlineEl[]>>();
 
 /**
  * Éléments en ligne qui touchent `[from, to]` (plage élargie aux blocs feuilles
- * qui la contiennent, bornée, pour apparier les balises HTML ; mis en cache
- * par état). Les images (`![…](…)`) n'en font pas partie : ce sont des blocs
- * (voir livePreview).
+ * qui la contiennent, bornée ; mis en cache par état). Bloc tronqué : ses
+ * balises `<u>` / `<span>` hors de la plage sont quand même appariées
+ * (repérées dans le texte, sans analyser tout le bloc). Les images (`![…](…)`)
+ * n'en font pas partie : ce sont des blocs (voir livePreview).
  */
 export function inlineElements(state: EditorState, from: number, to: number): InlineEl[] {
-  const a = Math.min(from, leafBlock(state, from, 1).from);
-  const b = Math.max(to, leafBlock(state, to, -1).to);
+  const la = leafBlock(state, from, 1);
+  const lb = leafBlock(state, to, -1);
+  const a = Math.min(from, la.from);
+  const b = Math.max(to, lb.to);
   let per = cache.get(state);
   if (!per) cache.set(state, (per = new Map()));
   const k = `${a}:${b}`;
   let hit = per.get(k);
-  if (!hit) per.set(k, (hit = scanInline(state, a, b)));
+  if (!hit) {
+    const extra: Tag[] = [];
+    if (la.block) extra.push(...blockTags(state, la.block.from, la.block.to));
+    if (lb.block && lb.block.from !== la.block?.from) extra.push(...blockTags(state, lb.block.from, lb.block.to));
+    per.set(k, (hit = scanInline(state, a, b, extra)));
+  }
   return hit;
 }
 
-function scanInline(state: EditorState, a: number, b: number): InlineEl[] {
+function scanInline(state: EditorState, a: number, b: number, extra: Tag[]): InlineEl[] {
   const doc = state.doc;
   const from = a;
   const out: InlineEl[] = [];
-  const tags: { from: number; to: number; parent: number }[] = [];
+  const tags: Tag[] = [];
   syntaxTree(state).iterate({
     from: Math.min(a, from),
     to: b,
@@ -170,6 +193,12 @@ function scanInline(state: EditorState, a: number, b: number): InlineEl[] {
       }
     },
   });
+  if (extra.length) {
+    // Balises de tout le bloc tronqué (hors plage comprises), sans doublon.
+    const seen = new Set(tags.map((t) => t.from));
+    for (const t of extra) if (!seen.has(t.from)) tags.push(t);
+    tags.sort((x, y) => x.from - y.from);
+  }
   // Balises `<u>` / `<span style="color:…">` : appariées dans le même bloc (pile par type).
   const stack: { type: "u" | "span"; from: number; to: number; parent: number; color?: string }[] = [];
   for (const t of tags) {
@@ -191,7 +220,9 @@ function scanInline(state: EditorState, a: number, b: number): InlineEl[] {
       }
     }
   }
-  return out.sort((x, y) => x.from - y.from || y.to - x.to);
+  // Balises lointaines : seules les paires qui touchent la plage sont gardées.
+  const near = extra.length ? out.filter((e) => e.to >= a && e.from <= b) : out;
+  return near.sort((x, y) => x.from - y.from || y.to - x.to);
 }
 
 /** Élément du type `kind` dont le contenu contient `[from, to]` (bornes incluses), le plus intérieur. */

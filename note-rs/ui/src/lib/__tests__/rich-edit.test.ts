@@ -10,6 +10,13 @@ import * as inlineModule from "../markdown/inline";
 import { inlineElements } from "../markdown/inline";
 import { insertPending, pendingAt } from "../markdown/richEdit";
 
+// jsdom n'a pas la géométrie des Range : CodeMirror mesure le texte dans un
+// requestAnimationFrame qui peut tomber pendant (ou juste après) un test chargé
+// (« textRange(...).getClientRects is not a function »). Rectangles vides.
+const RangeProto = Range.prototype as Partial<Range>;
+RangeProto.getClientRects ??= () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
+RangeProto.getBoundingClientRect ??= () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON: () => ({}) }) as DOMRect;
+
 const editors: MarkdownEditor[] = [];
 afterEach(() => {
   editors.splice(0).forEach((e) => e.destroy());
@@ -887,5 +894,95 @@ describe("finition après relecture de 11ad619 (points 1 à 12)", () => {
     at(view, 1);
     at(view, doc.indexOf("spec") + 1);
     expect(document.activeElement).toBe(view.contentDOM);
+  });
+});
+
+describe("dernière passe après relecture de e99ac72", () => {
+  const RED = '<span style="color:red">';
+  const BLUE = '<span style="color:blue">';
+  const sel = (view: EditorView, text: string, a: string, b: string) => at(view, text.indexOf(a), text.indexOf(b) + b.length);
+
+  it("1 : couleur retirée en entier (couches imbriquées) ; partie d'un span : fermé / rouvert ; span sur deux lignes", () => {
+    const n = make(`${RED}${BLUE}a</span></span>\nb`);
+    at(n.view, 0, n.view.state.doc.length);
+    n.ed.color(null);
+    expect(n.ed.text).toBe("a\nb");
+
+    const p = make(`${RED}abcdef</span>`);
+    sel(p.view, p.ed.text, "cd", "cd");
+    p.ed.color("blue");
+    expect(p.ed.text).toBe(`${RED}ab</span>${BLUE}cd</span>${RED}ef</span>`);
+    const q = make(`${RED}abcdef</span>`);
+    sel(q.view, q.ed.text, "cd", "cd");
+    q.ed.color(null);
+    expect(q.ed.text).toBe(`${RED}ab</span>cd${RED}ef</span>`);
+    expect(q.ed.cursorState().color).toBeNull();
+
+    const l = make(`${RED}ab\ncd</span>`);
+    sel(l.view, l.ed.text, "b\nc", "b\nc");
+    l.ed.color(null);
+    expect(l.ed.text).toBe(`${RED}a</span>b\nc${RED}d</span>`);
+    const m = make(`${RED}ab\r\ncd</span>`);
+    sel(m.view, m.ed.lfText, "b\nc", "b\nc");
+    m.ed.color("blue");
+    expect(m.ed.text).toBe(`${RED}a</span>${BLUE}b</span>\r\n${BLUE}c</span>${RED}d</span>`);
+  });
+
+  it("2 : souligné retiré sur une partie (fermé / rouvert), sur une ligne ou plusieurs", () => {
+    const a = make("<u>abcd</u>");
+    sel(a.view, a.ed.text, "b", "c");
+    a.ed.format("underline");
+    expect(a.ed.text).toBe("<u>a</u>bc<u>d</u>");
+    const b = make("<u>ab\ncd</u>");
+    sel(b.view, b.ed.text, "b", "c");
+    b.ed.format("underline");
+    expect(b.ed.text).toBe("<u>a</u>b\nc<u>d</u>");
+    const c = make("<u>abc</u>\n<u>def</u>");
+    sel(c.view, c.ed.text, "b", "e");
+    c.ed.format("underline");
+    expect(c.ed.text).toBe("<u>a</u>bc\nde<u>f</u>");
+  });
+
+  it("5 : Setext dans une citation, en-tête ---, saut de ligne dur, _ entre deux lettres, clôture de code préfixée", () => {
+    const s = make("> Titre\n> ===\n\nfin");
+    at(s.view, 3);
+    s.ed.block("h2");
+    expect(s.ed.text).toBe("## Titre\n\nfin");
+    const f = make("---\ntitle: x\n---\n\ntexte");
+    at(f.view, 0, f.view.state.doc.length);
+    f.ed.format("bold");
+    expect(f.ed.text).toBe("---\ntitle: x\n---\n\n**texte**");
+    const BS = "\\";
+    const h = make(`ab${BS}\ncd`); // saut de ligne dur
+    at(h.view, 0, h.view.state.doc.length);
+    h.ed.format("bold");
+    expect(h.ed.text).toBe(`**ab**${BS}\n**cd**`);
+    const u = make("a ");
+    at(u.view, 2);
+    u.ed.format("bold");
+    type(u.view, "x_y");
+    expect(u.ed.text).toBe("a **x_y**");
+    const r = make("> ```\n> x");
+    at(r.view, r.ed.text.length);
+    r.ed.rule();
+    expect(r.ed.text).toBe("> ```\n> x\n> ```\n\n---\n");
+    const li = make("- ```\n  x");
+    at(li.view, li.ed.text.length);
+    li.ed.rule();
+    expect(li.ed.text).toBe("- ```\n  x\n  ```\n\n---\n");
+  });
+
+  it("5 : échappements déjà dans le fichier : barre oblique cachée, rien réécrit ; Suppr l'efface avec le caractère ; \\ littéral", () => {
+    const doc = String.raw`a \* b \\ c`;
+    const { ed, view, changes } = make(doc);
+    view.focus();
+    for (let p = 0; p <= ed.text.length; p++) at(view, p);
+    expect(shown(view)).toBe(String.raw`a * b \ c`);
+    expect(ed.text).toBe(doc);
+    expect(changes).toEqual([]);
+    const d = make(String.raw`a\*b`);
+    at(d.view, 1);
+    key(d.view, "Delete");
+    expect(d.ed.text).toBe("ab");
   });
 });

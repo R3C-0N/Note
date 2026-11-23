@@ -84,6 +84,21 @@ export function pendingAt(state: EditorState): PendingFmt[] {
  * casseraient les marques écrites autour (`***`) ou en ouvriraient d'autres.
  */
 const MARK_CHARS = /[*_~=`\\<>[\]|!#]/g;
+const WORD = /[\p{L}\p{N}]/u;
+
+/**
+ * `text` avec ses caractères de marque échappés ; `_` entre deux lettres reste
+ * tel quel (il n'ouvre ni ne ferme rien : `snake_case`). `before` / `after` :
+ * caractères voisins du texte écrit.
+ */
+function escapeMarks(text: string, before: string, after: string): string {
+  return text.replace(MARK_CHARS, (c, i: number) => {
+    const l = i > 0 ? text[i - 1] : before;
+    const r = i + 1 < text.length ? text[i + 1] : after;
+    return c === "_" && WORD.test(l) && WORD.test(r) ? c : "\\" + c;
+  });
+}
+
 /** Formats au contenu littéral (pas d'échappement possible) et caractères qui en sortiraient. */
 const LITERAL_STOP: Partial<Record<InlineKind, RegExp>> = { code: /`/, wikilink: /[[\]|]/ };
 
@@ -92,7 +107,8 @@ const LITERAL_STOP: Partial<Record<InlineKind, RegExp>> = { code: /`/, wikilink:
  * l'`inputHandler` (et les tests) ; `false` : rien en attente, frappe normale.
  *
  * Règle des caractères de marque (`MARK_CHARS`) : ils sont échappés (`\*`,
- * `\#`…, barre oblique cachée en mode riche) et le format est gardé. Exception
+ * `\#`…, barre oblique cachée en mode riche ; pas `_` entre deux lettres) et
+ * le format est gardé. Exception
  * de CommonMark : gras, italique, barré, surligné en attente collés à une
  * lettre (`ab|`) ne peuvent pas commencer par une ponctuation : celle-ci est
  * écrite (échappée si besoin) avant les marques et l'attente continue. Dans du
@@ -120,13 +136,13 @@ export function insertPending(view: EditorView, from: number, to: number, text: 
     const lead = /^[\p{P}\p{S}]+/u.exec(text)?.[0];
     const prev = state.doc.sliceString(Math.max(0, from - 1), from);
     if (lead && !p.rejoin && !p.fmts.some((f) => f.remove) && p.fmts.some((f) => SPACE_SENSITIVE.has(f.kind)) && /[\p{L}\p{N}]/u.test(prev)) {
-      const ins = lead.replace(MARK_CHARS, "\\$&");
+      const ins = escapeMarks(lead, prev, text.slice(lead.length, lead.length + 1));
       view.dispatch({ ...base, changes: { from, insert: ins }, selection: { anchor: from + ins.length }, effects: setPending.of({ ...p, pos: from + ins.length }) });
       const rest = text.slice(lead.length);
       if (rest) insertPending(view, from + ins.length, from + ins.length, rest);
       return true;
     }
-    text = text.replace(MARK_CHARS, "\\$&");
+    text = escapeMarks(text, "", "");
   }
   if (p.rejoin) {
     const { from: a, to: b } = p.rejoin;

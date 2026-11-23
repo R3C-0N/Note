@@ -1,3 +1,4 @@
+import { ensureSyntaxTree } from "@codemirror/language";
 import { EditorState, type TransactionSpec } from "@codemirror/state";
 import { GFM, parser as base } from "@lezer/markdown";
 import { describe, expect, it } from "vitest";
@@ -12,7 +13,10 @@ const names = (text: string) => {
 };
 
 const sel = (doc: string, from: number, to = from) => EditorState.create({ doc, selection: { anchor: from, head: to } });
-const apply = (s: EditorState, spec: TransactionSpec) => s.update(spec).state;
+// Analyse complète : sous charge (tests en parallèle), l'analyse initiale bornée
+// dans le temps peut s'arrêter avant la fin du document (blockAt… instables).
+const parsed = (s: EditorState) => (ensureSyntaxTree(s, s.doc.length, 10_000) ? s.update({}).state : s);
+const apply = (s: EditorState, spec: TransactionSpec) => parsed(s.update(spec).state);
 
 describe("syntaxe : liens wiki et surlignage", () => {
   it("reconnaît [[Titre]] et [[Titre|alias]]", () => {
@@ -86,11 +90,11 @@ import { inlineElements } from "../markdown/inline";
 import { pendingField, pendingAt } from "../markdown/richEdit";
 
 const md = (doc: string, from: number, to = from, rich = true) =>
-  EditorState.create({
+  parsed(EditorState.create({
     doc,
     selection: { anchor: from, head: to },
     extensions: [markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight] }), ...(rich ? [pendingField] : [])],
-  });
+  }));
 
 describe("blocs : blockAt, listAt, setBlock", () => {
   const DOC = "# Un\n## Deux\n#### Quatre\n> cite\ntexte\n- puce\n1. num\n- [ ] tâche\n```\ncode\n```";
@@ -219,5 +223,35 @@ describe("formats en attente et état au curseur", () => {
     const sel = md(doc, doc.indexOf("gras"), doc.indexOf("gras") + 4);
     expect(cursorState(sel)).toMatchObject({ empty: false });
     expect(cursorState(sel).marks.bold).toBe(true);
+  });
+});
+
+describe("coût de inlineElements dans un très long paragraphe (balises HTML)", () => {
+  const lines = Array.from({ length: 5000 }, (_, i) => `ligne **${i}**`);
+  const plain = lines.join("\n");
+  const tagged = ["<u>debut", ...lines, "fin</u>"].join("\n");
+  /** Durée moyenne d'un appel sur des états neufs (le cache est par état). */
+  function cost(doc: string) {
+    let s = md(doc, 0);
+    const pos = doc.indexOf("ligne **2500**") + 3;
+    let total = 0;
+    for (let i = 0; i < 12; i++) {
+      s = apply(s, { changes: { from: pos, insert: "x" } });
+      const t0 = performance.now();
+      inlineElements(s, pos, pos);
+      if (i >= 2) total += performance.now() - t0;
+    }
+    return { s, pos, ms: total / 10 };
+  }
+
+  it("balises appariées sans analyser tout le bloc : éléments bornés, coût proche du cas sans balise", () => {
+    const t = cost(tagged);
+    const els = inlineElements(t.s, t.pos, t.pos);
+    expect(els.some((e) => e.kind === "underline" && e.from === 0)).toBe(true);
+    expect(els.filter((e) => e.kind === "bold").length).toBeLessThan(200);
+    const p = cost(plain);
+    expect(inlineElements(p.s, p.pos, p.pos).some((e) => e.kind === "underline")).toBe(false);
+    // Large marge (machine chargée) : avant, ~6 à 15 fois plus cher qu'un bloc sans balise.
+    expect(t.ms).toBeLessThan(p.ms * 4 + 3);
   });
 });

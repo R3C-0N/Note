@@ -8,6 +8,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { type EditorOptions, MarkdownEditor, dropPos, insertLinks, trackPos } from "../markdown/editor";
 import { buildRichDecorations } from "../markdown/livePreview";
 
+// jsdom n'a pas la géométrie des Range : CodeMirror mesure le texte dans un
+// requestAnimationFrame qui peut tomber pendant (ou juste après) un test chargé
+// (« textRange(...).getClientRects is not a function »). Rectangles vides.
+const RangeProto = Range.prototype as Partial<Range>;
+RangeProto.getClientRects ??= () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
+RangeProto.getBoundingClientRect ??= () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON: () => ({}) }) as DOMRect;
+
 const editors: MarkdownEditor[] = [];
 afterEach(() => {
   editors.splice(0).forEach((e) => e.destroy());

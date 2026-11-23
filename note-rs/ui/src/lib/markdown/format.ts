@@ -62,6 +62,21 @@ export function toggleInline(state: EditorState, fmt: InlineFormat): Transaction
         if (inO && outC && a + open.length <= b) return [io, c];
         return null;
       };
+      if (fmt === "underline") {
+        // Balises HTML : retirées (fermées / rouvertes) si chaque segment est déjà souligné.
+        const els = inlineElements(state, r.from, r.to).filter((e) => e.kind === "underline");
+        const snapped = segs.map((s) => snapIn(s, els));
+        const u = unwrapHtml(doc, els, snapped);
+        const list: Change[] =
+          snapped.length && u.covered.every(Boolean)
+            ? [...u.left, ...u.right]
+            : snapped.filter((_, i) => !u.covered[i]).flatMap(([a, b]) => [
+                { from: a, insert: open },
+                { from: b, insert: close },
+              ]);
+        const set = state.changes(list);
+        return { changes: list, range: EditorSelection.range(set.mapPos(r.from, -1), set.mapPos(r.to, 1)) };
+      }
       const all = segs.length > 0 && segs.every((s) => marksOf(s) !== null);
       const list = all
         ? segs.flatMap((s) => marksOf(s)!)
@@ -90,6 +105,16 @@ export function toggleInline(state: EditorState, fmt: InlineFormat): Transaction
         changes: { from: r.from, to: r.to, insert: inner.slice(open.length, inner.length - close.length) },
         range: EditorSelection.range(r.from, r.to - open.length - close.length),
       };
+    }
+    if (fmt === "underline" && !r.empty) {
+      // Partie d'un texte déjà souligné : fermé avant, rouvert après (`<u>a</u>bc<u>d</u>`).
+      const els = inlineElements(state, r.from, r.to).filter((e) => e.kind === "underline");
+      const seg = snapIn([r.from, r.to], els);
+      const u = unwrapHtml(doc, els, [seg]);
+      if (u.covered[0]) {
+        const set = state.changes([...u.left, ...u.right]);
+        return { changes: set, range: EditorSelection.range(set.mapPos(r.from, 1), set.mapPos(r.to, -1)) };
+      }
     }
     return {
       changes: [
@@ -146,21 +171,36 @@ function spansBlocks(state: EditorState, from: number, to: number): boolean {
  * Contenu de chaque ligne de `[from, to]` : après le préfixe de bloc, sans les
  * espaces de bord ; seules les lignes de texte en ligne (paragraphe, titre,
  * tâche) comptent : lignes vides, blocs de code, soulignements Setext,
- * séparateurs, tableaux, blocs HTML exclus.
+ * séparateurs, tableaux, blocs HTML, en-tête `---` … `---` exclus. Une barre
+ * oblique finale non échappée (saut de ligne dur `texte\`) reste hors du
+ * segment : elle échapperait la marque fermante.
  */
 export function contentSegments(state: EditorState, from: number, to: number): [number, number][] {
   const doc = state.doc;
   const out: [number, number][] = [];
-  for (let n = doc.lineAt(from).number; n <= doc.lineAt(to).number; n++) {
+  const front = frontMatterEnd(state);
+  for (let n = Math.max(doc.lineAt(from).number, front + 1); n <= doc.lineAt(to).number; n++) {
     const line = doc.line(n);
     if (inCode(state, line.from) || inCode(state, Math.max(line.from, line.to - 1))) continue;
     let a = Math.max(from, linePrefix(state, line).end);
     let b = Math.min(to, line.to);
     while (a < b && /\s/.test(doc.sliceString(a, a + 1))) a++;
     while (b > a && /\s/.test(doc.sliceString(b - 1, b))) b--;
+    if (/(^|[^\\])(\\\\)*\\$/.test(doc.sliceString(a, b))) b--;
     if (b > a && isTextLine(state, n, a)) out.push([a, b]);
   }
   return out;
+}
+
+/** Dernière ligne d'un en-tête de métadonnées (`---` en ligne 1 … `---` ou `...`), 0 sans en-tête. */
+function frontMatterEnd(state: EditorState): number {
+  const doc = state.doc;
+  if (doc.lines < 2 || doc.line(1).text.trimEnd() !== "---") return 0;
+  for (let n = 2; n <= Math.min(doc.lines, 200); n++) {
+    const t = doc.line(n).text.trimEnd();
+    if (t === "---" || t === "...") return n;
+  }
+  return 0;
 }
 
 /** La ligne `n` porte-t-elle du texte en ligne à `pos` (paragraphe, titre, tâche) ? */
@@ -224,7 +264,7 @@ function inCode(state: EditorState, pos: number): boolean {
 export function blockAt(state: EditorState, pos = state.selection.main.head): BlockKind {
   const line = state.doc.lineAt(pos);
   if (inCode(state, line.from) || inCode(state, Math.max(line.from, line.to - 1))) return "code";
-  const setext = setextAt(state, line.from);
+  const setext = setextAt(state, linePrefix(state, line).end);
   if (setext) return setext.level === 1 ? "h1" : "h2";
   const pre = linePrefix(state, line);
   const h = pre.segs.find((s) => s.kind === "heading");
@@ -257,7 +297,7 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
   // Soulignement Setext (`===`, `---`) sélectionné : c'est le titre au-dessus qui est converti.
   const mapped = new Set<number>();
   for (const n of nums) {
-    const setext = setextAt(state, doc.line(n).from);
+    const setext = setextAt(state, linePrefix(state, doc.line(n)).end);
     const under = setext ? doc.lineAt(setext.to).number : -1;
     if (setext && under === n) {
       for (let k = doc.lineAt(setext.from).number; k < under; k++) mapped.add(k);
@@ -302,7 +342,7 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
         if (prefix) changes.push({ from: line.from, insert: prefix });
         continue;
       }
-      const setext = setextAt(state, line.from);
+      const setext = setextAt(state, linePrefix(state, line).end);
       if (setext) {
         // Titre Setext : son soulignement (`===`, `---`) part, le préfixe le remplace.
         const under = doc.lineAt(setext.to);
@@ -348,7 +388,12 @@ export function insertRule(state: EditorState): TransactionSpec {
       line = doc.lineAt(n.to);
       if (n.name === "CodeBlock" && line.text.trim() === "" && line.number > 1) line = doc.line(line.number - 1);
       const f = n.name === "FencedCode" ? fencedCodeAt(state, n.from) : null;
-      if (f && !f.closeLine) close = /^\s*(`{3,}|~{3,})/.exec(f.openLine.text)?.[1] ?? "```";
+      if (f && !f.closeLine) {
+        // Clôture au même niveau que l'ouverture : préfixe de citation gardé,
+        // marque de liste remplacée par des espaces (`- ```` ⇒ `  ````).
+        const m = /^(.*?)(`{3,}|~{3,})/.exec(f.openLine.text);
+        close = m ? m[1].replace(/([-*+]|\d{1,9}[.)])(?=\s)/g, (s) => " ".repeat(s.length)) + m[2] : "```";
+      }
       break;
     }
   }
@@ -399,46 +444,74 @@ export function setColor(state: EditorState, color: string | null): TransactionS
     return { effects: setPending.of({ pos: r.head, fmts: [...rest, { kind: "color", open: colorOpen(color), close: COLOR_CLOSE }] }) };
   }
   const els = inlineElements(state, r.from, r.to).filter((e) => e.kind === "color");
-  const changes: { from: number; to?: number; insert?: string }[] = [];
-  const done = new Set<InlineEl>();
-  const drop = (e: InlineEl) => {
-    if (done.has(e)) return;
-    done.add(e);
-    changes.push({ from: e.open[0], to: e.open[1] }, { from: e.close[0], to: e.close[1] });
-  };
   // Plusieurs lignes ou préfixe sélectionné : une balise par ligne, après le préfixe.
-  const segs: [number, number][] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
-  for (let [a, b] of segs) {
-    // Bornes ramenées dans les balises de couleur qui entourent le segment
-    // (sélection qui les englobe, ou qui finit après une balise fermante).
-    for (let again = true; again; ) {
-      again = false;
-      for (const e of els) {
-        const a2 = a === e.open[0] ? e.open[1] : a;
-        const b2 = b === e.close[1] ? e.close[0] : b;
-        if ((a2 !== a || b2 !== b) && e.open[1] <= a2 && b2 <= e.close[0] && a2 <= b2) {
-          [a, b] = [a2, b2];
-          again = true;
-        }
-      }
-    }
-    // Même texte déjà coloré : on change (ou retire) sa couleur ; couleurs à
-    // l'intérieur du segment : remplacées par la nouvelle.
-    const same = els.filter((e) => e.open[1] === a && e.close[0] === b);
-    for (const e of els) if (e.from >= a && e.to <= b) drop(e);
-    if (color === null) same.forEach(drop);
-    else if (same.length) {
-      const [keep, ...rest] = same;
-      if (!done.has(keep)) {
-        done.add(keep);
-        changes.push({ from: keep.open[0], to: keep.open[1], insert: colorOpen(color) });
-      }
-      rest.forEach(drop);
-    } else if (b > a) changes.push({ from: a, insert: colorOpen(color) }, { from: b, insert: COLOR_CLOSE });
-  }
+  const segs = (spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to] as Seg]).map((s) => snapIn(s, els));
+  // Toutes les couleurs qui touchent la sélection en sont retirées (fermées /
+  // rouvertes autour d'une partie), puis la nouvelle couleur entoure chaque segment.
+  const { left, right } = unwrapHtml(doc, els, segs);
+  const wraps: Change[] = color === null ? [] : segs.filter(([a, b]) => b > a).flatMap(([a, b]) => [
+    { from: a, insert: colorOpen(color) },
+    { from: b, insert: COLOR_CLOSE },
+  ]);
+  const changes = [...left, ...wraps, ...right];
   if (!changes.length) return {};
   const set = state.changes(changes);
   return { changes: set, selection: EditorSelection.range(set.mapPos(r.from, 1), set.mapPos(r.to, -1)) };
+}
+
+type Seg = [number, number];
+type Change = { from: number; to?: number; insert?: string };
+
+/** Bornes du segment ramenées dans les balises des éléments `els` qui l'entourent (sélection qui les englobe). */
+function snapIn([a, b]: Seg, els: InlineEl[]): Seg {
+  for (let again = true; again; ) {
+    again = false;
+    for (const e of els) {
+      const a2 = a === e.open[0] ? e.open[1] : a;
+      const b2 = b === e.close[1] ? e.close[0] : b;
+      if ((a2 !== a || b2 !== b) && e.open[1] <= a2 && b2 <= e.close[0] && a2 <= b2) {
+        [a, b] = [a2, b2];
+        again = true;
+      }
+    }
+  }
+  return [a, b];
+}
+
+/** Rien de visible entre `from` et `to` : seulement des balises HTML. */
+const onlyTags = (doc: EditorState["doc"], from: number, to: number) => /^(<[^<>]*>)*$/.test(doc.sliceString(from, to));
+
+/**
+ * Retire les éléments HTML `els` (`<u>`, `<span>`) des segments : élément
+ * entièrement dans un segment ⇒ balises retirées ; élément qui couvre une
+ * partie ⇒ fermé avant elle et rouvert après (balise retirée si la partie
+ * touche son bord). `left` : changements au début des parties (avant une
+ * nouvelle balise ouvrante), `right` : à leur fin. `covered[i]` : le segment
+ * `i` est entièrement dans au moins un élément.
+ */
+function unwrapHtml(doc: EditorState["doc"], els: InlineEl[], segs: Seg[]): { left: Change[]; right: Change[]; covered: boolean[] } {
+  const left: Change[] = [];
+  const right: Change[] = [];
+  const covered = segs.map(() => false);
+  for (const e of els) {
+    if (segs.some(([a, b]) => e.from >= a && e.to <= b)) {
+      left.push({ from: e.open[0], to: e.open[1] });
+      right.push({ from: e.close[0], to: e.close[1] });
+      continue;
+    }
+    let A = Infinity;
+    let B = -Infinity;
+    segs.forEach(([a, b], i) => {
+      if (e.open[1] >= b || e.close[0] <= a) return;
+      if (e.open[1] <= a && b <= e.close[0]) covered[i] = true;
+      A = Math.min(A, Math.max(a, e.open[1]));
+      B = Math.max(B, Math.min(b, e.close[0]));
+    });
+    if (A > B) continue;
+    left.push(onlyTags(doc, e.open[1], A) ? { from: e.open[0], to: e.open[1] } : { from: A, insert: doc.sliceString(...e.close) });
+    right.push(onlyTags(doc, B, e.close[0]) ? { from: e.close[0], to: e.close[1] } : { from: B, insert: doc.sliceString(...e.open) });
+  }
+  return { left, right, covered };
 }
 
 /** État de mise en forme au curseur (ou sur la sélection) : publié à la barre d'outils. */
