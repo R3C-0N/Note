@@ -17,12 +17,18 @@
     const w = win;
     let unlisten: (() => void) | null = null;
     let gone = false;
+    let raf = 0;
     const sync = () => void w.isMaximized().then((m) => (maximized = m), () => {});
+    // Un seul appel par image : un redimensionnement à la souris émet des dizaines d'évènements.
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(() => ((raf = 0), sync()));
+    };
     sync();
     // Agrandie / restaurée par double-clic, Win+Flèche ou Snap : l'icône suit.
-    void w.onResized(sync).then((u) => (gone ? u() : (unlisten = u)), () => {});
+    void w.onResized(schedule).then((u) => (gone ? u() : (unlisten = u)), () => {});
     return () => {
       gone = true;
+      cancelAnimationFrame(raf);
       unlisten?.();
     };
   });

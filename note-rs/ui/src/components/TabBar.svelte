@@ -15,7 +15,6 @@
   // (motionReduced : réglage « Jamais », ou « Système » + mouvement réduit), ni lors
   // d'un changement de masse (chargement de session, changement d'espace).
   import { untrack } from "svelte";
-  import type { TabState } from "$bindings";
   import { app, motionReduced } from "../lib/app.svelte";
   import PageIcon from "./PageIcon.svelte";
   import Svg from "./Svg.svelte";
@@ -30,49 +29,78 @@
     | { ghost: false; key: string; pageId: string; index: number }
     | { ghost: true; key: string; pageId: string; width: number };
 
-  /** Clé stable d'un onglet : sa page (et son rang si la page est ouverte deux fois). */
-  function keysOf(tabs: TabState[]): string[] {
-    const seen = new Map<string, number>();
-    return tabs.map((t) => {
-      const n = seen.get(t.pageId) ?? 0;
-      seen.set(t.pageId, n + 1);
-      return n ? `${t.pageId}#${n}` : t.pageId;
-    });
+  // Clé stable par onglet. `TabState` n'a pas d'identifiant (seulement pageId + panes)
+  // et une même page peut être ouverte deux fois : on aligne la nouvelle liste de pages
+  // sur la précédente (un retrait ou un ajout unique est repéré à sa position ; même
+  // longueur = mêmes onglets, page remplacée sur place) ; sinon, nouvelles clés.
+  let seq = 0;
+  let memo: { pages: string[]; ids: number[] } = { pages: [], ids: [] };
+
+  function align(prev: { pages: string[]; ids: number[] }, pages: string[]): number[] {
+    const p = prev.pages;
+    const n = pages.length;
+    if (n === p.length) return prev.ids.slice();
+    if (n === p.length - 1) {
+      let i = 0;
+      while (i < n && pages[i] === p[i]) i++;
+      if (pages.slice(i).every((x, j) => x === p[i + 1 + j])) return [...prev.ids.slice(0, i), ...prev.ids.slice(i + 1)];
+    } else if (n === p.length + 1) {
+      let i = 0;
+      while (i < p.length && pages[i] === p[i]) i++;
+      if (p.slice(i).every((x, j) => x === pages[i + 1 + j])) return [...prev.ids.slice(0, i), ++seq, ...prev.ids.slice(i)];
+    }
+    return pages.map(() => ++seq);
   }
+
+  const keys = $derived.by(() => {
+    const pages = app.tabs.tabs.map((t) => t.pageId);
+    const ids = align(memo, pages);
+    memo = { pages, ids };
+    return ids.map((id) => `t${id}`);
+  });
 
   let bar = $state<HTMLElement | null>(null);
   let ind = $state<HTMLElement | null>(null);
   let ghosts = $state<Ghost[]>([]);
   let entering = $state<string[]>([]);
   let prevKeys: string[] | null = null;
+  let prevPage = new Map<string, string>();
   let ghostSeq = 0;
+  const timers = new Set<ReturnType<typeof setTimeout>>();
 
-  const keys = $derived(keysOf(app.tabs.tabs));
+  function later(fn: () => void, ms: number) {
+    const t = setTimeout(() => {
+      timers.delete(t);
+      fn();
+    }, ms);
+    timers.add(t);
+  }
 
   // Avant la mise à jour du DOM : l'onglet fermé est encore là, on mesure sa largeur.
   $effect.pre(() => {
     const now = keys;
     untrack(() => {
       const before = prevKeys;
+      const pageOf = prevPage;
       prevKeys = now;
-      if (ghosts.some((g) => now.includes(g.key))) ghosts = ghosts.filter((g) => !now.includes(g.key)); // rouvert entre-temps
-      if (!before || motionReduced()) return;
+      prevPage = new Map(now.map((k, i) => [k, app.tabs.tabs[i]?.pageId ?? ""]));
+      // Pas d'animation au premier affichage ni au chargement d'une session (0 → n onglets).
+      if (!before || before.length === 0 || motionReduced()) return;
       const removed = before.filter((k) => !now.includes(k));
       const added = now.filter((k) => !before.includes(k));
       if (removed.length + added.length !== 1) return; // changement de masse : pas d'animation
       if (added.length) {
         const k = added[0];
         entering = [...entering, k];
-        setTimeout(() => (entering = entering.filter((x) => x !== k)), IN_MS);
+        later(() => (entering = entering.filter((x) => x !== k)), IN_MS);
         return;
       }
       const k = removed[0];
       const at = before.indexOf(k);
-      const el = bar?.querySelector<HTMLElement>(`[data-key="${CSS.escape(k)}"]`);
+      const el = bar?.querySelector<HTMLElement>(`[data-key="${k}"]`);
       const id = ++ghostSeq;
-      const pageId = k.replace(/#\d+$/, "");
-      ghosts = [...ghosts, { id, key: k, pageId, after: at > 0 ? before[at - 1] : null, width: el?.offsetWidth ?? 240 }];
-      setTimeout(() => (ghosts = ghosts.filter((g) => g.id !== id)), OUT_MS);
+      ghosts = [...ghosts, { id, key: k, pageId: pageOf.get(k) ?? "", after: at > 0 ? before[at - 1] : null, width: el?.offsetWidth ?? 240 }];
+      later(() => (ghosts = ghosts.filter((g) => g.id !== id)), OUT_MS);
     });
   });
 
@@ -97,19 +125,20 @@
     return out;
   });
 
-  // --- Indicateur glissant -----------------------------------------------------
+  // --- Indicateur glissant et défilement -----------------------------------------
   let indInit = false;
   let raf = 0;
 
-  function syncInd() {
+  /** Place l'indicateur sous l'onglet actif ; `snap` : sans glisser. */
+  function syncInd(snap = false) {
     if (!ind || !bar) return;
     const a = bar.querySelector<HTMLElement>(".tab.active");
     if (!a) {
       ind.style.opacity = "0";
       return;
     }
-    // Première apparition (ou animations coupées) : se placer sans glisser.
-    const snap = !indInit || ind.style.opacity === "0" || motionReduced();
+    // Première apparition, recalage (redimensionnement) ou animations coupées : sans glisser.
+    snap ||= !indInit || ind.style.opacity === "0" || motionReduced();
     if (snap) ind.style.transition = "none";
     ind.style.width = `${a.offsetWidth}px`;
     ind.style.height = `${a.offsetHeight}px`;
@@ -122,12 +151,18 @@
     }
   }
 
+  /** Fait défiler la barre pour que l'onglet actif soit entièrement visible. */
+  function revealActive() {
+    bar?.querySelector<HTMLElement>(".tab.active")?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+
   /** Suit l'onglet actif image par image pendant `ms` (largeurs animées par tabIn/tabOut). */
   function runInd(ms: number) {
     cancelAnimationFrame(raf);
     const end = performance.now() + ms;
     const frame = () => {
       syncInd();
+      revealActive();
       if (performance.now() < end) raf = requestAnimationFrame(frame);
     };
     frame();
@@ -142,53 +177,67 @@
   });
 
   // Fenêtre redimensionnée (onglets rétrécis) : se recaler sans glisser.
+  // Molette verticale ⇒ défilement horizontal des onglets.
   $effect(() => {
-    if (!bar) return;
-    const ro = new ResizeObserver(() => syncInd());
-    ro.observe(bar);
+    const el = bar;
+    if (!el) return;
+    const ro = new ResizeObserver(() => syncInd(true));
+    ro.observe(el);
+    const wheel = (e: WheelEvent) => {
+      if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY) || el.scrollWidth <= el.clientWidth) return;
+      e.preventDefault();
+      el.scrollLeft += e.deltaY;
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
     return () => {
       ro.disconnect();
+      el.removeEventListener("wheel", wheel);
       cancelAnimationFrame(raf);
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
     };
   });
 </script>
 
 <header class="titlebar" data-tauri-drag-region="deep">
-  <div role="tablist" aria-label="Pages ouvertes" class="bar" data-testid="tabbar" bind:this={bar}>
-    <div class="ind" aria-hidden="true" bind:this={ind}></div>
-    {#each items as it (it.key)}
-      {@const m = app.shownMeta(it.pageId)}
-      {#if it.ghost}
-        <!-- Onglet en cours de fermeture : inerte, sans rôle (absent de l'arbre d'accessibilité). -->
-        <div class="tab out" aria-hidden="true" inert style:--w="{it.width}px">
-          <span class="u lbl">
-            <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} /></span>
-            <span class="ell">{m?.title ?? "…"}</span>
-          </span>
-          <span class="u x"><Svg name="tab-close" size={16} color="var(--muted)" /></span>
-        </div>
-      {:else}
-        {@const i = it.index}
-        {@const active = i === app.tabs.active}
-        <div
-          class="tab"
-          class:active
-          class:in={entering.includes(it.key)}
-          role="presentation"
-          data-key={it.key}
-          data-tauri-drag-region="false"
-          onauxclick={(e) => e.button === 1 && app.closeTab(i)}
-        >
-          <button type="button" role="tab" aria-selected={active} class="u lbl" title={m?.title} onclick={() => app.activateTab(i)}>
-            <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} /></span>
-            <span class="ell">{m?.title ?? "…"}</span>
-          </button>
-          <button type="button" class="u x" aria-label="Fermer {m?.title ?? 'l’onglet'}" title="Fermer (Ctrl+W)" onclick={() => app.closeTab(i)}>
-            <Svg name="tab-close" size={16} color="var(--muted)" />
-          </button>
-        </div>
-      {/if}
-    {/each}
+  <div class="tabs">
+    <div role="tablist" aria-label="Pages ouvertes" class="bar" data-testid="tabbar" bind:this={bar}>
+      <div class="ind" aria-hidden="true" bind:this={ind}></div>
+      {#each items as it (it.key)}
+        {@const m = app.shownMeta(it.pageId)}
+        {#if it.ghost}
+          <!-- Onglet en cours de fermeture : inerte, sans rôle (absent de l'arbre d'accessibilité). -->
+          <div class="tab out" aria-hidden="true" inert style:--w="{it.width}px">
+            <span class="u lbl">
+              <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} /></span>
+              <span class="ell">{m?.title ?? "…"}</span>
+            </span>
+            <span class="u x"><Svg name="tab-close" size={16} color="var(--muted)" /></span>
+          </div>
+        {:else}
+          {@const i = it.index}
+          {@const active = i === app.tabs.active}
+          <div
+            class="tab"
+            class:active
+            class:in={entering.includes(it.key)}
+            role="presentation"
+            data-key={it.key}
+            data-tauri-drag-region="false"
+            onauxclick={(e) => e.button === 1 && app.closeTab(i)}
+          >
+            <button type="button" role="tab" aria-selected={active} class="u lbl" title={m?.title} onclick={() => app.activateTab(i)}>
+              <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} /></span>
+              <span class="ell">{m?.title ?? "…"}</span>
+            </button>
+            <button type="button" class="u x" aria-label="Fermer {m?.title ?? 'l’onglet'}" title="Fermer (Ctrl+W)" onclick={() => app.closeTab(i)}>
+              <Svg name="tab-close" size={16} color="var(--muted)" />
+            </button>
+          </div>
+        {/if}
+      {/each}
+    </div>
+    <!-- Hors de la zone qui défile : toujours visible. -->
     <button type="button" aria-label="Nouvel onglet (nouvelle note)" title="Nouvelle note (Ctrl+N)" class="u plus" onclick={() => app.newNote(null)}>+</button>
   </div>
   <div class="drag" aria-hidden="true"></div>
@@ -203,7 +252,16 @@
     margin-top: -4px;
     flex: 0 0 auto;
   }
-  /* Sans retour à la ligne ; 2 px de marge verticale pour l'ombre de l'indicateur. */
+  /* Onglets qui défilent + « + » toujours visible à leur droite. */
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    padding-right: 4px;
+  }
+  /* Sans retour à la ligne : défilement horizontal (molette, onglet actif ramené
+     en vue), sans barre visible ; 2 px de marge verticale pour l'ombre de l'indicateur. */
   .bar {
     position: relative;
     display: flex;
@@ -212,7 +270,13 @@
     min-width: 0;
     padding: 2px 4px;
     margin: -2px 0;
-    overflow: hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    scroll-padding-inline: 4px;
+  }
+  .bar::-webkit-scrollbar {
+    display: none;
   }
   /* Zone de déplacement : au moins 24 px entre les onglets et les boutons. */
   .drag {

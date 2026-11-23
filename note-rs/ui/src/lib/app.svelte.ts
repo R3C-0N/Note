@@ -247,20 +247,32 @@ class AppState {
     document.documentElement.dataset.ready = "1";
     try {
       const win = getCurrentWindow();
+      // Fermeture en cours (envoi ou confirmation) : un 2e close() / Alt+F4 est ignoré
+      // au lieu de relancer l'envoi et d'ouvrir une 2e confirmation.
+      let closing = false;
       await win.onCloseRequested(async (ev) => {
-        const saved = await Promise.race([this.flushAll(), new Promise<boolean>((r) => setTimeout(() => r(false), 3000))]);
-        await this.saveSessionNow();
-        if (saved) return; // la fenêtre se ferme
-        // Il reste du texte non enregistré (échec d'écriture, conflit) : demander.
-        ev.preventDefault();
-        const quit = await this.confirm({
-          title: "Quitter sans enregistrer ?",
-          message: "Des modifications n'ont pas pu être enregistrées (écriture refusée ou conflit avec une modification externe). Elles seront perdues.",
-          details: this.unsavedTitles(),
-          confirmLabel: "Quitter sans enregistrer",
-          danger: true,
-        });
-        if (quit) await win.destroy();
+        if (closing) {
+          ev.preventDefault();
+          return;
+        }
+        closing = true;
+        try {
+          const saved = await Promise.race([this.flushAll(), new Promise<boolean>((r) => setTimeout(() => r(false), 3000))]);
+          await this.saveSessionNow();
+          if (saved) return; // la fenêtre se ferme
+          // Il reste du texte non enregistré (échec d'écriture, conflit) : demander.
+          ev.preventDefault();
+          const quit = await this.confirm({
+            title: "Quitter sans enregistrer ?",
+            message: "Des modifications n'ont pas pu être enregistrées (écriture refusée ou conflit avec une modification externe). Elles seront perdues.",
+            details: this.unsavedTitles(),
+            confirmLabel: "Quitter sans enregistrer",
+            danger: true,
+          });
+          if (quit) await win.destroy();
+        } finally {
+          closing = false;
+        }
       });
     } catch {
       /* hors de Tauri */

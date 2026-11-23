@@ -7,73 +7,79 @@
   import WsAvatar from "./WsAvatar.svelte";
 </script>
 
-<!-- Pas de barre de titre native (`decorations: false`) : bande de déplacement en haut, boutons de fenêtre à droite. -->
-<div class="titlebar" data-tauri-drag-region>
-  <WindowControls />
-</div>
-<div class="screen fadein" data-testid="workspace-picker">
-  <div class="card">
-    <header>
-      <div class="brand"><span class="logo" aria-hidden="true">N</span>Note</div>
-      {#if app.ws}
-        <button type="button" class="u back" onclick={() => (app.pickerOpen = false)}>Retour aux notes</button>
+<!-- Pas de barre de titre native (`decorations: false`) : bande de déplacement en haut
+     (dans le flux, au-dessus de la zone qui défile : elle ne masque ni contenu ni barre
+     de défilement), boutons de fenêtre à droite. -->
+<div class="picker">
+  <div class="titlebar" data-tauri-drag-region>
+    <WindowControls />
+  </div>
+  <div class="screen fadein" data-testid="workspace-picker">
+    <div class="card">
+      <header>
+        <div class="brand"><span class="logo" aria-hidden="true">N</span>Note</div>
+        {#if app.ws}
+          <button type="button" class="u back" onclick={() => (app.pickerOpen = false)}>Retour aux notes</button>
+        {/if}
+      </header>
+      <h1>Espaces de travail</h1>
+      <p class="lead">Un espace est un dossier de notes Markdown sur votre disque. Les fichiers restent la source de vérité.</p>
+
+      {#if app.workspaces.length}
+        <ul class="list" aria-label="Espaces enregistrés">
+          {#each app.workspaces as w (w.id)}
+            <li class:missing={w.missing}>
+              <button type="button" class="u open" disabled={w.missing || app.switching} onclick={() => app.switchWorkspace(w.id)} data-ws={w.name}>
+                <WsAvatar name={w.name} icon={w.icon} size={36} />
+                <span class="txt">
+                  <span class="name">{w.name}{#if w.id === app.W}<span class="tag">Ouvert</span>{/if}{#if w.missing}<span class="tag warn">Dossier introuvable</span>{/if}</span>
+                  <span class="path" title={w.root}>{displayPath(w.root, app.home)}</span>
+                </span>
+                {#if !w.missing}<span class="go" aria-hidden="true">›</span>{/if}
+              </button>
+              <button type="button" class="u rm" aria-label="Retirer {w.name} de la liste" title="Retirer de la liste (le dossier reste sur le disque)" onclick={() => app.removeWorkspace(w)}>
+                <Svg name="trash" size={15} color="var(--muted)" />
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <div class="empty">Aucun espace pour l'instant. Choisissez un dossier de notes existant ou créez-en un.</div>
       {/if}
-    </header>
-    <h1>Espaces de travail</h1>
-    <p class="lead">Un espace est un dossier de notes Markdown sur votre disque. Les fichiers restent la source de vérité.</p>
 
-    {#if app.workspaces.length}
-      <ul class="list" aria-label="Espaces enregistrés">
-        {#each app.workspaces as w (w.id)}
-          <li class:missing={w.missing}>
-            <button type="button" class="u open" disabled={w.missing || app.switching} onclick={() => app.switchWorkspace(w.id)} data-ws={w.name}>
-              <WsAvatar name={w.name} icon={w.icon} size={36} />
-              <span class="txt">
-                <span class="name">{w.name}{#if w.id === app.W}<span class="tag">Ouvert</span>{/if}{#if w.missing}<span class="tag warn">Dossier introuvable</span>{/if}</span>
-                <span class="path" title={w.root}>{displayPath(w.root, app.home)}</span>
-              </span>
-              {#if !w.missing}<span class="go" aria-hidden="true">›</span>{/if}
-            </button>
-            <button type="button" class="u rm" aria-label="Retirer {w.name} de la liste" title="Retirer de la liste (le dossier reste sur le disque)" onclick={() => app.removeWorkspace(w)}>
-              <Svg name="trash" size={15} color="var(--muted)" />
-            </button>
-          </li>
-        {/each}
-      </ul>
-    {:else}
-      <div class="empty">Aucun espace pour l'instant. Choisissez un dossier de notes existant ou créez-en un.</div>
-    {/if}
-
-    <div class="actions">
-      <button type="button" class="u tile" onclick={() => app.addExistingWorkspace()}>
-        <span class="ic"><Svg name="folder" size={20} color="var(--text-2)" /></span>
-        <span><b>Ouvrir un dossier…</b><small>Un dossier contenant déjà des notes .md</small></span>
-      </button>
-      <button type="button" class="u tile primary" onclick={() => app.createWorkspace()}>
-        <span class="ic"><Svg name="plus" size={20} color="currentColor" /></span>
-        <span><b>Créer un espace…</b><small>Nouveau dossier de notes</small></span>
-      </button>
+      <div class="actions">
+        <button type="button" class="u tile" onclick={() => app.addExistingWorkspace()}>
+          <span class="ic"><Svg name="folder" size={20} color="var(--text-2)" /></span>
+          <span><b>Ouvrir un dossier…</b><small>Un dossier contenant déjà des notes .md</small></span>
+        </button>
+        <button type="button" class="u tile primary" onclick={() => app.createWorkspace()}>
+          <span class="ic"><Svg name="plus" size={20} color="currentColor" /></span>
+          <span><b>Créer un espace…</b><small>Nouveau dossier de notes</small></span>
+        </button>
+      </div>
     </div>
   </div>
 </div>
 
 <style>
+  .picker {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+  }
   .titlebar {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 44px;
+    flex: 0 0 44px;
     display: flex;
     justify-content: flex-end;
-    z-index: 1;
   }
   .screen {
-    height: 100%;
+    flex: 1;
+    min-height: 0;
     overflow: auto;
     display: grid;
     place-items: center;
-    padding: 24px 16px;
+    padding: 0 16px 24px;
     background: var(--bg);
   }
   .card {
