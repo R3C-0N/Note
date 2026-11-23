@@ -486,8 +486,14 @@ describe("FormatToolbar : barre étroite, outils repliés dans « … »", () =>
     expect(shown).not.toContain("rule");
     expect(q('[data-testid="block-select"]')).not.toBeNull();
     expect(q('[data-testid="toolbar-more"]')).not.toBeNull();
-    // Pas de séparateur orphelin en fin de barre : le dernier élément est « … ».
-    expect(q('[data-testid="format-toolbar"]')!.lastElementChild!.classList.contains("morewrap")).toBe(true);
+    // Pas de séparateur orphelin en fin de barre : le dernier élément visible est
+    // « … » (seule la rangée de mesure invisible le suit).
+    const kids = [...q('[data-testid="format-toolbar"]')!.children].filter((e) => !e.classList.contains("measure"));
+    expect(kids.at(-1)!.classList.contains("morewrap")).toBe(true);
+    // Rangée de mesure : invisible pour l'accessibilité, sans contrôle atteignable.
+    const m = q(".measure")!;
+    expect(m.getAttribute("aria-hidden")).toBe("true");
+    expect(m.querySelectorAll("[data-tb], button, [aria-label]").length).toBe(0);
 
     resize(q, 60);
     expect(visibleTools(pane)).toEqual([]);
@@ -619,5 +625,33 @@ describe("FormatToolbar : barre étroite, outils repliés dans « … »", () =>
     await tickAsync();
     flushSync();
     expect(visibleTools(pane).length).toBeGreaterThan(before);
+  });
+
+  it("changement de thème, menu « … » ouvert : il reste ouvert (pas de passage « tout affiché »)", async () => {
+    const { pane, q } = setup({ cursor: state() });
+    resize(q, 320);
+    const before = visibleTools(pane).length;
+    click(q('[data-testid="toolbar-more"]')!);
+    toolW = 28;
+    document.documentElement.dataset.theme = "dark";
+    await tickAsync();
+    flushSync();
+    expect(visibleTools(pane).length).toBeGreaterThan(before);
+    expect(q('[data-testid="toolbar-more"]')).not.toBeNull();
+    expect(q('[data-testid="toolbar-more-menu"]')).not.toBeNull();
+  });
+
+  it("outils repliés mesurés sans être affichés : un seul fit() (ResizeObserver) suffit", () => {
+    const { pane, q } = setup({ cursor: state() });
+    resize(q, 320);
+    const before = visibleTools(pane).length;
+    // Outils plus étroits : le calcul lit la rangée de mesure, pas un cache ni des
+    // largeurs par défaut pour les outils repliés.
+    toolW = 20;
+    observers.forEach((f) => f());
+    flushSync();
+    const after = visibleTools(pane).length;
+    // 320 - 24 (marges) : 110 + outils à 20 + 4 séparateurs + « … » ; >= before + 3.
+    expect(after).toBeGreaterThanOrEqual(before + 3);
   });
 });

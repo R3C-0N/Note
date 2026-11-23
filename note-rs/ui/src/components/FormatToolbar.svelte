@@ -151,10 +151,10 @@
   });
 
   // --- Repli dans « … » ---
-  /** Largeurs mesurées (marges comprises), par outil : gardées quand l'outil est replié. */
-  const widths = new Map<string, number>();
-  let sepW = 9; // 1 px + marges 4 px
-  let moreW = 32;
+  // Largeurs lues sur une rangée de mesure invisible (`.measure`, fin de barre) qui
+  // contient TOUS les outils, repliés compris : pas de cache à invalider, pas de
+  // passage transitoire « tout affiché » qui fermerait le menu « … » ou la palette.
+  let measureEl = $state<HTMLElement | null>(null);
   const outer = (el: HTMLElement) => {
     const cs = getComputedStyle(el);
     return el.offsetWidth + (parseFloat(cs.marginLeft) || 0) + (parseFloat(cs.marginRight) || 0);
@@ -164,13 +164,12 @@
     if (!root || !menuWrap) return;
     // Barre pas encore mise en page (ou masquée) : rien à décider.
     if (root.clientWidth <= 0) return;
-    for (const el of root.querySelectorAll<HTMLElement>("[data-tool]")) {
-      const w = outer(el);
-      if (w > 0) widths.set(el.dataset.tool!, w);
-    }
-    const sep = root.querySelector<HTMLElement>(".tbsep");
-    if (sep && outer(sep) > 0) sepW = outer(sep);
-    if (moreBtn && outer(moreBtn) > 0) moreW = outer(moreBtn);
+    const width = (key: string, fallback: number) => {
+      const el = measureEl?.querySelector<HTMLElement>(`[data-m="${key}"]`);
+      return (el && outer(el)) || fallback;
+    };
+    const sepW = width("sep", 9);
+    const moreW = width("more", 32);
     const cs = getComputedStyle(root);
     const gap = parseFloat(cs.columnGap) || 0;
     const avail = root.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
@@ -178,7 +177,7 @@
       let w = outer(menuWrap!);
       for (let i = 0; i < n; i++) {
         if (sepBefore(i)) w += gap + sepW;
-        w += gap + (widths.get(TOOLS[i].id) ?? 32);
+        w += gap + width(TOOLS[i].id, 32);
       }
       return n < TOOLS.length ? w + gap + moreW : w;
     };
@@ -214,16 +213,9 @@
     ro.observe(menuWrap); // libellé du style courant : largeur variable
     return () => ro.disconnect();
   });
-  /** Largeurs en cache périmées (police chargée, thème, zoom) : tout réafficher le
-   *  temps d'une remesure complète, puis replier de nouveau. */
-  function remeasure() {
-    widths.clear();
-    if (shown === TOOLS.length) fit();
-    else {
-      setShown(TOOLS.length);
-      void tick().then(fit);
-    }
-  }
+  /** Largeurs des outils changées sans que la barre change de taille (police
+   *  chargée, thème, zoom) : nouveau calcul, sur la rangée de mesure. */
+  const remeasure = () => fit();
   $effect(() => {
     if (!root) return;
     let live = true;
@@ -679,6 +671,14 @@
       {#if palette && paletteIn === "more"}{@render colorPalette(true)}{/if}
     </span>
   {/if}
+  <!-- Rangée de mesure : tous les outils, invisibles, hors du flux et de l'accessibilité. -->
+  <div class="measure" aria-hidden="true" inert bind:this={measureEl}>
+    <div class="mrow">
+      <span class="tbsep" data-m="sep"></span>
+      {#each TOOLS as t (t.id)}<span class="tb" data-m={t.id} style={t.style}>{@render glyph(t.id)}</span>{/each}
+      <span class="tb" data-m="more"><svg width="16" height="16" viewBox="0 0 16 16"></svg></span>
+    </div>
+  </div>
 </div>
 
 <style>
@@ -690,6 +690,7 @@
     align-items: center;
     gap: 2px;
     min-width: 0;
+    position: relative;
     padding: 6px 12px;
     border-bottom: 1px solid var(--border);
     outline: none;
@@ -699,6 +700,21 @@
     position: relative;
     display: flex;
     flex: 0 0 auto;
+  }
+  /* Rangée de mesure : mise en page réelle (largeurs justes), rognée à 0 × 0. */
+  .measure {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .mrow {
+    display: flex;
+    width: max-content;
   }
   /* Menu « … » : aligné sur le bord droit (fin de barre). */
   .overflow {
