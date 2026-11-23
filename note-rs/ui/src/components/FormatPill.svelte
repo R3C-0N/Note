@@ -5,7 +5,7 @@
 
 <script lang="ts">
   // Pilule de mise en forme de la maquette, au-dessus de la sélection :
-  // B I S lien surlignage, puis « ⋯ » qui déplie titres, listes, citation, code, commentaire.
+  // B I U S lien surlignage, puis « ⋯ » qui déplie titres, listes, citation, code, commentaire.
   // Position FIXE (coordonnées de la fenêtre) : posée dans le conteneur défilant
   // (overflow: auto), elle y serait découpée, et passerait « sous » la barre latérale.
   import { cubicIn } from "svelte/easing";
@@ -97,6 +97,7 @@
 >
   <button type="button" class="pb" class:on={active.bold} aria-label="Gras" aria-pressed={active.bold} style="font-weight: 700" onclick={() => onInline("bold")}>B</button>
   <button type="button" class="pb" class:on={active.italic} aria-label="Italique" aria-pressed={active.italic} style="font-style: italic" onclick={() => onInline("italic")}>I</button>
+  <button type="button" class="pb" class:on={active.underline} aria-label="Souligné" aria-pressed={active.underline} style="text-decoration: underline; text-underline-offset: 2px" onclick={() => onInline("underline")}>U</button>
   <button type="button" class="pb" class:on={active.strike} aria-label="Barré" aria-pressed={active.strike} style="text-decoration: line-through" onclick={() => onInline("strike")}>S</button>
   <button type="button" class="pb" class:on={active.wikilink} aria-label="Lien vers une page" onclick={() => onInline("wikilink")}><Svg name="link" size={15} color="var(--pill-text)" /></button>
   <button type="button" class="pb" class:on={active.highlight} aria-label="Surligner" onclick={() => onInline("highlight")}><span class="sw" aria-hidden="true"></span></button>

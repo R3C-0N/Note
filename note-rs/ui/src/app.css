@@ -191,7 +191,6 @@ html[data-motion="off"] *::after {
   width: 18px;
   height: 18px;
   margin: 0;
-  accent-color: var(--accent);
   flex: 0 0 auto;
 }
 
@@ -300,7 +299,6 @@ html[data-motion="off"] *::after {
 }
 .cm-mode-rich .cm-md-task-done {
   color: var(--muted);
-  text-decoration: line-through;
 }
 .cm-mode-rich .cm-task-box {
   cursor: pointer;

@@ -12,10 +12,11 @@
   import { Autosaver, type AutosaveState } from "../lib/autosave";
   import { shouldApplyLive } from "../lib/sync";
   import { needsCheck, shouldKeepDraft } from "../lib/drafts";
-  import { MarkdownEditor, type SelectionInfo } from "../lib/markdown/editor";
+  import { MarkdownEditor, type CursorState, type SelectionInfo } from "../lib/markdown/editor";
   import { editedLabel } from "../lib/time";
   import EmojiPicker from "./EmojiPicker.svelte";
   import FormatPill from "./FormatPill.svelte";
+  import FormatToolbar from "./FormatToolbar.svelte";
   import PageIcon from "./PageIcon.svelte";
   import Svg from "./Svg.svelte";
 
@@ -38,6 +39,8 @@
   let saveError = $state<string | null>(null);
   let saveErrorKind: ErrorKind | null = null;
   let sel = $state<SelectionInfo | null>(null);
+  /** État de mise en forme au curseur (barre d'outils de la page principale). */
+  let cursor = $state<CursorState | null>(null);
   let picker = $state(false);
   let host = $state<HTMLDivElement | null>(null);
   let scroller = $state<HTMLDivElement | null>(null);
@@ -208,6 +211,7 @@
       onChange: (text) => saver.schedule(text),
       onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
       onSelection: onSel,
+      onCursor: onCursor,
       onCommentClick: (id) => app.openComments(pageId, id),
     });
     if (draft) adoptDraft(draft, false);
@@ -256,6 +260,7 @@
       onChange: (text) => saver.schedule(text),
       onOpenLink: (raw, _kind, newTab) => app.followLink(pageId, column, raw, newTab),
       onSelection: onSel,
+      onCursor: onCursor,
       onCommentClick: (id) => app.openComments(pageId, id),
     });
   });
@@ -411,6 +416,9 @@
     following = true;
     clearTimeout(followTimer);
     followTimer = setTimeout(() => (following = false), 150);
+  }
+  function onCursor(s: CursorState) {
+    cursor = s;
   }
   function onSel(info: SelectionInfo | null) {
     selScrollTop = scroller?.scrollTop ?? 0;
@@ -607,6 +615,18 @@
     </div>
   </div>
 
+  {#if variant === "main" && !missing}
+    <FormatToolbar
+      {cursor}
+      disabled={app.switching}
+      onFormat={(f) => editor?.format(f)}
+      onLine={(f) => editor?.line(f)}
+      onBlock={(k) => editor?.block(k)}
+      onColor={(c) => editor?.color(c)}
+      onLink={() => editor?.link()}
+      onRule={() => editor?.rule()}
+    />
+  {/if}
   <div class="scroll" bind:this={scroller} onscroll={onScroll}>
     {#if missing}
       <div class="missing">
