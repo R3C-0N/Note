@@ -982,10 +982,12 @@
     min-height: 0;
     overflow: auto;
   }
+  /* Pleine largeur du panneau (plus de colonne de 640 px héritée de la maquette) :
+     seules les marges intérieures, les mêmes pour l'icône, le titre, « Modifié »,
+     le texte et les encadrés (40 px ; 36 px en panneau empilé), bornent le texte. */
   .iconrow {
     position: relative;
     box-sizing: border-box;
-    max-width: 640px;
     padding: 32px 40px 0;
     display: flex;
     align-items: center;
@@ -1013,14 +1015,12 @@
     background: var(--hover);
   }
   article {
-    max-width: 640px;
     padding: 12px 40px 48px;
     display: flex;
     flex-direction: column;
     gap: 20px;
   }
   .pane-stacked article {
-    max-width: 600px;
     padding: 40px 36px 48px;
     gap: 18px;
   }
