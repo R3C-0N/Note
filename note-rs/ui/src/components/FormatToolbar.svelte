@@ -4,8 +4,23 @@
   // citation, code, séparateur. État (boutons enfoncés, libellé du menu) : celui du
   // curseur (`CursorState`, publié par l'éditeur). Les boutons ne prennent pas le
   // focus à la souris (la sélection de l'éditeur reste) ; au clavier, Tab entre
-  // dans la barre puis les flèches passent d'un contrôle à l'autre (roving tabindex).
+  // dans la barre puis les flèches passent d'un contrôle à l'autre (roving tabindex),
+  // Échap rend le focus à l'éditeur.
   // Image et tableau de la maquette : omis (pas d'API d'insertion).
+  //
+  // Menu de style : bouton + liste (`listbox`) plutôt qu'un `<select>` natif. Dans
+  // WebView2, ↑/↓ sur un `<select>` fermé changent sa valeur et déclenchent `change`
+  // à chaque appui : le premier ↓ aurait appliqué « Titre 1 ». Ici, les flèches
+  // ouvrent la liste et déplacent la surbrillance ; seuls Entrée, Espace ou un clic
+  // appliquent un style. Le libellé affiché est toujours `cursor.block` (pas d'état
+  // local qui resterait faux quand le style demandé ne change rien).
+  //
+  // Panneaux empilés : la barre pilote l'éditeur de SA colonne (la page principale).
+  // Quand le focus est passé dans l'éditeur d'un autre panneau, elle est grisée
+  // jusqu'au retour dans la page principale (sinon elle agirait sur une note qu'on
+  // n'est pas en train d'écrire).
+  import { tick } from "svelte";
+  import { EditorView } from "@codemirror/view";
   import type { BlockKind, CursorState } from "../lib/markdown/editor";
   import type { InlineFormat, LineFormat } from "../lib/markdown/format";
 
@@ -29,6 +44,8 @@
     onRule: () => void;
   } = $props();
 
+  const uid = $props.id();
+
   const BLOCKS: { v: BlockKind; label: string }[] = [
     { v: "paragraph", label: "Paragraphe" },
     { v: "h1", label: "Titre 1" },
@@ -37,38 +54,82 @@
     { v: "quote", label: "Citation" },
     { v: "code", label: "Bloc de code" },
   ];
-  // Valeurs écrites dans le fichier (`<span style="color:…">`) : hexadécimal, lisible
-  // sur les thèmes clair et sombre.
+  // Valeurs écrites dans le fichier (`<span style="color:…">`), identiques dans les
+  // deux thèmes : contraste WCAG d'au moins 3:1 (texte coloré) sur --bg et --surface,
+  // clairs (#e9ecef, #ffffff) comme sombres (#0e1012, #191c20).
   const COLORS: { v: string; label: string }[] = [
     { v: "#d1453b", label: "Rouge" },
-    { v: "#e07a1f", label: "Orange" },
-    { v: "#b8860b", label: "Jaune" },
+    { v: "#c8681a", label: "Orange" },
+    { v: "#a47c0a", label: "Jaune" },
     { v: "#2e8540", label: "Vert" },
     { v: "#0f7c80", label: "Turquoise" },
     { v: "#2f6fde", label: "Bleu" },
     { v: "#7e57c2", label: "Violet" },
-    { v: "#8a8f98", label: "Gris" },
+    { v: "#7a7f88", label: "Gris" },
   ];
 
   const marks = $derived(cursor?.marks);
   const on = (k: keyof NonNullable<CursorState["marks"]>) => !!marks?.[k];
   const block = $derived(cursor?.block ?? "paragraph");
+  const blockLabel = $derived(BLOCKS.find((b) => b.v === block)?.label ?? BLOCKS[0].label);
   const list = $derived(cursor?.list ?? null);
   const color = $derived(cursor?.color ?? null);
-  const off = $derived(disabled || !cursor);
+  const sameColor = (a: string | null, b: string) => a !== null && a.toLowerCase() === b.toLowerCase();
 
   let root = $state<HTMLElement | null>(null);
+  let colorBtn = $state<HTMLButtonElement | null>(null);
+  let paletteEl = $state<HTMLElement | null>(null);
+  let menuBtn = $state<HTMLButtonElement | null>(null);
+  let listEl = $state<HTMLElement | null>(null);
   let palette = $state(false);
+  let menu = $state(false);
+  let active = $state(0);
+  /** Le dernier éditeur qui a eu le focus est celui d'une autre colonne. */
+  let foreign = $state(false);
+
+  const off = $derived(disabled || !cursor || foreign);
+
+  // Barre grisée (changement d'espace de travail, autre panneau) : rien d'ouvert.
+  $effect(() => {
+    if (off) {
+      palette = false;
+      menu = false;
+    }
+  });
 
   // Ne pas voler le focus de l'éditeur (la sélection doit rester).
   const keep = (e: MouseEvent) => e.preventDefault();
+
+  /** Colonne de la barre (la `<section>` de PagePane, son parent direct). */
+  const pane = () => root?.parentElement ?? null;
+
+  /** Rend le focus à l'éditeur de la colonne (sa sélection est restaurée). */
+  function focusEditor() {
+    const cm = pane()?.querySelector<HTMLElement>(".cm-editor");
+    const view = cm ? EditorView.findFromDOM(cm) : null;
+    if (view) view.focus();
+    else (document.activeElement as HTMLElement | null)?.blur?.();
+  }
+
+  function onFocusIn(e: FocusEvent) {
+    const cm = (e.target as Element | null)?.closest?.(".cm-editor");
+    if (!cm) return;
+    foreign = !pane()?.contains(cm);
+  }
 
   /** Roving tabindex : un seul contrôle de la barre dans l'ordre de tabulation. */
   function items(): HTMLElement[] {
     return root ? [...root.querySelectorAll<HTMLElement>("[data-tb]")] : [];
   }
   function onKey(e: KeyboardEvent) {
-    if (e.target instanceof HTMLSelectElement && (e.key === "ArrowUp" || e.key === "ArrowDown")) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (palette) palette = false;
+      else if (menu) menu = false;
+      else focusEditor();
+      return;
+    }
     const all = items();
     const i = all.indexOf(e.target as HTMLElement);
     if (i < 0) return;
@@ -83,6 +144,90 @@
     all[j].focus();
   }
 
+  // --- Menu de style ---
+  async function openMenu() {
+    if (off) return;
+    palette = false;
+    active = Math.max(0, BLOCKS.findIndex((b) => b.v === block));
+    menu = true;
+    await tick();
+    listEl?.focus();
+  }
+  function closeMenu() {
+    menu = false;
+    menuBtn?.focus();
+  }
+  function choose(k: BlockKind) {
+    menu = false;
+    onBlock(k); // l'éditeur reprend le focus
+  }
+  function menuBtnKey(e: KeyboardEvent) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      void openMenu();
+    }
+  }
+  function listKey(e: KeyboardEvent) {
+    const n = BLOCKS.length;
+    if (e.key === "ArrowDown") active = Math.min(active + 1, n - 1);
+    else if (e.key === "ArrowUp") active = Math.max(active - 1, 0);
+    else if (e.key === "Home") active = 0;
+    else if (e.key === "End") active = n - 1;
+    else if (e.key === "Enter" || e.key === " ") choose(BLOCKS[active].v);
+    else if (e.key === "Escape") closeMenu();
+    else if (e.key === "Tab") {
+      menu = false;
+      return;
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  function listBlur(e: FocusEvent) {
+    const to = e.relatedTarget as Node | null;
+    if (!to || (!listEl?.contains(to) && to !== menuBtn)) menu = false;
+  }
+
+  // --- Palette de couleur ---
+  async function togglePalette(e: MouseEvent) {
+    palette = !palette;
+    if (!palette) return;
+    menu = false;
+    // Ouverte au clavier (Entrée/Espace : `detail` 0) : focus sur la pastille courante.
+    if (e.detail === 0) {
+      await tick();
+      const btns = paletteButtons();
+      (btns.find((b) => b.classList.contains("cur")) ?? btns[0])?.focus();
+    }
+  }
+  function paletteButtons(): HTMLElement[] {
+    return paletteEl ? [...paletteEl.querySelectorAll<HTMLElement>("button")] : [];
+  }
+  function paletteKey(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      palette = false;
+      colorBtn?.focus();
+      return;
+    }
+    const all = paletteButtons();
+    const i = all.indexOf(e.target as HTMLElement);
+    if (i < 0) return;
+    let j = -1;
+    if (e.key === "ArrowRight") j = (i + 1) % all.length;
+    else if (e.key === "ArrowLeft") j = (i - 1 + all.length) % all.length;
+    else if (e.key === "Home") j = 0;
+    else if (e.key === "End") j = all.length - 1;
+    if (j < 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    all[j].focus();
+  }
+  function paletteBlur(e: FocusEvent) {
+    const to = e.relatedTarget as Node | null;
+    const wrap = colorBtn?.parentElement;
+    if (palette && to && !wrap?.contains(to)) palette = false;
+  }
   function pick(c: string | null) {
     palette = false;
     onColor(c);
@@ -91,28 +236,77 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (palette && e.key === "Escape") palette = false;
+    // Focus hors de la barre (dans l'éditeur, ouverture à la souris) : Échap ferme.
+    if (e.key === "Escape") {
+      palette = false;
+      menu = false;
+    }
   }}
   onmousedown={(e) => {
-    if (palette && !(e.target as Element).closest?.(".colorwrap")) palette = false;
+    const t = e.target as Element;
+    if (palette && !t.closest?.(".colorwrap")) palette = false;
+    if (menu && !t.closest?.(".menuwrap")) menu = false;
   }}
 />
+<svelte:document onfocusin={onFocusIn} />
 
-<div class="bar" role="toolbar" aria-label="Mise en forme" tabindex="-1" bind:this={root} onkeydown={onKey} data-testid="format-toolbar">
-  <label class="sel">
-    <span class="sr">Style du texte</span>
-    <select
+<div
+  class="bar"
+  role="toolbar"
+  aria-label="Mise en forme"
+  tabindex="-1"
+  bind:this={root}
+  onkeydown={onKey}
+  title={foreign ? "Mise en forme : cliquez dans la page principale" : undefined}
+  data-testid="format-toolbar"
+>
+  <span class="menuwrap">
+    <button
+      type="button"
       class="tbsel"
       data-tb
       tabindex="0"
       disabled={off}
-      value={block}
-      onchange={(e) => onBlock(e.currentTarget.value as BlockKind)}
+      bind:this={menuBtn}
+      aria-haspopup="listbox"
+      aria-expanded={menu}
+      aria-controls={menu ? `${uid}-blocks` : undefined}
+      aria-label="Style du texte : {blockLabel}"
+      onmousedown={keep}
+      onclick={() => (menu ? (menu = false) : void openMenu())}
+      onkeydown={menuBtnKey}
       data-testid="block-select"
-    >
-      {#each BLOCKS as b}<option value={b.v}>{b.label}</option>{/each}
-    </select>
-  </label>
+    >{blockLabel}</button>
+    {#if menu}
+      <div
+        class="blocks picker"
+        id="{uid}-blocks"
+        role="listbox"
+        tabindex="-1"
+        aria-label="Style du texte"
+        aria-activedescendant="{uid}-b{active}"
+        bind:this={listEl}
+        onkeydown={listKey}
+        onfocusout={listBlur}
+        data-testid="block-menu"
+      >
+        {#each BLOCKS as b, i}
+          <div
+            id="{uid}-b{i}"
+            class="opt"
+            class:act={i === active}
+            role="option"
+            tabindex="-1"
+            aria-selected={b.v === block}
+            onmousedown={keep}
+            onmousemove={() => (active = i)}
+            onclick={() => choose(b.v)}
+            onkeydown={() => {}}
+          >{b.label}</div>
+        {/each}
+      </div>
+    {/if}
+  </span>
   <span class="tbsep" aria-hidden="true"></span>
   <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("bold")} aria-pressed={on("bold")} aria-label="Gras (Ctrl+B)" title="Gras (Ctrl+B)" style="font-weight: 700" onmousedown={keep} onclick={() => onFormat("bold")}>B</button>
   <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("italic")} aria-pressed={on("italic")} aria-label="Italique (Ctrl+I)" title="Italique (Ctrl+I)" style="font-style: italic; font-family: Georgia, serif" onmousedown={keep} onclick={() => onFormat("italic")}>I</button>
@@ -125,7 +319,7 @@
   <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("highlight")} aria-pressed={on("highlight")} aria-label="Surligner" title="Surligner" onmousedown={keep} onclick={() => onFormat("highlight")}>
     <span class="sw" aria-hidden="true"></span>
   </button>
-  <span class="colorwrap">
+  <span class="colorwrap" onfocusout={paletteBlur}>
     <button
       type="button"
       class="tb"
@@ -133,20 +327,23 @@
       tabindex="-1"
       disabled={off}
       class:on={palette}
+      bind:this={colorBtn}
       aria-label="Couleur du texte"
       title="Couleur du texte"
-      aria-haspopup="true"
       aria-expanded={palette}
+      aria-controls={palette ? `${uid}-palette` : undefined}
       onmousedown={keep}
-      onclick={() => (palette = !palette)}
+      onclick={togglePalette}
       data-testid="color-button"
     >
       <span class="a" aria-hidden="true" style:border-bottom-color={color ?? "var(--comment-line)"}>A</span>
     </button>
     {#if palette}
-      <div class="palette picker" role="group" aria-label="Couleur du texte">
+      <!-- Clavier délégué aux pastilles (Échap, ←/→) : le groupe ne fait qu'écouter. -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div class="palette picker" id="{uid}-palette" role="group" aria-label="Couleur du texte" bind:this={paletteEl} onkeydown={paletteKey} data-testid="color-palette">
         {#each COLORS as c}
-          <button type="button" class="swatch" class:cur={color === c.v} aria-label={c.label} title={c.label} aria-pressed={color === c.v} style:background={c.v} onmousedown={keep} onclick={() => pick(c.v)}></button>
+          <button type="button" class="swatch" class:cur={sameColor(color, c.v)} aria-label={c.label} title={c.label} aria-pressed={sameColor(color, c.v)} style:background={c.v} onmousedown={keep} onclick={() => pick(c.v)}></button>
         {/each}
         <button type="button" class="none" aria-pressed={color === null} onmousedown={keep} onclick={() => pick(null)}>Aucune</button>
       </div>
@@ -180,15 +377,9 @@
     border-bottom: 1px solid var(--border);
     outline: none;
   }
-  .sel {
+  .menuwrap {
+    position: relative;
     display: flex;
-  }
-  .sr {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
   }
   .tbsel {
     font: inherit;
@@ -217,6 +408,40 @@
   .tbsel:hover:not(:disabled) {
     background-color: var(--tile-hover);
   }
+  .blocks {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: 30;
+    min-width: 100%;
+    padding: 6px;
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-pop);
+    outline: none;
+  }
+  .opt {
+    min-height: 30px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    border-radius: 8px;
+    font-size: 13px;
+    white-space: nowrap;
+    color: var(--text-2);
+    cursor: pointer;
+  }
+  .opt.act {
+    background: var(--hover);
+  }
+  .blocks:focus-visible .opt.act {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .opt[aria-selected="true"] {
+    font-weight: 600;
+    color: var(--accent-hover);
+  }
   .tb {
     all: unset;
     cursor: pointer;
@@ -235,7 +460,7 @@
       color 0.12s,
       transform 0.1s;
   }
-  .tb:hover,
+  .tb:hover:not(:disabled),
   .tb:focus-visible {
     background: var(--hover);
   }
@@ -244,7 +469,7 @@
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }
-  .tb:active {
+  .tb:active:not(:disabled) {
     transform: scale(0.92);
   }
   .tb.on {
