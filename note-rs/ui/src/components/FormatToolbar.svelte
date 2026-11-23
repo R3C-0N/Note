@@ -31,6 +31,12 @@
   // appliquent un style. Le libellé affiché est toujours `cursor.block` (pas d'état
   // local qui resterait faux quand le style demandé ne change rien).
   //
+  // Barre étroite (panneaux empilés ouverts) : elle reste sur UNE ligne. Les outils
+  // qui ne tiennent pas passent, de la fin vers le début, dans un menu « … » en fin
+  // de barre ; le menu de style reste toujours visible. Largeurs mesurées
+  // (ResizeObserver sur la barre et le menu de style, dont le libellé varie) et
+  // gardées en cache : un outil replié n'a plus de largeur, on reprend la dernière.
+  //
   // Panneaux empilés : la barre pilote l'éditeur de SA colonne (la page principale).
   // Tant que le focus est dans l'éditeur d'un autre panneau, elle est grisée (sinon
   // elle agirait sur une note qu'on n'est pas en train d'écrire) ; focus ailleurs
@@ -79,14 +85,52 @@
   const color = $derived(cursor?.color ?? null);
   const sameColor = (a: string | null, b: string) => a !== null && a.toLowerCase() === b.toLowerCase();
 
+  /** Outils après le menu de style, dans l'ordre de la barre ; `group` : entre deux
+   *  groupes, un séparateur. `pressed` absent : bouton d'action (pas d'état enfoncé). */
+  type Tool = {
+    id: string;
+    group: number;
+    label: string;
+    style?: string;
+    pressed?: () => boolean;
+    run: () => void;
+  };
+  const TOOLS: Tool[] = [
+    { id: "bold", group: 0, label: "Gras (Ctrl+B)", style: "font-weight: 700", pressed: () => on("bold"), run: () => onFormat("bold") },
+    { id: "italic", group: 0, label: "Italique (Ctrl+I)", style: "font-style: italic; font-family: Georgia, serif", pressed: () => on("italic"), run: () => onFormat("italic") },
+    { id: "underline", group: 0, label: "Souligné", style: "text-decoration: underline; text-underline-offset: 2px", pressed: () => on("underline"), run: () => onFormat("underline") },
+    { id: "strike", group: 0, label: "Barré", style: "text-decoration: line-through", pressed: () => on("strike"), run: () => onFormat("strike") },
+    { id: "link", group: 1, label: "Lien", pressed: () => on("link") || on("wikilink"), run: () => onLink() },
+    { id: "highlight", group: 1, label: "Surligner", pressed: () => on("highlight"), run: () => onFormat("highlight") },
+    { id: "color", group: 1, label: "Couleur du texte", run: () => {} }, // ouvre la palette (cas à part)
+    { id: "bullet", group: 2, label: "Liste à puces", pressed: () => list === "bullet", run: () => onLine("bullet") },
+    { id: "ordered", group: 2, label: "Liste numérotée", pressed: () => list === "ordered", run: () => onLine("ordered") },
+    { id: "task", group: 2, label: "Liste de tâches", pressed: () => list === "task", run: () => onLine("task") },
+    { id: "quote", group: 3, label: "Citation", style: "font-size: 18px; font-weight: 700", pressed: () => block === "quote", run: () => onBlock(block === "quote" ? "paragraph" : "quote") },
+    { id: "code", group: 3, label: "Code", style: "font-family: var(--mono); font-size: 12px", pressed: () => on("code"), run: () => onFormat("code") },
+    { id: "rule", group: 3, label: "Séparateur", run: () => onRule() },
+  ];
+  /** Un séparateur précède l'outil `i` (premier outil, ou changement de groupe). */
+  const sepBefore = (i: number) => i === 0 || TOOLS[i - 1].group !== TOOLS[i].group;
+  /** Libellé dans le menu « … » : sans le raccourci entre parenthèses. */
+  const plain = (label: string) => label.replace(/\s*\(.*\)$/, "");
+
   let root = $state<HTMLElement | null>(null);
   let colorBtn = $state<HTMLButtonElement | null>(null);
   let paletteEl = $state<HTMLElement | null>(null);
   let menuBtn = $state<HTMLButtonElement | null>(null);
+  let menuWrap = $state<HTMLElement | null>(null);
   let listEl = $state<HTMLElement | null>(null);
+  let moreBtn = $state<HTMLButtonElement | null>(null);
+  let moreEl = $state<HTMLElement | null>(null);
   let palette = $state(false);
+  /** Où la palette est ancrée : bouton Couleur de la barre, ou « … » (couleur repliée). */
+  let paletteIn = $state<"bar" | "more">("bar");
   let menu = $state(false);
+  let more = $state(false);
   let active = $state(0);
+  /** Nombre d'outils visibles dans la barre (les suivants sont dans « … »). */
+  let shown = $state(TOOLS.length);
   /** Éditeur d'une autre colonne qui a le focus (null : aucun). */
   let foreignCm = $state<Element | null>(null);
   const foreign = $derived(foreignCm !== null);
@@ -102,7 +146,64 @@
     const inBar = !!root?.contains(document.activeElement);
     palette = false;
     menu = false;
+    more = false;
     if (inBar) void tick().then(focusEditor);
+  });
+
+  // --- Repli dans « … » ---
+  /** Largeurs mesurées (marges comprises), par outil : gardées quand l'outil est replié. */
+  const widths = new Map<string, number>();
+  let sepW = 9; // 1 px + marges 4 px
+  let moreW = 32;
+  const outer = (el: HTMLElement) => {
+    const cs = getComputedStyle(el);
+    return el.offsetWidth + (parseFloat(cs.marginLeft) || 0) + (parseFloat(cs.marginRight) || 0);
+  };
+  /** Recalcule `shown` : le plus d'outils possible, « … » compris s'il en manque. */
+  function fit() {
+    if (!root || !menuWrap) return;
+    // Barre pas encore mise en page (ou masquée) : rien à décider.
+    if (root.clientWidth <= 0) return;
+    for (const el of root.querySelectorAll<HTMLElement>("[data-tool]")) {
+      const w = outer(el);
+      if (w > 0) widths.set(el.dataset.tool!, w);
+    }
+    const sep = root.querySelector<HTMLElement>(".tbsep");
+    if (sep && outer(sep) > 0) sepW = outer(sep);
+    if (moreBtn && outer(moreBtn) > 0) moreW = outer(moreBtn);
+    const cs = getComputedStyle(root);
+    const gap = parseFloat(cs.columnGap) || 0;
+    const avail = root.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+    const need = (n: number) => {
+      let w = outer(menuWrap!);
+      for (let i = 0; i < n; i++) {
+        if (sepBefore(i)) w += gap + sepW;
+        w += gap + (widths.get(TOOLS[i].id) ?? 32);
+      }
+      return n < TOOLS.length ? w + gap + moreW : w;
+    };
+    let n = TOOLS.length;
+    while (n > 0 && need(n) > avail) n--;
+    if (n === shown) return;
+    // Outils qui changent de place : rien d'ouvert qui resterait ancré au mauvais endroit.
+    const inBar = !!root.contains(document.activeElement);
+    palette = false;
+    more = false;
+    shown = n;
+    void tick().then(() => {
+      // Roving tabindex : si le contrôle qui le portait vient d'être replié, la barre
+      // doit rester atteignable au Tab (premier contrôle).
+      const all = items();
+      if (all.length && !all.some((el) => el.tabIndex === 0)) all[0].tabIndex = 0;
+      if (inBar && !root?.contains(document.activeElement)) focusEditor();
+    });
+  }
+  $effect(() => {
+    if (!root || !menuWrap || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => fit());
+    ro.observe(root);
+    ro.observe(menuWrap); // libellé du style courant : largeur variable
+    return () => ro.disconnect();
   });
 
   // L'éditeur étranger disparaît (panneau empilé fermé) : barre réactivée.
@@ -154,6 +255,7 @@
       e.stopPropagation();
       if (palette) palette = false;
       else if (menu) menu = false;
+      else if (more) more = false;
       else focusEditor();
       return;
     }
@@ -175,6 +277,7 @@
   async function openMenu() {
     if (off) return;
     palette = false;
+    more = false;
     active = Math.max(0, BLOCKS.findIndex((b) => b.v === block));
     menu = true;
     await tick();
@@ -216,9 +319,16 @@
 
   // --- Palette de couleur ---
   async function togglePalette(e: MouseEvent) {
-    palette = !palette;
-    if (!palette) return;
+    const open = !(palette && paletteIn === "bar");
+    palette = false;
+    if (!open) return;
+    await showPalette("bar", e);
+  }
+  async function showPalette(where: "bar" | "more", e: MouseEvent) {
     menu = false;
+    more = false;
+    paletteIn = where;
+    palette = true;
     // Ouverte au clavier (Entrée/Espace : `detail` 0) : focus sur la pastille courante.
     if (e.detail === 0) {
       await tick();
@@ -234,7 +344,7 @@
       e.preventDefault();
       e.stopPropagation();
       palette = false;
-      colorBtn?.focus();
+      (paletteIn === "more" ? moreBtn : colorBtn)?.focus();
       return;
     }
     const all = paletteButtons();
@@ -254,12 +364,81 @@
   }
   function paletteBlur(e: FocusEvent) {
     const to = e.relatedTarget as Node | null;
-    const wrap = colorBtn?.parentElement;
+    const wrap = paletteEl?.parentElement; // .colorwrap ou .morewrap
     if (palette && to && !wrap?.contains(to)) palette = false;
   }
   function pick(c: string | null) {
     palette = false;
     onColor(c);
+  }
+
+  // --- Menu « … » (outils repliés) ---
+  function moreItems(): HTMLElement[] {
+    return moreEl ? [...moreEl.querySelectorAll<HTMLElement>('[role^="menuitem"]')] : [];
+  }
+  async function toggleMore(e: MouseEvent) {
+    if (more) {
+      more = false;
+      return;
+    }
+    await openMore(e.detail === 0 ? "first" : null);
+  }
+  /** `focus` : ouverture au clavier (focus sur un élément) ; null : à la souris
+   *  (le focus reste dans l'éditeur, comme pour les autres boutons de la barre). */
+  async function openMore(focus: "first" | "last" | null) {
+    if (off) return;
+    palette = false;
+    menu = false;
+    more = true;
+    if (!focus) return;
+    await tick();
+    const all = moreItems();
+    (focus === "first" ? all[0] : all[all.length - 1])?.focus();
+  }
+  function moreBtnKey(e: KeyboardEvent) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      void openMore(e.key === "ArrowDown" ? "first" : "last");
+    }
+  }
+  function moreKey(e: KeyboardEvent) {
+    const all = moreItems();
+    const i = all.indexOf(document.activeElement as HTMLElement);
+    let j = -1;
+    if (e.key === "Escape") {
+      more = false;
+      moreBtn?.focus();
+    } else if (e.key === "Tab") {
+      more = false;
+      return;
+    } else if (e.key === "ArrowDown") j = (i + 1) % all.length;
+    else if (e.key === "ArrowUp") j = (i - 1 + all.length) % all.length;
+    else if (e.key === "Home") j = 0;
+    else if (e.key === "End") j = all.length - 1;
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (j >= 0) all[j]?.focus();
+  }
+  function moreBlur(e: FocusEvent) {
+    const to = e.relatedTarget as Node | null;
+    if (to && !moreEl?.contains(to) && to !== moreBtn) more = false;
+  }
+  function runFromMore(t: Tool, e: MouseEvent) {
+    if (t.id === "color") {
+      void showPalette("more", e);
+      return;
+    }
+    const hadFocus = !!moreEl?.contains(document.activeElement);
+    more = false;
+    t.run();
+    // Ouvert au clavier : le focus était sur l'élément retiré, il revient à l'éditeur
+    // (sauf si l'action l'a déjà placé ailleurs, ex. la bulle de lien).
+    if (hadFocus)
+      void tick().then(() => {
+        const a = document.activeElement;
+        if (!a || a === document.body || root?.contains(a)) focusEditor();
+      });
   }
 </script>
 
@@ -269,21 +448,59 @@
     if (e.key === "Escape") {
       palette = false;
       menu = false;
+      more = false;
     }
   }}
   onmousedown={(e) => {
     const t = e.target as Element;
     const a = document.activeElement;
-    // Focus dans la liste ou la palette qu'on va retirer, clic sur un autre bouton de
-    // la barre (qui ne prend pas le focus) : focus rendu à l'éditeur, pas à <body>.
-    const popupFocus = !!(listEl?.contains(a) || paletteEl?.contains(a));
+    // Focus dans la liste, la palette ou le menu « … » qu'on va retirer, clic sur un
+    // autre bouton de la barre (qui ne prend pas le focus) : focus rendu à l'éditeur,
+    // pas à <body>.
+    const popupFocus = !!(listEl?.contains(a) || paletteEl?.contains(a) || moreEl?.contains(a));
     let closed = false;
-    if (palette && !t.closest?.(".colorwrap")) (palette = false), (closed = true);
+    if (palette && !paletteEl?.parentElement?.contains(t)) (palette = false), (closed = true);
     if (menu && !t.closest?.(".menuwrap")) (menu = false), (closed = true);
+    if (more && !t.closest?.(".morewrap")) (more = false), (closed = true);
     if (closed && popupFocus && root?.contains(t)) focusEditor();
   }}
 />
 <svelte:document onfocusin={onFocusIn} onfocusout={onFocusOut} />
+
+{#snippet glyph(id: string)}
+  {#if id === "bold"}B
+  {:else if id === "italic"}I
+  {:else if id === "underline"}U
+  {:else if id === "strike"}S
+  {:else if id === "link"}
+    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 9.5l3-3M7 4.5l1.2-1.2a2.6 2.6 0 013.6 3.6L10.6 8.1M9 11.5l-1.2 1.2a2.6 2.6 0 01-3.6-3.6l1.2-1.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
+  {:else if id === "highlight"}
+    <span class="sw" aria-hidden="true"></span>
+  {:else if id === "color"}
+    <span class="a" aria-hidden="true" style:border-bottom-color={color ?? "var(--comment-line)"}>A</span>
+  {:else if id === "bullet"}
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3" cy="4" r="1.2" fill="currentColor" /><circle cx="3" cy="8" r="1.2" fill="currentColor" /><circle cx="3" cy="12" r="1.2" fill="currentColor" /><path d="M6.5 4h7M6.5 8h7M6.5 12h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+  {:else if id === "ordered"}
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 2.8h1.2v3M2 6h2.6M2.1 9.4c.3-.5 1.9-.6 1.9.4 0 .8-2 1.4-2 2.4h2.1" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" /><path d="M7 4.5h6.5M7 11h6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+  {:else if id === "task"}
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="2.75" width="4" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M2.6 11.2l1 1 1.8-2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /><path d="M8 4.75h6M8 11.25h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+  {:else if id === "quote"}”
+  {:else if id === "code"}&lt;/&gt;
+  {:else if id === "rule"}
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+  {/if}
+{/snippet}
+
+{#snippet colorPalette(end: boolean)}
+  <!-- Clavier délégué aux pastilles (Échap, ←/→) : le groupe ne fait qu'écouter. -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div class="palette picker" class:end id="{uid}-palette" role="group" aria-label="Couleur du texte" bind:this={paletteEl} onkeydown={paletteKey} data-testid="color-palette">
+    {#each COLORS as c}
+      <button type="button" class="swatch" class:cur={sameColor(color, c.v)} aria-label={c.label} title={c.label} aria-pressed={sameColor(color, c.v)} style:background={c.v} onmousedown={keep} onclick={() => pick(c.v)}></button>
+    {/each}
+    <button type="button" class="none" aria-pressed={color === null} onmousedown={keep} onclick={() => pick(null)}>Aucune</button>
+  </div>
+{/snippet}
 
 <div
   class="bar"
@@ -295,7 +512,7 @@
   title={foreign ? "Mise en forme : cliquez dans la page principale" : undefined}
   data-testid="format-toolbar"
 >
-  <span class="menuwrap">
+  <span class="menuwrap" bind:this={menuWrap}>
     <button
       type="button"
       class="tbsel"
@@ -342,79 +559,157 @@
       </div>
     {/if}
   </span>
-  <span class="tbsep" aria-hidden="true"></span>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("bold")} aria-pressed={on("bold")} aria-label="Gras (Ctrl+B)" title="Gras (Ctrl+B)" style="font-weight: 700" onmousedown={keep} onclick={() => onFormat("bold")}>B</button>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("italic")} aria-pressed={on("italic")} aria-label="Italique (Ctrl+I)" title="Italique (Ctrl+I)" style="font-style: italic; font-family: Georgia, serif" onmousedown={keep} onclick={() => onFormat("italic")}>I</button>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("underline")} aria-pressed={on("underline")} aria-label="Souligné" title="Souligné" style="text-decoration: underline; text-underline-offset: 2px" onmousedown={keep} onclick={() => onFormat("underline")}>U</button>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("strike")} aria-pressed={on("strike")} aria-label="Barré" title="Barré" style="text-decoration: line-through" onmousedown={keep} onclick={() => onFormat("strike")}>S</button>
-  <span class="tbsep" aria-hidden="true"></span>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("link") || on("wikilink")} aria-pressed={on("link") || on("wikilink")} aria-label="Lien" title="Lien" onmousedown={keep} onclick={onLink}>
-    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 9.5l3-3M7 4.5l1.2-1.2a2.6 2.6 0 013.6 3.6L10.6 8.1M9 11.5l-1.2 1.2a2.6 2.6 0 01-3.6-3.6l1.2-1.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg>
-  </button>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("highlight")} aria-pressed={on("highlight")} aria-label="Surligner" title="Surligner" onmousedown={keep} onclick={() => onFormat("highlight")}>
-    <span class="sw" aria-hidden="true"></span>
-  </button>
-  <span class="colorwrap" onfocusout={paletteBlur}>
-    <button
-      type="button"
-      class="tb"
-      data-tb
-      tabindex="-1"
-      disabled={off}
-      class:on={palette}
-      bind:this={colorBtn}
-      aria-label="Couleur du texte"
-      title="Couleur du texte"
-      aria-expanded={palette}
-      aria-controls={palette ? `${uid}-palette` : undefined}
-      onmousedown={keep}
-      onclick={togglePalette}
-      data-testid="color-button"
-    >
-      <span class="a" aria-hidden="true" style:border-bottom-color={color ?? "var(--comment-line)"}>A</span>
-    </button>
-    {#if palette}
-      <!-- Clavier délégué aux pastilles (Échap, ←/→) : le groupe ne fait qu'écouter. -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <div class="palette picker" id="{uid}-palette" role="group" aria-label="Couleur du texte" bind:this={paletteEl} onkeydown={paletteKey} data-testid="color-palette">
-        {#each COLORS as c}
-          <button type="button" class="swatch" class:cur={sameColor(color, c.v)} aria-label={c.label} title={c.label} aria-pressed={sameColor(color, c.v)} style:background={c.v} onmousedown={keep} onclick={() => pick(c.v)}></button>
-        {/each}
-        <button type="button" class="none" aria-pressed={color === null} onmousedown={keep} onclick={() => pick(null)}>Aucune</button>
-      </div>
+  {#each TOOLS as t, i (t.id)}
+    {#if i < shown}
+      {#if sepBefore(i)}<span class="tbsep" aria-hidden="true"></span>{/if}
+      {#if t.id === "color"}
+        <span class="colorwrap" data-tool="color" onfocusout={paletteBlur}>
+          <button
+            type="button"
+            class="tb"
+            data-tb
+            tabindex="-1"
+            disabled={off}
+            class:on={palette && paletteIn === "bar"}
+            bind:this={colorBtn}
+            aria-label="Couleur du texte"
+            title="Couleur du texte"
+            aria-expanded={palette && paletteIn === "bar"}
+            aria-controls={palette && paletteIn === "bar" ? `${uid}-palette` : undefined}
+            onmousedown={keep}
+            onclick={togglePalette}
+            data-testid="color-button"
+          >{@render glyph(t.id)}</button>
+          {#if palette && paletteIn === "bar"}{@render colorPalette(false)}{/if}
+        </span>
+      {:else}
+        {@const p = t.pressed?.()}
+        <button type="button" class="tb" data-tb data-tool={t.id} tabindex="-1" disabled={off} class:on={p} aria-pressed={p} aria-label={t.label} title={t.label} style={t.style} onmousedown={keep} onclick={t.run}>{@render glyph(t.id)}</button>
+      {/if}
     {/if}
-  </span>
-  <span class="tbsep" aria-hidden="true"></span>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={list === "bullet"} aria-pressed={list === "bullet"} aria-label="Liste à puces" title="Liste à puces" onmousedown={keep} onclick={() => onLine("bullet")}>
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3" cy="4" r="1.2" fill="currentColor" /><circle cx="3" cy="8" r="1.2" fill="currentColor" /><circle cx="3" cy="12" r="1.2" fill="currentColor" /><path d="M6.5 4h7M6.5 8h7M6.5 12h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
-  </button>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={list === "ordered"} aria-pressed={list === "ordered"} aria-label="Liste numérotée" title="Liste numérotée" onmousedown={keep} onclick={() => onLine("ordered")}>
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 2.8h1.2v3M2 6h2.6M2.1 9.4c.3-.5 1.9-.6 1.9.4 0 .8-2 1.4-2 2.4h2.1" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" /><path d="M7 4.5h6.5M7 11h6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
-  </button>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={list === "task"} aria-pressed={list === "task"} aria-label="Liste de tâches" title="Liste de tâches" onmousedown={keep} onclick={() => onLine("task")}>
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="2.75" width="4" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M2.6 11.2l1 1 1.8-2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /><path d="M8 4.75h6M8 11.25h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
-  </button>
-  <span class="tbsep" aria-hidden="true"></span>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={block === "quote"} aria-pressed={block === "quote"} aria-label="Citation" title="Citation" style="font-size: 18px; font-weight: 700" onmousedown={keep} onclick={() => onBlock(block === "quote" ? "paragraph" : "quote")}>”</button>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} class:on={on("code")} aria-pressed={on("code")} aria-label="Code" title="Code" style="font-family: var(--mono); font-size: 12px" onmousedown={keep} onclick={() => onFormat("code")}>&lt;/&gt;</button>
-  <button type="button" class="tb" data-tb tabindex="-1" disabled={off} aria-label="Séparateur" title="Séparateur" onmousedown={keep} onclick={onRule}>
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
-  </button>
+  {/each}
+  {#if shown < TOOLS.length}
+    <span class="morewrap" onfocusout={paletteBlur}>
+      <button
+        type="button"
+        class="tb"
+        data-tb
+        tabindex="-1"
+        disabled={off}
+        class:on={more || (palette && paletteIn === "more")}
+        bind:this={moreBtn}
+        aria-label="Plus d'outils de mise en forme"
+        title="Plus d'outils"
+        aria-haspopup="menu"
+        aria-expanded={more}
+        aria-controls={more ? `${uid}-more` : undefined}
+        onmousedown={keep}
+        onclick={toggleMore}
+        onkeydown={moreBtnKey}
+        data-testid="toolbar-more"
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.3" fill="currentColor" /><circle cx="8" cy="8" r="1.3" fill="currentColor" /><circle cx="12.5" cy="8" r="1.3" fill="currentColor" /></svg>
+      </button>
+      {#if more}
+        <div class="overflow picker" id="{uid}-more" role="menu" tabindex="-1" aria-label="Plus d'outils de mise en forme" bind:this={moreEl} onkeydown={moreKey} onfocusout={moreBlur} data-testid="toolbar-more-menu">
+          {#each TOOLS as t, i (t.id)}
+            {#if i >= shown}
+              {#if i > shown && sepBefore(i)}<div class="msep" role="separator"></div>{/if}
+              {#if t.id === "color"}
+                <button type="button" class="mi" role="menuitem" tabindex="-1" aria-haspopup="true" onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
+                  <span class="mico" aria-hidden="true">{@render glyph(t.id)}</span>{t.label}
+                </button>
+              {:else if t.pressed}
+                <button type="button" class="mi" role="menuitemcheckbox" tabindex="-1" aria-checked={t.pressed()} onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
+                  <span class="mico" aria-hidden="true" style={t.style}>{@render glyph(t.id)}</span>{plain(t.label)}
+                </button>
+              {:else}
+                <button type="button" class="mi" role="menuitem" tabindex="-1" onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
+                  <span class="mico" aria-hidden="true" style={t.style}>{@render glyph(t.id)}</span>{plain(t.label)}
+                </button>
+              {/if}
+            {/if}
+          {/each}
+        </div>
+      {/if}
+      {#if palette && paletteIn === "more"}{@render colorPalette(true)}{/if}
+    </span>
+  {/if}
 </div>
 
 <style>
   .bar {
+    /* Une seule ligne : ce qui ne tient pas passe dans « … » (pas d'overflow: hidden,
+       qui couperait les menus déroulants). */
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     gap: 2px;
+    min-width: 0;
     padding: 6px 12px;
     border-bottom: 1px solid var(--border);
     outline: none;
   }
-  .menuwrap {
+  .menuwrap,
+  .morewrap {
     position: relative;
     display: flex;
+    flex: 0 0 auto;
+  }
+  /* Menu « … » : aligné sur le bord droit (fin de barre). */
+  .overflow {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 30;
+    min-width: 190px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-pop);
+    outline: none;
+  }
+  .mi {
+    all: unset;
+    cursor: pointer;
+    box-sizing: border-box;
+    min-height: 30px;
+    padding: 0 10px 0 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-family: var(--font);
+    white-space: nowrap;
+    color: var(--text-2);
+  }
+  .mi:hover,
+  .mi:focus-visible {
+    background: var(--hover);
+  }
+  .mi:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .mi[aria-checked="true"] {
+    font-weight: 600;
+    color: var(--accent-hover);
+  }
+  .mico {
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-content: center;
+    flex: 0 0 auto;
+    font-size: 14px;
+  }
+  .msep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--tabx-hover);
   }
   .tbsel {
     font: inherit;
@@ -481,6 +776,7 @@
     all: unset;
     cursor: pointer;
     box-sizing: border-box;
+    flex: 0 0 auto;
     min-width: 32px;
     height: 32px;
     padding: 0 7px;
@@ -537,6 +833,7 @@
   .colorwrap {
     position: relative;
     display: flex;
+    flex: 0 0 auto;
   }
   .palette {
     position: absolute;
@@ -551,6 +848,11 @@
     background: var(--surface);
     box-shadow: var(--shadow-pop);
     outline: none;
+  }
+  /* Palette ouverte depuis « … » : alignée sur le bord droit. */
+  .palette.end {
+    left: auto;
+    right: 0;
   }
   .swatch {
     all: unset;

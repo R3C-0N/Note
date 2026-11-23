@@ -3,7 +3,7 @@
 // curseur, menu de style au clavier (une flèche n'applique rien), palette de couleur
 // (Échap, flèches), barre grisée quand on écrit dans un autre panneau.
 // Monté avec `mount` de Svelte (pas de bibliothèque de test de composants dans le dépôt).
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { EditorView } from "@codemirror/view";
@@ -420,5 +420,155 @@ describe("FormatToolbar : contraste des couleurs de texte", () => {
 
   it.each(COLORS.map((c) => [c.label, c.v]))("%s (%s) : >= 3:1 sur les 4 fonds", (_label, hex) => {
     for (const bg of backgrounds) expect(ratio(hex, bg), bg).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe("FormatToolbar : barre étroite, outils repliés dans « … »", () => {
+  // jsdom ne met rien en page : largeurs simulées (menu de style 110 px, outils
+  // 32 px, séparateurs 1 px) et ResizeObserver déclenché à la main.
+  let observers: (() => void)[] = [];
+  let restore: (() => void)[] = [];
+  beforeEach(() => {
+    observers = [];
+    const RO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+        observers.push(() => this.cb());
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth")!;
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.classList.contains("menuwrap")) return 110;
+        if (this.classList.contains("tbsep")) return 1;
+        if (this.matches("[data-tool], .tb")) return 32;
+        return 0;
+      },
+    });
+    restore = [() => (globalThis.ResizeObserver = RO), () => Object.defineProperty(HTMLElement.prototype, "offsetWidth", desc)];
+  });
+  afterEach(() => restore.forEach((f) => f()));
+
+  /** Donne à la barre la largeur `w` puis « redimensionne ». */
+  function resize(q: (s: string) => HTMLElement | null, w: number) {
+    const bar = q('[data-testid="format-toolbar"]')!;
+    Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => w });
+    observers.forEach((f) => f());
+    flushSync();
+  }
+  const visibleTools = (pane: HTMLElement) => [...pane.querySelectorAll<HTMLElement>('[data-testid="format-toolbar"] > [data-tool], [data-testid="format-toolbar"] > .colorwrap')].map((e) => e.dataset.tool);
+  const ALL = ["bold", "italic", "underline", "strike", "link", "highlight", "color", "bullet", "ordered", "task", "quote", "code", "rule"];
+
+  it("large : tout tient, pas de « … » ; étroite : repli de la fin vers le début, menu de style toujours là", () => {
+    const { pane, q } = setup({ cursor: state() });
+    resize(q, 2000);
+    expect(visibleTools(pane)).toEqual(ALL);
+    expect(q('[data-testid="toolbar-more"]')).toBeNull();
+
+    resize(q, 320);
+    const shown = visibleTools(pane);
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.length).toBeLessThan(ALL.length);
+    expect(shown).toEqual(ALL.slice(0, shown.length)); // préfixe : la fin part d'abord
+    expect(shown).not.toContain("rule");
+    expect(q('[data-testid="block-select"]')).not.toBeNull();
+    expect(q('[data-testid="toolbar-more"]')).not.toBeNull();
+    // Pas de séparateur orphelin en fin de barre : le dernier élément est « … ».
+    expect(q('[data-testid="format-toolbar"]')!.lastElementChild!.classList.contains("morewrap")).toBe(true);
+
+    resize(q, 60);
+    expect(visibleTools(pane)).toEqual([]);
+    expect(q('[data-testid="block-select"]')).not.toBeNull();
+
+    resize(q, 2000);
+    expect(visibleTools(pane)).toEqual(ALL);
+    expect(q('[data-testid="toolbar-more"]')).toBeNull();
+  });
+
+  it("« … » : aria-haspopup/expanded/controls ; le menu liste les outils repliés, dans l'ordre", () => {
+    const { pane, q } = setup({ cursor: state({ list: "task" }) });
+    resize(q, 320);
+    const hidden = ALL.slice(visibleTools(pane).length);
+    const btn = q('[data-testid="toolbar-more"]')!;
+    expect(btn.getAttribute("aria-haspopup")).toBe("menu");
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    btn.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true); // ne vole pas le focus de l'éditeur
+    click(btn);
+    const menu = q('[data-testid="toolbar-more-menu"]')!;
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    expect(btn.getAttribute("aria-controls")).toBe(menu.id);
+    expect(menu.getAttribute("role")).toBe("menu");
+    const items = [...menu.querySelectorAll<HTMLElement>('[role^="menuitem"]')];
+    expect(items.length).toBe(hidden.length);
+    expect(items.at(-1)!.textContent!.trim()).toBe("Séparateur");
+    const task = items.find((i) => i.textContent!.includes("Liste de tâches"));
+    if (task) expect(task.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("clavier : ↓ ouvre et focalise le 1er élément, flèches, Échap rend le focus à « … »", async () => {
+    const { q, spies } = setup({ cursor: state() });
+    resize(q, 200);
+    const btn = q('[data-testid="toolbar-more"]')!;
+    btn.focus();
+    key(btn, "ArrowDown");
+    await tickAsync();
+    const menu = q('[data-testid="toolbar-more-menu"]')!;
+    const items = [...menu.querySelectorAll<HTMLElement>('[role^="menuitem"]')];
+    expect(document.activeElement).toBe(items[0]);
+    key(items[0], "ArrowDown");
+    expect(document.activeElement).toBe(items[1]);
+    key(items[1], "ArrowUp");
+    key(items[0], "ArrowUp"); // boucle vers la fin
+    expect(document.activeElement).toBe(items.at(-1));
+    key(items.at(-1)!, "Escape");
+    expect(q('[data-testid="toolbar-more-menu"]')).toBeNull();
+    expect(document.activeElement).toBe(btn);
+    expect(spies.onRule).not.toHaveBeenCalled();
+  });
+
+  it("clic sur un élément du menu : action appelée, menu fermé ; ←/→ de la barre passent par « … »", () => {
+    const { q, spies } = setup({ cursor: state() });
+    resize(q, 200);
+    const btn = q('[data-testid="toolbar-more"]')!;
+    click(btn);
+    const rule = [...q('[data-testid="toolbar-more-menu"]')!.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((i) => i.textContent!.includes("Séparateur"))!;
+    click(rule);
+    expect(spies.onRule).toHaveBeenCalledTimes(1);
+    expect(q('[data-testid="toolbar-more-menu"]')).toBeNull();
+
+    const sel = q('[data-testid="block-select"]')!;
+    sel.focus();
+    key(sel, "End");
+    expect(document.activeElement).toBe(btn);
+    key(btn, "ArrowRight");
+    expect(document.activeElement).toBe(sel);
+  });
+
+  it("couleur repliée : la palette s'ouvre depuis « … » et Échap rend le focus à « … »", async () => {
+    const { q, spies } = setup({ cursor: state() });
+    resize(q, 60);
+    const btn = q('[data-testid="toolbar-more"]')!;
+    btn.focus();
+    key(btn, "ArrowDown");
+    await tickAsync();
+    const color = [...q('[data-testid="toolbar-more-menu"]')!.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((i) => i.textContent!.includes("Couleur"))!;
+    color.focus();
+    click(color, 0);
+    await tickAsync();
+    const pal = q('[data-testid="color-palette"]')!;
+    expect(pal).not.toBeNull();
+    expect(pal.contains(document.activeElement)).toBe(true);
+    key(document.activeElement!, "Escape");
+    expect(q('[data-testid="color-palette"]')).toBeNull();
+    expect(document.activeElement).toBe(btn);
+    expect(spies.onColor).not.toHaveBeenCalled();
   });
 });
