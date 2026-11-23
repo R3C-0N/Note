@@ -253,7 +253,12 @@ export function buildRich(view: EditorView): RichBuild {
         out.push(mk("cm-wl", { "data-wiki": raw, title: raw.slice(2, -2) }).range(el.from, el.to));
       } else if (INLINE_CLASS[el.kind]) {
         out.push(mk(INLINE_CLASS[el.kind]).range(el.from, el.to));
-      } else continue; // souligné / couleur : rendus au lot suivant
+      } else if (el.kind === "underline") {
+        out.push(mk("cm-md-u").range(el.from, el.to));
+      } else if (el.kind === "color" && el.color) {
+        // Couleur déjà validée (COLOR_RE) : rien ne peut sortir de l'attribut.
+        out.push(mk("cm-md-color", { style: `color: ${el.color}` }).range(el.from, el.to));
+      } else continue;
       hide(el.open[0], el.open[1]);
       hide(el.close[0], el.close[1]);
     }
@@ -291,6 +296,14 @@ export const richPreview = ViewPlugin.fromClass(
     provide: (plugin) => EditorView.atomicRanges.of((view) => view.plugin(plugin)?.atomic ?? Decoration.none),
   },
 );
+
+/**
+ * Styles propres au mode riche (le reste est dans app.css). Thème de base
+ * CodeMirror : pas de dépendance à la feuille de l'application.
+ */
+export const richTheme = EditorView.baseTheme({
+  ".cm-md-u": { textDecoration: "underline", textUnderlineOffset: "2px" },
+});
 
 // ---------------------------------------------------------------- commentaires
 export interface CommentRange {

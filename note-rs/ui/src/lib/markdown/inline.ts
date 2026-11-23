@@ -63,7 +63,7 @@ const EMPH: Record<string, { kind: InlineFormat; mark: string }> = {
 
 /** Début du bloc de premier niveau qui contient `pos` (paragraphe, titre, liste…). */
 function topBlock(state: EditorState, pos: number, side: -1 | 1) {
-  let node = syntaxTree(state).resolveInner(pos, side);
+  let node = syntaxTree(state).resolve(pos, side);
   while (node.parent && node.parent.name !== "Document") node = node.parent;
   return node.name === "Document" ? { from: pos, to: pos } : { from: node.from, to: node.to };
 }
@@ -220,7 +220,7 @@ export function linePrefix(state: EditorState, line: Line): { end: number; segs:
 
 /** Le bloc de code clôturé (```) qui contient `pos`, avec ses lignes de clôture. */
 export function fencedCodeAt(state: EditorState, pos: number): { from: number; to: number; openLine: Line; closeLine: Line | null } | null {
-  for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(pos, 1); n; n = n.parent) {
+  for (let n: SyntaxNode | null = syntaxTree(state).resolve(pos, 1); n; n = n.parent) {
     if (n.name === "FencedCode") {
       const marks = n.getChildren("CodeMark");
       const openLine = state.doc.lineAt(n.from);

@@ -4,15 +4,29 @@
 import { defaultKeymap, history, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
-import { Annotation, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
-import { type InlineFormat, type LineFormat, isWrapped, toggleInline, toggleLine, toggleTaskAt } from "./format";
-import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, richPreview, setCommentRanges } from "./livePreview";
+import {
+  type BlockKind,
+  type CursorState,
+  type InlineFormat,
+  type LineFormat,
+  cursorState,
+  insertRule,
+  isWrapped,
+  setBlock,
+  setColor,
+  toggleInline,
+  toggleLine,
+  toggleTaskAt,
+} from "./format";
+import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, richPreview, richTheme, setCommentRanges } from "./livePreview";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
 
 export type EditorMode = "rich" | "markdown";
+export type { BlockKind, CursorState, InlineMark, ListKind } from "./format";
 
 export interface SelectionInfo {
   from: number;
@@ -35,6 +49,12 @@ export interface EditorOptions {
   onOpenLink: (raw: string, kind: "wiki" | "markdown", newTab: boolean) => void;
   onSelection: (info: SelectionInfo | null) => void;
   onCommentClick: (threadId: string) => void;
+  /**
+   * État de mise en forme au curseur, publié à chaque changement (sélection
+   * vide comprise, formats en attente compris) : bloc courant, liste, formats
+   * actifs, couleur. Pour la barre d'outils fixe. Appelé aussi à la création.
+   */
+  onCursor?: (state: CursorState) => void;
   /**
    * Aperçu des images en mode « Riche » : URL d'après la destination brute du
    * lien (ex. `(d) => attachmentUrl(W, page.relativePath, d)`), `null` : pas
@@ -99,6 +119,7 @@ export class MarkdownEditor {
           this.opts.onChange(this.text);
         }
         if (u.selectionSet || u.focusChanged || u.docChanged || u.geometryChanged) this.emitSelection();
+        if (u.transactions.length) this.emitCursor();
       }),
       EditorView.domEventHandlers({
         mousedown: (e, view) => this.onMouseDown(e, view),
@@ -110,11 +131,12 @@ export class MarkdownEditor {
     ];
     this.eol = detectEol(opts.doc, opts.defaultEol);
     this.view = new EditorView({ parent, state: EditorState.create({ doc: toLf(opts.doc), extensions }) });
+    this.emitCursor();
   }
 
   private modeExt(mode: EditorMode): Extension {
     return mode === "rich"
-      ? [richPreview, richEditing(), EditorView.editorAttributes.of({ class: "cm-mode-rich" })]
+      ? [richPreview, richEditing(), richTheme, EditorView.editorAttributes.of({ class: "cm-mode-rich" })]
       : [EditorView.editorAttributes.of({ class: "cm-mode-markdown" })];
   }
 
@@ -157,6 +179,17 @@ export class MarkdownEditor {
     return false;
   }
 
+  private lastCursor = "";
+
+  private emitCursor() {
+    if (!this.opts.onCursor) return;
+    const s = cursorState(this.view.state);
+    const key = JSON.stringify(s);
+    if (key === this.lastCursor) return;
+    this.lastCursor = key;
+    this.opts.onCursor(s);
+  }
+
   private emitSelection() {
     const v = this.view;
     const r = v.state.selection.main;
@@ -181,6 +214,10 @@ export class MarkdownEditor {
     if (!!prev.readOnly !== !!opts.readOnly) effects.push(this.roC.reconfigure(this.roExt(!!opts.readOnly)));
     if ((prev.imageUrl ?? null) !== (opts.imageUrl ?? null)) effects.push(this.imgC.reconfigure(imageUrlFacet.of(opts.imageUrl ?? null)));
     if (effects.length) this.view.dispatch({ effects });
+    if (prev.onCursor !== opts.onCursor) {
+      this.lastCursor = "";
+      this.emitCursor();
+    }
   }
 
   /** Texte du fichier, avec ses fins de ligne d'origine. */
@@ -214,6 +251,33 @@ export class MarkdownEditor {
 
   format(fmt: InlineFormat): boolean {
     this.view.dispatch(toggleInline(this.view.state, fmt));
+    this.view.focus();
+    return true;
+  }
+
+  /** Type du bloc des lignes sélectionnées (voir `setBlock`). */
+  block(kind: BlockKind): boolean {
+    return this.run(setBlock(this.view.state, kind));
+  }
+
+  /** Couleur du texte de la sélection, ou en attente (voir `setColor`) ; `null` : retirée. */
+  color(color: string | null): boolean {
+    return this.run(setColor(this.view.state, color));
+  }
+
+  /** Séparateur `---` sous la ligne du curseur (voir `insertRule`). */
+  rule(): boolean {
+    return this.run(insertRule(this.view.state));
+  }
+
+  /** État de mise en forme au curseur (comme `onCursor`). */
+  cursorState(): CursorState {
+    return cursorState(this.view.state);
+  }
+
+  private run(spec: TransactionSpec): boolean {
+    if (this.view.state.readOnly) return false;
+    if (spec.changes || spec.selection || spec.effects) this.view.dispatch(spec);
     this.view.focus();
     return true;
   }

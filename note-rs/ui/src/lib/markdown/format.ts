@@ -1,12 +1,14 @@
 // Commandes de mise en forme : elles n'écrivent que de la syntaxe Markdown
 // et ne touchent qu'à la sélection ou à ses lignes. Sélection vide en mode
 // « Richtext » : le format est mis en attente (voir richEdit).
+import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, type EditorState, type TransactionSpec } from "@codemirror/state";
-import { type InlineFormat, WRAP } from "./inline";
-import { pendingField, toggleAtCursor } from "./richEdit";
+import type { SyntaxNode } from "@lezer/common";
+import { COLOR_CLOSE, COLOR_RE, type InlineFormat, WRAP, colorOpen, elementAround, fencedCodeAt, inlineElements, linePrefix } from "./inline";
+import { pendingAt, pendingField, setPending, toggleAtCursor } from "./richEdit";
 
 export type { InlineFormat } from "./inline";
-export type LineFormat = "h1" | "h2" | "bullet" | "task" | "quote";
+export type LineFormat = "h1" | "h2" | "h3" | "bullet" | "task" | "quote" | "ordered";
 
 /** Vrai si la sélection principale est déjà entourée de ce marqueur. */
 export function isWrapped(state: EditorState, fmt: InlineFormat): boolean {
@@ -73,30 +75,44 @@ function isBoldAround(state: EditorState, from: number, to: number): boolean {
   return d.sliceString(Math.max(0, from - 2), from) === "**" && d.sliceString(to, to + 2) === "**" && d.sliceString(Math.max(0, from - 3), from) !== "***";
 }
 
-const LINE_PREFIX: Record<LineFormat, string> = {
-  h1: "# ",
-  h2: "## ",
-  bullet: "- ",
-  task: "- [ ] ",
-  quote: "> ",
+const LINE_PREFIX: Record<LineFormat, (i: number) => string> = {
+  h1: () => "# ",
+  h2: () => "## ",
+  h3: () => "### ",
+  bullet: () => "- ",
+  task: () => "- [ ] ",
+  quote: () => "> ",
+  ordered: (i) => `${i + 1}. `,
+};
+const LINE_MATCH: Record<LineFormat, RegExp> = {
+  h1: /^# /,
+  h2: /^## /,
+  h3: /^### /,
+  bullet: /^[-*+] (?!\[[ xX]\] )/,
+  task: /^[-*+] \[[ xX]\] /,
+  quote: /^> /,
+  ordered: /^\d{1,9}[.)] /,
 };
 // Préfixes de bloc remplacés quand on en applique un autre.
-const ANY_PREFIX = /^(#{1,6} |[-*+] \[[ xX]\] |[-*+] |> )/;
+const ANY_PREFIX = /^(#{1,6} |[-*+] \[[ xX]\] |[-*+] |> |\d{1,9}[.)] )/;
 
-/** Applique (ou retire s'il est déjà là) un préfixe de ligne à toutes les lignes sélectionnées. */
-export function toggleLine(state: EditorState, fmt: LineFormat): TransactionSpec {
-  const prefix = LINE_PREFIX[fmt];
+function selectedLines(state: EditorState): number[] {
   const lines = new Set<number>();
   for (const r of state.selection.ranges) {
     for (let l = state.doc.lineAt(r.from).number; l <= state.doc.lineAt(r.to).number; l++) lines.add(l);
   }
-  const nums = [...lines].sort((a, b) => a - b);
-  const all = nums.every((n) => state.doc.line(n).text.startsWith(prefix) && matchPrefix(state.doc.line(n).text) === prefix);
-  const changes = nums.map((n) => {
+  return [...lines].sort((a, b) => a - b);
+}
+
+/** Applique (ou retire s'il est déjà là) un préfixe de ligne à toutes les lignes sélectionnées. */
+export function toggleLine(state: EditorState, fmt: LineFormat): TransactionSpec {
+  const nums = selectedLines(state);
+  const all = nums.every((n) => LINE_MATCH[fmt].test(state.doc.line(n).text));
+  const changes = nums.map((n, i) => {
     const line = state.doc.line(n);
     const cur = matchPrefix(line.text);
-    if (all) return { from: line.from, to: line.from + prefix.length, insert: "" };
-    return { from: line.from, to: line.from + (cur ? cur.length : 0), insert: prefix };
+    if (all) return { from: line.from, to: line.from + (LINE_MATCH[fmt].exec(line.text)?.[0].length ?? 0), insert: "" };
+    return { from: line.from, to: line.from + (cur ? cur.length : 0), insert: LINE_PREFIX[fmt](i) };
   });
   const set = state.changes(changes);
   return { changes: set, selection: state.selection.map(set) };
@@ -105,6 +121,197 @@ export function toggleLine(state: EditorState, fmt: LineFormat): TransactionSpec
 function matchPrefix(text: string): string | null {
   const m = ANY_PREFIX.exec(text);
   return m ? m[1] : null;
+}
+
+// ------------------------------------------------- API de la barre d'outils
+
+/** Type du bloc courant (liste déroulante « Paragraphe / Titre 1… »). Titres 4 à 6 : rapportés `h3`. */
+export type BlockKind = "paragraph" | "h1" | "h2" | "h3" | "quote" | "code";
+export type ListKind = "bullet" | "ordered" | "task";
+/** Formats en ligne signalés actifs au curseur (`link` : lien Markdown `[…](…)`). */
+export type InlineMark = InlineFormat | "link";
+
+const INLINE_MARKS: InlineMark[] = ["bold", "italic", "underline", "strike", "highlight", "code", "wikilink", "link"];
+
+function inCode(state: EditorState, pos: number): boolean {
+  for (let n: SyntaxNode | null = syntaxTree(state).resolve(pos, 1); n; n = n.parent) {
+    if (n.name === "FencedCode" || n.name === "CodeBlock") return true;
+  }
+  return false;
+}
+
+/** Type du bloc de la ligne qui contient `pos` (défaut : le curseur). */
+export function blockAt(state: EditorState, pos = state.selection.main.head): BlockKind {
+  const line = state.doc.lineAt(pos);
+  if (inCode(state, line.from) || inCode(state, Math.max(line.from, line.to - 1))) return "code";
+  const pre = linePrefix(state, line);
+  const h = pre.segs.find((s) => s.kind === "heading");
+  if (h) return h.level === 1 ? "h1" : h.level === 2 ? "h2" : "h3";
+  if (pre.segs.some((s) => s.kind === "quote")) return "quote";
+  return "paragraph";
+}
+
+/** Liste de la ligne qui contient `pos` (la plus intérieure), ou `null`. */
+export function listAt(state: EditorState, pos = state.selection.main.head): ListKind | null {
+  const segs = linePrefix(state, state.doc.lineAt(pos)).segs.filter((s) => s.kind === "bullet" || s.kind === "ordered" || s.kind === "task");
+  return segs.length ? (segs[segs.length - 1].kind as ListKind) : null;
+}
+
+const BLOCK_PREFIX: Record<Exclude<BlockKind, "code">, string> = { paragraph: "", h1: "# ", h2: "## ", h3: "### ", quote: "> " };
+
+/**
+ * Donne le type `kind` aux blocs des lignes sélectionnées : remplace leur
+ * préfixe (titre, citation, liste) ; `code` entoure les lignes de clôtures ```
+ * (sans effet si elles sont déjà dans un bloc de code) ; un autre type sur un
+ * bloc de code retire ses clôtures.
+ */
+export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
+  const doc = state.doc;
+  let nums = selectedLines(state);
+  if (nums.length > 1) {
+    const filled = nums.filter((n) => doc.line(n).text.trim() !== "");
+    if (filled.length) nums = filled;
+  }
+  const changes: { from: number; to?: number; insert?: string }[] = [];
+  const fences = new Map<number, NonNullable<ReturnType<typeof fencedCodeAt>>>();
+  const fenceLines = new Set<number>();
+  const codeLines = new Set<number>();
+  for (const n of nums) {
+    const line = doc.line(n);
+    const f = fencedCodeAt(state, line.from);
+    if (f) {
+      fences.set(f.from, f);
+      fenceLines.add(f.openLine.number);
+      if (f.closeLine) fenceLines.add(f.closeLine.number);
+      codeLines.add(n);
+    } else if (inCode(state, line.from)) codeLines.add(n);
+  }
+  if (kind === "code") {
+    if (codeLines.size) return {};
+    for (const n of nums) {
+      const line = doc.line(n);
+      const pre = linePrefix(state, line);
+      if (pre.segs.length) changes.push({ from: pre.segs[0].from, to: pre.end });
+    }
+    const first = doc.line(nums[0]);
+    const last = doc.line(nums[nums.length - 1]);
+    changes.push({ from: first.from, insert: "```" + state.lineBreak }, { from: last.to, insert: state.lineBreak + "```" });
+  } else {
+    const prefix = BLOCK_PREFIX[kind];
+    for (const f of fences.values()) {
+      changes.push({ from: f.openLine.from, to: Math.min(doc.length, f.openLine.to + 1) });
+      if (f.closeLine) changes.push({ from: Math.max(f.openLine.to + 1, f.closeLine.from - 1), to: f.closeLine.to });
+    }
+    for (const n of nums) {
+      if (fenceLines.has(n)) continue;
+      const line = doc.line(n);
+      if (codeLines.has(n)) {
+        if (prefix) changes.push({ from: line.from, insert: prefix });
+        continue;
+      }
+      const pre = linePrefix(state, line);
+      const from = pre.segs.length ? pre.segs[0].from : line.from;
+      if (doc.sliceString(from, pre.end) !== prefix) changes.push({ from, to: pre.end, insert: prefix });
+    }
+  }
+  const set = state.changes(changes);
+  return { changes: set, selection: state.selection.map(set), userEvent: "input.format" };
+}
+
+/**
+ * Insère un séparateur `---` sous la ligne du curseur (ligne vide avant si
+ * besoin : sous un paragraphe, `---` en ferait un titre) ; curseur sur une
+ * ligne vide après.
+ */
+export function insertRule(state: EditorState): TransactionSpec {
+  const doc = state.doc;
+  const line = doc.lineAt(state.selection.main.to);
+  const br = state.lineBreak;
+  const empty = line.text.trim() === "";
+  const prevFilled = line.number > 1 && doc.line(line.number - 1).text.trim() !== "";
+  const at = empty ? line.from : line.to;
+  const before = empty ? (prevFilled ? br : "") : br + br;
+  const insert = before + "---" + br;
+  return { changes: { from: at, to: empty ? line.to : at, insert }, selection: { anchor: at + insert.length }, userEvent: "input.format" };
+}
+
+/**
+ * Couleur du texte : `<span style="color:…">…</span>` autour de la sélection
+ * (`null` : retirée). Sélection vide en mode riche : couleur en attente pour la
+ * frappe. Couleur non reconnue (voir `COLOR_RE`) : rien.
+ */
+export function setColor(state: EditorState, color: string | null): TransactionSpec {
+  if (color !== null && !COLOR_RE.test(color)) return {};
+  const r = state.selection.main;
+  const doc = state.doc;
+  if (r.empty) {
+    if (state.field(pendingField, false) === undefined) {
+      if (color === null) return {};
+      const open = colorOpen(color);
+      return { changes: { from: r.from, insert: open + COLOR_CLOSE }, selection: { anchor: r.from + open.length } };
+    }
+    const queued = pendingAt(state);
+    const rest = queued.filter((f) => f.kind !== "color");
+    if (color === null) {
+      if (rest.length !== queued.length) return { effects: setPending.of({ pos: r.head, fmts: rest }) };
+      if (!elementAround(state, "color", r.head)) return {};
+      return toggleAtCursor(state, "color", "", "");
+    }
+    return { effects: setPending.of({ pos: r.head, fmts: [...rest, { kind: "color", open: colorOpen(color), close: COLOR_CLOSE }] }) };
+  }
+  const els = inlineElements(state, r.from, r.to).filter((e) => e.kind === "color");
+  // Même plage déjà colorée : on change (ou retire) sa couleur.
+  const same = els.find((e) => (e.open[1] === r.from && e.close[0] === r.to) || (e.from === r.from && e.to === r.to));
+  if (same) {
+    if (color === null) return { changes: [{ from: same.open[0], to: same.open[1] }, { from: same.close[0], to: same.close[1] }] };
+    const changes = state.changes({ from: same.open[0], to: same.open[1], insert: colorOpen(color) });
+    return { changes, selection: state.selection.map(changes) };
+  }
+  // Couleurs entièrement dans la sélection : remplacées par la nouvelle.
+  const changes: { from: number; to?: number; insert?: string }[] = [];
+  for (const e of els) {
+    if (e.from >= r.from && e.to <= r.to) changes.push({ from: e.open[0], to: e.open[1] }, { from: e.close[0], to: e.close[1] });
+  }
+  if (color !== null) {
+    const open = colorOpen(color);
+    changes.push({ from: r.from, insert: open }, { from: r.to, insert: COLOR_CLOSE });
+    const set = state.changes(changes);
+    return { changes: set, selection: EditorSelection.range(set.mapPos(r.from, 1), set.mapPos(r.to, -1)) };
+  }
+  if (!changes.length) return {};
+  const set = state.changes(changes);
+  return { changes: set, selection: state.selection.map(set) };
+}
+
+/** État de mise en forme au curseur (ou sur la sélection) : publié à la barre d'outils. */
+export interface CursorState {
+  block: BlockKind;
+  list: ListKind | null;
+  /** Formats actifs (formats en attente compris). */
+  marks: Record<InlineMark, boolean>;
+  /** Couleur du texte au curseur (`null` : couleur par défaut). */
+  color: string | null;
+  /** Sélection vide. */
+  empty: boolean;
+}
+
+/** Formats actifs : contenu d'un élément qui couvre toute la sélection, ou formats en attente. */
+export function activeMarks(state: EditorState): { marks: Record<InlineMark, boolean>; color: string | null } {
+  const r = state.selection.main;
+  const els = inlineElements(state, r.from, r.to).filter((e) => e.open[1] <= r.from && r.to <= e.close[0]);
+  const marks = Object.fromEntries(INLINE_MARKS.map((k) => [k, els.some((e) => e.kind === k)])) as Record<InlineMark, boolean>;
+  if (!r.empty) for (const k of INLINE_MARKS) if (k !== "link" && !marks[k] && isWrapped(state, k)) marks[k] = true;
+  let color = els.filter((e) => e.kind === "color").sort((x, y) => y.from - x.from)[0]?.color ?? null;
+  for (const f of pendingAt(state)) {
+    if (f.kind === "color") color = f.remove ? null : (/color:([^"]+)"/.exec(f.open)?.[1] ?? null);
+    else marks[f.kind as InlineMark] = !f.remove;
+  }
+  return { marks, color };
+}
+
+export function cursorState(state: EditorState): CursorState {
+  const { marks, color } = activeMarks(state);
+  return { block: blockAt(state), list: listAt(state), marks, color, empty: state.selection.main.empty };
 }
 
 /** Bascule la case `[ ]` ↔ `[x]` de la ligne de tâche qui contient `pos`. */

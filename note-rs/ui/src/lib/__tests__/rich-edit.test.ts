@@ -332,3 +332,53 @@ describe("Entrée", () => {
     expect(head(view)).toBe(7);
   });
 });
+
+describe("souligné, couleur et état au curseur (lot 2)", () => {
+  it("<u> et <span style=\"color:…\"> : balises cachées (atomiques), texte souligné / coloré", () => {
+    const doc = 'a <u>sou</u> <span style="color:#c2413b">rouge</span> b';
+    const { ed, view } = make(doc);
+    view.focus();
+    at(view, doc.indexOf("sou") + 1);
+    expect(shown(view)).toBe("a sou rouge b");
+    expect(view.dom.querySelector(".cm-md-u")?.textContent).toBe("sou");
+    const c = view.dom.querySelector<HTMLElement>(".cm-md-color");
+    expect(c?.textContent).toBe("rouge");
+    expect(c?.style.color).not.toBe("");
+    expect(ed.text).toBe(doc);
+    at(view, doc.indexOf("</u>"));
+    cursorCharRight(view);
+    expect(head(view)).toBe(doc.indexOf("</u>") + 4);
+  });
+  it("mode Markdown : HTML brut visible", () => {
+    const { ed, view } = make("<u>x</u>", { mode: "markdown" });
+    expect(shown(view)).toBe("<u>x</u>");
+    expect(ed.text).toBe("<u>x</u>");
+  });
+  it("onCursor : publié à la création et à chaque déplacement (sélection vide comprise), sans doublon", () => {
+    const seen: string[] = [];
+    const { ed, view } = make("# Titre\n- **gras**", { onCursor: (s) => void seen.push(`${s.block}/${s.list}/${s.marks.bold}`) });
+    expect(seen).toEqual(["h1/null/false"]);
+    at(view, 13);
+    expect(seen.at(-1)).toBe("paragraph/bullet/true");
+    const n = seen.length;
+    at(view, 14);
+    expect(seen.length).toBe(n);
+    at(view, 2);
+    ed.format("italic"); // en attente : publié aussi
+    expect(ed.cursorState().marks.italic).toBe(true);
+  });
+  it("block(), color(), rule(), line(\"ordered\") : commandes de la barre d'outils", () => {
+    const { ed, view, changes } = make("texte");
+    at(view, 2);
+    ed.block("h2");
+    expect(ed.text).toBe("## texte");
+    ed.line("ordered");
+    expect(ed.text).toBe("1. texte");
+    at(view, 3, 8);
+    ed.color("red");
+    expect(ed.text).toBe('1. <span style="color:red">texte</span>');
+    ed.rule();
+    expect(ed.text).toBe('1. <span style="color:red">texte</span>\n\n---\n');
+    expect(changes.length).toBe(4);
+  });
+});
