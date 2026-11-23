@@ -1,3 +1,19 @@
+<script module lang="ts">
+  // Valeurs écrites dans le fichier (`<span style="color:…">`), identiques dans les
+  // deux thèmes : contraste WCAG d'au moins 3:1 (texte coloré) sur --bg et --surface,
+  // clairs (#e9ecef, #ffffff) comme sombres (#0e1012, #191c20).
+  export const COLORS: { v: string; label: string }[] = [
+    { v: "#d1453b", label: "Rouge" },
+    { v: "#c8681a", label: "Orange" },
+    { v: "#a47c0a", label: "Jaune" },
+    { v: "#2e8540", label: "Vert" },
+    { v: "#0f7c80", label: "Turquoise" },
+    { v: "#2f6fde", label: "Bleu" },
+    { v: "#7e57c2", label: "Violet" },
+    { v: "#7a7f88", label: "Gris" },
+  ];
+</script>
+
 <script lang="ts">
   // Barre d'outils de mise en forme fixe de la maquette, sous l'en-tête de la page
   // principale : style de bloc | B I U S | lien, surlignage, couleur | listes |
@@ -16,9 +32,9 @@
   // local qui resterait faux quand le style demandé ne change rien).
   //
   // Panneaux empilés : la barre pilote l'éditeur de SA colonne (la page principale).
-  // Quand le focus est passé dans l'éditeur d'un autre panneau, elle est grisée
-  // jusqu'au retour dans la page principale (sinon elle agirait sur une note qu'on
-  // n'est pas en train d'écrire).
+  // Tant que le focus est dans l'éditeur d'un autre panneau, elle est grisée (sinon
+  // elle agirait sur une note qu'on n'est pas en train d'écrire) ; focus ailleurs
+  // (titre, barre latérale, dialogue) ou panneau fermé : elle redevient active.
   import { tick } from "svelte";
   import { EditorView } from "@codemirror/view";
   import type { BlockKind, CursorState } from "../lib/markdown/editor";
@@ -54,19 +70,6 @@
     { v: "quote", label: "Citation" },
     { v: "code", label: "Bloc de code" },
   ];
-  // Valeurs écrites dans le fichier (`<span style="color:…">`), identiques dans les
-  // deux thèmes : contraste WCAG d'au moins 3:1 (texte coloré) sur --bg et --surface,
-  // clairs (#e9ecef, #ffffff) comme sombres (#0e1012, #191c20).
-  const COLORS: { v: string; label: string }[] = [
-    { v: "#d1453b", label: "Rouge" },
-    { v: "#c8681a", label: "Orange" },
-    { v: "#a47c0a", label: "Jaune" },
-    { v: "#2e8540", label: "Vert" },
-    { v: "#0f7c80", label: "Turquoise" },
-    { v: "#2f6fde", label: "Bleu" },
-    { v: "#7e57c2", label: "Violet" },
-    { v: "#7a7f88", label: "Gris" },
-  ];
 
   const marks = $derived(cursor?.marks);
   const on = (k: keyof NonNullable<CursorState["marks"]>) => !!marks?.[k];
@@ -84,17 +87,33 @@
   let palette = $state(false);
   let menu = $state(false);
   let active = $state(0);
-  /** Le dernier éditeur qui a eu le focus est celui d'une autre colonne. */
-  let foreign = $state(false);
+  /** Éditeur d'une autre colonne qui a le focus (null : aucun). */
+  let foreignCm = $state<Element | null>(null);
+  const foreign = $derived(foreignCm !== null);
 
   const off = $derived(disabled || !cursor || foreign);
 
-  // Barre grisée (changement d'espace de travail, autre panneau) : rien d'ouvert.
+  // Barre grisée (changement d'espace de travail, autre panneau) : rien d'ouvert ;
+  // focus qui était dans la barre (bouton désactivé, palette ou menu retirés) :
+  // rendu à l'éditeur plutôt que perdu sur <body>. Avant la mise à jour du DOM, pour
+  // voir encore où était le focus.
+  $effect.pre(() => {
+    if (!off) return;
+    const inBar = !!root?.contains(document.activeElement);
+    palette = false;
+    menu = false;
+    if (inBar) void tick().then(focusEditor);
+  });
+
+  // L'éditeur étranger disparaît (panneau empilé fermé) : barre réactivée.
   $effect(() => {
-    if (off) {
-      palette = false;
-      menu = false;
-    }
+    const cm = foreignCm;
+    if (!cm) return;
+    const mo = new MutationObserver(() => {
+      if (!cm.isConnected) foreignCm = null;
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    return () => mo.disconnect();
   });
 
   // Ne pas voler le focus de l'éditeur (la sélection doit rester).
@@ -111,10 +130,18 @@
     else (document.activeElement as HTMLElement | null)?.blur?.();
   }
 
+  /** Grisée seulement quand le focus est dans l'éditeur d'une AUTRE colonne. */
+  function track(el: Element | null) {
+    const cm = el?.closest?.(".cm-editor") ?? null;
+    foreignCm = cm && pane()?.contains(cm) === false ? cm : null;
+  }
   function onFocusIn(e: FocusEvent) {
-    const cm = (e.target as Element | null)?.closest?.(".cm-editor");
-    if (!cm) return;
-    foreign = !pane()?.contains(cm);
+    track(e.target as Element | null);
+  }
+  function onFocusOut(e: FocusEvent) {
+    // Focus parti vers <body> (élément retiré, clic sur une zone neutre) : relire
+    // où il est une fois l'événement passé (fenêtre quittée : il reste dans l'éditeur).
+    if (!e.relatedTarget) setTimeout(() => track(document.activeElement));
   }
 
   /** Roving tabindex : un seul contrôle de la barre dans l'ordre de tabulation. */
@@ -216,6 +243,8 @@
     let j = -1;
     if (e.key === "ArrowRight") j = (i + 1) % all.length;
     else if (e.key === "ArrowLeft") j = (i - 1 + all.length) % all.length;
+    else if (e.key === "ArrowDown") j = Math.min(i + 4, all.length - 1); // 4 pastilles par rangée
+    else if (e.key === "ArrowUp") j = Math.max(i - 4, 0);
     else if (e.key === "Home") j = 0;
     else if (e.key === "End") j = all.length - 1;
     if (j < 0) return;
@@ -244,11 +273,17 @@
   }}
   onmousedown={(e) => {
     const t = e.target as Element;
-    if (palette && !t.closest?.(".colorwrap")) palette = false;
-    if (menu && !t.closest?.(".menuwrap")) menu = false;
+    const a = document.activeElement;
+    // Focus dans la liste ou la palette qu'on va retirer, clic sur un autre bouton de
+    // la barre (qui ne prend pas le focus) : focus rendu à l'éditeur, pas à <body>.
+    const popupFocus = !!(listEl?.contains(a) || paletteEl?.contains(a));
+    let closed = false;
+    if (palette && !t.closest?.(".colorwrap")) (palette = false), (closed = true);
+    if (menu && !t.closest?.(".menuwrap")) (menu = false), (closed = true);
+    if (closed && popupFocus && root?.contains(t)) focusEditor();
   }}
 />
-<svelte:document onfocusin={onFocusIn} />
+<svelte:document onfocusin={onFocusIn} onfocusout={onFocusOut} />
 
 <div
   class="bar"
@@ -273,7 +308,7 @@
       aria-controls={menu ? `${uid}-blocks` : undefined}
       aria-label="Style du texte : {blockLabel}"
       onmousedown={keep}
-      onclick={() => (menu ? (menu = false) : void openMenu())}
+      onclick={() => (menu ? closeMenu() : void openMenu())}
       onkeydown={menuBtnKey}
       data-testid="block-select"
     >{blockLabel}</button>

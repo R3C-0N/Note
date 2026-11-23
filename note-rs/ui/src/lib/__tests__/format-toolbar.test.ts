@@ -7,14 +7,26 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { EditorView } from "@codemirror/view";
-import FormatToolbar from "../../components/FormatToolbar.svelte";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import FormatToolbar, { COLORS } from "../../components/FormatToolbar.svelte";
 
 // La config de test résout `svelte` sans la condition « browser » (version serveur,
-// sans `mount`) : on force la version client, pour ce fichier seulement.
-// @ts-expect-error point d'entrée interne, sans déclaration de types
-vi.mock("svelte", () => import("../../../node_modules/svelte/src/index-client.js"));
-// @ts-expect-error point d'entrée interne, sans déclaration de types
-vi.mock("svelte/reactivity", () => import("../../../node_modules/svelte/src/reactivity/index-client.js"));
+// sans `mount`) : on charge, pour ce fichier seulement, le point d'entrée que le
+// paquet déclare lui-même pour « browser » (`exports` de son package.json).
+const { browserEntry } = vi.hoisted(() => ({
+  async browserEntry(spec: "svelte" | "svelte/reactivity") {
+    const { createRequire } = await import("node:module");
+    const { readFileSync } = await import("node:fs");
+    const { dirname, join } = await import("node:path");
+    const pkgPath = createRequire(import.meta.url).resolve("svelte/package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+    const entry: string = pkg.exports["." + spec.slice("svelte".length)].browser;
+    return import(/* @vite-ignore */ join(dirname(pkgPath), entry).replaceAll("\\", "/"));
+  },
+}));
+vi.mock("svelte", () => browserEntry("svelte"));
+vi.mock("svelte/reactivity", () => browserEntry("svelte/reactivity"));
 import type { CursorState } from "../markdown/editor";
 
 const NO_MARKS = { bold: false, italic: false, underline: false, strike: false, highlight: false, code: false, link: false, wikilink: false };
@@ -91,6 +103,17 @@ function click(el: Element, detail = 1) {
   flushSync();
 }
 const tickAsync = () => new Promise((r) => setTimeout(r, 0));
+
+/** Éditeur de la colonne de la barre + éditeur d'un panneau empilé (autre section). */
+function withEditors(pane: HTMLElement) {
+  const main = new EditorView({ parent: pane, doc: "principal" });
+  const other = document.createElement("section");
+  document.body.append(other);
+  const stacked = new EditorView({ parent: other, doc: "empilé" });
+  cleanup.push(() => (main.destroy(), stacked.destroy()));
+  return { main, stacked };
+}
+
 
 describe("FormatToolbar : état selon le curseur", () => {
   it("boutons enfoncés (.on, aria-pressed) selon les formats, la liste et le bloc", () => {
@@ -239,15 +262,6 @@ describe("FormatToolbar : palette de couleur", () => {
 });
 
 describe("FormatToolbar : Échap et autres panneaux", () => {
-  function withEditors(pane: HTMLElement) {
-    const main = new EditorView({ parent: pane, doc: "principal" });
-    const other = document.createElement("section");
-    document.body.append(other);
-    const stacked = new EditorView({ parent: other, doc: "empilé" });
-    cleanup.push(() => (main.destroy(), stacked.destroy()));
-    return { main, stacked };
-  }
-
   it("Échap sur un bouton de la barre rend le focus à l'éditeur de la colonne", () => {
     const { pane, q } = setup({ cursor: state() });
     const { main } = withEditors(pane);
@@ -267,5 +281,144 @@ describe("FormatToolbar : Échap et autres panneaux", () => {
     main.contentDOM.focus();
     flushSync();
     expect(bold.disabled).toBe(false);
+  });
+});
+
+describe("FormatToolbar : corrections après relecture", () => {
+  it("clic sur le bouton du menu ouvert : liste fermée, focus sur le bouton (pas sur body)", async () => {
+    const { q } = setup({ cursor: state() });
+    const btn = q('[data-testid="block-select"]')!;
+    click(btn);
+    await tickAsync();
+    expect(document.activeElement).toBe(q('[data-testid="block-menu"]'));
+    click(btn);
+    expect(q('[data-testid="block-menu"]')).toBeNull();
+    expect(document.activeElement).toBe(btn);
+  });
+
+  it("clic sur un autre bouton de la barre, menu ouvert : focus rendu à l'éditeur", async () => {
+    const { pane, q } = setup({ cursor: state() });
+    const { main } = withEditors(pane);
+    click(q('[data-testid="block-select"]')!);
+    await tickAsync();
+    q('[aria-label^="Gras"]')!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    flushSync();
+    expect(q('[data-testid="block-menu"]')).toBeNull();
+    expect(main.contentDOM.contains(document.activeElement)).toBe(true);
+  });
+
+  it("même chose pour la palette ouverte au clavier", async () => {
+    const { pane, q } = setup({ cursor: state() });
+    const { main } = withEditors(pane);
+    const color = q('[data-testid="color-button"]')!;
+    color.focus();
+    click(color, 0);
+    await tickAsync();
+    expect(q('[data-testid="color-palette"]')!.contains(document.activeElement)).toBe(true);
+    q('[aria-label="Barré"]')!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    flushSync();
+    expect(q('[data-testid="color-palette"]')).toBeNull();
+    expect(main.contentDOM.contains(document.activeElement)).toBe(true);
+  });
+
+  it("grisée par un panneau empilé, réactivée quand le focus va hors d'un éditeur (titre…)", () => {
+    const { pane, q } = setup({ cursor: state() });
+    const { stacked } = withEditors(pane);
+    const bold = q<HTMLButtonElement>('[aria-label^="Gras"]')!;
+    stacked.contentDOM.focus();
+    flushSync();
+    expect(bold.disabled).toBe(true);
+    const title = document.createElement("h1");
+    title.tabIndex = 0;
+    stacked.dom.parentElement!.append(title);
+    title.focus();
+    flushSync();
+    expect(bold.disabled).toBe(false);
+  });
+
+  it("réactivée quand le panneau empilé focalisé est fermé", async () => {
+    const { pane, q } = setup({ cursor: state() });
+    const { stacked } = withEditors(pane);
+    const bold = q<HTMLButtonElement>('[aria-label^="Gras"]')!;
+    stacked.contentDOM.focus();
+    flushSync();
+    expect(bold.disabled).toBe(true);
+    stacked.dom.parentElement!.remove();
+    await tickAsync();
+    flushSync();
+    expect(bold.disabled).toBe(false);
+  });
+
+  it("barre désactivée avec le focus sur un de ses boutons : focus rendu à l'éditeur", async () => {
+    const { pane, q, props } = setup({ cursor: state() });
+    const { main } = withEditors(pane);
+    const bold = q('[aria-label^="Gras"]')!;
+    bold.focus();
+    props.disabled = true;
+    flushSync();
+    await tickAsync();
+    expect(main.contentDOM.contains(document.activeElement)).toBe(true);
+  });
+
+  it("barre désactivée avec le focus dans la palette : palette fermée, focus à l'éditeur", async () => {
+    const { pane, q, props } = setup({ cursor: state() });
+    const { main } = withEditors(pane);
+    const color = q('[data-testid="color-button"]')!;
+    color.focus();
+    click(color, 0);
+    await tickAsync();
+    props.disabled = true;
+    flushSync();
+    await tickAsync();
+    expect(q('[data-testid="color-palette"]')).toBeNull();
+    expect(main.contentDOM.contains(document.activeElement)).toBe(true);
+  });
+
+  it("↑/↓ dans la palette : rangée de 4 pastilles", async () => {
+    const { q } = setup({ cursor: state() });
+    const color = q('[data-testid="color-button"]')!;
+    color.focus();
+    click(color, 0);
+    await tickAsync();
+    const label = () => document.activeElement!.getAttribute("aria-label") ?? document.activeElement!.textContent;
+    expect(label()).toBe("Rouge");
+    key(document.activeElement!, "ArrowDown");
+    expect(label()).toBe("Turquoise");
+    key(document.activeElement!, "ArrowDown");
+    expect(label()).toBe("Aucune");
+    key(document.activeElement!, "ArrowUp");
+    expect(label()).toBe("Turquoise");
+    key(document.activeElement!, "ArrowUp");
+    expect(label()).toBe("Rouge");
+  });
+});
+
+describe("FormatToolbar : contraste des couleurs de texte", () => {
+  // Jetons --bg et --surface d'app.css, thèmes clair et sombre.
+  const css = readFileSync(join(process.cwd(), "src/app.css"), "utf8"); // vitest lancé depuis ui/
+  function token(block: RegExp, name: string): string {
+    const body = css.match(block)![1];
+    return body.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})`))![1];
+  }
+  const light = /:root\s*\{([^}]*)\}/;
+  const dark = /:root\[data-theme="dark"\]\s*\{([^}]*)\}/;
+  const backgrounds = [token(light, "bg"), token(light, "surface"), token(dark, "bg"), token(dark, "surface")];
+
+  const lin = (c: number) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const lum = (hex: string) => {
+    const n = parseInt(hex.slice(1), 16);
+    return 0.2126 * lin((n >> 16) / 255) + 0.7152 * lin(((n >> 8) & 255) / 255) + 0.0722 * lin((n & 255) / 255);
+  };
+  const ratio = (a: string, b: string) => {
+    const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m);
+    return (x + 0.05) / (y + 0.05);
+  };
+
+  it("jetons lus : 4 fonds distincts", () => {
+    expect(new Set(backgrounds).size).toBe(4);
+  });
+
+  it.each(COLORS.map((c) => [c.label, c.v]))("%s (%s) : >= 3:1 sur les 4 fonds", (_label, hex) => {
+    for (const bg of backgrounds) expect(ratio(hex, bg), bg).toBeGreaterThanOrEqual(3);
   });
 });
