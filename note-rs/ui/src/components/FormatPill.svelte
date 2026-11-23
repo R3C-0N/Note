@@ -65,9 +65,17 @@
     return max < min ? winW / 2 : Math.min(Math.max(x, min), max);
   });
 
+  // Sens de la sortie : celui du dernier rendu. Svelte appelle `pillOut` au DÉBUT de
+  // la sortie, quand la condition du parent est déjà fausse : les props peuvent alors
+  // venir d'un état qui n'existe plus (PagePane : `pill` null). On ne les relit pas.
+  let lastBelow = false;
+  $effect.pre(() => {
+    lastBelow = below;
+  });
+
   // Sortie de la maquette (pillOut, .14s ease-in) ; l'entrée (pillIn) est en CSS.
   function pillOut(_node: Element) {
-    const b = below;
+    const b = lastBelow;
     return {
       duration: motionReduced() ? 0 : 140,
       easing: cubicIn,
