@@ -11,11 +11,12 @@
   // La fermeture est immédiate dans `app.tabs` (envoi des modifications, session,
   // indices : rien ne change) ; l'onglet replié est un « fantôme » inerte gardé
   // ~190 ms ici, à son ancienne place. Une seconde fermeture pendant l'animation
-  // agit donc sur les vrais onglets. Rien n'est animé si html[data-motion="off"],
-  // ni lors d'un changement de masse (chargement de session, changement d'espace).
+  // agit donc sur les vrais onglets. Rien n'est animé si les animations sont coupées
+  // (motionReduced : réglage « Jamais », ou « Système » + mouvement réduit), ni lors
+  // d'un changement de masse (chargement de session, changement d'espace).
   import { untrack } from "svelte";
   import type { TabState } from "$bindings";
-  import { app } from "../lib/app.svelte";
+  import { app, motionReduced } from "../lib/app.svelte";
   import PageIcon from "./PageIcon.svelte";
   import Svg from "./Svg.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -28,8 +29,6 @@
   type Item =
     | { ghost: false; key: string; pageId: string; index: number }
     | { ghost: true; key: string; pageId: string; width: number };
-
-  const motionOff = () => document.documentElement.dataset.motion === "off";
 
   /** Clé stable d'un onglet : sa page (et son rang si la page est ouverte deux fois). */
   function keysOf(tabs: TabState[]): string[] {
@@ -57,7 +56,7 @@
       const before = prevKeys;
       prevKeys = now;
       if (ghosts.some((g) => now.includes(g.key))) ghosts = ghosts.filter((g) => !now.includes(g.key)); // rouvert entre-temps
-      if (!before || motionOff()) return;
+      if (!before || motionReduced()) return;
       const removed = before.filter((k) => !now.includes(k));
       const added = now.filter((k) => !before.includes(k));
       if (removed.length + added.length !== 1) return; // changement de masse : pas d'animation
@@ -110,7 +109,7 @@
       return;
     }
     // Première apparition (ou animations coupées) : se placer sans glisser.
-    const snap = !indInit || ind.style.opacity === "0" || motionOff();
+    const snap = !indInit || ind.style.opacity === "0" || motionReduced();
     if (snap) ind.style.transition = "none";
     ind.style.width = `${a.offsetWidth}px`;
     ind.style.height = `${a.offsetHeight}px`;
@@ -139,7 +138,7 @@
     void items;
     void app.tabs.active;
     for (const it of items) void app.shownMeta(it.pageId)?.title;
-    untrack(() => runInd(motionOff() ? 0 : IND_MS));
+    untrack(() => runInd(motionReduced() ? 0 : IND_MS));
   });
 
   // Fenêtre redimensionnée (onglets rétrécis) : se recaler sans glisser.
@@ -297,13 +296,6 @@
       padding: 0;
       margin-right: -4px;
     }
-  }
-  :global(html[data-motion="off"]) .ind {
-    transition: none;
-  }
-  :global(html[data-motion="off"]) .tab {
-    animation: none;
-    transition: none;
   }
   .lbl {
     min-height: 36px;
