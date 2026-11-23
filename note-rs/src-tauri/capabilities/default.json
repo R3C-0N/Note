@@ -1,12 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Fenêtre principale : écoute des événements typés (core:event) et lecture de l'état de la fenêtre (core:window : thème système, taille, focus) ; core:window:allow-destroy : le front intercepte la fermeture (onCloseRequested) pour envoyer l'autosave en attente, puis détruit la fenêtre ; core:path:default : homeDir() pour abréger l'affichage des chemins en ~ (aucun accès aux fichiers). Les commandes de l'app ne passent pas par l'ACL ; le choix de dossier passe par la commande Rust `pick_folder`, donc aucune permission dialog côté JS.",
+  "description": "Fenêtre principale : écoute des événements typés (core:event) et lecture de l'état de la fenêtre (core:window : thème système, taille, focus) ; core:window:allow-destroy : le front intercepte la fermeture (onCloseRequested) pour envoyer l'autosave en attente, puis détruit la fenêtre ; barre de titre dessinée par l'app (decorations: false) : core:window:allow-start-dragging (déplacement par data-tauri-drag-region ; le double-clic passe par internal-toggle-maximize, déjà dans core:window:default, comme is-maximized), allow-minimize, allow-toggle-maximize et allow-close (la fermeture déclenche onCloseRequested) ; core:path:default : homeDir() pour abréger l'affichage des chemins en ~ (aucun accès aux fichiers). Les commandes de l'app ne passent pas par l'ACL ; le choix de dossier passe par la commande Rust `pick_folder`, donc aucune permission dialog côté JS.",
   "windows": ["main"],
   "permissions": [
     "core:event:default",
     "core:window:default",
     "core:window:allow-destroy",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
     "core:path:default"
   ]
 }

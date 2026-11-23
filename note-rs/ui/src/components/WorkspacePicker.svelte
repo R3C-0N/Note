@@ -3,9 +3,14 @@
   import { app } from "../lib/app.svelte";
   import { displayPath } from "../lib/search";
   import Svg from "./Svg.svelte";
+  import WindowControls from "./WindowControls.svelte";
   import WsAvatar from "./WsAvatar.svelte";
 </script>
 
+<!-- Pas de barre de titre native (`decorations: false`) : bande de déplacement en haut, boutons de fenêtre à droite. -->
+<div class="titlebar" data-tauri-drag-region>
+  <WindowControls />
+</div>
 <div class="screen fadein" data-testid="workspace-picker">
   <div class="card">
     <header>
@@ -53,6 +58,16 @@
 </div>
 
 <style>
+  .titlebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 44px;
+    display: flex;
+    justify-content: flex-end;
+    z-index: 1;
+  }
   .screen {
     height: 100%;
     overflow: auto;

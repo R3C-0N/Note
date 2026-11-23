@@ -9,6 +9,9 @@
   <svg width={size} height={size} viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke={color} stroke-width="1.6" stroke-linecap="round"></path></svg>
 {:else if name === "close"}
   <svg width={size} height={size} viewBox="0 0 10 10" aria-hidden="true"><path d="M2 2l6 6M8 2l-6 6" stroke={color} stroke-width="1.5" stroke-linecap="round"></path></svg>
+{:else if name === "tab-close"}
+  <!-- Croix d'onglet : à 16 px, 1 unité = 1,6 px ⇒ glyphe de 8 px à (4, 4) et trait de 2 px, sur des pixels entiers. -->
+  <svg width={size} height={size} viewBox="0 0 10 10" aria-hidden="true" style="display: block"><path d="M2.5 2.5l5 5M7.5 2.5l-5 5" stroke={color} stroke-width="1.25" stroke-linecap="round"></path></svg>
 {:else if name === "close-lg"}
   <svg width={size} height={size} viewBox="0 0 14 14" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8" stroke={color} stroke-width="1.6" stroke-linecap="round"></path></svg>
 {:else if name === "gear"}
