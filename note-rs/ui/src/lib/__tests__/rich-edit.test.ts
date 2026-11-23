@@ -2,6 +2,7 @@
 // Édition directe en mode « Richtext » : marques toujours cachées et atomiques,
 // Retour arrière / Suppr / Entrée autour des marques, formats en attente.
 import { cursorCharLeft, cursorCharRight } from "@codemirror/commands";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorSelection, EditorState, StateEffect } from "@codemirror/state";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { afterEach, describe, expect, it } from "vitest";
@@ -39,6 +40,11 @@ function make(doc: string, extra: Partial<EditorOptions> = {}) {
     ...extra,
   });
   editors.push(ed);
+  // Sous charge (fichiers en parallèle), l'analyse initiale, bornée dans le
+  // temps, peut s'arrêter avant la fin : préfixes de bloc non reconnus, marques
+  // visibles, curseur qui ne les saute pas. Analyse complète d'abord (comme
+  // `parsed` dans markdown.test.ts) ; transaction vide : décorations à jour.
+  if (ensureSyntaxTree(ed.view.state, ed.view.state.doc.length, 10_000) !== syntaxTree(ed.view.state)) ed.view.dispatch({});
   return { ed, view: ed.view, changes };
 }
 
@@ -1251,5 +1257,28 @@ describe("souligné et couleur : liens, gras, balises orphelines, barre d'outils
     at(s.view, 2, 4); // milieu de la paire de substitution ⇒ caractère entier
     s.ed.format("underline");
     expect(s.ed.text).toBe("a<u>\u{1F600}b</u>");
+  });
+});
+
+describe("barré des tâches sur plusieurs lignes visuelles", () => {
+  it("le barré est porté par un span en ligne dans .cm-task-text (un fragment par ligne visuelle), texte entier, même élément après la bascule", () => {
+    const { ed, view } = make("- [ ] Un texte **long** de tâche\nfin");
+    const strike = view.dom.querySelector(".cm-task-text > .cm-task-strike");
+    expect(strike).not.toBeNull();
+    expect(strike!.textContent).toBe(view.dom.querySelector(".cm-task-text")!.textContent);
+    expect(strike!.textContent).toBe("Un texte long de tâche");
+    const box = view.dom.querySelector<HTMLInputElement>("input.cm-task-box")!;
+    box.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+    expect(ed.text.startsWith("- [x]")).toBe(true);
+    expect(view.dom.querySelector(".cm-task-text > .cm-task-strike")).toBe(strike);
+    const css = [
+      ...[...document.querySelectorAll("style")].map((s) => s.textContent ?? ""),
+      ...((document as Document & { adoptedStyleSheets?: CSSStyleSheet[] }).adoptedStyleSheets ?? []).flatMap((s) => [...s.cssRules].map((r) => r.cssText)),
+    ].join("\n");
+    // Fond (trait) sur le span en ligne, découpé par ligne visuelle ; rien sur le bloc.
+    expect(css).toMatch(/\.cm-task-strike\s*\{[^}]*box-decoration-break:\s?clone/);
+    expect(css).toMatch(/\.cm-md-task-done \.cm-task-strike\s*\{[^}]*background-size:\s?100% 1\.5px/);
+    expect(css).not.toMatch(/\.cm-task-text\s*\{[^}]*background/);
+    expect(css).toMatch(/html\[data-motion="off"\][^{]*\.cm-task-strike[^{]*\{[^}]*transition:\s?none/);
   });
 });

@@ -138,6 +138,8 @@ const bullet = Decoration.replace({ widget: new BulletWidget() });
 const rule = Decoration.replace({ widget: new RuleWidget() });
 const atomicMark = Decoration.mark({});
 const taskText = Decoration.mark({ class: "cm-task-text" });
+/** Dans `.cm-task-text` (élément de la ligne en flex, donc bloc) : span en ligne qui porte le barré, un fragment par ligne visuelle. */
+const taskStrike = Decoration.mark({ class: "cm-task-strike" });
 const mk = (cls: string, attrs?: Record<string, string>) => Decoration.mark({ class: cls, attributes: attrs });
 const lineDeco = (cls: string) => Decoration.line({ class: cls });
 
@@ -290,7 +292,7 @@ export function buildRich(view: EditorView): RichBuild {
           out.push(Decoration.replace({ widget: new CheckboxWidget(checked, seg.markTo - 3) }).range(seg.from, seg.to));
           atom(seg.from, seg.to);
           // Texte de la tâche : porte le barré animé (fond qui s'étend, voir le thème).
-          if (line.to > seg.to) out.push(taskText.range(seg.to, line.to));
+          if (line.to > seg.to) out.push(taskText.range(seg.to, line.to), taskStrike.range(seg.to, line.to));
         }
       }
     }
@@ -395,15 +397,24 @@ export const richTheme = EditorView.baseTheme({
   ".cm-task-box:checked + .cm-task-tick path": { strokeDashoffset: "0" },
   // Le barré d'app.css (text-decoration sur la ligne) est remplacé par le fond animé.
   ".cm-line.cm-md-task.cm-md-task-done": { textDecoration: "none" },
+  // `.cm-task-text` est un élément de la ligne en flex (app.css), donc un bloc :
+  // un fond posé dessus ne serait qu'un trait au milieu du bloc. Le trait est
+  // porté par `.cm-task-strike`, en ligne à l'intérieur : avec
+  // `box-decoration-break: clone`, chaque ligne visuelle a son propre fragment
+  // de fond, au milieu de sa ligne, qui s'étend de gauche à droite.
   ".cm-task-text": {
     color: "var(--body, #2B3036)",
+    transition: "color .25s .1s",
+  },
+  ".cm-task-strike": {
     background: "linear-gradient(var(--muted, #5E6670), var(--muted, #5E6670)) no-repeat 0 58% / 0% 1.5px",
     WebkitBoxDecorationBreak: "clone",
     boxDecorationBreak: "clone",
-    transition: "background-size .3s cubic-bezier(.2,.8,.2,1) .12s, color .25s .1s",
+    transition: "background-size .3s cubic-bezier(.2,.8,.2,1) .12s",
   },
-  ".cm-md-task-done .cm-task-text": { backgroundSize: "100% 1.5px", color: "var(--muted, #5E6670)" },
-  "html[data-motion=\"off\"] & .cm-task-box, html[data-motion=\"off\"] & .cm-task-tick path, html[data-motion=\"off\"] & .cm-task-text": {
+  ".cm-md-task-done .cm-task-text": { color: "var(--muted, #5E6670)" },
+  ".cm-md-task-done .cm-task-strike": { backgroundSize: "100% 1.5px" },
+  "html[data-motion=\"off\"] & .cm-task-box, html[data-motion=\"off\"] & .cm-task-tick path, html[data-motion=\"off\"] & .cm-task-text, html[data-motion=\"off\"] & .cm-task-strike": {
     transition: "none",
   },
   "html[data-motion=\"off\"] & .cm-task-box:active, html[data-motion=\"off\"] & .cm-task-press .cm-task-box": { transform: "none" },

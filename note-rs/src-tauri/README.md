@@ -393,7 +393,9 @@ tests `rich-edit.test.ts`, `markdown.test.ts`, `fidelity.test.ts`.
   retirées (`deleteImageLine`).
 - **Cases à cocher** : case 18 px rayon 5, coche SVG tracée
   (`stroke-dashoffset` .22s après .06s), barré qui traverse le texte (.3s après
-  .12s), pression `scale(.88)` ; la bascule met à jour le même élément
+  .12s) sur chaque ligne visuelle d'une tâche longue (fond porté par
+  `.cm-task-strike`, en ligne dans `.cm-task-text` qui est un élément flex,
+  `box-decoration-break: clone`), pression `scale(.88)` ; la bascule met à jour le même élément
   (`updateDOM`) ; `aria-label` « Tâche faite » / « Tâche à faire ».
 - **Raccourcis** : Ctrl+B gras, Ctrl+I italique, Ctrl+E code, Ctrl+Maj+X barré,
   Ctrl+Maj+H surlignage (`editor.ts:100-104`) ; pas de raccourci pour le
