@@ -1,6 +1,7 @@
 <script lang="ts">
   // Écran de choix / création d'espace de travail (aucun actif, ou « Changer d'espace »).
   import { app } from "../lib/app.svelte";
+  import AppLogo from "./AppLogo.svelte";
   import { displayPath } from "../lib/search";
   import Svg from "./Svg.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -17,7 +18,7 @@
   <div class="screen fadein" data-testid="workspace-picker">
     <div class="card">
       <header>
-        <div class="brand"><span class="logo" aria-hidden="true">N</span>Note</div>
+        <div class="brand"><AppLogo size={28} />Note</div>
         {#if app.ws}
           <button type="button" class="u back" onclick={() => (app.pickerOpen = false)}>Retour aux notes</button>
         {/if}
@@ -101,16 +102,6 @@
     gap: 10px;
     font-weight: 700;
     font-size: 15px;
-  }
-  .logo {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    background: var(--primary);
-    color: var(--primary-text);
-    display: grid;
-    place-content: center;
-    font-size: 13px;
   }
   .back {
     margin-left: auto;
