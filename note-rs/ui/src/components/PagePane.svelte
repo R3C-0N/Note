@@ -466,17 +466,6 @@
     const below = top - PILL_ROOM < r.top;
     return { x: (left + right) / 2, y: below ? bottom : top, below };
   });
-  // Ce que reçoit la pilule : sa dernière position affichée. Quand la sélection
-  // disparaît (`pill` ou `sel` null), `{#if}` la retire AVEC sa transition de sortie :
-  // elle reste montée 140 ms et Svelte appelle `pillOut` à ce moment-là, qui lit ses
-  // props. Lues depuis `pill`/`sel` déjà null, elles lèveraient (E2E du 23/11 :
-  // « reading 'below' ») ; figées ici, la pilule sort d'où elle était, dans son sens.
-  type PillView = { x: number; y: number; below: boolean; active: SelectionInfo["active"] };
-  let lastPill: PillView | null = null;
-  const pillView = $derived.by((): PillView | null => {
-    if (pill && sel) lastPill = { ...pill, active: sel.active };
-    return lastPill;
-  });
 
   function comment() {
     if (!editor || !sel) return;
@@ -809,13 +798,13 @@
           </div>
         {/if}
       </article>
-      {#if pill && sel && pillView}
+      {#if pill && sel}
         <FormatPill
-          x={pillView.x}
-          y={pillView.y}
-          below={pillView.below}
+          x={pill.x}
+          y={pill.y}
+          below={pill.below}
           follow={following}
-          active={pillView.active}
+          active={sel.active}
           onInline={(f) => editor?.format(f)}
           onLine={(f) => editor?.line(f)}
           onComment={comment}

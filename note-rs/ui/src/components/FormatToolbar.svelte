@@ -184,11 +184,20 @@
     };
     let n = TOOLS.length;
     while (n > 0 && need(n) > avail) n--;
-    if (n === shown) return;
-    // Outils qui changent de place : rien d'ouvert qui resterait ancré au mauvais endroit.
+    if (n !== shown) setShown(n);
+  }
+  const COLOR_AT = TOOLS.findIndex((t) => t.id === "color");
+  /** Change le nombre d'outils visibles. Ne ferme une fenêtre ouverte que si son
+   *  ancre change de place : « … » qui apparaît/disparaît (menu, palette ancrée
+   *  dessus), bouton Couleur replié ou déplié (palette ancrée dessus). Un simple
+   *  changement de largeur (libellé du style) laisse tout ouvert. */
+  function setShown(n: number) {
+    if (!root) return;
+    const moreMoves = shown < TOOLS.length !== n < TOOLS.length;
+    const colorMoves = COLOR_AT < shown !== COLOR_AT < n;
     const inBar = !!root.contains(document.activeElement);
-    palette = false;
-    more = false;
+    if (moreMoves) more = false;
+    if (palette && (paletteIn === "bar" ? colorMoves : moreMoves || colorMoves)) palette = false;
     shown = n;
     void tick().then(() => {
       // Roving tabindex : si le contrôle qui le portait vient d'être replié, la barre
@@ -204,6 +213,41 @@
     ro.observe(root);
     ro.observe(menuWrap); // libellé du style courant : largeur variable
     return () => ro.disconnect();
+  });
+  /** Largeurs en cache périmées (police chargée, thème, zoom) : tout réafficher le
+   *  temps d'une remesure complète, puis replier de nouveau. */
+  function remeasure() {
+    widths.clear();
+    if (shown === TOOLS.length) fit();
+    else {
+      setShown(TOOLS.length);
+      void tick().then(fit);
+    }
+  }
+  $effect(() => {
+    if (!root) return;
+    let live = true;
+    void document.fonts?.ready.then(() => live && remeasure());
+    // Thème (data-theme de <html> ; pas `class`, changé à chaque glisser-déposer de
+    // l'arbre) et zoom (devicePixelRatio).
+    const mo = new MutationObserver(remeasure);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    let mq: MediaQueryList | null = null;
+    const onZoom = () => {
+      remeasure();
+      watchZoom();
+    };
+    const watchZoom = () => {
+      mq?.removeEventListener("change", onZoom);
+      mq = typeof matchMedia === "function" ? matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`) : null;
+      mq?.addEventListener("change", onZoom);
+    };
+    watchZoom();
+    return () => {
+      live = false;
+      mo.disconnect();
+      mq?.removeEventListener("change", onZoom);
+    };
   });
 
   // L'éditeur étranger disparaît (panneau empilé fermé) : barre réactivée.

@@ -68,6 +68,8 @@
   // Sens de la sortie : celui du dernier rendu. Svelte appelle `pillOut` au DÉBUT de
   // la sortie, quand la condition du parent est déjà fausse : les props peuvent alors
   // venir d'un état qui n'existe plus (PagePane : `pill` null). On ne les relit pas.
+  // Le reste du composant ne les relit pas non plus : pendant la sortie, ses effets
+  // sont suspendus (test : format-pill.test.ts).
   let lastBelow = false;
   $effect.pre(() => {
     lastBelow = below;

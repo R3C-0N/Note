@@ -427,6 +427,8 @@ describe("FormatToolbar : barre étroite, outils repliés dans « … »", () =>
   // jsdom ne met rien en page : largeurs simulées (menu de style 110 px, outils
   // 32 px, séparateurs 1 px) et ResizeObserver déclenché à la main.
   let observers: (() => void)[] = [];
+  let blockW = 110;
+  let toolW = 32;
   let restore: (() => void)[] = [];
   beforeEach(() => {
     observers = [];
@@ -445,15 +447,20 @@ describe("FormatToolbar : barre étroite, outils repliés dans « … »", () =>
     Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
       configurable: true,
       get(this: HTMLElement) {
-        if (this.classList.contains("menuwrap")) return 110;
+        if (this.classList.contains("menuwrap")) return blockW;
         if (this.classList.contains("tbsep")) return 1;
-        if (this.matches("[data-tool], .tb")) return 32;
+        if (this.matches("[data-tool], .tb")) return toolW;
         return 0;
       },
     });
     restore = [() => (globalThis.ResizeObserver = RO), () => Object.defineProperty(HTMLElement.prototype, "offsetWidth", desc)];
   });
-  afterEach(() => restore.forEach((f) => f()));
+  afterEach(() => {
+    restore.forEach((f) => f());
+    blockW = 110;
+    toolW = 32;
+    delete document.documentElement.dataset.theme;
+  });
 
   /** Donne à la barre la largeur `w` puis « redimensionne ». */
   function resize(q: (s: string) => HTMLElement | null, w: number) {
@@ -570,5 +577,47 @@ describe("FormatToolbar : barre étroite, outils repliés dans « … »", () =>
     expect(q('[data-testid="color-palette"]')).toBeNull();
     expect(document.activeElement).toBe(btn);
     expect(spies.onColor).not.toHaveBeenCalled();
+  });
+
+  it("menu « … » ouvert : reste ouvert si seul le libellé du style change de largeur ; fermé si « … » disparaît", () => {
+    const { pane, q } = setup({ cursor: state() });
+    resize(q, 320);
+    const before = visibleTools(pane).length;
+    click(q('[data-testid="toolbar-more"]')!);
+    expect(q('[data-testid="toolbar-more-menu"]')).not.toBeNull();
+    blockW = 160; // « Paragraphe » → « Bloc de code » : un outil de moins tient
+    observers.forEach((f) => f());
+    flushSync();
+    expect(visibleTools(pane).length).toBeLessThan(before);
+    expect(q('[data-testid="toolbar-more-menu"]')).not.toBeNull();
+    resize(q, 2000);
+    expect(q('[data-testid="toolbar-more"]')).toBeNull();
+    resize(q, 320);
+    expect(q('[data-testid="toolbar-more-menu"]')).toBeNull(); // pas rouvert tout seul
+  });
+
+  it("palette ouverte dans la barre : reste ouverte tant que le bouton Couleur reste visible", () => {
+    const { pane, q } = setup({ cursor: state() });
+    resize(q, 2000);
+    click(q('[data-testid="color-button"]')!);
+    resize(q, 420); // des outils de fin repliés, Couleur toujours là
+    expect(visibleTools(pane)).toContain("color");
+    expect(q('[data-testid="toolbar-more"]')).not.toBeNull();
+    expect(q('[data-testid="color-palette"]')).not.toBeNull();
+    resize(q, 60); // Couleur repliée : palette fermée
+    expect(q('[data-testid="color-palette"]')).toBeNull();
+  });
+
+  it("changement de thème : largeurs remesurées (cache des outils repliés invalidé)", async () => {
+    const { pane, q } = setup({ cursor: state() });
+    resize(q, 320);
+    const before = visibleTools(pane).length;
+    toolW = 24; // police ou thème : outils plus étroits
+    document.documentElement.dataset.theme = "dark";
+    await tickAsync();
+    flushSync();
+    await tickAsync();
+    flushSync();
+    expect(visibleTools(pane).length).toBeGreaterThan(before);
   });
 });
