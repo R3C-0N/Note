@@ -1,6 +1,22 @@
 <script lang="ts">
-  // Sélecteur d'icône de la maquette : recherche, « Retirer », fermer, grille 8 colonnes.
-  import { filterEmojis } from "../lib/emoji";
+  // Sélecteur d'icône : recherche, teinte de peau, « Retirer », fermer ; onglets de
+  // catégories ; grille 8 colonnes du jeu Unicode complet (emoji.ts / emojiData.ts).
+  // La grille est virtualisée : lignes de hauteur fixe, seules celles proches de la
+  // zone visible sont dans le DOM (≈ 15 lignes au lieu de ~250).
+  import {
+    HEAD_H,
+    loadEmojiCategories,
+    layoutRows,
+    loadTone,
+    saveTone,
+    searchEmojis,
+    SUGGESTIONS,
+    TONE_SWATCHES,
+    visibleRange,
+    withTone,
+    type Emoji,
+    type EmojiCategory,
+  } from "../lib/emoji";
   import Svg from "./Svg.svelte";
 
   let {
@@ -10,9 +26,70 @@
     style = "",
   }: { onPick: (e: string, from?: DOMRect) => void; onRemove: () => void; onClose: () => void; style?: string } = $props();
 
+  const COLS = 8;
+  /** Hauteur de la zone qui défile (fixe : pas de mesure, rendu identique en test). */
+  const VIEW_H = 288;
+
   let q = $state("");
-  let list = $derived(filterEmojis(q));
+  let tone = $state(loadTone());
+  let toneOpen = $state(false);
+  let cats = $state<EmojiCategory[]>([SUGGESTIONS]);
+  let scrollTop = $state(0);
   let root: HTMLDivElement;
+  let scroller = $state<HTMLDivElement>();
+
+  loadEmojiCategories().then(
+    (all) => (cats = [SUGGESTIONS, ...all]),
+    () => {}, // morceau introuvable : on garde les suggestions
+  );
+
+  let results = $derived(q.trim() ? searchEmojis(cats, q) : null);
+  let layout = $derived(
+    layoutRows(results ? [{ id: "results", label: results.length ? "Résultats" : "Aucun résultat", icon: "", emojis: results }] : cats, COLS),
+  );
+  let range = $derived(visibleRange(layout.rows, scrollTop, VIEW_H));
+  let shown = $derived(layout.rows.slice(range[0], range[1]));
+  /** Catégorie dont le titre est le dernier passé sous le haut de la zone. */
+  let activeId = $derived.by(() => {
+    let id = layout.rows[0]?.kind === "h" ? layout.rows[0].id : "";
+    for (const r of layout.rows) {
+      if (r.top > scrollTop + 1) break;
+      if (r.kind === "h") id = r.id;
+    }
+    return id;
+  });
+
+  // Nouvelle recherche : retour en haut.
+  $effect(() => {
+    void results;
+    if (scroller) scroller.scrollTop = 0;
+    scrollTop = 0;
+  });
+
+  function jump(id: string) {
+    const h = layout.rows.find((r) => r.kind === "h" && r.id === id);
+    if (h && scroller) {
+      scroller.scrollTop = h.top;
+      scrollTop = h.top;
+    }
+  }
+
+  function setTone(t: number) {
+    tone = t;
+    saveTone(t);
+    toneOpen = false;
+  }
+
+  function pick(x: Emoji, el?: HTMLElement) {
+    onPick(withTone(x, tone), el?.getBoundingClientRect());
+  }
+
+  function onSearchKey(e: KeyboardEvent) {
+    if (e.key === "Enter" && results?.length) {
+      e.preventDefault();
+      pick(results[0], root.querySelector<HTMLElement>(".emo") ?? undefined);
+    }
+  }
 
   $effect(() => {
     const onDown = (e: MouseEvent) => {
@@ -33,17 +110,52 @@
     <label class="search">
       <Svg name="search" size={13} color="var(--muted)" />
       <!-- svelte-ignore a11y_autofocus -->
-      <input type="search" placeholder="Chercher un emoji" aria-label="Chercher un emoji" bind:value={q} autofocus />
+      <input type="search" placeholder="Chercher un emoji" aria-label="Chercher un emoji" bind:value={q} onkeydown={onSearchKey} autofocus />
     </label>
+    <button
+      type="button"
+      class="u x ico tone"
+      aria-label="Teinte de peau"
+      aria-expanded={toneOpen}
+      title="Teinte de peau"
+      onclick={() => (toneOpen = !toneOpen)}>{TONE_SWATCHES[tone]}</button
+    >
     <button type="button" class="u txt" onclick={onRemove}>Retirer</button>
     <button type="button" class="u x" onclick={onClose} aria-label="Fermer"><Svg name="close" size={10} color="var(--muted)" /></button>
   </div>
-  <div class="label">Suggestions</div>
-  <div class="grid">
-    {#each list as em (em.e)}
-      <button type="button" class="u emo ico" onclick={(ev) => onPick(em.e, ev.currentTarget.getBoundingClientRect())} aria-label={em.e}>{em.e}</button>
-    {/each}
-    {#if list.length === 0}<span class="none">Aucun résultat</span>{/if}
+  {#if toneOpen}
+    <div class="tones" role="radiogroup" aria-label="Teinte de peau">
+      {#each TONE_SWATCHES as sw, i (i)}
+        <button type="button" class="u emo ico" role="radio" aria-checked={tone === i} aria-label="Teinte {i}" class:on={tone === i} onclick={() => setTone(i)}
+          >{sw}</button
+        >
+      {/each}
+    </div>
+  {/if}
+  {#if !results}
+    <div class="tabs" role="tablist" aria-label="Catégories">
+      {#each cats as c (c.id)}
+        <button type="button" class="u tab ico" role="tab" aria-selected={activeId === c.id} aria-label={c.label} title={c.label} onclick={() => jump(c.id)}
+          >{c.icon}</button
+        >
+      {/each}
+    </div>
+  {/if}
+  <div class="scroll" bind:this={scroller} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)} style:height="{VIEW_H}px" data-testid="emoji-scroll">
+    <div class="extent" style:height="{layout.height}px">
+      {#each shown as r (r.kind === "h" ? "h:" + r.id : r.key)}
+        {#if r.kind === "h"}
+          <div class="label" style:top="{r.top}px" style:height="{HEAD_H}px">{r.label}</div>
+        {:else}
+          <div class="grid" style:top="{r.top}px">
+            {#each r.emojis as x (x.e)}
+              {@const e = withTone(x, tone)}
+              <button type="button" class="u emo ico" title={x.n} aria-label={x.n} data-emoji={e} onclick={(ev) => pick(x, ev.currentTarget)}>{e}</button>
+            {/each}
+          </div>
+        {/if}
+      {/each}
+    </div>
   </div>
 </div>
 
@@ -58,7 +170,7 @@
     box-shadow: var(--shadow-pop);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
   .row {
     display: flex;
@@ -95,17 +207,81 @@
     background: var(--hover);
   }
   .x {
+    flex: none;
     width: 34px;
     height: 34px;
     border-radius: 8px;
     display: grid;
     place-content: center;
   }
+  .tone {
+    font-size: 17px;
+  }
+  .tones {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 2px;
+    padding: 2px;
+    border-radius: 10px;
+    background: var(--surface-2);
+  }
+  .tones .on {
+    background: var(--hover);
+    box-shadow: inset 0 0 0 1.5px var(--muted);
+  }
+  .tabs {
+    display: flex;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--hover);
+    padding-bottom: 4px;
+  }
+  .tab {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-content: center;
+    font-size: 15px;
+    opacity: 0.55;
+    filter: grayscale(0.6);
+    transition:
+      opacity 0.12s,
+      filter 0.12s,
+      background 0.12s;
+  }
+  .tab:hover,
+  .tab[aria-selected="true"] {
+    opacity: 1;
+    filter: none;
+  }
+  .tab[aria-selected="true"] {
+    background: var(--hover);
+  }
+  .scroll {
+    position: relative;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    margin-right: -6px;
+    padding-right: 6px;
+  }
+  .extent {
+    position: relative;
+  }
+  .label,
+  .grid {
+    position: absolute;
+    left: 0;
+    right: 0;
+  }
   .label {
+    display: flex;
+    align-items: flex-end;
+    padding: 0 2px 6px;
+    box-sizing: border-box;
     font-size: 11px;
     font-weight: 600;
     color: var(--muted);
-    padding: 0 2px;
   }
   .grid {
     display: grid;
@@ -128,11 +304,5 @@
   }
   .emo:active {
     transform: scale(0.88);
-  }
-  .none {
-    grid-column: 1 / -1;
-    font-size: 12px;
-    color: var(--muted);
-    padding: 6px 2px;
   }
 </style>
