@@ -9,6 +9,7 @@
     layoutRows,
     loadTone,
     saveTone,
+    scrollExtent,
     searchEmojis,
     SUGGESTIONS,
     TONE_SWATCHES,
@@ -17,6 +18,7 @@
     type Emoji,
     type EmojiCategory,
   } from "../lib/emoji";
+  import { untrack } from "svelte";
   import Svg from "./Svg.svelte";
 
   let {
@@ -47,6 +49,8 @@
   let layout = $derived(
     layoutRows(results ? [{ id: "results", label: results.length ? "Résultats" : "Aucun résultat", icon: "", emojis: results }] : cats, COLS),
   );
+  // Hors recherche : marge basse pour que l'onglet de la dernière catégorie amène son titre en haut.
+  let extent = $derived(results ? layout.height : scrollExtent(layout.rows, layout.height, VIEW_H));
   let range = $derived(visibleRange(layout.rows, scrollTop, VIEW_H));
   let shown = $derived(layout.rows.slice(range[0], range[1]));
   /** Catégorie dont le titre est le dernier passé sous le haut de la zone. */
@@ -87,7 +91,11 @@
   function onSearchKey(e: KeyboardEvent) {
     if (e.key === "Enter" && results?.length) {
       e.preventDefault();
-      pick(results[0], root.querySelector<HTMLElement>(".emo") ?? undefined);
+      pick(results[0], scroller?.querySelector<HTMLElement>(".grid .emo") ?? undefined);
+    } else if (e.key === "Escape" && q) {
+      // Échap vide d'abord la recherche ; il ne ferme le panneau que si elle est vide.
+      e.preventDefault();
+      q = "";
     }
   }
 
@@ -95,17 +103,38 @@
     const onDown = (e: MouseEvent) => {
       if (root && !root.contains(e.target as Node)) onClose();
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    setTimeout(() => document.addEventListener("mousedown", onDown), 0);
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && onClose();
+    const t = setTimeout(() => document.addEventListener("mousedown", onDown), 0);
     document.addEventListener("keydown", onKey);
     return () => {
+      clearTimeout(t);
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
   });
+
+  // Reste dans la fenêtre : s'il dépasse en bas, le panneau remonte (sans passer
+  // au-dessus du haut de la fenêtre). Recalculé quand sa hauteur change (teintes,
+  // onglets masqués pendant la recherche) et au redimensionnement.
+  const MARGIN = 8;
+  let shiftY = $state(0);
+  function place() {
+    if (!root) return;
+    const r = root.getBoundingClientRect();
+    const top = r.top + shiftY;
+    const over = r.bottom + shiftY - (window.innerHeight - MARGIN);
+    shiftY = over > 0 ? Math.min(over, Math.max(0, top - MARGIN)) : 0;
+  }
+  $effect(() => {
+    void toneOpen;
+    void !results;
+    untrack(place);
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  });
 </script>
 
-<div class="pickIn pop" role="dialog" aria-label="Choisir une icône" bind:this={root} {style} data-testid="emoji-picker">
+<div class="pickIn pop" role="dialog" aria-label="Choisir une icône" bind:this={root} {style} style:margin-top={shiftY ? `${-shiftY}px` : null} data-testid="emoji-picker">
   <div class="row">
     <label class="search">
       <Svg name="search" size={13} color="var(--muted)" />
@@ -142,7 +171,7 @@
     </div>
   {/if}
   <div class="scroll" bind:this={scroller} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)} style:height="{VIEW_H}px" data-testid="emoji-scroll">
-    <div class="extent" style:height="{layout.height}px">
+    <div class="extent" style:height="{extent}px">
       {#each shown as r (r.kind === "h" ? "h:" + r.id : r.key)}
         {#if r.kind === "h"}
           <div class="label" style:top="{r.top}px" style:height="{HEAD_H}px">{r.label}</div>

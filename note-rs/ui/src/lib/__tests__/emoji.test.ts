@@ -9,6 +9,7 @@ import {
   layoutRows,
   normalize,
   parseCategory,
+  scrollExtent,
   searchEmojis,
   visibleRange,
   withTone,
@@ -56,6 +57,19 @@ describe("teintes de peau", () => {
     expect(withTone(find("🏌️‍♂️"), 2)).toBe("🏌🏼‍♂️");
   });
 
+  it("cheveux et barbe : variantes rattachées malgré leur libellé (« person: light skin tone, blond hair »)", () => {
+    expect(withTone(find("👱"), 1)).toBe("👱🏻");
+    expect(withTone(find("🧔"), 5)).toBe("🧔🏿");
+    expect(withTone(find("🧔‍♂️"), 3)).toBe("🧔🏽‍♂️");
+    expect(withTone(find("👱‍♀️"), 2)).toBe("👱🏼‍♀️");
+    expect(withTone(find("👨‍🦰"), 4)).toBe("👨🏾‍🦰");
+    expect(withTone(find("🧑‍🦲"), 1)).toBe("🧑🏻‍🦲");
+  });
+
+  it("les variantes de teinte ne sont pas des emoji à part dans la grille", () => {
+    expect(flat.some((x) => /[\u{1F3FB}-\u{1F3FF}]/u.test(x.e))).toBe(false);
+  });
+
   it("sans effet sur un emoji sans teinte", () => {
     expect(withTone(find("🐶"), 4)).toBe("🐶");
   });
@@ -86,6 +100,12 @@ describe("recherche", () => {
     expect(r.filter((e) => e === "🚀").length).toBe(1);
   });
 
+  it("emoji collé, avec ou sans FE0F", () => {
+    expect(searchEmojis(cats, "❤")[0].e).toBe("❤️");
+    expect(searchEmojis(cats, "❤️")[0].e).toBe("❤️");
+    expect(searchEmojis(cats, "🐶")[0].e).toBe("🐶");
+  });
+
   it("requête vide : aucun résultat ; requête inconnue : vide", () => {
     expect(searchEmojis(cats, "  ")).toEqual([]);
     expect(searchEmojis(cats, "zzqqxx")).toEqual([]);
@@ -109,6 +129,16 @@ describe("grille virtualisée", () => {
     const r = Math.ceil(32 / 8) + all.reduce((s, c) => s + Math.ceil(c.emojis.length / 8), 0);
     expect(height).toBe(n * HEAD_H + r * ROW_H);
     expect(rows.length).toBe(n + r);
+  });
+
+  it("hauteur défilable : la dernière catégorie, même courte, peut monter en haut", () => {
+    const short = layoutRows([SUGGESTIONS, { id: "x", label: "X", icon: "", emojis: SUGGESTIONS.emojis.slice(0, 3) }], 8);
+    const lastHead = short.rows.filter((r) => r.kind === "h").at(-1)!;
+    expect(short.height - lastHead.top).toBeLessThan(288);
+    expect(scrollExtent(short.rows, short.height, 288)).toBe(lastHead.top + 288);
+    // Dernière catégorie déjà assez longue : pas de marge.
+    const big = layoutRows([{ id: "y", label: "Y", icon: "", emojis: flat.slice(0, 200) }], 8);
+    expect(scrollExtent(big.rows, big.height, 288)).toBe(big.height);
   });
 
   it("ne garde que les lignes proches de la zone visible", () => {

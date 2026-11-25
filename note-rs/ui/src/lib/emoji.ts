@@ -100,19 +100,40 @@ export function parseCategory(data: string): Emoji[] {
 const REGIONAL_FLAG = /[\u{1F1E6}-\u{1F1FF}]|\u{E0067}/u;
 export const isRegionalFlag = (e: string) => REGIONAL_FLAG.test(e);
 
+const PROBE = 32;
+
+/** `text` dessiné en noir laisse-t-il des pixels colorés (glyphe emoji en couleur) ? */
+function drawsInColor(ctx: CanvasRenderingContext2D, text: string): boolean {
+  ctx.clearRect(0, 0, PROBE, PROBE);
+  ctx.fillStyle = "#000";
+  ctx.fillText(text, 0, PROBE / 2);
+  const px = ctx.getImageData(0, 0, PROBE, PROBE).data;
+  for (let i = 0; i < px.length; i += 4) {
+    if (px[i + 3] < 32) continue;
+    const r = px[i], g = px[i + 1], b = px[i + 2];
+    if (Math.max(r, g, b) - Math.min(r, g, b) > 48) return true;
+  }
+  return false;
+}
+
 /**
  * La police sait-elle dessiner un drapeau de pays ? Windows (Segoe UI Emoji) ne le
- * sait pas : « 🇫🇷 » s'y affiche en deux lettres « FR ». On compare la largeur
- * de « 🇫🇷 » à celle d'un emoji simple. Sans canvas (tests), on suppose que oui.
+ * sait pas : « 🇫🇷 » s'y affiche en deux lettres « FR », monochromes (et plus
+ * étroites qu'un emoji : la largeur ne permet pas de conclure). On dessine donc
+ * « 🇫🇷 » en noir sur un canvas : un vrai drapeau laisse des pixels colorés, les
+ * lettres non. Témoin : si même « 😀 » ne sort pas en couleur (canvas sans emoji
+ * couleur, ou absent comme dans jsdom), on ne peut pas conclure et on garde les drapeaux.
  */
-export function flagsSupported(font = '20px "Segoe UI Emoji", sans-serif'): boolean {
+export function flagsSupported(font = '24px "Segoe UI Emoji", sans-serif'): boolean {
   try {
-    const ctx = document.createElement("canvas").getContext("2d");
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = PROBE;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return true;
     ctx.font = font;
-    const flag = ctx.measureText("\u{1F1EB}\u{1F1F7}").width;
-    const one = ctx.measureText("\u{1F600}").width;
-    return !(one > 0 && flag > one * 1.4);
+    ctx.textBaseline = "middle";
+    if (!drawsInColor(ctx, "\u{1F600}")) return true;
+    return drawsInColor(ctx, "\u{1F1EB}\u{1F1F7}");
   } catch {
     return true;
   }
@@ -144,6 +165,8 @@ export function searchEmojis(cats: EmojiCategory[], q: string, limit = 400): Emo
   const query = normalize(q.trim());
   if (!query) return [];
   const words = query.split(/\s+/);
+  // Emoji collé, avec ou sans FE0F (« ❤ » trouve « ❤️ »).
+  const pasted = q.trim().replace(/\uFE0F/g, "");
   const first: Emoji[] = [];
   const rest: Emoji[] = [];
   const seen = new Set<string>();
@@ -151,7 +174,12 @@ export function searchEmojis(cats: EmojiCategory[], q: string, limit = 400): Emo
     for (const x of c.emojis) {
       const key = x.e.replace(/\uFE0F/g, "");
       if (seen.has(key)) continue;
-      if (x.e !== q.trim() && !words.every((w) => x.s.includes(w))) continue;
+      if (key === pasted) {
+        seen.add(key);
+        first.unshift(x);
+        continue;
+      }
+      if (!words.every((w) => x.s.includes(w))) continue;
       seen.add(key);
       (x.s.startsWith(query) ? first : rest).push(x);
     }
@@ -225,4 +253,17 @@ export function visibleRange(rows: GridRow[], scrollTop: number, viewport: numbe
   let end = a;
   while (end < rows.length && rows[end].top < hi) end++;
   return [a, end];
+}
+
+/**
+ * Hauteur défilable : au moins assez pour amener le titre de la dernière catégorie
+ * en haut de la zone visible (sinon une dernière catégorie courte ne s'atteint pas
+ * par son onglet, qui ne s'active jamais).
+ */
+export function scrollExtent(rows: GridRow[], height: number, viewport: number): number {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (r.kind === "h") return Math.max(height, r.top + viewport);
+  }
+  return height;
 }
