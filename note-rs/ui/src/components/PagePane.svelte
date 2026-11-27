@@ -16,6 +16,7 @@
   import { editedLabel } from "../lib/time";
   import { fly, saveThenFly } from "../lib/fly";
   import { columnsOf } from "../lib/tabs";
+  import { type PaneScroll, ScrollKeeper, shouldRemember, viewKey, viewStates } from "../lib/viewStates";
   import EmojiPicker from "./EmojiPicker.svelte";
   import FormatPill from "./FormatPill.svelte";
   import FormatToolbar from "./FormatToolbar.svelte";
@@ -25,8 +26,9 @@
   let {
     pageId,
     column,
+    tabId,
     variant,
-  }: { pageId: string; column: number; variant: "main" | "stacked" } = $props();
+  }: { pageId: string; column: number; tabId: string; variant: "main" | "stacked" } = $props();
 
   const token = Math.random();
   const W = app.W!;
@@ -209,7 +211,11 @@
     // C-a : un panneau précédent de cette page a été détruit avec du texte non
     // enregistré (conflit / échec) : le reprendre, avec son bandeau.
     const draft = untrack(() => app.takeDraft(pageId));
+    // Onglet déjà affiché : curseur, sélection, historique d'annulation et
+    // défilement de cette colonne repris (viewStates.ts).
+    const saved = viewStates.take(viewKey(tabId, column, pageId));
     editor = new MarkdownEditor(host, {
+      restore: saved?.editor ?? null,
       doc: draft ? draft.text : p.content,
       mode: untrack(() => app.mode),
       spellcheck: untrack(() => app.settings.spellcheckEnabled),
@@ -224,7 +230,70 @@
     });
     if (draft) adoptDraft(draft, false);
     applyComments();
+    if (saved) {
+      // Ancre notée sur le texte de l'instantané : recalée sur l'écart appliqué depuis.
+      const a = saved.scroll.anchor;
+      const ch = editor.restoredChanges;
+      restoreScroll(a && ch ? { top: saved.scroll.top, anchor: { pos: ch.mapPos(a.pos, -1), delta: a.delta } } : saved.scroll);
+    }
+    // Onglet rejoint au clavier (Ctrl+Tab) : le focus revient dans l'éditeur s'il y était.
+    // Demande consommée au premier montage de la page de cet onglet, reprise ou non.
+    if (variant === "main" && untrack(() => app.focusTabOnMount) === tabId) {
+      app.focusTabOnMount = null;
+      if (saved?.editor?.focused) editor.focus();
+    }
   });
+
+  // Défilement noté PENDANT la vie du panneau (à chaque défilement, sélection,
+  // frappe ou changement de mise en page, au plus une fois par image) : à la
+  // destruction, Svelte a déjà retiré le DOM (scrollTop à 0, rectangles vides).
+  const scrollKeeper = new ScrollKeeper();
+  let scrollRaf = 0;
+  function noteScroll() {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      scrollKeeper.note(!!scroller?.isConnected, captureScroll);
+    });
+  }
+
+  /** Défilement de la colonne : position brute et texte en haut de la zone visible. */
+  function captureScroll(): PaneScroll {
+    const top = scroller?.scrollTop ?? 0;
+    if (!scroller || !editor) return { top, anchor: null };
+    const r = scroller.getBoundingClientRect();
+    const c = editor.view.contentDOM.getBoundingClientRect();
+    if (c.bottom <= r.top || c.height <= 0) return { top, anchor: null };
+    const y = Math.max(r.top, c.top) + 1;
+    const pos = editor.view.posAtCoords({ x: c.left + 1, y }, false);
+    const at = editor.view.coordsAtPos(pos);
+    return { top, anchor: at ? { pos, delta: at.top - r.top } : null };
+  }
+
+  /**
+   * Rend le défilement noté : position brute une fois l'éditeur mis en page,
+   * puis recalage sur le texte ancré (les hauteurs des lignes pas encore
+   * affichées ne sont qu'estimées par CodeMirror).
+   */
+  function restoreScroll(s: PaneScroll) {
+    const ed = editor;
+    requestAnimationFrame(() => {
+      if (!scroller || editor !== ed) return;
+      scroller.scrollTop = s.top;
+      if (!s.anchor || !ed) return;
+      const anchor = s.anchor;
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (!scroller || editor !== ed || anchor.pos > ed.view.state.doc.length) return;
+          const at = ed.view.coordsAtPos(anchor.pos);
+          if (!at) return;
+          const d = at.top - scroller.getBoundingClientRect().top - anchor.delta;
+          if (Math.abs(d) >= 1) scroller.scrollTop += d;
+          noteScroll();
+        }),
+      );
+    });
+  }
 
   /** Remet un brouillon gardé dans ce panneau : texte local + même état (conflit ou échec). */
   function adoptDraft(d: Draft, replaceText: boolean) {
@@ -434,11 +503,13 @@
     selOrigin = { left: r?.left ?? 0, top: r?.top ?? 0 };
     scrollTop = selScrollTop;
     sel = info;
+    noteScroll(); // frappe ou mise en page : l'ancre de défilement a pu bouger
   }
   function onScroll() {
     if (!scroller) return;
     scrollTop = scroller.scrollTop;
     follow();
+    noteScroll();
   }
   function onLayout() {
     layoutTick++;
@@ -604,6 +675,24 @@
   // sinon il est envoyé, et gardé de même si l'envoi échoue.
   onDestroy(() => {
     clearTimeout(followTimer);
+    cancelAnimationFrame(scrollRaf);
+    // Fenêtres Mermaid fermées d'abord : leurs frappes en attente entrent dans
+    // le document avant l'instantané et la lecture du texte à enregistrer.
+    try {
+      editor?.closeWindows();
+    } catch (e) {
+      console.error(e);
+    }
+    // Mémoire de l'onglet (viewStates.shouldRemember). Valeurs notées pendant la
+    // vie du panneau (défilement) ou par l'éditeur (focus) : le DOM est déjà
+    // retiré ici. Jamais bloquant : la suite protège le texte.
+    try {
+      if (editor && shouldRemember({ tabs: app.tabs.tabs, tabId, column, pageId, sameWorkspace: app.W === W, abandoned: app.abandoned.has(pageId) })) {
+        viewStates.save(viewKey(tabId, column, pageId), { editor: editor.snapshot(), scroll: scrollKeeper.value });
+      }
+    } catch (e) {
+      console.error(e);
+    }
     const local = editor?.text ?? null;
     const sameWs = app.W === W;
     const keep = (error: string | null) => {

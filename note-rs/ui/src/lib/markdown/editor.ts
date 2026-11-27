@@ -4,7 +4,7 @@
 import { defaultKeymap, history, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
-import { Annotation, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction, type TransactionSpec } from "@codemirror/state";
+import { Annotation, type ChangeDesc, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { tags as t } from "@lezer/highlight";
@@ -66,6 +66,43 @@ export interface EditorOptions {
    * affichée. Absent : aucune image affichée.
    */
   imageUrl?: ImageUrlResolver | null;
+  /**
+   * État d'un éditeur précédent de la même colonne du même onglet
+   * (`snapshot()`) : sélection et historique d'annulation repris. Si `doc`
+   * diffère du texte de l'instantané (modification enregistrée ailleurs,
+   * brouillon), la différence est appliquée hors historique : Ctrl+Z annule
+   * toujours les frappes de l'utilisateur, pas la modification externe.
+   */
+  restore?: EditorSnapshot | null;
+}
+
+/**
+ * État restituable d'un éditeur, en mémoire seulement (jamais écrit sur
+ * disque). L'`EditorState` lui-même est gardé, pas une copie JSON :
+ * l'historique garde ainsi ses entrées complètes, effets compris
+ * (`invertedEffects`), que `toJSON` / `fromJSON` perdraient.
+ */
+export interface EditorSnapshot {
+  /** État de l'éditeur quitté (texte LF, sélection, historique, champs). */
+  readonly state: EditorState;
+  /** L'éditeur avait le focus à la capture. */
+  readonly focused: boolean;
+}
+
+/**
+ * Plus petit remplacement qui change `a` en `b` (préfixe et suffixe communs
+ * gardés) : une modification externe appliquée ainsi laisse intactes les
+ * positions de l'historique situées hors de la zone changée.
+ */
+export function minimalChange(a: string, b: string): { from: number; to: number; insert: string } | null {
+  if (a === b) return null;
+  let start = 0;
+  const max = Math.min(a.length, b.length);
+  while (start < max && a.charCodeAt(start) === b.charCodeAt(start)) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a.charCodeAt(endA - 1) === b.charCodeAt(endB - 1)) endA--, endB--;
+  return { from: start, to: endA, insert: b.slice(start, endB) };
 }
 
 const External = Annotation.define<boolean>();
@@ -96,6 +133,14 @@ export class MarkdownEditor {
   /** Fin de ligne du fichier : CodeMirror travaille en LF, on rétablit CRLF à l'envoi (C1). */
   private eol: Eol = LF;
   private opts: EditorOptions;
+  /** Dernier état de focus connu tant que la vue est dans le DOM (lu par `snapshot`). */
+  private focused = false;
+  /**
+   * Écart appliqué au texte d'un instantané repris (`restore`) pour rejoindre
+   * le texte courant, `null` sinon : de quoi recaler des positions notées
+   * avant (ancre de défilement).
+   */
+  readonly restoredChanges: ChangeDesc | null = null;
 
   constructor(parent: HTMLElement, opts: EditorOptions) {
     this.opts = opts;
@@ -123,6 +168,9 @@ export class MarkdownEditor {
         if (u.docChanged && !u.transactions.some((tr) => tr.annotation(External))) {
           this.opts.onChange(this.text);
         }
+        // Focus suivi tant que la vue est affichée : à la destruction, le DOM est
+        // déjà retiré (Svelte) et `hasFocus` ne dit plus rien.
+        if (u.focusChanged && u.view.dom.isConnected) this.focused = u.view.hasFocus;
         if (u.selectionSet || u.focusChanged || u.docChanged || u.geometryChanged) this.emitSelection();
         if (u.transactions.length) this.emitCursor();
       }),
@@ -134,7 +182,15 @@ export class MarkdownEditor {
       }),
     ];
     this.eol = detectEol(opts.doc, opts.defaultEol);
-    this.view = new EditorView({ parent, state: EditorState.create({ doc: toLf(opts.doc), extensions }) });
+    const doc = toLf(opts.doc);
+    this.view = new EditorView({ parent, state: restoredState(opts.restore, extensions) ?? EditorState.create({ doc, extensions }) });
+    // Texte de l'instantané différent du texte courant : écart appliqué hors historique.
+    const change = minimalChange(this.lfText, doc);
+    if (change) {
+      const tr = this.view.state.update({ changes: change, annotations: [External.of(true), Transaction.addToHistory.of(false)] });
+      this.view.dispatch(tr);
+      if (opts.restore) this.restoredChanges = tr.changes.desc;
+    }
     this.emitCursor();
   }
 
@@ -266,21 +322,27 @@ export class MarkdownEditor {
   }
 
   /**
-   * Remplace le texte (rechargement depuis le disque) sans déclencher d'autosave
-   * ni entrer dans l'historique (Ctrl+Z n'annule pas une modification externe) ;
-   * garde le curseur si possible.
+   * Remplace le texte (rechargement depuis le disque, texte enregistré par une
+   * autre colonne) sans déclencher d'autosave ni entrer dans l'historique
+   * (Ctrl+Z n'annule pas une modification externe). Seul l'écart est appliqué
+   * (`minimalChange`) : curseur, commentaires et historique d'annulation sont
+   * recalés sur la partie changée au lieu d'être écrasés. Les positions suivies
+   * d'un dépôt de fichiers deviennent périmées comme avant (marque `External`).
    */
   setText(text: string) {
     this.eol = detectEol(text, this.opts.defaultEol);
-    const lf = toLf(text);
-    if (lf === this.lfText) return;
-    const sel = this.view.state.selection.main;
-    const head = Math.min(sel.head, lf.length);
-    this.view.dispatch({
-      changes: { from: 0, to: this.view.state.doc.length, insert: lf },
-      selection: { anchor: head },
-      annotations: [External.of(true), Transaction.addToHistory.of(false)],
-    });
+    const change = minimalChange(this.lfText, toLf(text));
+    if (!change) return;
+    this.view.dispatch({ changes: change, annotations: [External.of(true), Transaction.addToHistory.of(false)] });
+  }
+
+  /**
+   * Ferme les fenêtres Mermaid de cet éditeur : leurs frappes en attente sont
+   * poussées dans le document (à faire avant `snapshot()` et la lecture du
+   * texte quand l'éditeur va être détruit).
+   */
+  closeWindows() {
+    closeMermaidWindows(this.view);
   }
 
   format(fmt: InlineFormat): boolean {
@@ -376,12 +438,35 @@ export class MarkdownEditor {
     this.view.focus();
   }
 
+  /** État à restituer au prochain éditeur de cette colonne (option `restore`). */
+  snapshot(): EditorSnapshot {
+    return { state: this.view.state, focused: this.view.dom.isConnected ? this.view.hasFocus : this.focused };
+  }
+
   destroy() {
     // Fenêtres Mermaid ouvertes par cet éditeur : fermées d'abord (frappes en
     // attente poussées dans le document tant que la vue vit encore).
     closeMermaidWindows(this.view);
     this.view.destroy();
   }
+}
+
+/**
+ * ATTENTION : les extensions doivent être déclarées dans le constructeur.
+ * Une extension ajoutée après coup à un éditeur (`StateEffect.appendConfig`)
+ * est PERDUE ici : `reconfigure` ne garde que la configuration du nouvel
+ * éditeur (les effets qu'elle a rangés dans l'historique restent, eux).
+ *
+ * État repris d'un instantané, reconfiguré avec les extensions du nouvel
+ * éditeur : compartiments, raccourcis et écouteurs neufs (ceux de l'ancien
+ * éditeur visent une vue détruite), mode et lecture seule courants. Texte,
+ * sélection et champs d'état définis une fois pour toutes (historique,
+ * commentaires) sont conservés par `reconfigure` ; les positions suivies d'un
+ * dépôt de fichiers sont vidées (elles visaient l'ancienne vue).
+ */
+function restoredState(snap: EditorSnapshot | null | undefined, extensions: Extension[]): EditorState | null {
+  if (!snap) return null;
+  return snap.state.update({ effects: [StateEffect.reconfigure.of(extensions), resetTracked.of(null)] }).state;
 }
 
 /** Case `input.cm-task-box` visée par un clic (sur elle, sa coche ou son conteneur `.cm-task`). */
@@ -439,6 +524,8 @@ export interface TrackedPos {
 }
 
 const addTracked = StateEffect.define<{ id: number; pos: number }>();
+/** Oublie toutes les positions suivies (état repris par un autre éditeur). */
+const resetTracked = StateEffect.define<null>();
 const removeTracked = StateEffect.define<number>();
 
 interface Tracked {
@@ -469,6 +556,7 @@ function replacesDocument(tr: Transaction): boolean {
 export const trackedPositions = StateField.define<ReadonlyMap<number, Tracked>>({
   create: () => new Map(),
   update(map, tr) {
+    if (tr.effects.some((e) => e.is(resetTracked))) return new Map();
     let next = map;
     if (map.size) {
       const wipe = replacesDocument(tr);

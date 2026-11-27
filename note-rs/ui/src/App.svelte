@@ -279,7 +279,10 @@
     <div class="work">
       <TabBar />
       <div class="cols" bind:this={colsEl}>
-        {#each cols as id, i (id + ":" + i)}
+        <!-- Clé : onglet + page + colonne. Une même page à la même colonne de deux
+             onglets donne deux panneaux distincts (curseur, défilement et
+             historique propres à chaque onglet, voir viewStates.ts). -->
+        {#each cols as id, i ((tab?.id ?? "") + ":" + id + ":" + i)}
           {#if i < firstFull}
             {@const m = app.meta(id)}
             <button type="button" class="u colspine" onclick={() => app.closePane(i + 2)} aria-label="Revenir à {m?.title}" title={m?.title}>
@@ -287,7 +290,7 @@
               <span class="vert">{m?.title}</span>
             </button>
           {:else}
-            <PagePane pageId={id} column={i} variant={i === 0 ? "main" : "stacked"} />
+            <PagePane pageId={id} column={i} tabId={tab?.id ?? ""} variant={i === 0 ? "main" : "stacked"} />
           {/if}
         {/each}
         {#each paneGhosts as g (g.id)}

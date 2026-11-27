@@ -12,6 +12,7 @@ import { coalesce, forWorkspace } from "./events";
 import { type LiveText, latestOnly } from "./sync";
 import { type Draft, DraftKeeper, afterRetry, withoutDrafts } from "./drafts";
 import * as T from "./tabs";
+import { viewStates } from "./viewStates";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
 import type { DropSlot, WsDropPlan } from "./dnd";
 import { type DropMode, newDropId, postDroppedFiles } from "./fileDrop";
@@ -352,6 +353,8 @@ class AppState {
 
   // ================================================================ workspace
   private unloadWorkspace() {
+    viewStates.clear(); // curseurs, défilements, historiques : propres aux onglets de cet espace
+    this.focusTabOnMount = null;
     this.ws = null;
     this.tree = [];
     this.favorites = [];
@@ -540,6 +543,7 @@ class AppState {
 
   openPage(id: string, opts: { newTab?: boolean } = {}) {
     if (!this.index.has(id) || this.isAttachment(id)) return;
+    this.focusTabOnMount = null;
     this.tabs = opts.newTab === false ? T.replaceActive(this.tabs, id) : T.openPage(this.tabs, id);
     this.revealInTree(id);
     this.markOpened(id);
@@ -587,16 +591,26 @@ class AppState {
     if (!tab) return;
     if (!(await this.canClose(T.columnsOf(tab).slice(column)))) return;
     this.tabs = T.closePane(this.tabs, column);
+    viewStates.forgetTab(tab.id, column);
     this.scheduleSession();
   }
 
+  /**
+   * Onglet activé au clavier (Ctrl+Tab) : son éditeur reprend le focus à son
+   * montage s'il l'avait en quittant l'onglet. Pas pour un clic (le focus va
+   * là où l'on clique). Lu et effacé par PagePane.
+   */
+  focusTabOnMount: string | null = null;
+
   activateTab(i: number) {
+    this.focusTabOnMount = null;
     this.tabs = T.activate(this.tabs, i);
     this.scheduleSession();
   }
 
   cycleTab(delta: number) {
     this.tabs = T.cycle(this.tabs, delta);
+    this.focusTabOnMount = this.activeTab?.id ?? null;
     this.scheduleSession();
   }
 
@@ -628,6 +642,8 @@ class AppState {
     const idx = this.tabs.tabs.findIndex((t) => t.id === tab.id && t.pageId === tab.pageId); // l'index a pu bouger pendant la confirmation (onglet déplacé)
     if (idx < 0) return;
     this.tabs = T.closeTab(this.tabs, idx);
+    this.focusTabOnMount = null;
+    viewStates.forgetTab(tab.id);
     this.scheduleSession();
   }
 
