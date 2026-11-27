@@ -24,6 +24,9 @@ import {
 } from "./format";
 import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, richPreview, richTheme, setCommentRanges } from "./livePreview";
 import { insertLink, linkBubble, linkBubbleFocus, linkBubbleTheme, linkOpener, openLinkBubble } from "./linkBubble";
+import { insertBlockSpec } from "./mermaid/blocks";
+import { mermaidRich, openGallery } from "./mermaid/extension";
+import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
 
@@ -139,6 +142,8 @@ export class MarkdownEditor {
     return mode === "rich"
       ? [
           richPreview,
+          // Avant richEditing : son Entrée (fermer un ```mermaid) passe d'abord.
+          mermaidRich(),
           richEditing(),
           richTheme,
           linkBubble,
@@ -309,6 +314,22 @@ export class MarkdownEditor {
     return this.run(insertRule(this.view.state));
   }
 
+  /**
+   * Insère un diagramme Mermaid (bloc ```mermaid) au curseur : sur la ligne
+   * courante si elle est vide, sinon dessous ; curseur sous le bloc. `code` vide :
+   * bloc vide (le mode riche affiche « Diagramme vide », ✎ pour l'écrire).
+   */
+  insertDiagram(code = ""): boolean {
+    return this.run(insertBlockSpec(this.view.state, code).spec);
+  }
+
+  /** Galerie de modèles de diagrammes : le modèle choisi est inséré au curseur. */
+  diagramGallery(): boolean {
+    if (this.view.state.readOnly) return false;
+    openGallery(this.view);
+    return true;
+  }
+
   /** État de mise en forme au curseur (comme `onCursor`). */
   cursorState(): CursorState {
     return cursorState(this.view.state);
@@ -356,6 +377,9 @@ export class MarkdownEditor {
   }
 
   destroy() {
+    // Fenêtres Mermaid ouvertes par cet éditeur : fermées d'abord (frappes en
+    // attente poussées dans le document tant que la vue vit encore).
+    closeMermaidWindows(this.view);
     this.view.destroy();
   }
 }

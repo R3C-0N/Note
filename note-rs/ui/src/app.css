@@ -477,3 +477,141 @@ html[data-motion="off"] *::after {
   border-bottom: 2px solid var(--comment-line);
   cursor: pointer;
 }
+/* Diagrammes Mermaid (mode riche) : cadre rendu à la place du bloc ```mermaid.
+   Barre d'actions visible au survol ou au focus ; aucune animation. */
+.cm-mode-rich .cm-mermaid {
+  position: relative;
+  margin: 6px 0;
+  padding: 16px;
+  min-height: 64px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: default;
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: normal;
+}
+.cm-mode-rich .cm-mermaid:hover {
+  border-color: var(--accent-line);
+}
+.cm-mode-rich .cm-mermaid-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cm-mode-rich .cm-mermaid-busy .cm-mermaid-stage:empty::before {
+  content: "Rendu du diagramme…";
+  color: var(--muted);
+}
+.cm-mode-rich .cm-mermaid-stage {
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+}
+.cm-mode-rich .cm-mermaid-stage svg {
+  max-width: 100%;
+  height: auto;
+}
+.cm-mode-rich .cm-mermaid-error {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+  color: var(--text-2);
+}
+.cm-mode-rich .cm-mermaid-error strong {
+  color: var(--danger);
+}
+.cm-mode-rich .cm-mermaid-error pre {
+  margin: 6px 0 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cm-mode-rich .cm-mermaid-empty {
+  color: var(--muted);
+  padding: 8px 0;
+}
+.cm-mode-rich .cm-mermaid-bar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+}
+.cm-mode-rich .cm-mermaid:hover .cm-mermaid-bar,
+.cm-mode-rich .cm-mermaid:focus-within .cm-mermaid-bar,
+.cm-mode-rich .cm-mermaid-invalid .cm-mermaid-bar,
+.cm-mode-rich .cm-mermaid-menu-open .cm-mermaid-bar {
+  opacity: 1;
+  pointer-events: auto;
+}
+.cm-mode-rich .cm-mermaid-btn {
+  all: unset;
+  box-sizing: border-box;
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  box-shadow: var(--shadow-tab);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.cm-mode-rich .cm-mermaid-btn:hover {
+  background: var(--tile-hover);
+}
+.cm-mode-rich .cm-mermaid-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.cm-mode-rich .cm-mermaid-menu {
+  display: none;
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 180px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  flex-direction: column;
+}
+.cm-mode-rich .cm-mermaid-menu-open .cm-mermaid-menu {
+  display: flex;
+}
+.cm-mode-rich .cm-mermaid-menu-item {
+  all: unset;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.cm-mode-rich .cm-mermaid-menu-item:hover,
+.cm-mode-rich .cm-mermaid-menu-item:focus-visible {
+  background: var(--hover);
+}
+.cm-mode-rich .cm-mermaid-status {
+  position: absolute;
+  left: 10px;
+  bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  opacity: 0;
+}
+.cm-mode-rich .cm-mermaid-status.on {
+  opacity: 1;
+}

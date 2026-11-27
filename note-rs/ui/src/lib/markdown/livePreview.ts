@@ -10,6 +10,7 @@ import { syntaxTree } from "@codemirror/language";
 import { type EditorState, Facet, Prec, type Range, StateEffect, StateField, RangeSetBuilder } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
 import { fencedCodeAt, inlineElements, linePrefix } from "./inline";
+import { renderedMermaidBlocks } from "./mermaid/blocks";
 
 // ---------------------------------------------------------------- widgets
 const SVG = "http://www.w3.org/2000/svg";
@@ -205,6 +206,11 @@ export function buildRich(view: EditorView): RichBuild {
   const seenLines = new Set<number>();
   const seenFences = new Set<number>();
   const seenEls = new Set<string>();
+  // Diagrammes Mermaid affichés (widget de bloc de l'extension Mermaid, mode riche) :
+  // ni style de bloc de code, ni marques cachées, ni préfixes dans leurs lignes.
+  const mermaid = renderedMermaidBlocks(state);
+  const inMermaid = (pos: number) => mermaid.some((b) => pos >= b.from && pos <= b.to);
+  for (const b of mermaid) blocks.push([b.from, b.to]);
 
   for (const { from, to } of view.visibleRanges) {
     // Structure : titres, citations, blocs de code, tâches, séparateurs, images.
@@ -253,6 +259,7 @@ export function buildRich(view: EditorView): RichBuild {
           return;
         }
         if (name === "FencedCode" || name === "CodeBlock") {
+          if (inMermaid(node.from)) return false;
           for (let p = node.from; p <= node.to; ) {
             const line = doc.lineAt(p);
             out.push(lineDeco("cm-md-codeblock").range(line.from));
@@ -290,6 +297,7 @@ export function buildRich(view: EditorView): RichBuild {
       p = line.to + 1;
       if (seenLines.has(line.number)) continue;
       seenLines.add(line.number);
+      if (inMermaid(line.from)) continue;
       for (const seg of linePrefix(state, line).segs) {
         if (seg.kind === "heading" || seg.kind === "quote") hide(seg.from, seg.to);
         else if (seg.kind === "bullet") {
