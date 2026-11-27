@@ -223,3 +223,109 @@ describe("flagsSupported (canvas simulé)", () => {
     expect(flagsSupported()).toBe(true);
   });
 });
+
+describe("EmojiPicker ancré (arbre)", () => {
+  async function anchored(anchorEl: () => Element | null) {
+    const onClose = vi.fn();
+    const cmp = mount(EmojiPicker, { target: document.body, props: { onPick: vi.fn(), onRemove: vi.fn(), onClose, anchor: anchorEl } });
+    cleanup.push(() => unmount(cmp));
+    flushSync();
+    return { onClose };
+  }
+  function iconAt(top: number) {
+    const b = document.createElement("button");
+    b.getBoundingClientRect = () => rect(top, 28, 30);
+    document.body.appendChild(b);
+    return b;
+  }
+
+  it("flottant (fixed) dans la fenêtre, marqué data-floating, sous l'icône", async () => {
+    const b = iconAt(100);
+    await anchored(() => b);
+    const p = panel();
+    expect(p.classList.contains("floating")).toBe(true);
+    expect(p.hasAttribute("data-floating")).toBe(true);
+    expect(p.dataset.side).toBe("below");
+    expect(p.style.left).toBe("30px");
+    expect(p.style.visibility).toBe("");
+  });
+
+  it("défilement : refermé seulement pour un conteneur de l'ancre (arbre) ou le document", async () => {
+    const tree = document.createElement("div");
+    document.body.appendChild(tree);
+    const b = iconAt(100);
+    tree.appendChild(b);
+    const { onClose } = await anchored(() => b);
+    scroller().dispatchEvent(new Event("scroll")); // sa propre grille
+    const editor = document.createElement("div"); // éditeur, barre d'onglets…
+    document.body.appendChild(editor);
+    editor.dispatchEvent(new Event("scroll"));
+    expect(onClose).not.toHaveBeenCalled();
+    tree.dispatchEvent(new Event("scroll"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    document.dispatchEvent(new Event("scroll"));
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("focus : dans la recherche après placement, rendu à l'icône à la fermeture", async () => {
+    const b = iconAt(100);
+    b.focus();
+    const onClose = vi.fn();
+    const cmp = mount(EmojiPicker, { target: document.body, props: { onPick: vi.fn(), onRemove: vi.fn(), onClose, anchor: () => b } });
+    flushSync();
+    expect(document.activeElement).toBe(input());
+    key("Escape");
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount(cmp);
+    flushSync();
+    expect(document.activeElement).toBe(b);
+  });
+
+  it("focus parti ailleurs avant la fermeture : laissé où il est", async () => {
+    const b = iconAt(100);
+    const other = document.createElement("button");
+    document.body.appendChild(other);
+    const cmp = mount(EmojiPicker, { target: document.body, props: { onPick: vi.fn(), onRemove: vi.fn(), onClose: vi.fn(), anchor: () => b } });
+    flushSync();
+    other.focus();
+    unmount(cmp);
+    flushSync();
+    expect(document.activeElement).toBe(other);
+  });
+
+  it("appui sur l'ancre : pas de fermeture par le clic extérieur (le clic de l'icône s'en charge)", async () => {
+    const b = iconAt(100);
+    const { onClose } = await anchored(() => b);
+    await new Promise((r) => setTimeout(r, 5));
+    b.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    expect(onClose).not.toHaveBeenCalled();
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("ancré : pas d'écouteur resize (placement suivi par image)", async () => {
+    const add = vi.spyOn(window, "addEventListener");
+    const b = iconAt(100);
+    await anchored(() => b);
+    expect(add.mock.calls.some(([t]) => t === "resize")).toBe(false);
+  });
+
+  it("ancre retirée du DOM : refermé", async () => {
+    const b = iconAt(100);
+    const { onClose } = await anchored(() => b);
+    b.remove();
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("sans ancre : focus dans la recherche dès le montage", async () => {
+    await setup();
+    expect(document.activeElement).toBe(input());
+  });
+
+  it("sans ancre : placement par style comme avant (pas flottant)", async () => {
+    await setup();
+    expect(panel().classList.contains("floating")).toBe(false);
+    expect(panel().hasAttribute("data-floating")).toBe(false);
+  });
+});

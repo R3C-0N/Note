@@ -38,4 +38,15 @@ describe("balisage de l'infobulle", () => {
     expect(sidebar).toMatch(/onscroll=\{tip\.dismiss\}/);
     expect(sidebar).toMatch(/<Tooltip text=\{tip\.tip\.text\}/);
   });
+
+  it("TreeItem : sélecteur d'icône monté hors de l'arbre, ancré à l'icône du dossier", () => {
+    const full = src("TreeItem.svelte");
+    expect(tree).not.toMatch(/<EmojiPicker/);
+    expect(full).toMatch(/mount\(EmojiPicker, \{\s*target: host,/);
+    expect(full).toMatch(/anchor: \(\) => emoBtn,/);
+  });
+
+  it("Sidebar : infobulle bloquée tant qu'un sélecteur flottant est ouvert", () => {
+    expect(src("Sidebar.svelte")).toMatch(/new TruncTip\(\(\) => drag\.active \|\| resizing \|\| floatingOpen\(\)\)/);
+  });
 });

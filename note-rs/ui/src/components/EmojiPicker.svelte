@@ -19,6 +19,7 @@
     type EmojiCategory,
   } from "../lib/emoji";
   import { untrack } from "svelte";
+  import { placeFloating } from "../lib/floating";
   import Svg from "./Svg.svelte";
 
   let {
@@ -26,7 +27,21 @@
     onRemove,
     onClose,
     style = "",
-  }: { onPick: (e: string, from?: DOMRect) => void; onRemove: () => void; onClose: () => void; style?: string } = $props();
+    anchor,
+  }: {
+    onPick: (e: string, from?: DOMRect) => void;
+    onRemove: () => void;
+    onClose: () => void;
+    style?: string;
+    /**
+     * Facultatif : panneau flottant (`position: fixed`) ancré à cet élément, placé
+     * par `placeFloating` et suivi à chaque image (panneau redimensionné ou replié,
+     * fenêtre redimensionnée). Refermé si l'ancre quitte le DOM ou si un conteneur
+     * extérieur défile (l'ancre partirait hors de vue). Sans ancre : placement par
+     * `style` dans le parent, comme avant.
+     */
+    anchor?: () => Element | null;
+  } = $props();
 
   const COLS = 8;
   /** Hauteur de la zone qui défile (fixe : pas de mesure, rendu identique en test). */
@@ -101,7 +116,10 @@
 
   $effect(() => {
     const onDown = (e: MouseEvent) => {
-      if (root && !root.contains(e.target as Node)) onClose();
+      const t = e.target as Node;
+      // Appui sur l'ancre (icône) : c'est son clic qui referme, pas de réouverture.
+      if (anchor?.()?.contains(t)) return;
+      if (root && !root.contains(t)) onClose();
     };
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && onClose();
     const t = setTimeout(() => document.addEventListener("mousedown", onDown), 0);
@@ -119,27 +137,93 @@
   const MARGIN = 8;
   let shiftY = $state(0);
   function place() {
-    if (!root) return;
+    if (!root || anchor) return;
     const r = root.getBoundingClientRect();
     const top = r.top + shiftY;
     const over = r.bottom + shiftY - (window.innerHeight - MARGIN);
     shiftY = over > 0 ? Math.min(over, Math.max(0, top - MARGIN)) : 0;
   }
   $effect(() => {
+    if (anchor) return; // ancré : placé et suivi par `placeFloating` (plus bas)
     void toneOpen;
     void !results;
     untrack(place);
     window.addEventListener("resize", place);
     return () => window.removeEventListener("resize", place);
   });
+
+  // Mode ancré : position recalculée à chaque image si l'ancre ou la taille bouge.
+  let fixedAt = $state<{ x: number; y: number; side: string } | null>(null);
+  $effect(() => {
+    const get = anchor;
+    if (!get) return;
+    let raf = 0;
+    let last = "";
+    const follow = () => {
+      const a = get();
+      if (!a || !a.isConnected) return onClose();
+      if (root) {
+        const r = a.getBoundingClientRect();
+        const w = root.offsetWidth;
+        const h = root.offsetHeight;
+        const key = [r.left, r.top, r.right, r.bottom, w, h, window.innerWidth, window.innerHeight].join();
+        if (key !== last) {
+          last = key;
+          fixedAt = placeFloating(r, { width: w, height: h }, { width: window.innerWidth, height: window.innerHeight });
+        }
+      }
+      raf = requestAnimationFrame(follow);
+    };
+    follow();
+    // Défilement d'un conteneur de l'ancre (arbre) ou du document : l'ancre file, le
+    // panneau se referme. Défilement ailleurs (éditeur, onglets) ou de sa grille : ignoré.
+    const onScroll = (e: Event) => {
+      const t = e.target;
+      const a = get();
+      if (t === document || t === window || (t instanceof Node && !!a && t !== a && t.contains(a))) onClose();
+    };
+    document.addEventListener("scroll", onScroll, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener("scroll", onScroll, true);
+      // Fermeture (Échap, choix, clic extérieur, défilement) : focus rendu à l'ancre s'il
+      // était dans le panneau ou est retombé sur `body` (pas s'il est parti ailleurs).
+      const active = document.activeElement;
+      const a = get();
+      if (a instanceof HTMLElement && a.isConnected && (!active || active === document.body || root?.contains(active))) a.focus();
+    };
+  });
+
+  // Focus explicite dans la recherche (pas `autofocus`) : sans ancre au montage ;
+  // ancré, après le premier placement (panneau masqué jusque-là, `focus()` échouerait).
+  let searchEl = $state<HTMLInputElement | null>(null);
+  let focused = false;
+  $effect(() => {
+    if (focused || !searchEl || (anchor && !fixedAt)) return;
+    focused = true;
+    searchEl.focus();
+  });
 </script>
 
-<div class="pickIn pop" role="dialog" aria-label="Choisir une icône" bind:this={root} {style} style:margin-top={shiftY ? `${-shiftY}px` : null} data-testid="emoji-picker">
+<div
+  class="pickIn pop"
+  class:floating={!!anchor}
+  role="dialog"
+  aria-label="Choisir une icône"
+  bind:this={root}
+  style={anchor ? undefined : style}
+  style:margin-top={shiftY ? `${-shiftY}px` : null}
+  style:left={fixedAt ? `${fixedAt.x}px` : null}
+  style:top={fixedAt ? `${fixedAt.y}px` : null}
+  style:visibility={anchor && !fixedAt ? "hidden" : null}
+  data-floating={anchor ? "" : undefined}
+  data-side={fixedAt?.side}
+  data-testid="emoji-picker"
+>
   <div class="row">
     <label class="search">
       <Svg name="search" size={13} color="var(--muted)" />
-      <!-- svelte-ignore a11y_autofocus -->
-      <input type="search" placeholder="Chercher un emoji" aria-label="Chercher un emoji" bind:value={q} onkeydown={onSearchKey} autofocus />
+      <input type="search" placeholder="Chercher un emoji" aria-label="Chercher un emoji" bind:this={searchEl} bind:value={q} onkeydown={onSearchKey} />
     </label>
     <button
       type="button"
@@ -200,6 +284,11 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+  /* Ancré (arbre) : par-dessus toute l'interface, infobulle comprise. */
+  .pop.floating {
+    position: fixed;
+    z-index: 1200;
   }
   .row {
     display: flex;

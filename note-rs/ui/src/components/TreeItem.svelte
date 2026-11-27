@@ -4,11 +4,12 @@
   // Nom tronqué : infobulle maison de la barre latérale (`data-tip-host` / `data-trunc`,
   // voir `lib/tooltip.svelte.ts`), pas de `title` natif.
   // Glisser-déposer : `drag` (contrôleur partagé, transmis récursivement) ; dépliage animé.
-  import { onMount } from "svelte";
+  import { mount, onMount, unmount, untrack } from "svelte";
   import { app, motionReduced } from "../lib/app.svelte";
   import { saveThenFly } from "../lib/fly";
   import { DEFAULT_FOLDER_ICON, type TreeNode } from "../lib/api";
   import { fileIcon } from "../lib/fileIcon";
+  import { dismissTips } from "../lib/tooltip.svelte";
   import type { TreeDrag } from "../lib/treeDrag.svelte";
   import EmojiPicker from "./EmojiPicker.svelte";
   import PageIcon from "./PageIcon.svelte";
@@ -94,6 +95,33 @@
     }
     saveThenFly(save, { text: e, kind: "emoji", from, target: () => emoBtn, anchor: "c", fs0: 19, fs1: 16, hideTarget: true, done: (saved) => saved && changed && kickBounce() });
   }
+
+  // Sélecteur d'icône du dossier : racine Svelte à part dans `document.body`
+  // (`mount`, qui pose sa propre délégation d'événements, contrairement à un simple
+  // déplacement du nœud), flottant et ancré à l'icône : ni rogné par le défilement
+  // de l'arbre, ni par une barre latérale étroite. Démonté avec la ligne (repli du
+  // panneau, dossier supprimé).
+  $effect(() => {
+    if (!picker) return;
+    dismissTips(); // pas d'infobulle de nom par-dessus le sélecteur
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const cmp = untrack(() =>
+      mount(EmojiPicker, {
+        target: host,
+        props: {
+          anchor: () => emoBtn,
+          onPick: pickIcon,
+          onRemove: () => ((picker = false), app.setIcon(node.id, DEFAULT_FOLDER_ICON)),
+          onClose: () => (picker = false),
+        },
+      }),
+    );
+    return () => {
+      void unmount(cmp);
+      host.remove();
+    };
+  });
 </script>
 
 {#if node.attachment}
@@ -139,7 +167,7 @@
         data-id={node.id}
         data-drop={hint}
       >
-        <button type="button" class="u emobtn" class:bounce={bouncing} bind:this={emoBtn} onclick={() => (picker = !picker)} aria-label="Changer l'icône de {node.title}">
+        <button type="button" class="u emobtn" class:bounce={bouncing} bind:this={emoBtn} onclick={() => (picker = !picker)} aria-label="Changer l'icône de {node.title}" aria-haspopup="dialog" aria-expanded={picker}>
           <PageIcon icon={node.icon} folder size={16} />
         </button>
         <button
@@ -159,14 +187,6 @@
         </button>
         <button type="button" class="u more" aria-label="Actions pour {node.title}" onclick={(e) => onMenu(e, node)}>⋯</button>
       </div>
-      {#if picker}
-        <EmojiPicker
-          style="top: 38px; left: {depth * 22}px"
-          onPick={pickIcon}
-          onRemove={() => ((picker = false), app.setIcon(node.id, DEFAULT_FOLDER_ICON))}
-          onClose={() => (picker = false)}
-        />
-      {/if}
     </div>
     <div class="kids" class:open={expanded} class:settled inert={!expanded} ontransitionend={kidsEnd}>
       <div class="kids-in">

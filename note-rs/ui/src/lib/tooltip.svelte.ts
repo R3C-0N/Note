@@ -47,6 +47,14 @@ export interface TipState {
   anchor: Rect;
 }
 
+/** Infobulles vivantes (une par barre latérale montée), pour `dismissTips`. */
+const live = new Set<TruncTip>();
+
+/** Masque toute infobulle affichée ou en attente (ouverture d'un panneau flottant). */
+export function dismissTips() {
+  for (const t of live) t.dismiss();
+}
+
 export class TruncTip {
   tip = $state<TipState | null>(null);
   /** Hôte survolé (même masquée au clic : pas de réaffichage avant d'en sortir). */
@@ -63,6 +71,7 @@ export class TruncTip {
       window.addEventListener("keydown", this.dismiss, true);
       window.addEventListener("blur", this.dismiss);
     }
+    live.add(this);
   }
 
   /** `pointerover` (délégué) sur le panneau. */
@@ -113,6 +122,7 @@ export class TruncTip {
   destroy() {
     this.hide();
     this.host = null;
+    live.delete(this);
     if (typeof window !== "undefined") {
       window.removeEventListener("keydown", this.dismiss, true);
       window.removeEventListener("blur", this.dismiss);

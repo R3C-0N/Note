@@ -8,6 +8,7 @@
   import { attachmentMenu } from "../lib/attachmentMenu";
   import { modeOf } from "../lib/fileDrop";
   import { fileIcon } from "../lib/fileIcon";
+  import { floatingOpen } from "../lib/floating";
   import { shortAgo } from "../lib/time";
   import { moveTargets } from "../lib/tree";
   import { TruncTip } from "../lib/tooltip.svelte";
@@ -73,8 +74,9 @@
     if (drag.active) unhover();
   });
 
-  // Infobulle des noms tronqués : masquée pendant un glisser (arbre ou poignée).
-  const tip = new TruncTip(() => drag.active || resizing);
+  // Infobulle des noms tronqués : masquée pendant un glisser (arbre ou poignée) et
+  // tant qu'un sélecteur d'icône flottant est ouvert.
+  const tip = new TruncTip(() => drag.active || resizing || floatingOpen());
   $effect(() => () => tip.destroy());
   $effect(() => {
     if (drag.active || resizing) tip.dismiss();
