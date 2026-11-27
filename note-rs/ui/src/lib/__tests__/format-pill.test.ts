@@ -9,6 +9,8 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import FormatPill from "../../components/FormatPill.svelte";
+import { BLOCKS } from "../markdown/blocks";
+import type { BlockKind } from "../markdown/format";
 
 // Même contournement que format-toolbar.test.ts : version « browser » de Svelte (mount).
 const { browserEntry } = vi.hoisted(() => ({
@@ -81,11 +83,40 @@ function setup(pos: Pos) {
       active: NO_MARKS,
       onInline: vi.fn(),
       onLine: vi.fn(),
+      onBlock: vi.fn(),
       onComment: vi.fn(),
     },
   });
   flushSync();
   return { store, cmp };
+}
+
+/** Monte la pilule avec un type de bloc modifiable (comme `cursor.block` dans PagePane). */
+function setupBlock(block: BlockKind, below = false, area?: { top: number; bottom: number }) {
+  const store = new SvelteMap<"block", BlockKind>([["block", block]]);
+  const onBlock = vi.fn();
+  const onLine = vi.fn();
+  const cmp = mount(FormatPill, {
+    target: document.body,
+    props: {
+      x: 300,
+      y: 200,
+      below,
+      area,
+      active: NO_MARKS,
+      get block() {
+        return store.get("block")!;
+      },
+      onInline: vi.fn(),
+      onLine,
+      onBlock,
+      onComment: vi.fn(),
+    },
+  });
+  cleanup.push(() => unmount(cmp));
+  flushSync();
+  const q = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel);
+  return { store, onBlock, onLine, q };
 }
 
 describe("FormatPill : sortie", () => {
@@ -117,5 +148,114 @@ describe("FormatPill : sortie", () => {
     // Sortie vers le bas (dernière position « sous la sélection »), pas vers le haut.
     const out = frames.flat().map((f) => String(f.transform ?? ""));
     expect(out.some((t) => t.includes("translate(-50%,") && !t.includes("calc(-100%"))).toBe(true);
+  });
+});
+
+describe("FormatPill : sélecteur de type de bloc", () => {
+  it("remplace H1 / H2 / Citation dans « ⋯ », à la place de H1 / H2", () => {
+    const { q } = setupBlock("paragraph");
+    const more = q(".more")!;
+    expect(more.querySelector('[aria-label="Titre 1"]')).toBeNull();
+    expect(more.querySelector('[aria-label="Titre 2"]')).toBeNull();
+    expect(more.querySelector('[aria-label="Citation"]')).toBeNull();
+    // Ordre des éléments de « ⋯ » : séparateur, sélecteur, puis listes, code, commentaire.
+    const kids = [...more.children].map((c) => c.getAttribute("data-testid") ?? c.getAttribute("aria-label") ?? c.className.split(" ")[0]);
+    expect(kids).toEqual(["sep", "pill-block", "Liste à puces", "Liste de tâches", "Code", "pill-comment", "sep"]);
+  });
+
+  it("le bouton affiche le type courant et le suit", () => {
+    const { q, store } = setupBlock("h2");
+    const btn = q('[data-testid="pill-block-button"]')!;
+    expect(btn.textContent).toBe("H2▾");
+    // Le nom accessible commence par le texte visible (WCAG 2.5.3).
+    expect(btn.getAttribute("aria-label")).toBe("H2 — Type de bloc : Titre 2");
+    store.set("block", "paragraph");
+    flushSync();
+    expect(btn.textContent).toBe("¶▾");
+    store.set("block", "quote");
+    flushSync();
+    expect(btn.getAttribute("aria-label")).toBe("” — Type de bloc : Citation");
+  });
+
+  it("liste les 6 types partagés avec la barre fixe, le courant enfoncé (groupe de boutons, pas de menu ARIA)", () => {
+    const { q } = setupBlock("h3");
+    const group = q('[data-testid="pill-block"]')!;
+    expect(group.getAttribute("role")).toBe("group");
+    expect(document.querySelector('[role="menu"], [role^="menuitem"], [aria-haspopup="menu"]')).toBeNull();
+    const items = [...q('[data-testid="pill-block-menu"]')!.querySelectorAll("button")];
+    expect(items.map((i) => i.textContent)).toEqual(BLOCKS.map((b) => b.short + b.label));
+    expect(BLOCKS.map((b) => b.v)).toEqual(["paragraph", "h1", "h2", "h3", "quote", "code"]);
+    expect(items.map((i) => i.getAttribute("aria-pressed"))).toEqual(["false", "false", "false", "true", "false", "false"]);
+  });
+
+  it("un clic applique le type (onBlock), sans voler le focus de l'éditeur", () => {
+    const { q, onBlock, onLine } = setupBlock("paragraph");
+    const items = [...q('[data-testid="pill-block-menu"]')!.querySelectorAll<HTMLElement>("button")];
+    for (const el of [q('[data-testid="pill-block-button"]')!, ...items]) {
+      const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+      el.dispatchEvent(down);
+      expect(down.defaultPrevented).toBe(true);
+    }
+    items[5].click();
+    items[1].click();
+    expect(onBlock.mock.calls).toEqual([["code"], ["h1"]]);
+    expect(onLine).not.toHaveBeenCalled();
+  });
+
+  it("la liste est centrée sur le bouton (position relative à la pilule)", () => {
+    const { q, store } = setupBlock("h2");
+    const btn = q<HTMLButtonElement>('[data-testid="pill-block-button"]')!;
+    Object.defineProperty(btn, "offsetLeft", { configurable: true, value: 250 });
+    Object.defineProperty(btn, "offsetWidth", { configurable: true, value: 40 });
+    // Mesure refaite quand le libellé (donc la largeur) du bouton change.
+    store.set("block", "code");
+    flushSync();
+    expect(q('[data-testid="pill-block-menu"]')!.style.left).toBe("270px");
+  });
+
+  /** Pilule posée à `top`..`top + 42` (px, fenêtre) ; liste de `h` px de haut ; ouverture au survol. */
+  function open(q: (sel: string) => HTMLElement | null, top: number, h = 200, how: "pointerenter" | "focusin" = "pointerenter") {
+    const pill = q('[data-testid="format-pill"]')!;
+    pill.getBoundingClientRect = () => ({ top, bottom: top + 42, left: 100, right: 500, width: 400, height: 42, x: 100, y: top, toJSON() {} }) as DOMRect;
+    Object.defineProperty(q(".card")!, "scrollHeight", { configurable: true, value: h });
+    q('[data-testid="pill-block"]')!.dispatchEvent(new Event(how, { bubbles: how === "focusin" }));
+    flushSync();
+    const menu = q('[data-testid="pill-block-menu"]')!;
+    const card = q(".card")!;
+    return { down: menu.classList.contains("down"), max: card.style.getPropertyValue("--menu-max"), capped: card.classList.contains("capped") };
+  }
+
+  it("se déplie vers l'extérieur : vers le haut quand la pilule est au-dessus", () => {
+    const { q } = setupBlock("h2", false, { top: 60, bottom: 700 });
+    expect(open(q, 400)).toEqual({ down: false, max: "", capped: false });
+  });
+
+  it("se déplie vers l'extérieur : vers le bas quand la pilule est sous la sélection", () => {
+    const { q } = setupBlock("h2", true, { top: 60, bottom: 700 });
+    expect(open(q, 300)).toEqual({ down: true, max: "", capped: false });
+  });
+
+  it("exception : pas la place au-dessus (barre d'onglets) → vers le bas", () => {
+    // Pilule 40 px sous le haut du panneau : 206 px nécessaires au-dessus.
+    const { q } = setupBlock("h2", false, { top: 60, bottom: 700 });
+    expect(open(q, 100)).toEqual({ down: true, max: "", capped: false });
+  });
+
+  it("exception : pas la place sous la pilule (bas du panneau) → vers le haut", () => {
+    const { q } = setupBlock("h2", true, { top: 60, bottom: 700 });
+    expect(open(q, 600, 200, "focusin")).toEqual({ down: false, max: "", capped: false });
+  });
+
+  it("aucun côté ne suffit : le plus grand, hauteur bornée (la liste défile)", () => {
+    // Au-dessus : 150 - 60 = 90 px ; dessous : 300 - 192 = 108 px ; besoin : 206 px.
+    const { q } = setupBlock("h2", false, { top: 60, bottom: 300 });
+    expect(open(q, 150)).toEqual({ down: true, max: "102px", capped: true });
+  });
+
+  it("borné par la fenêtre, même sans zone de panneau", () => {
+    const { q } = setupBlock("h2", false);
+    expect(open(q, 50)).toEqual({ down: true, max: "", capped: false });
+    // Assez de place ensuite : la borne retombe.
+    expect(open(q, 400)).toEqual({ down: false, max: "", capped: false });
   });
 });

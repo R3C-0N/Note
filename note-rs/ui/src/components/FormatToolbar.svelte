@@ -45,6 +45,7 @@
   import { EditorView } from "@codemirror/view";
   import type { BlockKind, CursorState } from "../lib/markdown/editor";
   import type { InlineFormat, LineFormat } from "../lib/markdown/format";
+  import { BLOCKS } from "../lib/markdown/blocks";
 
   let {
     cursor,
@@ -67,15 +68,6 @@
   } = $props();
 
   const uid = $props.id();
-
-  const BLOCKS: { v: BlockKind; label: string }[] = [
-    { v: "paragraph", label: "Paragraphe" },
-    { v: "h1", label: "Titre 1" },
-    { v: "h2", label: "Titre 2" },
-    { v: "h3", label: "Titre 3" },
-    { v: "quote", label: "Citation" },
-    { v: "code", label: "Bloc de code" },
-  ];
 
   const marks = $derived(cursor?.marks);
   const on = (k: keyof NonNullable<CursorState["marks"]>) => !!marks?.[k];

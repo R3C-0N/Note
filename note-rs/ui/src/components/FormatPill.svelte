@@ -5,12 +5,14 @@
 
 <script lang="ts">
   // Pilule de mise en forme de la maquette, au-dessus de la sélection :
-  // B I U S lien surlignage, puis « ⋯ » qui déplie titres, listes, citation, code, commentaire.
+  // B I U S lien surlignage, puis « ⋯ » qui déplie le sélecteur de type de bloc,
+  // les listes, le code et le commentaire.
   // Position FIXE (coordonnées de la fenêtre) : posée dans le conteneur défilant
   // (overflow: auto), elle y serait découpée, et passerait « sous » la barre latérale.
   import { cubicIn } from "svelte/easing";
   import { motionReduced } from "../lib/app.svelte";
-  import type { InlineFormat, LineFormat } from "../lib/markdown/format";
+  import type { BlockKind, InlineFormat, LineFormat } from "../lib/markdown/format";
+  import { BLOCKS, blockEntry } from "../lib/markdown/blocks";
   import Svg from "./Svg.svelte";
 
   let {
@@ -18,9 +20,12 @@
     y,
     follow = false,
     below = false,
+    area,
     active,
+    block = "paragraph",
     onInline,
     onLine,
+    onBlock,
     onComment,
   }: {
     /** Centre horizontal souhaité (px, fenêtre). */
@@ -30,11 +35,17 @@
     y: number;
     /** Pas la place au-dessus (haut du panneau) : pilule sous la sélection. */
     below?: boolean;
+    /** Zone visible du panneau (px, fenêtre) : la liste du sélecteur de bloc n'en
+     *  sort pas (barre d'onglets, en-tête au-dessus ; bas de la fenêtre). */
+    area?: { top: number; bottom: number };
     /** Suivi du défilement : position appliquée sans la transition à rebond. */
     follow?: boolean;
     active: Record<InlineFormat, boolean>;
+    /** Type du bloc au curseur (`CursorState.block`) : libellé du sélecteur. */
+    block?: BlockKind;
     onInline: (f: InlineFormat) => void;
     onLine: (f: LineFormat) => void;
+    onBlock: (k: BlockKind) => void;
     onComment: () => void;
   } = $props();
 
@@ -44,6 +55,59 @@
   /** Marge minimale entre la pilule et les bords de la fenêtre. */
   const MARGIN = 8;
   let root = $state<HTMLElement | null>(null);
+  // Sélecteur de type de bloc (dans « ⋯ ») : liste verticale dépliée au survol (ou
+  // au focus clavier), vers l'EXTÉRIEUR de la sélection (vers le haut si la pilule
+  // est au-dessus, vers le bas si elle est dessous). La liste ne peut pas être
+  // positionnée par rapport au sélecteur : `.more` la découperait (overflow: hidden,
+  // nécessaire à son dépliage). Elle est donc placée par rapport à la pilule (son
+  // bloc conteneur), centrée sur le bouton : `offsetLeft` du bouton, relatif à la
+  // pilule et indépendant du dépliage de `.more` (le bouton précède ce qui s'y ajoute) ;
+  // mesuré avec la largeur dépliée (effet ci-dessous).
+  //
+  // Exception au sens « vers l'extérieur » : la place réelle est mesurée à chaque
+  // ouverture (survol, focus). Si la liste ne tient pas dans son sens (pilule au-dessus
+  // d'une sélection proche du haut du panneau : elle passerait sous la barre d'onglets,
+  // voire hors de la fenêtre), elle s'ouvre de l'autre côté ; si aucun côté ne suffit,
+  // du côté le plus grand, hauteur bornée (la liste défile).
+  //
+  // Accessibilité : un groupe de boutons (`aria-pressed` sur le type courant), pas un
+  // `menu` ARIA : la liste s'ouvre au survol / au focus, sans flèches ni Échap ; le
+  // bouton déclencheur sert seulement de point d'entrée (son nom commence par le texte
+  // visible, WCAG 2.5.3).
+  const current = $derived(blockEntry(block));
+  let blkBtn = $state<HTMLButtonElement | null>(null);
+  let card = $state<HTMLElement | null>(null);
+  let menuX = $state(0);
+  /** Liste ouverte vers le bas (sinon vers le haut). */
+  let menuDown = $state(false);
+  /** Hauteur maximale de la liste (px) ; `null` : sa hauteur naturelle tient. */
+  let menuMax = $state<number | null>(null);
+  /** Écart entre le bord de la pilule et la liste : 10 px de vide moins les 4 px
+   *  de padding de la pilule que le conteneur transparent recouvre. */
+  const MENU_GAP = 6;
+  // Dernière zone connue (comme `lastBelow` : pas de relecture d'une prop pendant la sortie).
+  let lastArea: { top: number; bottom: number } | undefined;
+  $effect.pre(() => {
+    lastArea = area ? { top: area.top, bottom: area.bottom } : undefined;
+  });
+  function placeMenu() {
+    if (!root || !card) return;
+    const r = root.getBoundingClientRect();
+    const top = Math.max(0, lastArea?.top ?? 0);
+    const bottom = Math.min(window.innerHeight, lastArea?.bottom ?? window.innerHeight);
+    const need = card.scrollHeight + MENU_GAP;
+    const up = r.top - top;
+    const down = bottom - r.bottom;
+    const pref = lastBelow ? down : up;
+    const other = lastBelow ? up : down;
+    let toDown: boolean;
+    if (need <= pref) toDown = lastBelow;
+    else if (need <= other) toDown = !lastBelow;
+    else toDown = down > up;
+    const room = toDown ? down : up;
+    menuDown = toDown;
+    menuMax = need <= room ? null : Math.max(0, room - MENU_GAP);
+  }
   let more = $state<HTMLElement | null>(null);
   let winW = $state(typeof window === "undefined" ? 1024 : window.innerWidth);
   // Largeur DÉPLIÉE (« ⋯ » survolé) : largeur repliée + contenu caché de `.more`.
@@ -54,7 +118,9 @@
   let placed = $state(false);
   $effect(() => {
     if (!root || !more) return;
+    void current; // le libellé du sélecteur de bloc change la largeur
     full = lastFull = root.offsetWidth - more.offsetWidth + more.scrollWidth;
+    if (blkBtn) menuX = blkBtn.offsetLeft + blkBtn.offsetWidth / 2;
     const id = requestAnimationFrame(() => requestAnimationFrame(() => (placed = true)));
     return () => cancelAnimationFrame(id);
   });
@@ -114,11 +180,32 @@
   <span class="morewrap">
     <span class="more" bind:this={more}>
       <span class="sep" aria-hidden="true"></span>
-      <button type="button" class="pb" aria-label="Titre 1" style="font-weight: 700; font-size: 13px" onclick={() => onLine("h1")}>H1</button>
-      <button type="button" class="pb" aria-label="Titre 2" style="font-weight: 700; font-size: 13px" onclick={() => onLine("h2")}>H2</button>
+      <span class="blk" role="group" aria-label="Type de bloc" onpointerenter={placeMenu} onfocusin={placeMenu} data-testid="pill-block">
+        <button
+          type="button"
+          class="pb bt"
+          aria-label="{current.short} — Type de bloc : {current.label}"
+          bind:this={blkBtn}
+          data-testid="pill-block-button"
+        >{current.short}<span class="caret" aria-hidden="true">▾</span></button>
+        <span class="menu" class:down={menuDown} style:left="{menuX}px" data-testid="pill-block-menu">
+          <span class="card" class:capped={menuMax !== null} bind:this={card} style:--menu-max={menuMax === null ? null : `${menuMax}px`}>
+            {#each BLOCKS as b, i (b.v)}
+              <button
+                type="button"
+                class="opt"
+                class:on={b.v === block}
+                aria-pressed={b.v === block}
+                style:--i={i}
+                style:--j={BLOCKS.length - 1 - i}
+                onclick={() => onBlock(b.v)}
+              ><span class="ic" aria-hidden="true">{b.short}</span>{b.label}</button>
+            {/each}
+          </span>
+        </span>
+      </span>
       <button type="button" class="pb" aria-label="Liste à puces" onclick={() => onLine("bullet")}><Svg name="bullets" size={16} color="var(--pill-text)" /></button>
       <button type="button" class="pb" aria-label="Liste de tâches" onclick={() => onLine("task")}><Svg name="checklist" size={16} color="var(--pill-text)" /></button>
-      <button type="button" class="pb" aria-label="Citation" style="font-size: 18px; font-weight: 700" onclick={() => onLine("quote")}>”</button>
       <button type="button" class="pb" class:on={active.code} aria-label="Code" style="font-family: var(--mono); font-size: 12px" onclick={() => onInline("code")}>&lt;/&gt;</button>
       <button type="button" class="pb" aria-label="Commenter" onclick={onComment} data-testid="pill-comment"><Svg name="comment" size={15} color="var(--pill-text)" /></button>
       <span class="sep" aria-hidden="true"></span>
@@ -255,6 +342,134 @@
   .morewrap:hover .more > *,
   .morewrap:focus-within .more > * {
     opacity: 1;
+    transform: none;
+  }
+  /* Sélecteur de type de bloc. Pas de translation sur son conteneur : une
+     transformation en ferait le bloc conteneur de la liste, que `.more` découperait.
+     La cascade porte sur le bouton. */
+  .more > .blk {
+    transform: none;
+  }
+  .blk {
+    display: flex;
+  }
+  .bt {
+    grid-auto-flow: column;
+    align-items: center;
+    gap: 3px;
+    font-weight: 700;
+    font-size: 13px;
+    transform: translateX(-6px);
+    transition:
+      transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1),
+      background 0.12s;
+  }
+  .morewrap:hover .bt,
+  .morewrap:focus-within .bt {
+    transform: none;
+  }
+  .caret {
+    font-size: 9px;
+    opacity: 0.7;
+  }
+  .blk:hover .bt,
+  .blk:focus-within .bt {
+    background: var(--pill-hover);
+  }
+  /* Liste : vers le haut par défaut (pilule au-dessus de la sélection). Le conteneur
+     transparent recouvre le padding de la pilule (4 px) jusqu'au bouton, plus
+     l'écart visible : le survol ne se perd pas entre le bouton et la liste. */
+  .menu {
+    position: absolute;
+    bottom: calc(100% - 4px);
+    transform: translateX(-50%);
+    padding: 0 0 10px;
+    pointer-events: none;
+  }
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 4px;
+    border-radius: 14px;
+    background: var(--pill);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+    max-height: 0;
+    opacity: 0;
+    overflow: hidden;
+    box-sizing: border-box;
+    transition:
+      max-height 0.35s cubic-bezier(0.2, 0.8, 0.2, 1),
+      opacity 0.2s;
+  }
+  .opt {
+    all: unset;
+    cursor: pointer;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 32px;
+    padding: 0 12px 0 6px;
+    border-radius: 10px;
+    color: var(--pill-text);
+    font-size: 13px;
+    font-family: var(--font);
+    opacity: 0;
+    /* Cascade : de la plus proche du bouton à la plus lointaine, 15 ms d'écart. */
+    transform: translateY(6px);
+    transition:
+      opacity 0.18s,
+      transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1),
+      background 0.12s;
+    transition-delay: calc(var(--j) * 15ms), calc(var(--j) * 15ms), 0s;
+  }
+  .opt:hover,
+  .opt:focus-visible {
+    background: var(--pill-hover);
+  }
+  .opt.on {
+    background: var(--pill-text);
+    color: var(--pill);
+  }
+  .ic {
+    min-width: 22px;
+    text-align: center;
+    font-weight: 700;
+    font-size: 12px;
+  }
+  .blk:hover .menu,
+  .blk:focus-within .menu {
+    pointer-events: auto;
+  }
+  .blk:hover .card,
+  .blk:focus-within .card {
+    max-height: var(--menu-max, 240px);
+    opacity: 1;
+  }
+  /* Hauteur bornée (place insuffisante des deux côtés) : la liste défile. */
+  .blk:hover .card.capped,
+  .blk:focus-within .card.capped {
+    overflow-y: auto;
+  }
+  .blk:hover .opt,
+  .blk:focus-within .opt {
+    opacity: 1;
+    transform: none;
+  }
+  /* Vers le bas (pilule sous la sélection, ou pas la place au-dessus) : cascade
+     dans l'autre sens. */
+  .menu.down {
+    bottom: auto;
+    top: calc(100% - 4px);
+    padding: 10px 0 0;
+  }
+  .menu.down .opt {
+    transform: translateY(-6px);
+    transition-delay: calc(var(--i) * 15ms), calc(var(--i) * 15ms), 0s;
+  }
+  .blk:hover .menu.down .opt,
+  .blk:focus-within .menu.down .opt {
     transform: none;
   }
   .morewrap:hover .dots,

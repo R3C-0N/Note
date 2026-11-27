@@ -464,7 +464,8 @@
     if (bottom < r.top || top > r.bottom || right < r.left || left > r.right) return null;
     // Pas la place au-dessus (sous l'en-tête du panneau) : pilule SOUS la sélection.
     const below = top - PILL_ROOM < r.top;
-    return { x: (left + right) / 2, y: below ? bottom : top, below };
+    // `area` : zone visible du panneau, que la liste du sélecteur de bloc ne quitte pas.
+    return { x: (left + right) / 2, y: below ? bottom : top, below, area: { top: r.top, bottom: r.bottom } };
   });
 
   function comment() {
@@ -803,10 +804,13 @@
           x={pill.x}
           y={pill.y}
           below={pill.below}
+          area={pill.area}
           follow={following}
           active={sel.active}
+          block={cursor?.block ?? "paragraph"}
           onInline={(f) => editor?.format(f)}
           onLine={(f) => editor?.line(f)}
+          onBlock={(k) => editor?.block(k)}
           onComment={comment}
         />
       {/if}
