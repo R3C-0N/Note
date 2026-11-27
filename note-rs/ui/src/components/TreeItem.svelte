@@ -1,6 +1,8 @@
 <script lang="ts">
   // Ligne de l'arbre : dossier (icône modifiable + nom + compteur + chevron, maquette), page
   // ou pièce jointe (icône selon l'extension, nom complet ; ni icône modifiable ni chevron).
+  // Nom tronqué : infobulle maison de la barre latérale (`data-tip-host` / `data-trunc`,
+  // voir `lib/tooltip.svelte.ts`), pas de `title` natif.
   // Glisser-déposer : `drag` (contrôleur partagé, transmis récursivement) ; dépliage animé.
   import { onMount } from "svelte";
   import { app, motionReduced } from "../lib/app.svelte";
@@ -98,6 +100,7 @@
   <!-- Pièce jointe : data-id et onpointerdown gardés pour le glisser interne (réordonner, déplacer). -->
   <div
     class="row page attach"
+    data-tip-anchor
     class:drag-src={drag.dragId === node.id}
     style:padding-left="{indent}px"
     style:--drop-indent="{dropIndent}px"
@@ -112,9 +115,9 @@
     <!-- Clic / Entrée (detail 0) : ouvrir ou afficher (décision 29). Le 2e clic d'un
          double-clic (detail 2) est ignoré : une seule ouverture. Le clic qui suit un
          glisser interne est avalé par le piège de TreeDrag. -->
-    <button type="button" class="u name pagebtn" class:root={depth === 0} title={node.title} onclick={(e) => e.detail <= 1 && void app.activateAttachment(node.id)}>
+    <button type="button" class="u name pagebtn" class:root={depth === 0} data-tip-host onclick={(e) => e.detail <= 1 && void app.activateAttachment(node.id)}>
       <span class="pic" class:wide={depth === 0}><PageIcon icon={fileIcon(node.title)} size={depth === 0 ? 15 : 14} /></span>
-      <span class="ell">{node.title}</span>
+      <span class="ell" data-trunc>{node.title}</span>
     </button>
     <button type="button" class="u more" aria-label="Actions pour {node.title}" onclick={(e) => onMenu(e, node)}>⋯</button>
   </div>
@@ -124,6 +127,7 @@
     <div class="relative">
       <div
         class="row folder"
+        data-tip-anchor
         class:active={activeId === node.id}
         class:drag-src={drag.dragId === node.id}
         style:padding-left="{indent}px"
@@ -143,10 +147,11 @@
           class="u name"
           class:strong={expanded || containsActive}
           aria-expanded={expanded}
+          data-tip-host
           onclick={() => app.toggleExpanded(node.id)}
           ondblclick={openClick}
         >
-          <span class="ell">{node.title}</span>
+          <span class="ell" data-trunc>{node.title}</span>
           <span class="tail">
             <span class="count">{node.childCount}</span>
             <span class="chev" class:open={expanded}><Svg name="chevron" size={12} color="var(--muted)" /></span>
@@ -178,6 +183,7 @@
 {:else}
   <div
     class="row page"
+    data-tip-anchor
     class:active={activeId === node.id}
     class:drag-src={drag.dragId === node.id}
     style:padding-left="{indent}px"
@@ -189,9 +195,9 @@
     data-id={node.id}
     data-drop={hint}
   >
-    <button type="button" class="u name pagebtn" class:root={depth === 0} onclick={openClick}>
+    <button type="button" class="u name pagebtn" class:root={depth === 0} data-tip-host onclick={openClick}>
       <span class="pic" class:wide={depth === 0}><PageIcon icon={node.icon} size={depth === 0 ? 16 : 15} /></span>
-      <span class="ell">{node.title}</span>
+      <span class="ell" data-trunc>{node.title}</span>
     </button>
     <button type="button" class="u more" aria-label="Actions pour {node.title}" onclick={(e) => onMenu(e, node)}>⋯</button>
   </div>

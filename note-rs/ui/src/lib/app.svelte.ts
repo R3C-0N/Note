@@ -356,6 +356,9 @@ class AppState {
     this.recent = [];
     this.tabs = T.emptyTabs();
     this.expanded = [];
+    // Barre latérale réglée par workspace : rien n'est hérité de l'ancien (session illisible comprise).
+    this.sidebarWidth = null;
+    this.sidebarCollapsedOverride = null;
     this.commentsPage = null;
     this.commentDraft = null;
     this.drafts = {}; // brouillons de l'ancien workspace : perte confirmée par switchWorkspace
@@ -617,6 +620,19 @@ class AppState {
       return;
     }
     this.sidebarCollapsedOverride = false;
+    this.scheduleSession();
+  }
+
+  /** Replie la navigation vers son dos pour ce workspace (poignée de la barre latérale). */
+  collapseSidebar() {
+    this.sidebarCollapsedOverride = true;
+    this.scheduleSession();
+  }
+
+  /** Largeur de la barre latérale de ce workspace (déjà ramenée dans la plage par l'appelant). */
+  setSidebarWidth(width: number) {
+    if (this.sidebarWidth === width) return;
+    this.sidebarWidth = width;
     this.scheduleSession();
   }
 

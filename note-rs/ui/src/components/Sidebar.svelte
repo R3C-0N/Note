@@ -10,11 +10,13 @@
   import { fileIcon } from "../lib/fileIcon";
   import { shortAgo } from "../lib/time";
   import { moveTargets } from "../lib/tree";
+  import { TruncTip } from "../lib/tooltip.svelte";
   import { TreeDrag } from "../lib/treeDrag.svelte";
   import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
   import PageIcon from "./PageIcon.svelte";
   import SearchBox from "./SearchBox.svelte";
   import Svg from "./Svg.svelte";
+  import Tooltip from "./Tooltip.svelte";
   import TreeItem from "./TreeItem.svelte";
   import WorkspaceMenu from "./WorkspaceMenu.svelte";
   import WsAvatar from "./WsAvatar.svelte";
@@ -25,7 +27,10 @@
   let wsMenu = $state(false);
   let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const activeId = $derived(app.activeTab?.pageId ?? null);
-  const width = $derived(Math.min(400, Math.max(232, app.sidebarWidth ?? 264)));
+  // Largeur fournie par App (session ou glisser de la poignée en cours, `sidebarResize.svelte.ts`).
+  let { width, resizing = false }: { width: number; resizing?: boolean } = $props();
+  // Panneau étroit : la pastille « Ctrl N » de « Nouvelle note » ne tient plus.
+  const narrow = $derived(width < 228);
 
   // Glisser-déposer dans l'arbre (« Déplacer vers » du menu reste l'alternative au clavier).
   let scrollEl = $state<HTMLElement | null>(null);
@@ -66,6 +71,13 @@
   }
   $effect(() => {
     if (drag.active) unhover();
+  });
+
+  // Infobulle des noms tronqués : masquée pendant un glisser (arbre ou poignée).
+  const tip = new TruncTip(() => drag.active || resizing);
+  $effect(() => () => tip.destroy());
+  $effect(() => {
+    if (drag.active || resizing) tip.dismiss();
   });
 
   // Fichiers de l'Explorateur déposés sur l'arbre (zone `data-file-drop="tree"`,
@@ -133,11 +145,20 @@
   }
 </script>
 
-<nav aria-label="Notes" class="nav fadein" style:flex-basis="{width}px" data-testid="sidebar">
+<nav
+  aria-label="Notes"
+  class="nav fadein"
+  style:flex-basis="{width}px"
+  data-testid="sidebar"
+  onpointerover={tip.over}
+  onpointerleave={tip.leave}
+  onpointerdowncapture={tip.dismiss}
+  onwheelcapture={tip.dismiss}
+>
   <div class="relative">
-    <button type="button" class="u ws" onclick={() => (wsMenu = !wsMenu)} aria-haspopup="menu" aria-expanded={wsMenu} data-testid="ws-button">
+    <button type="button" class="u ws" onclick={() => (wsMenu = !wsMenu)} aria-haspopup="menu" aria-expanded={wsMenu} data-testid="ws-button" data-tip-host>
       <WsAvatar name={app.ws?.name ?? ""} icon={app.ws?.icon} />
-      <span class="wsname">{app.ws?.name}</span>
+      <span class="wsname" data-trunc>{app.ws?.name}</span>
       <span class="chev"><Svg name="chevron" size={12} color="var(--muted)" /></span>
     </button>
     {#if wsMenu}<WorkspaceMenu onClose={() => (wsMenu = false)} />{/if}
@@ -155,10 +176,10 @@
             class="u tile"
             animate:flip={{ duration: motionMs(320) }}
             in:scale={{ start: 0.9, duration: motionMs(320) }}
-            onclick={() => app.openPage(r.id)} title={r.title} data-recent={r.title}>
+            onclick={() => app.openPage(r.id)} data-recent={r.title} data-tip-host>
             <span class="tic"><PageIcon icon={r.icon} folder={r.isFolder} size={20} /></span>
             <span class="tt">
-              <span class="ttl">{r.title}</span>
+              <span class="ttl" data-trunc>{r.title}</span>
               <span class="meta">{shortAgo(r.openedAt ?? r.updatedAt)}</span>
             </span>
           </button>
@@ -170,6 +191,7 @@
   <div
     class="scroll"
     bind:this={scrollEl}
+    onscroll={tip.dismiss}
     data-file-drop="tree"
     role="presentation"
     ondragover={(e) => drag.externalOver(e)}
@@ -180,9 +202,9 @@
       <section class="sec list">
         <div class="h">Épinglées</div>
         {#each app.favorites as f (f.id)}
-          <button type="button" class="u fav" class:active={activeId === f.id} onclick={() => app.openPage(f.id)} data-fav={f.title}>
+          <button type="button" class="u fav" class:active={activeId === f.id} onclick={() => app.openPage(f.id)} data-fav={f.title} data-tip-host>
             <span class="pic"><PageIcon icon={f.icon} folder={f.isFolder} size={15} /></span>
-            <span class="ell">{f.title}</span>
+            <span class="ell" data-trunc>{f.title}</span>
           </button>
         {/each}
       </section>
@@ -213,7 +235,7 @@
   </div>
 
   <div class="foot">
-    <button type="button" class="u newnote" onclick={() => app.newNote(null)} data-testid="new-note">Nouvelle note <span class="kb">Ctrl N</span></button>
+    <button type="button" class="u newnote" onclick={() => app.newNote(null)} data-testid="new-note">Nouvelle note {#if !narrow}<span class="kb">Ctrl N</span>{/if}</button>
     <button type="button" class="u gear" aria-label="Réglages" onclick={() => (app.settingsOpen = true)} data-testid="settings-button">
       <Svg name="gear" size={16} color="var(--text-2)" />
     </button>
@@ -228,6 +250,8 @@
     <span class="ell">{g.title}</span>
   </div>
 {/if}
+
+{#if tip.tip}<Tooltip text={tip.tip.text} anchor={tip.tip.anchor} />{/if}
 
 {#if menu}<ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => (menu = null)} />{/if}
 
@@ -466,6 +490,8 @@
     align-items: center;
     justify-content: center;
     gap: 10px;
+    white-space: nowrap;
+    overflow: hidden;
   }
   .newnote:hover {
     opacity: 0.92;

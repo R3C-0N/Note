@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { app, motionReduced, slideDirection } from "./lib/app.svelte";
+  import { resizeHooks, SIDEBAR_SPINE, SidebarResize, sidebarWidthOf } from "./lib/sidebarResize.svelte";
   import { columnsOf } from "./lib/tabs";
   import CommentsPanel from "./components/CommentsPanel.svelte";
   import Dialogs from "./components/Dialogs.svelte";
@@ -56,7 +57,7 @@
   const NAV_FADE_MS = 150; // fondu de la navigation (140 ms) + marge
   const SPINE_FADE_MS = 110; // fondu du dos (100 ms) + marge
   const NAV_MS = 360; // changement de largeur (320 ms) + marge
-  const navWidth = $derived(Math.min(400, Math.max(232, app.sidebarWidth ?? 264))); // comme Sidebar
+  const navWidth = $derived(sidebarWidthOf(app.sidebarWidth));
   let navLeaving = $state(false);
   let spineLeaving = $state(false);
   let navEntering = $state(false);
@@ -86,6 +87,25 @@
       later(() => gen === navGen && ((navMoving = false), (navEntering = false)), NAV_MS);
     });
   });
+
+  // Poignée du bord droit (décisions du 27/11, § 2) : glisser = largeur (sans
+  // transition), relâcher sous 160 px = repli vers le dos, clic simple = replier /
+  // déplier. Depuis le dos, glisser vers la droite redéplie à la largeur relâchée
+  // (pas quand le dos est imposé par des panneaux empilés : clic seulement).
+  const stacked = $derived(!!(tab && tab.panes.length));
+  const resize = new SidebarResize(resizeHooks(app, () => navOpen, () => app.W));
+  $effect(() => () => resize.destroy());
+  // Bascule de workspace pendant un appui sur la poignée : annulé sans attendre le prochain mouvement.
+  $effect(() => {
+    void app.W;
+    untrack(() => resize.keyChanged());
+  });
+  // Largeur de la boîte (dos compris) et de la barre latérale pendant un glisser.
+  const navBasis = $derived(resize.live ?? (navOpen ? navWidth : SIDEBAR_SPINE));
+  const sideWidth = $derived(navOpen && resize.live !== null ? resize.live : navWidth);
+  function gripDown(e: PointerEvent) {
+    resize.down(e, { width: navOpen ? navWidth : SIDEBAR_SPINE, collapsed: !navOpen, canDrag: navOpen || !stacked });
+  }
 
   /** Navigation montée par un dépliage : un seul fondu (celui de `.navlayer.enter`), pas aussi le `fadein` de Sidebar. */
   function singleFade(layer: HTMLElement) {
@@ -213,10 +233,10 @@
   <WorkspacePicker />
 {:else if app.ws}
   <div class="shell">
-    <div class="navbox" class:moving={navMoving} class:clip={navMoving || !navOpen} style:flex-basis="{navOpen ? navWidth : 52}px">
+    <div class="navbox" class:moving={navMoving} class:clip={navMoving || !navOpen} style:flex-basis="{navBasis}px">
       {#if navOpen || navLeaving}
-        <div class="navlayer" class:leave={!navOpen} class:enter={navOpen && navEntering} inert={!navOpen} use:singleFade>
-          <Sidebar />
+        <div class="navlayer" class:leave={!navOpen} class:enter={navOpen && navEntering} class:dim={navOpen && resize.collapsing} inert={!navOpen} use:singleFade>
+          <Sidebar width={sideWidth} resizing={resize.active} />
         </div>
       {/if}
       {#if !navOpen || spineLeaving}
@@ -233,6 +253,22 @@
           <WsAvatar name={app.ws.name} icon={app.ws.icon} />
           <span class="vert">{app.ws.name} · Notes</span>
         </button>
+      {/if}
+      {#if !navMoving}
+        <!-- Ouverte : dans l'espace de 8 px entre panneau et éditeur (hors de la boîte, pas
+             rognée, sans mordre sur la glissière de l'arbre) ; repliée : dans le dos.
+             Séparateur au pointeur seulement (pas de raccourci clavier, décisions du 27/11). -->
+        <div
+          class="grip"
+          class:in={!navOpen}
+          class:on={resize.active}
+          class:nodrag={!navOpen && stacked}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={navOpen ? "Redimensionner ou replier la navigation" : "Déplier la navigation"}
+          onpointerdown={gripDown}
+          data-testid="sidebar-grip"
+        ></div>
       {/if}
     </div>
 
@@ -308,6 +344,52 @@
     flex: 0 0 auto;
     min-height: 0;
     display: flex;
+    transition: opacity 0.12s;
+  }
+  /* Glisser de la poignée sous le seuil de repli : le relâché repliera. */
+  .navlayer.dim {
+    opacity: 0.45;
+  }
+  .grip {
+    position: absolute;
+    z-index: 5;
+    top: 14px;
+    bottom: 14px;
+    right: -8px; /* = gap de .shell */
+    width: 8px;
+    cursor: col-resize;
+    touch-action: none;
+  }
+  .grip.in {
+    right: 0;
+    width: 6px;
+  }
+  .grip.nodrag {
+    cursor: pointer;
+  }
+  .grip::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 3px;
+    width: 2px;
+    border-radius: 1px;
+    background: var(--accent-line);
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+  .grip.in::after {
+    left: 2px;
+  }
+  .grip:hover::after {
+    opacity: 1;
+    transition-delay: 0.15s;
+  }
+  .grip.on::after {
+    opacity: 1;
+    background: var(--accent);
+    transition-delay: 0s;
   }
   @keyframes navShow {
     from {
