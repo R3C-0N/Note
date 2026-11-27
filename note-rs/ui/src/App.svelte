@@ -113,15 +113,15 @@
   }
 
   // Sens du glissement de la page principale au changement d'onglet (inR / inL),
-  // lu par PagePane à son montage, puis oublié.
-  let prevTabs: { pages: string[]; active: number } | null = null;
+  // lu par PagePane à son montage, puis oublié. Onglets repérés par leur identifiant.
+  let prevTabs: { ids: string[]; active: number } | null = null;
   $effect.pre(() => {
-    const pages = app.tabs.tabs.map((t) => t.pageId);
+    const ids = app.tabs.tabs.map((t) => t.id);
     const active = app.tabs.active;
     untrack(() => {
       const before = prevTabs;
-      prevTabs = { pages, active };
-      app.slideDir = before && !motionReduced() ? slideDirection(before.pages, before.active, pages, active) : 0;
+      prevTabs = { ids, active };
+      app.slideDir = before && !motionReduced() ? slideDirection(before.ids, before.active, ids, active) : 0;
       if (app.slideDir) setTimeout(() => (app.slideDir = 0), 0);
     });
   });

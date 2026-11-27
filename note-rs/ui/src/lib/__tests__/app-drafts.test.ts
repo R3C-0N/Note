@@ -94,7 +94,7 @@ describe("V1 : refreshTree ne purge pas un brouillon sur un arbre transitoire", 
   it("F1 : onglet d'une page absente d'un relevé ⇒ gardé ; réapparue ⇒ toujours ouvert ; disparition confirmée ⇒ fermé", async () => {
     const app = await fresh();
     app.drafts = {};
-    app.tabs = { tabs: [{ pageId: "p", panes: [] }, { pageId: "q", panes: [] }], active: 0 };
+    app.tabs = { tabs: [{ id: "t-p", pageId: "p", panes: [] }, { id: "t-q", pageId: "q", panes: [] }], active: 0 };
     state.tree = [page("q")];
     state.getPage = "notFound";
     await app.refreshTree();

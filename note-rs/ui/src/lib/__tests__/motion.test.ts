@@ -27,6 +27,13 @@ describe("sens du glissement au changement d'onglet (inR / inL)", () => {
     expect(slideDirection(pages, 0, [...pages, "d"], 3)).toBe(1);
     expect(slideDirection(pages, 1, ["a", "x", "c"], 1)).toBe(0);
   });
+
+  it("onglets repérés par identifiant : déplacé ⇒ 0 ; même page ouverte deux fois", () => {
+    // Onglet actif déplacé (Ctrl+Maj+PgSuiv, glisser) : même onglet, pas de glissement.
+    expect(slideDirection(["t1", "t2", "t3"], 0, ["t2", "t1", "t3"], 1)).toBe(0);
+    // Deux onglets sur la même page : le second, à droite, ⇒ 1 (un repérage par page donnerait 0).
+    expect(slideDirection(["t1", "t2"], 0, ["t1", "t2"], 1)).toBe(1);
+  });
 });
 
 describe("vols (fly.ts)", () => {

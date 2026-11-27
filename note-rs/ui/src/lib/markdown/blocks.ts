@@ -20,6 +20,21 @@ export const BLOCKS: readonly BlockEntry[] = [
   { v: "code", label: "Bloc de code", short: "{ }" },
 ];
 
+/**
+ * Entrée « Diagramme » des sélecteurs, après les types de bloc : ouvre la
+ * galerie de modèles Mermaid (`MarkdownEditor.diagramGallery`), le modèle choisi
+ * est inséré au curseur. Ce n'est PAS un `BlockKind` (`setBlock` ne s'applique
+ * pas) : jamais « type courant » d'un sélecteur.
+ */
+export type DiagramEntry = { v: "diagram"; label: string; short: string };
+
+export const DIAGRAM: DiagramEntry = { v: "diagram", label: "Diagramme", short: "◇" };
+
+export type MenuEntry = BlockEntry | DiagramEntry;
+
+/** Entrées des sélecteurs : les types de bloc, puis « Diagramme ». */
+export const BLOCK_MENU: readonly MenuEntry[] = [...BLOCKS, DIAGRAM];
+
 /** Entrée du type `kind` (défaut : Paragraphe). */
 export function blockEntry(kind: BlockKind | null | undefined): BlockEntry {
   return BLOCKS.find((b) => b.v === kind) ?? BLOCKS[0];

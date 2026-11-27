@@ -12,7 +12,7 @@
   import { cubicIn } from "svelte/easing";
   import { motionReduced } from "../lib/app.svelte";
   import type { BlockKind, InlineFormat, LineFormat } from "../lib/markdown/format";
-  import { BLOCKS, blockEntry } from "../lib/markdown/blocks";
+  import { BLOCKS, BLOCK_MENU, blockEntry } from "../lib/markdown/blocks";
   import Svg from "./Svg.svelte";
 
   let {
@@ -26,6 +26,7 @@
     onInline,
     onLine,
     onBlock,
+    onDiagram,
     onComment,
   }: {
     /** Centre horizontal souhaité (px, fenêtre). */
@@ -46,6 +47,8 @@
     onInline: (f: InlineFormat) => void;
     onLine: (f: LineFormat) => void;
     onBlock: (k: BlockKind) => void;
+    /** Entrée « Diagramme » (galerie de modèles) ; absente : pas d'entrée. */
+    onDiagram?: () => void;
     onComment: () => void;
   } = $props();
 
@@ -75,6 +78,8 @@
   // bouton déclencheur sert seulement de point d'entrée (son nom commence par le texte
   // visible, WCAG 2.5.3).
   const current = $derived(blockEntry(block));
+  /** Types de bloc, puis « Diagramme » s'il est branché (pas un type : jamais `on`). */
+  const entries = $derived(onDiagram ? BLOCK_MENU : BLOCKS);
   let blkBtn = $state<HTMLButtonElement | null>(null);
   let card = $state<HTMLElement | null>(null);
   let menuX = $state(0);
@@ -190,16 +195,28 @@
         >{current.short}<span class="caret" aria-hidden="true">▾</span></button>
         <span class="menu" class:down={menuDown} style:left="{menuX}px" data-testid="pill-block-menu">
           <span class="card" class:capped={menuMax !== null} bind:this={card} style:--menu-max={menuMax === null ? null : `${menuMax}px`}>
-            {#each BLOCKS as b, i (b.v)}
-              <button
-                type="button"
-                class="opt"
-                class:on={b.v === block}
-                aria-pressed={b.v === block}
-                style:--i={i}
-                style:--j={BLOCKS.length - 1 - i}
-                onclick={() => onBlock(b.v)}
-              ><span class="ic" aria-hidden="true">{b.short}</span>{b.label}</button>
+            {#each entries as b, i (b.v)}
+              {#if b.v === "diagram"}
+                <button
+                  type="button"
+                  class="opt"
+                  style:--i={i}
+                  style:--j={entries.length - 1 - i}
+                  onclick={() => onDiagram?.()}
+                  data-testid="pill-block-diagram"
+                ><span class="ic" aria-hidden="true">{b.short}</span>{b.label}…</button>
+              {:else}
+                {@const k = b.v}
+                <button
+                  type="button"
+                  class="opt"
+                  class:on={k === block}
+                  aria-pressed={k === block}
+                  style:--i={i}
+                  style:--j={entries.length - 1 - i}
+                  onclick={() => onBlock(k)}
+                ><span class="ic" aria-hidden="true">{b.short}</span>{b.label}</button>
+              {/if}
             {/each}
           </span>
         </span>

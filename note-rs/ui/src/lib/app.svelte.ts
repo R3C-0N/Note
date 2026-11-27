@@ -92,17 +92,19 @@ export function motionReduced(): boolean {
 /**
  * Sens du glissement du contenu au changement d'onglet (maquette : inR / inL) :
  * 1 = le nouvel onglet était à droite de l'ancien, -1 = à gauche, 0 = pas de sens
- * (même page, page remplacée sur place, premier affichage). Les onglets sont
- * repérés par leur page : une fermeture qui active le voisin de droite donne 1.
+ * (même onglet, page remplacée sur place, onglet seulement déplacé, premier
+ * affichage). Les onglets sont repérés par leur identifiant (`Tab.id`, une même
+ * page peut être ouverte deux fois) : une fermeture qui active le voisin de
+ * droite donne 1.
  */
-export function slideDirection(prevPages: readonly string[], prevActive: number, pages: readonly string[], active: number): -1 | 0 | 1 {
+export function slideDirection(prevIds: readonly string[], prevActive: number, ids: readonly string[], active: number): -1 | 0 | 1 {
   if (active < 0 || prevActive < 0) return 0;
-  const page = pages[active];
-  if (page === undefined || page === prevPages[prevActive]) return 0;
-  const was = prevPages.indexOf(page);
+  const id = ids[active];
+  if (id === undefined || id === prevIds[prevActive]) return 0;
+  const was = prevIds.indexOf(id);
   if (was >= 0) return was > prevActive ? 1 : -1;
-  // Page absente avant : nouvel onglet ajouté au bout (à droite), sinon remplacée sur place.
-  return pages.length > prevPages.length && active >= prevPages.length ? 1 : 0;
+  // Onglet absent avant : nouvel onglet ajouté au bout (à droite), sinon remplacé sur place.
+  return ids.length > prevIds.length && active >= prevIds.length ? 1 : 0;
 }
 
 function loadMode(): EditorMode {
@@ -598,11 +600,32 @@ class AppState {
     this.scheduleSession();
   }
 
+  /**
+   * Déplace l'onglet `from` à la position `to` (glisser dans la barre,
+   * Ctrl+Maj+PgPréc/PgSuiv). `activate` : l'onglet déplacé devient l'onglet
+   * actif (glisser, comme Chrome et VS Code), même s'il est reposé à sa place.
+   */
+  moveTab(from: number, to: number, opts: { activate?: boolean } = {}) {
+    const tab = this.tabs.tabs[from];
+    if (!tab) return;
+    let next = T.moveTab(this.tabs, from, to);
+    if (opts.activate) next = T.activate(next, next.tabs.indexOf(tab));
+    if (next === this.tabs) return;
+    this.tabs = next;
+    this.scheduleSession();
+  }
+
+  /** Déplace l'onglet actif d'un cran (`delta` = -1 : vers la gauche, 1 : vers la droite), sans boucler. */
+  moveActiveTab(delta: number) {
+    const i = this.tabs.active;
+    if (i >= 0) this.moveTab(i, i + delta);
+  }
+
   async closeTab(i: number) {
     const tab = this.tabs.tabs[i];
     if (!tab) return;
     if (!(await this.canClose(T.columnsOf(tab)))) return;
-    const idx = this.tabs.tabs.indexOf(tab); // l'index a pu bouger pendant la confirmation
+    const idx = this.tabs.tabs.findIndex((t) => t.id === tab.id && t.pageId === tab.pageId); // l'index a pu bouger pendant la confirmation (onglet déplacé)
     if (idx < 0) return;
     this.tabs = T.closeTab(this.tabs, idx);
     this.scheduleSession();

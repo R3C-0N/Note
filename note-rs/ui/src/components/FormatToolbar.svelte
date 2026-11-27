@@ -45,7 +45,7 @@
   import { EditorView } from "@codemirror/view";
   import type { BlockKind, CursorState } from "../lib/markdown/editor";
   import type { InlineFormat, LineFormat } from "../lib/markdown/format";
-  import { BLOCKS } from "../lib/markdown/blocks";
+  import { BLOCKS, BLOCK_MENU, type MenuEntry } from "../lib/markdown/blocks";
 
   let {
     cursor,
@@ -53,6 +53,7 @@
     onFormat,
     onLine,
     onBlock,
+    onDiagram,
     onColor,
     onLink,
     onRule,
@@ -62,6 +63,8 @@
     onFormat: (f: InlineFormat) => void;
     onLine: (f: LineFormat) => void;
     onBlock: (k: BlockKind) => void;
+    /** Entrée « Diagramme » du menu de style (galerie de modèles) ; absente : pas d'entrée. */
+    onDiagram?: () => void;
     onColor: (c: string | null) => void;
     onLink: () => void;
     onRule: () => void;
@@ -72,6 +75,8 @@
   const marks = $derived(cursor?.marks);
   const on = (k: keyof NonNullable<CursorState["marks"]>) => !!marks?.[k];
   const block = $derived(cursor?.block ?? "paragraph");
+  /** Types de bloc, puis « Diagramme » s'il est branché (pas un type : jamais sélectionné). */
+  const entries = $derived(onDiagram ? BLOCK_MENU : BLOCKS);
   const blockLabel = $derived(BLOCKS.find((b) => b.v === block)?.label ?? BLOCKS[0].label);
   const list = $derived(cursor?.list ?? null);
   const color = $derived(cursor?.color ?? null);
@@ -319,6 +324,13 @@
     menu = false;
     onBlock(k); // l'éditeur reprend le focus
   }
+  /** Entrée du menu : type de bloc, ou « Diagramme » (galerie de modèles). */
+  function pickEntry(e: MenuEntry) {
+    if (e.v === "diagram") {
+      menu = false;
+      onDiagram?.();
+    } else choose(e.v);
+  }
   function menuBtnKey(e: KeyboardEvent) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -326,12 +338,12 @@
     }
   }
   function listKey(e: KeyboardEvent) {
-    const n = BLOCKS.length;
+    const n = entries.length;
     if (e.key === "ArrowDown") active = Math.min(active + 1, n - 1);
     else if (e.key === "ArrowUp") active = Math.max(active - 1, 0);
     else if (e.key === "Home") active = 0;
     else if (e.key === "End") active = n - 1;
-    else if (e.key === "Enter" || e.key === " ") choose(BLOCKS[active].v);
+    else if (e.key === "Enter" || e.key === " ") pickEntry(entries[active]);
     else if (e.key === "Escape") closeMenu();
     else if (e.key === "Tab") {
       menu = false;
@@ -570,7 +582,7 @@
         onfocusout={listBlur}
         data-testid="block-menu"
       >
-        {#each BLOCKS as b, i}
+        {#each entries as b, i}
           <div
             id="{uid}-b{i}"
             class="opt"
@@ -580,9 +592,10 @@
             aria-selected={b.v === block}
             onmousedown={keep}
             onmousemove={() => (active = i)}
-            onclick={() => choose(b.v)}
+            onclick={() => pickEntry(b)}
             onkeydown={() => {}}
-          >{b.label}</div>
+            data-entry={b.v}
+          >{b.v === "diagram" ? `${b.label}…` : b.label}</div>
         {/each}
       </div>
     {/if}

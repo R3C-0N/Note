@@ -29,35 +29,10 @@
     | { ghost: false; key: string; pageId: string; index: number }
     | { ghost: true; key: string; pageId: string; width: number };
 
-  // Clé stable par onglet. `TabState` n'a pas d'identifiant (seulement pageId + panes)
-  // et une même page peut être ouverte deux fois : on aligne la nouvelle liste de pages
-  // sur la précédente (un retrait ou un ajout unique est repéré à sa position ; même
-  // longueur = mêmes onglets, page remplacée sur place) ; sinon, nouvelles clés.
-  let seq = 0;
-  let memo: { pages: string[]; ids: number[] } = { pages: [], ids: [] };
-
-  function align(prev: { pages: string[]; ids: number[] }, pages: string[]): number[] {
-    const p = prev.pages;
-    const n = pages.length;
-    if (n === p.length) return prev.ids.slice();
-    if (n === p.length - 1) {
-      let i = 0;
-      while (i < n && pages[i] === p[i]) i++;
-      if (pages.slice(i).every((x, j) => x === p[i + 1 + j])) return [...prev.ids.slice(0, i), ...prev.ids.slice(i + 1)];
-    } else if (n === p.length + 1) {
-      let i = 0;
-      while (i < p.length && pages[i] === p[i]) i++;
-      if (p.slice(i).every((x, j) => x === pages[i + 1 + j])) return [...prev.ids.slice(0, i), ++seq, ...prev.ids.slice(i)];
-    }
-    return pages.map(() => ++seq);
-  }
-
-  const keys = $derived.by(() => {
-    const pages = app.tabs.tabs.map((t) => t.pageId);
-    const ids = align(memo, pages);
-    memo = { pages, ids };
-    return ids.map((id) => `t${id}`);
-  });
+  // Clé stable par onglet : son identifiant (`Tab.id`). Une même page peut être
+  // ouverte deux fois, et un onglet déplacé garde son nœud (pas d'animation
+  // d'ouverture ni de fermeture pour un simple réordonnancement).
+  const keys = $derived(app.tabs.tabs.map((t) => t.id));
 
   let bar = $state<HTMLElement | null>(null);
   let ind = $state<HTMLElement | null>(null);

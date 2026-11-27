@@ -719,6 +719,7 @@
       onFormat={(f) => editor?.format(f)}
       onLine={(f) => editor?.line(f)}
       onBlock={(k) => editor?.block(k)}
+      onDiagram={() => editor?.diagramGallery()}
       onColor={(c) => editor?.color(c)}
       onLink={() => editor?.link()}
       onRule={() => editor?.rule()}
@@ -811,6 +812,7 @@
           onInline={(f) => editor?.format(f)}
           onLine={(f) => editor?.line(f)}
           onBlock={(k) => editor?.block(k)}
+          onDiagram={() => editor?.diagramGallery()}
           onComment={comment}
         />
       {/if}

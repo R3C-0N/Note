@@ -9,7 +9,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import FormatPill from "../../components/FormatPill.svelte";
-import { BLOCKS } from "../markdown/blocks";
+import { BLOCKS, DIAGRAM } from "../markdown/blocks";
 import type { BlockKind } from "../markdown/format";
 
 // Même contournement que format-toolbar.test.ts : version « browser » de Svelte (mount).
@@ -92,7 +92,7 @@ function setup(pos: Pos) {
 }
 
 /** Monte la pilule avec un type de bloc modifiable (comme `cursor.block` dans PagePane). */
-function setupBlock(block: BlockKind, below = false, area?: { top: number; bottom: number }) {
+function setupBlock(block: BlockKind, below = false, area?: { top: number; bottom: number }, onDiagram?: () => void) {
   const store = new SvelteMap<"block", BlockKind>([["block", block]]);
   const onBlock = vi.fn();
   const onLine = vi.fn();
@@ -110,6 +110,7 @@ function setupBlock(block: BlockKind, below = false, area?: { top: number; botto
       onInline: vi.fn(),
       onLine,
       onBlock,
+      onDiagram,
       onComment: vi.fn(),
     },
   });
@@ -257,5 +258,31 @@ describe("FormatPill : sélecteur de type de bloc", () => {
     expect(open(q, 50)).toEqual({ down: true, max: "", capped: false });
     // Assez de place ensuite : la borne retombe.
     expect(open(q, 400)).toEqual({ down: false, max: "", capped: false });
+  });
+});
+
+describe("FormatPill : entrée « Diagramme »", () => {
+  it("après les 6 types, ouvre la galerie (onDiagram), jamais enfoncée ni « type courant »", () => {
+    const onDiagram = vi.fn();
+    const { q, onBlock } = setupBlock("code", false, undefined, onDiagram);
+    const items = [...q('[data-testid="pill-block-menu"]')!.querySelectorAll<HTMLElement>("button")];
+    expect(items.map((i) => i.textContent)).toEqual([...BLOCKS.map((b) => b.short + b.label), DIAGRAM.short + "Diagramme…"]);
+    const diag = q('[data-testid="pill-block-diagram"]')!;
+    expect(items[6]).toBe(diag);
+    expect(diag.hasAttribute("aria-pressed")).toBe(false);
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    diag.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true); // focus de l'éditeur gardé
+    diag.click();
+    expect(onDiagram).toHaveBeenCalledTimes(1);
+    expect(onBlock).not.toHaveBeenCalled();
+    // Le bouton affiche toujours le type courant.
+    expect(q('[data-testid="pill-block-button"]')!.getAttribute("aria-label")).toBe("{ } — Type de bloc : Bloc de code");
+  });
+
+  it("sans onDiagram : pas d'entrée", () => {
+    const { q } = setupBlock("paragraph");
+    expect(q('[data-testid="pill-block-diagram"]')).toBeNull();
+    expect(q('[data-testid="pill-block-menu"]')!.querySelectorAll("button")).toHaveLength(BLOCKS.length);
   });
 });

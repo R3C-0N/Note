@@ -55,7 +55,7 @@ afterEach(() => {
 });
 
 /** Monte la barre dans une « colonne » (comme la `<section>` de PagePane). */
-function setup(initial: Props) {
+function setup(initial: Props, extra: { onDiagram?: () => void } = {}) {
   const pane = document.createElement("section");
   document.body.append(pane);
   // Props réactives depuis un fichier .ts (pas de runes ici) : SvelteMap.
@@ -86,6 +86,7 @@ function setup(initial: Props) {
         return (store.get("disabled") ?? false) as boolean;
       },
       ...spies,
+      ...extra,
     },
   });
   flushSync();
@@ -653,5 +654,45 @@ describe("FormatToolbar : barre étroite, outils repliés dans « … »", () =>
     const after = visibleTools(pane).length;
     // 320 - 24 (marges) : 110 + outils à 20 + 4 séparateurs + « … » ; >= before + 3.
     expect(after).toBeGreaterThanOrEqual(before + 3);
+  });
+});
+
+describe("FormatToolbar : entrée « Diagramme »", () => {
+  it("dernière du menu de style : ouvre la galerie (onDiagram), pas un style ; le libellé reste le style courant", async () => {
+    const onDiagram = vi.fn();
+    const { q, spies } = setup({ cursor: state({ block: "h2" }) }, { onDiagram });
+    const btn = q('[data-testid="block-select"]')!;
+    click(btn);
+    await tickAsync();
+    const opts = [...q('[data-testid="block-menu"]')!.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(opts.map((o) => o.textContent)).toEqual(["Paragraphe", "Titre 1", "Titre 2", "Titre 3", "Citation", "Bloc de code", "Diagramme…"]);
+    expect(opts[6].getAttribute("aria-selected")).toBe("false");
+    click(opts[6]);
+    expect(onDiagram).toHaveBeenCalledTimes(1);
+    expect(spies.onBlock).not.toHaveBeenCalled();
+    expect(q('[data-testid="block-menu"]')).toBeNull();
+    expect(btn.textContent).toBe("Titre 2");
+  });
+
+  it("au clavier : Fin puis Entrée ouvre la galerie", async () => {
+    const onDiagram = vi.fn();
+    const { q, spies } = setup({ cursor: state() }, { onDiagram });
+    const btn = q('[data-testid="block-select"]')!;
+    btn.focus();
+    key(btn, "ArrowDown");
+    await tickAsync();
+    const list = q('[data-testid="block-menu"]')!;
+    key(list, "End");
+    expect(document.getElementById(list.getAttribute("aria-activedescendant")!)!.textContent).toBe("Diagramme…");
+    key(list, "Enter");
+    expect(onDiagram).toHaveBeenCalledTimes(1);
+    expect(spies.onBlock).not.toHaveBeenCalled();
+  });
+
+  it("sans onDiagram : pas d'entrée", async () => {
+    const { q } = setup({ cursor: state() });
+    click(q('[data-testid="block-select"]')!);
+    await tickAsync();
+    expect(q('[data-testid="block-menu"]')!.querySelectorAll('[role="option"]')).toHaveLength(6);
   });
 });
