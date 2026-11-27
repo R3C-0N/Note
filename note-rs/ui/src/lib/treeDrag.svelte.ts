@@ -10,6 +10,7 @@
 // `externalDrop` renvoie l'emplacement visé ; l'appel du backend est à l'appelant.
 import { app } from "./app.svelte";
 import { type DropSlot, type DropTarget, type WsDropPlan, planDrop, planTargetOnly, zoneOf } from "./dnd";
+import { swallowClick } from "./clickTrap";
 import { hasFiles } from "./dropGuard";
 
 /** Indication affichée sur la ligne visée (`data-drop`) ; `id: null` = zone « fin de racine ». */
@@ -35,7 +36,6 @@ const EXPAND_DELAY = 400; // ms de survol « dedans » d'un dossier replié avan
 const EDGE = 24; // px du bord de `.scroll` où l'arbre défile tout seul
 const SCROLL_STEP = 8; // px par image
 const UNFOLD_MS = 280; // durée du dépliage animé (.kids : .26s) avant de remesurer la cible
-const CLICK_TRAP_MS = 300; // après le relâché : délai de secours du piège à `click`
 
 export class TreeDrag {
   /** Page en cours de glisser (seuil franchi), sinon `null`. */
@@ -116,7 +116,7 @@ export class TreeDrag {
     if (!this.active) return this.cleanup();
     const plan = this.plan;
     const stale = !this.start || app.W !== this.start.W;
-    this.swallowClick(false);
+    swallowClick(false);
     this.cleanup();
     if (!stale && (plan.kind === "reorder" || plan.kind === "move")) void app.applyDrop(plan);
   };
@@ -124,7 +124,7 @@ export class TreeDrag {
   /** `pointercancel` (pointeur perdu : aucun `click` ne suivra), `blur`, bascule de workspace. */
   private onCancel = (e?: Event) => {
     if (e instanceof PointerEvent && this.foreign(e)) return;
-    if (this.active) this.swallowClick(e?.type !== "pointercancel");
+    if (this.active) swallowClick(e?.type !== "pointercancel");
     this.cleanup();
   };
 
@@ -203,42 +203,9 @@ export class TreeDrag {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
-    this.swallowClick(true);
+    swallowClick(true);
     this.cleanup();
   };
-
-  /**
-   * Le `click` qui suit un glisser (relâché, Échap, perte du focus) ne doit ni
-   * ouvrir ni replier la ligne de départ. `buttonDown` : le bouton est encore
-   * enfoncé (Échap, `blur`), le piège attend le prochain `pointerup` puis le
-   * `click` qui le suit. Retiré au premier `click`, au prochain `pointerdown`
-   * (nouvel appui : son clic est légitime) ou CLICK_TRAP_MS après le relâché
-   * (aucun clic ne suit : relâché hors de la ligne de départ).
-   */
-  private swallowClick(buttonDown: boolean) {
-    let t: ReturnType<typeof setTimeout> | undefined;
-    const stop = (ev: Event) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      ev.stopImmediatePropagation();
-      done();
-    };
-    const released = () => {
-      window.removeEventListener("pointerup", released, true);
-      clearTimeout(t);
-      t = setTimeout(done, CLICK_TRAP_MS);
-    };
-    const done = () => {
-      window.removeEventListener("click", stop, true);
-      window.removeEventListener("pointerup", released, true);
-      window.removeEventListener("pointerdown", done, true);
-      clearTimeout(t);
-    };
-    window.addEventListener("click", stop, true);
-    window.addEventListener("pointerdown", done, true);
-    if (buttonDown) window.addEventListener("pointerup", released, true);
-    else released();
-  }
 
   /** Recalcule la cible sous le pointeur, l'indication et le plan (ou l'emplacement d'un dépôt externe). */
   private track() {

@@ -94,6 +94,7 @@ async function hover(elExpr) {
 const KEYS = {
   Enter: { code: "Enter", vk: 13, text: "\r" }, Escape: { code: "Escape", vk: 27 }, End: { code: "End", vk: 35 },
   k: { code: "KeyK", vk: 75 }, z: { code: "KeyZ", vk: 90 }, w: { code: "KeyW", vk: 87 }, a: { code: "KeyA", vk: 65 },
+  PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
 };
 async function key(k, modifiers = 0) {
   const d = KEYS[k];
@@ -837,6 +838,79 @@ async function scenario(child) {
     // C3 : la lecture seule posée pendant la bascule est levée ensuite.
     const editable = await waitFor(`[...document.querySelectorAll(".cm-content")].length > 0 && [...document.querySelectorAll(".cm-content")].every((c) => c.getAttribute("contenteditable") === "true")`);
     return { ok: empty && back && back.some((t) => t.includes("Planning T3")) && editable, detail: { empty, back, editable } };
+  });
+
+  // ---- onglets : réordonner par glisser (pointeur réel) et au clavier
+  const tabTitles = () => ev(`[...document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((t) => t.textContent.trim())`);
+  const activeTabTitle = () => ev(`document.querySelector('[data-testid="tabbar"] [role="tab"][aria-selected="true"]')?.textContent.trim()`);
+  const sessionTabs = () => {
+    try {
+      return JSON.parse(rd(path.join(process.env.APPDATA, "com.noteapp.desktop", "sessions", `${ids.W}.json`))).openTabs.map((t) => t.pageId);
+    } catch {
+      return null;
+    }
+  };
+  /** Onglet de la barre dont le texte est EXACTEMENT `title` (pas une inclusion : « Note » ≠ « Note App »). */
+  const tabExact = (title) => `[...document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].find((t) => t.textContent.trim() === ${J(title)})`;
+  /** Centre du libellé de l'onglet d'index `i` (dans la barre). */
+  const tabCenter = (i) => center(`document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')[${i}]`);
+  /** Glisse l'onglet `i` jusqu'au point `x` (même hauteur), `during` appelé avant le relâché ; `escape` : Échap avant le relâché. */
+  async function dragTab(i, x, { during, escape } = {}) {
+    const p = await tabCenter(i);
+    if (!p) throw new Error("onglet introuvable : " + i);
+    await mouse("mouseMoved", p.x, p.y, { button: "none" });
+    await mouse("mousePressed", p.x, p.y);
+    for (let k = 1; k <= 10; k++) {
+      await mouse("mouseMoved", p.x + ((x - p.x) * k) / 10, p.y, { buttons: 1 });
+      await sleep(25);
+    }
+    await sleep(250); // fin de l'écartement (180 ms)
+    const seen = during ? await during() : null;
+    if (escape) await key("Escape");
+    await mouse("mouseReleased", x, p.y);
+    await sleep(400);
+    return seen;
+  }
+
+  await step("onglets : glisser le 1er onglet après le 2e ⇒ les onglets s'écartent pendant le glisser, ordre changé (barre et session), l'onglet glissé devient actif ; Ctrl+Maj+PgPréc le ramène", async () => {
+    const t0 = await tabTitles();
+    const active0 = await activeTabTitle();
+    if (t0.length < 2) return { ok: false, detail: { raison: "au moins 2 onglets attendus", t0 } };
+    const sess0 = await waitDisk(() => { const s = sessionTabs(); return s && s.length === t0.length ? s : null; });
+    // Au-delà du milieu du 2e onglet (vers son bord droit).
+    const r1 = await ev(`(() => { const r = document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')[1].parentElement.getBoundingClientRect(); return { right: r.right }; })()`);
+    const during = await dragTab(0, r1.right - 4, {
+      during: () => ev(`(() => { const t = [...document.querySelectorAll('[data-testid="tabbar"] .tab[data-key]')];
+        return { held: t[0]?.classList.contains("held"), shift1: t[1]?.style.transform, dragging: document.documentElement.classList.contains("dragging") }; })()`),
+    });
+    const t1 = await tabTitles();
+    const active1 = await activeTabTitle();
+    const sess1 = await waitDisk(() => { const s = sessionTabs(); return s && s[0] === sess0[1] && s[1] === sess0[0] ? s : null; });
+    const leftovers = await ev(`({ dragging: document.documentElement.classList.contains("dragging"), moved: [...document.querySelectorAll('[data-testid="tabbar"] .tab[data-key]')].some((t) => t.style.transform) })`);
+    // Retour à l'ordre d'origine au clavier : l'onglet déplacé (2e, actif) remonte d'un cran.
+    await key("PageUp", CTRL | 8);
+    const t2 = await waitFor(`(() => { const t = [...document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((x) => x.textContent.trim()); return t[0] === ${J(t0[0])} ? t : null; })()`);
+    const active2 = await activeTabTitle();
+    await click(tabExact(active0)); // onglet actif d'origine rétabli pour la suite
+    const active3 = await activeTabTitle();
+    const swapped = t1[0] === t0[1] && t1[1] === t0[0] && t1.slice(2).join("|") === t0.slice(2).join("|");
+    return {
+      ok: during?.held && /translateX\(-/.test(during.shift1 ?? "") && during.dragging && swapped && active1 === t0[0] && !!sess1 && !leftovers.dragging && !leftovers.moved && t2 && t2.join("|") === t0.join("|") && active2 === t0[0] && active3 === active0,
+      detail: { t0, t1, t2, active0, active1, active2, active3, during, sess0, sess1, leftovers },
+    };
+  });
+
+  await step("onglets : Échap pendant le glisser d'un onglet ⇒ ordre inchangé, onglet actif inchangé (aucun clic)", async () => {
+    const t0 = await tabTitles();
+    const active0 = await activeTabTitle();
+    if (t0.length < 2) return { ok: false, detail: { raison: "au moins 2 onglets attendus", t0 } };
+    const r1 = await ev(`document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')[1].parentElement.getBoundingClientRect().right`);
+    await dragTab(0, r1 - 4, { escape: true });
+    await sleep(300);
+    const t1 = await tabTitles();
+    const active1 = await activeTabTitle();
+    const moved = await ev(`[...document.querySelectorAll('[data-testid="tabbar"] .tab[data-key]')].some((t) => t.style.transform)`);
+    return { ok: t1.join("|") === t0.join("|") && active1 === active0 && !moved, detail: { t0, t1, active0, active1, moved } };
   });
 
   // ---- glisser-déposer dans l'arbre (pointeur réel)

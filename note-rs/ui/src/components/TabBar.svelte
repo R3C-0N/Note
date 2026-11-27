@@ -7,15 +7,18 @@
   //
   // Animations de la maquette :
   // - un fond unique (`.ind`) glisse vers l'onglet actif ;
-  // - un onglet ouvert s'élargit (tabIn), un onglet fermé se replie (tabOut).
+  // - un onglet ouvert s'élargit (tabIn), un onglet fermé se replie (tabOut) ;
+  // - glisser un onglet le déplace : il suit le pointeur, les onglets qu'il croise
+  //   s'écartent (tabDrag.svelte.ts) ; au relâché il se pose à sa nouvelle place.
   // La fermeture est immédiate dans `app.tabs` (envoi des modifications, session,
   // indices : rien ne change) ; l'onglet replié est un « fantôme » inerte gardé
   // ~190 ms ici, à son ancienne place. Une seconde fermeture pendant l'animation
   // agit donc sur les vrais onglets. Rien n'est animé si les animations sont coupées
   // (motionReduced : réglage « Jamais », ou « Système » + mouvement réduit), ni lors
   // d'un changement de masse (chargement de session, changement d'espace).
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { app, motionReduced } from "../lib/app.svelte";
+  import { TabDrag } from "../lib/tabDrag.svelte";
   import PageIcon from "./PageIcon.svelte";
   import Svg from "./Svg.svelte";
   import WindowControls from "./WindowControls.svelte";
@@ -100,6 +103,72 @@
     return out;
   });
 
+  // --- Glisser pour réordonner -----------------------------------------------------
+  const SETTLE_MS = 180; // pose d'un onglet déplacé (même durée que l'écartement)
+  const EASE = "cubic-bezier(0.2, 0.8, 0.2, 1)";
+  /** Onglet déplacé par un glisser : sa pose est animée par `drop`, pas par le FLIP générique. */
+  let dropped: string | null = null;
+  const drag = new TabDrag({
+    bar: () => bar,
+    tabEls: () => (bar ? [...bar.querySelectorAll<HTMLElement>(":scope > .tab[data-key]")] : []),
+    ids: () => app.tabs.tabs.map((t) => t.id),
+    drop: (id, to, left) => {
+      const from = app.tabs.tabs.findIndex((t) => t.id === id);
+      if (from < 0) return;
+      dropped = id;
+      // Comme Chrome et VS Code : l'onglet glissé devient l'onglet actif.
+      app.moveTab(from, to, { activate: true });
+      // Pose : l'onglet part de là où il a été lâché et glisse jusqu'à sa place.
+      void tick().then(() => {
+        dropped = null;
+        const el = bar?.querySelector<HTMLElement>(`[data-key="${id}"]`);
+        const d = el ? left - el.offsetLeft : 0;
+        if (el && d) slide(el, d);
+      });
+    },
+  });
+  $effect(() => () => drag.destroy());
+
+  /** Glisse `el` de `d` px jusqu'à sa place ; le fond de l'onglet actif suit au même rythme. */
+  function slide(el: HTMLElement, d: number) {
+    if (motionReduced() || typeof el.animate !== "function") return;
+    el.animate([{ transform: `translateX(${d}px)` }, { transform: "none" }], { duration: SETTLE_MS, easing: EASE });
+    if (ind) {
+      ind.style.transitionDuration = `${SETTLE_MS}ms`;
+      later(() => ind && (ind.style.transitionDuration = ""), SETTLE_MS + 40);
+    }
+    runInd(SETTLE_MS + 40);
+  }
+
+  // Déplacement sans glisser (Ctrl+Maj+PgPréc/PgSuiv) : mêmes onglets, autre ordre.
+  // Positions notées avant la mise à jour du DOM, puis chaque onglet glisse de
+  // l'ancienne à la nouvelle (FLIP).
+  let prevOrder: string[] = [];
+  $effect.pre(() => {
+    const now = keys;
+    untrack(() => {
+      const before = prevOrder;
+      prevOrder = now;
+      if (dropped || !bar || motionReduced()) return;
+      if (now.length !== before.length || now.every((k, i) => k === before[i]) || !now.every((k) => before.includes(k))) return;
+      const from = new Map<string, number>();
+      for (const el of bar.querySelectorAll<HTMLElement>(":scope > .tab[data-key]")) from.set(el.dataset.key!, el.offsetLeft);
+      void tick().then(() => {
+        for (const [k, left] of from) {
+          const el = bar?.querySelector<HTMLElement>(`[data-key="${k}"]`);
+          const d = el ? left - el.offsetLeft : 0;
+          if (el && d) slide(el, d);
+        }
+      });
+    });
+  });
+
+  /** Appui sur un onglet : début possible d'un glisser (pas depuis la croix de fermeture). */
+  function tabDown(e: PointerEvent, id: string) {
+    if ((e.target as Element | null)?.closest?.(".x")) return;
+    drag.down(e, id);
+  }
+
   // --- Indicateur glissant et défilement -----------------------------------------
   let indInit = false;
   let raf = 0;
@@ -113,11 +182,13 @@
       return;
     }
     // Première apparition, recalage (redimensionnement) ou animations coupées : sans glisser.
-    snap ||= !indInit || ind.style.opacity === "0" || motionReduced();
+    // Onglet actif tenu : le fond le suit sans retard.
+    const held = drag.active && drag.from === app.tabs.active;
+    snap ||= !indInit || ind.style.opacity === "0" || motionReduced() || held;
     if (snap) ind.style.transition = "none";
     ind.style.width = `${a.offsetWidth}px`;
     ind.style.height = `${a.offsetHeight}px`;
-    ind.style.transform = `translate(${a.offsetLeft}px, ${a.offsetTop}px)`;
+    ind.style.transform = `translate(${a.offsetLeft + drag.shift(app.tabs.active)}px, ${a.offsetTop}px)`;
     ind.style.opacity = "1";
     if (snap) {
       void ind.offsetWidth;
@@ -149,6 +220,14 @@
     void app.tabs.active;
     for (const it of items) void app.shownMeta(it.pageId)?.title;
     untrack(() => runInd(motionReduced() ? 0 : IND_MS));
+  });
+
+  // Pendant un glisser : le fond suit l'onglet actif (tenu, ou écarté).
+  $effect(() => {
+    void drag.dx;
+    void drag.to;
+    void drag.returning;
+    untrack(() => syncInd());
   });
 
   // Fenêtre redimensionnée (onglets rétrécis) : se recaler sans glisser.
@@ -192,13 +271,18 @@
         {:else}
           {@const i = it.index}
           {@const active = i === app.tabs.active}
+          {@const dx = drag.shift(i)}
           <div
             class="tab"
             class:active
             class:in={entering.includes(it.key)}
+            class:held={drag.active && drag.from === i}
+            class:moving={(drag.active || drag.returning) && !(drag.active && drag.from === i)}
+            style:transform={dx ? `translateX(${dx}px)` : undefined}
             role="presentation"
             data-key={it.key}
             data-tauri-drag-region="false"
+            onpointerdown={(e) => tabDown(e, it.key)}
             onauxclick={(e) => e.button === 1 && app.closeTab(i)}
           >
             <button type="button" role="tab" aria-selected={active} class="u lbl" title={m?.title} onclick={() => app.activateTab(i)}>
@@ -286,6 +370,8 @@
   .tab {
     position: relative;
     z-index: 1;
+    /* Glisser au doigt ou au stylet : pas de défilement natif pendant l'appui. */
+    touch-action: none;
     display: flex;
     align-items: center;
     flex: 0 1 auto;
@@ -296,6 +382,21 @@
     max-width: 240px;
     overflow: hidden;
     transition: background 0.15s;
+  }
+  /* Glisser : les onglets croisés s'écartent (transition), l'onglet tenu suit le pointeur. */
+  .tab.moving {
+    transition:
+      background 0.15s,
+      transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .tab.held {
+    z-index: 2;
+  }
+  .tab.held:not(.active) {
+    background: rgba(255, 255, 255, 0.55);
+  }
+  :global(:root[data-theme="dark"]) .tab.held:not(.active) {
+    background: rgba(255, 255, 255, 0.06);
   }
   .tab:not(.active):hover {
     background: rgba(255, 255, 255, 0.55);

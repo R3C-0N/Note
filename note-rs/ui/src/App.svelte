@@ -215,6 +215,10 @@
     } else if (e.ctrlKey && e.key === "Tab") {
       e.preventDefault();
       app.cycleTab(e.shiftKey ? -1 : 1);
+    } else if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === "PageUp" || e.key === "PageDown")) {
+      // Déplace l'onglet actif d'un cran (alternative clavier au glisser).
+      e.preventDefault();
+      app.moveActiveTab(e.key === "PageUp" ? -1 : 1);
     } else if (e.ctrlKey && k === "w") {
       e.preventDefault();
       if (app.tabs.active >= 0) app.closeTab(app.tabs.active);
