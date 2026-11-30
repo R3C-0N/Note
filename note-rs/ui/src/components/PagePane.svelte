@@ -141,6 +141,14 @@
 
   async function loadAll(first: boolean) {
     try {
+      if (first) {
+        // Onglet passé dans une autre zone : l'ancien panneau de cette page est
+        // détruit dans la même mise à jour et envoie sa frappe en attente. Lire
+        // le disque APRÈS cet envoi (sinon l'ancien texte serait appliqué
+        // par-dessus l'état repris de l'onglet). Rien à attendre d'ordinaire.
+        await null; // destructions de la même mise à jour d'abord
+        await app.settleLeaving(pageId);
+      }
       const seq = app.liveSeq;
       const [p, bc, bl, th] = await Promise.all([
         call(commands.getPage(W, pageId)),
@@ -734,12 +742,16 @@
     } else if (saver.dirty) {
       // Reste dans app.savers jusqu'à la fin de l'envoi : une fermeture de
       // fenêtre pendant ce délai l'attend (flushAll).
+      app.leavingSavers.add(saver);
       void saver
         .flush()
         .then((ok) => {
           if (!ok) keep(saveError);
         })
-        .finally(() => app.savers.delete(saver));
+        .finally(() => {
+          app.savers.delete(saver);
+          app.leavingSavers.delete(saver);
+        });
     } else {
       app.savers.delete(saver);
     }

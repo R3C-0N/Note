@@ -1,7 +1,8 @@
 <script lang="ts">
   // Colonne « Commentaires » d'une page : fils ancrés sur une citation, réponses,
   // résolution, suppression ; nouveau fil depuis la pilule de mise en forme.
-  import { app } from "../lib/app.svelte";
+  import { untrack } from "svelte";
+  import { app, type CommentNotes } from "../lib/app.svelte";
   import { call, commands, type CommentThread } from "../lib/api";
   import { commentDate } from "../lib/time";
   import { authorInitial, authorLabel } from "../lib/sync";
@@ -12,9 +13,22 @@
   let threads = $state<CommentThread[]>([]);
   let loaded = $state(false);
   let showResolved = $state(false);
-  let draftBody = $state("");
-  let replies = $state<Record<string, string>>({});
-  let editing = $state<{ thread: string; msg: string; body: string } | null>(null);
+  // Texte en cours (nouveau commentaire, réponses, modification) : repris du
+  // registre de l'app au montage et recopié à chaque changement. Le panneau se
+  // remonte quand il change de zone (onglet glissé, zone fermée) ou de page ; le
+  // nouveau panneau peut se monter AVANT la destruction de l'ancien (même mise à
+  // jour) : le registre est donc tenu à jour en continu, pas au démontage.
+  const kept = untrack(() => app.commentNotesOf(pageId)); // panneau remonté à chaque page ({#key} dans EditorGroup)
+  let draftBody = $state(kept.draftBody);
+  let replies = $state<Record<string, string>>(kept.replies);
+  let editing = $state<{ thread: string; msg: string; body: string } | null>(kept.editing);
+  /** Recopie le texte en cours dans le registre de l'app. */
+  const sync = () => app.keepCommentNotes(W, pageId, { draftBody, replies, editing });
+  $effect(sync);
+  /** Envoi échoué : le texte revient (dans le panneau et dans le registre, si le panneau a été remonté entre-temps). */
+  function restore(fix: (n: CommentNotes) => CommentNotes) {
+    app.keepCommentNotes(W, pageId, fix(app.commentNotesOf(pageId)));
+  }
   let list = $state<HTMLDivElement | null>(null);
 
   const meta = $derived(app.meta(pageId));
@@ -46,39 +60,62 @@
     setTimeout(() => list?.querySelector(`[data-thread="${id}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 30);
   });
 
-  async function mutate(f: () => Promise<unknown>) {
+  /** Envoie `f` puis recharge les fils ; `false` si l'envoi a échoué (erreur signalée). */
+  async function mutate(f: () => Promise<unknown>): Promise<boolean> {
     try {
       await f();
-      await load();
-      app.bumpComments(pageId);
     } catch (e) {
       app.handle(e);
+      return false;
     }
+    await load();
+    app.bumpComments(pageId);
+    return true;
   }
 
-  const addThread = () =>
-    draft &&
-    draftBody.trim() &&
-    mutate(async () => {
-      await call(commands.addCommentThread(W, pageId, draft.anchor, draftBody.trim(), null));
-      draftBody = "";
-      app.commentDraft = null;
+  // Envoi : le texte quitte le panneau et le registre AVANT l'envoi (un panneau
+  // remonté pendant l'envoi ne le reprend pas) ; il revient si l'envoi échoue.
+  async function addThread() {
+    const d = draft;
+    const text = draftBody;
+    if (!d || !text.trim()) return;
+    draftBody = "";
+    sync();
+    const ok = await mutate(async () => {
+      await call(commands.addCommentThread(W, pageId, d.anchor, text.trim(), null));
+      if (app.commentDraft === d) app.commentDraft = null;
     });
+    if (ok) return;
+    if (!draftBody) draftBody = text;
+    restore((n) => (n.draftBody ? n : { ...n, draftBody: text }));
+  }
 
-  const reply = (t: CommentThread) =>
-    replies[t.id]?.trim() &&
-    mutate(async () => {
-      await call(commands.replyComment(W, pageId, t.id, replies[t.id].trim(), null));
-      replies = { ...replies, [t.id]: "" };
-    });
+  async function reply(t: CommentThread) {
+    const text = replies[t.id] ?? "";
+    if (!text.trim()) return;
+    replies = { ...replies, [t.id]: "" };
+    sync();
+    if (await mutate(() => call(commands.replyComment(W, pageId, t.id, text.trim(), null)))) return;
+    if (!replies[t.id]) replies = { ...replies, [t.id]: text };
+    restore((n) => (n.replies[t.id] ? n : { ...n, replies: { ...n.replies, [t.id]: text } }));
+  }
 
-  const saveEdit = () =>
-    editing &&
-    editing.body.trim() &&
-    mutate(async () => {
-      await call(commands.editComment(W, pageId, editing!.thread, editing!.msg, editing!.body.trim()));
-      editing = null;
-    });
+  async function saveEdit() {
+    const e = editing;
+    if (!e || !e.body.trim()) return;
+    editing = null;
+    sync();
+    if (await mutate(() => call(commands.editComment(W, pageId, e.thread, e.msg, e.body.trim())))) return;
+    if (!editing) editing = e;
+    restore((n) => (n.editing ? n : { ...n, editing: e }));
+  }
+
+  /** Nouveau commentaire abandonné (« Annuler », croix du panneau) : son texte est oublié. */
+  function discardDraft() {
+    draftBody = "";
+    sync(); // le panneau peut être détruit avant que l'effet ne recopie
+    app.commentDraft = null;
+  }
 
   const resolve = (t: CommentThread) => mutate(() => call(commands.setThreadResolved(W, pageId, t.id, !t.resolved)));
   const delMsg = (t: CommentThread, id: string) => mutate(() => call(commands.deleteComment(W, pageId, t.id, id)));
@@ -98,7 +135,7 @@
 <section class="panel in" aria-label="Commentaires" data-testid="comments-panel">
   <div class="head">
     <span class="crumb">Commentaires /</span><span class="cur">{meta?.title ?? ""}</span>
-    <button type="button" class="u ib" aria-label="Fermer les commentaires" onclick={() => ((app.commentsPage = null), (app.commentDraft = null))}>
+    <button type="button" class="u ib" aria-label="Fermer les commentaires" onclick={() => (discardDraft(), (app.commentsPage = null))}>
       <Svg name="close-lg" size={14} color="var(--text-2)" />
     </button>
   </div>
@@ -109,7 +146,7 @@
         <!-- svelte-ignore a11y_autofocus -->
         <textarea placeholder="Ajouter un commentaire…" bind:value={draftBody} rows="3" autofocus onkeydown={(e) => submitKey(e, addThread)} data-testid="comment-draft"></textarea>
         <div class="row">
-          <button type="button" class="u btn ghost" onclick={() => (app.commentDraft = null)}>Annuler</button>
+          <button type="button" class="u btn ghost" onclick={discardDraft}>Annuler</button>
           <button type="button" class="u btn primary" disabled={!draftBody.trim()} onclick={addThread}>Commenter</button>
         </div>
       </div>

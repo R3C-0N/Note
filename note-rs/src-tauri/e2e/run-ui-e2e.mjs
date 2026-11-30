@@ -1241,6 +1241,101 @@ async function scenario(child) {
     return { ok: before === 2 && one && !!sess && main, detail: { before, one, sess, main } };
   });
 
+  // ---- vue scindée : glisser un onglet entre zones (lot 6). Glisser réel à la
+  // souris (CDP), du centre de l'onglet jusqu'à un point de la fenêtre.
+  /** Glisse l'onglet d'index `i` de la zone `z` jusqu'au point `to` ; `during` appelé avant le relâché. */
+  async function dragTabTo(z, i, to, { during } = {}) {
+    const p = await center(`${zoneSel(z)}?.querySelectorAll('[data-testid="tabbar"] [role="tab"]')[${i}]`);
+    if (!p) throw new Error(`onglet introuvable : zone ${z}, onglet ${i}`);
+    await mouse("mouseMoved", p.x, p.y, { button: "none" });
+    await mouse("mousePressed", p.x, p.y);
+    for (let k = 1; k <= 12; k++) {
+      await mouse("mouseMoved", p.x + ((to.x - p.x) * k) / 12, p.y + ((to.y - p.y) * k) / 12, { buttons: 1 });
+      await sleep(25);
+    }
+    await sleep(250);
+    const seen = during ? await during() : null;
+    await mouse("mouseReleased", to.x, to.y);
+    await sleep(400);
+    return seen;
+  }
+  let activeBeforeDrag = null;
+  let orderBeforeDrag = [];
+  const zoneRect = (z) => ev(`(() => { const r = ${zoneSel(z)}?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom } : null; })()`);
+  const zoneTabs = () => ev(`${ZONES}.map((z) => [...z.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((t) => t.textContent.trim()))`);
+
+  await step("vue scindée : glisser un onglet sur le bord droit de la zone ⇒ pilule et aperçu fantôme pendant le glisser, puis deux colonnes, l'onglet glissé actif dans la nouvelle zone (active)", async () => {
+    const t0 = await zoneTabs();
+    if (t0.length !== 1 || t0[0].length < 2) return { ok: false, detail: { raison: "une zone d'au moins 2 onglets attendue", t0 } };
+    orderBeforeDrag = t0[0];
+    activeBeforeDrag = await ev(`${zoneSel(0)}?.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim()`);
+    const r = await zoneRect(0);
+    const moved = t0[0][0];
+    const during = await dragTabTo(0, 0, { x: r.right - 30, y: (r.top + r.bottom) / 2 }, {
+      during: () => ev(`({ pill: !!document.querySelector('[data-testid="tab-drag-pill"]'), ghost: document.querySelector('[data-testid="drop-ghost"]')?.dataset.side ?? null })`),
+    });
+    const two = await waitFor(`${ZONES}.length === 2`);
+    const t1 = await zoneTabs();
+    const v = await ev(`({ focused: ${ZONES}.map((z) => z.classList.contains("focused")), active: ${zoneSel(1)}?.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim(),
+      pill: !!document.querySelector('[data-testid="tab-drag-pill"]'), ghost: !!document.querySelector('[data-testid="drop-ghost"]'), dragging: document.documentElement.classList.contains("dragging") })`);
+    const sess = await waitDisk(() => { const g = sessionGroups(); return g && g.length === 2 ? g : null; });
+    await shot("17-glisser-nouvelle-colonne.png", "onglet déposé sur le bord droit : nouvelle colonne");
+    return {
+      ok: during?.pill && during.ghost === "right" && two && t1[1]?.length === 1 && t1[1][0] === moved && t1[0].length === t0[0].length - 1 && v.focused.join() === "false,true" && v.active === moved && !v.pill && !v.ghost && !v.dragging && !!sess,
+      detail: { t0, t1, during, v, sess },
+    };
+  });
+
+  await step("vue scindée : ramener l'onglet au centre de la zone de gauche ⇒ la zone vidée se referme, l'onglet est au bout de la zone de gauche et actif", async () => {
+    const t0 = await zoneTabs();
+    if (t0.length !== 2 || t0[1].length !== 1) return { ok: false, detail: { raison: "deux zones, la droite avec un seul onglet, attendues", t0 } };
+    const r = await zoneRect(0);
+    const moved = t0[1][0];
+    const during = await dragTabTo(1, 0, { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }, {
+      during: () => ev(`document.querySelector('[data-testid="drop-ghost"]')?.dataset.side ?? null`),
+    });
+    const one = await waitFor(`${ZONES}.length === 1 && !document.querySelector('[data-testid="splitter"]')`);
+    const t1 = await zoneTabs();
+    const active = await ev(`${zoneSel(0)}?.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim()`);
+    const sess = await waitDisk(() => { const g = sessionGroups(); return g === null || g.length <= 1 ? { groups: g } : null; });
+    // Ordre d'origine rétabli (l'onglet ramené est au bout, actif) : Ctrl+Maj+PgPréc jusqu'à sa place.
+    for (let k = 0; k < t1[0].length - 1; k++) await key("PageUp", CTRL | 8);
+    const order = await waitFor(`(() => { const t = ${ZONES}.map((z) => [...z.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((x) => x.textContent.trim())); return t.length === 1 && t[0].join("|") === ${J(orderBeforeDrag.join("|"))} ? t[0] : null; })()`);
+    if (activeBeforeDrag) await click(tabExact(activeBeforeDrag)); // onglet actif d'origine rétabli pour la suite
+    const main = await waitFor(`document.querySelectorAll(${J(MAIN)}).length === 1`);
+    return {
+      ok: during === "center" && !!order && main && one && t1[0]?.at(-1) === moved && t1[0].length === t0[0].length + 1 && active === moved && !!sess,
+      detail: { t0, t1, during, active, sess, order },
+    };
+  });
+
+  await step("vue scindée : frappe non enregistrée puis onglet glissé aussitôt dans une nouvelle colonne ⇒ texte sur le disque et dans le panneau de la nouvelle zone (curseur gardé) ; puis ramené, ordre rétabli", async () => {
+    const t0 = await zoneTabs();
+    if (t0.length !== 1 || t0[0].length < 2) return { ok: false, detail: { raison: "une zone d'au moins 2 onglets attendue", t0 } };
+    const i = t0[0].indexOf("Planning T3");
+    if (i < 0) return { ok: false, detail: { raison: "onglet « Planning T3 » attendu", t0 } };
+    await click(tabExact("Planning T3"));
+    await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    await type(" Glissé avant l'enregistrement.");
+    // Avant la fin du délai de l'autosave (700 ms) : rien d'écrit encore.
+    const early = body(q3File).body.includes("Glissé avant");
+    const r = await zoneRect(0);
+    await dragTabTo(0, i, { x: r.right - 30, y: (r.top + r.bottom) / 2 });
+    const two = await waitFor(`${ZONES}.length === 2`);
+    const disk = await waitDisk(() => body(q3File).body.endsWith(" Glissé avant l'enregistrement."), 6000);
+    const shown = await waitFor(`${zoneSel(1)}?.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Glissé avant l'enregistrement.")`, 6000);
+    const one = await waitFor(`document.querySelectorAll(${J(MAIN)}).length === 1`); // plus dans la zone de gauche
+    // Rangement : ramené au centre de la zone de gauche, puis à sa place d'origine.
+    const r0 = await zoneRect(0);
+    await dragTabTo(1, 0, { x: (r0.left + r0.right) / 2, y: (r0.top + r0.bottom) / 2 });
+    const back = await waitFor(`${ZONES}.length === 1`);
+    const t1 = await zoneTabs();
+    for (let k = 0; k < t1[0].length - 1 - i; k++) await key("PageUp", CTRL | 8);
+    const order = await waitFor(`(() => { const t = [...${zoneSel(0)}.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((x) => x.textContent.trim()); return t.join("|") === ${J(t0[0].join("|"))} ? t : null; })()`);
+    return { ok: !early && two && !!disk && shown && one && back && !!order, detail: { t0, t1, early, two, disk: !!disk, shown, one, back, order } };
+  });
+
   // Dernière frappe, fenêtre fermée tout de suite : l'autosave en attente doit partir (onCloseRequested).
   await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
   await key("End", CTRL);

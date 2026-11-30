@@ -14,6 +14,7 @@ import { type Draft, DraftKeeper, afterRetry, withoutDrafts } from "./drafts";
 import * as L from "./layout";
 import * as T from "./tabs";
 import { viewStates } from "./viewStates";
+import { SIDEBAR_SPINE } from "./sidebarResize.svelte";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
 import type { DropSlot, WsDropPlan } from "./dnd";
 import { type DropMode, newDropId, postDroppedFiles } from "./fileDrop";
@@ -21,6 +22,39 @@ import { type ImportJob, applyProgress, newJob } from "./importJobs";
 import { importReportToast } from "./importReport";
 import { linkedFileName } from "./linkTarget";
 import type { EditorMode } from "./markdown/editor";
+
+/** Cible d'un onglet glissé hors de sa barre, par zone (voir `splitTarget.ts`). */
+export type DropTarget =
+  | { kind: "bar"; groupId: string; index: number }
+  | { kind: "edge"; groupId: string; side: "left" | "right" }
+  | { kind: "center"; groupId: string };
+
+/**
+ * Aperçu d'un onglet glissé hors de sa barre : lu par EditorGroup (calque
+ * fantôme de la colonne à venir, ou de la zone qui le recevra) et TabBar (les
+ * onglets de la barre visée s'écartent de `width`). `target` : `null` hors
+ * des zones ; `refuse` : dépôt impossible (curseur de refus).
+ */
+export interface DropPreview {
+  tabId: string;
+  /** Pas d'écartement dans la barre visée (largeur de l'onglet tenu + écart). */
+  width: number;
+  target: DropTarget | { kind: "refuse"; groupId: string } | null;
+}
+
+/** Entrée du menu contextuel d'un onglet (compatible avec `MenuItem` de ContextMenu). */
+export interface TabMenuItem {
+  label: string;
+  action?: () => void;
+  separator?: boolean;
+}
+
+/** Texte en cours de rédaction dans le panneau des commentaires d'une page (gardé quand il se remonte). */
+export interface CommentNotes {
+  draftBody: string;
+  replies: Record<string, string>;
+  editing: { thread: string; msg: string; body: string } | null;
+}
 
 export interface Toast {
   id: number;
@@ -153,6 +187,8 @@ class AppState {
   layout = $state<L.Layout>(L.emptyLayout());
   /** Zone où le panneau des commentaires a été ouvert (il s'affiche à sa droite). */
   commentsGroup = $state<string | null>(null);
+  /** Onglet glissé hors de sa barre : aperçu du dépôt (voir `DropPreview`), sinon `null`. */
+  dropPreview = $state<DropPreview | null>(null);
   /**
    * L'utilisateur a demandé le panneau latéral (dos, Ctrl+K, dépliage) : il reste
    * ouvert même si les zones ne tiennent plus à côté (elles défilent). Oublié
@@ -231,6 +267,19 @@ class AppState {
 
   /** Autosavers des panneaux ouverts (pour tout envoyer avant bascule/fermeture). */
   readonly savers = new Set<Autosaver>();
+  /**
+   * Autosavers de panneaux détruits qui envoient encore leur texte (démontage
+   * avec frappe en attente). Un panneau de la même page monté au même moment
+   * (onglet passé dans une autre zone) attend la fin de l'envoi avant de lire
+   * le disque : sinon il lirait l'ancien texte, appliqué par-dessus l'état
+   * repris de l'onglet (curseur déplacé, historique décalé).
+   */
+  readonly leavingSavers = new Set<Autosaver>();
+
+  /** Attend la fin des envois des panneaux détruits de la page `pageId`. */
+  async settleLeaving(pageId: string): Promise<void> {
+    await Promise.all([...this.leavingSavers].filter((s) => s.key === pageId).map((s) => s.flush()));
+  }
   private toastSeq = 0;
   private sessionTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -294,16 +343,53 @@ class AppState {
     }
   }
 
-  private splitWith(source: L.SplitSource): boolean {
-    const next = L.split(this.layout, source, this.layout.focused, "right");
-    if (next === this.layout) {
-      if (this.layout.groups.length >= L.MAX_GROUPS) this.toast("info", `${L.MAX_GROUPS} colonnes au plus.`);
+  /**
+   * Nouvelle colonne à côté de la zone `target` (zone active par défaut) avec
+   * l'onglet `source` (« Scinder », « Ouvrir dans une nouvelle colonne », dépôt
+   * sur un bord). Refusée, avec un message, au-delà de MAX_GROUPS zones ou si
+   * une zone de plus ne tiendrait pas à MIN_ZONE_PX, panneau latéral replié
+   * (`rowRoom`) ; le seul onglet d'une zone déplacé ne compte pas (elle se ferme).
+   */
+  private splitWith(source: L.SplitSource, target = this.layout.focused, side: "left" | "right" = "right", movedId?: string): boolean {
+    const frees = L.freesGroup(this.layout, source);
+    const n = this.layout.groups.length - (frees ? 1 : 0);
+    if (n >= L.MAX_GROUPS) {
+      this.toast("info", `${L.MAX_GROUPS} colonnes au plus.`);
       return false;
     }
+    if (!frees && !L.fitsAnother(this.layout.groups.length, this.rowRoom())) {
+      this.toast("info", "Pas assez de place pour une colonne de plus.");
+      return false;
+    }
+    const next = L.split(this.layout, source, target, side);
+    if (next === this.layout) return false;
     this.focusTabOnMount = null;
+    if (movedId) this.markMoved(movedId);
     this.layout = next;
     this.scheduleSession();
     return true;
+  }
+
+  /**
+   * Largeur (px) disponible pour les zones si le panneau latéral est replié
+   * (voir `layout.rowRoom`), mesurée sur la fenêtre (marges et marge intérieure
+   * réelles de la rangée) ; `Infinity` si elle n'est pas mesurable (tests).
+   */
+  rowRoom(): number {
+    if (typeof document === "undefined") return Infinity;
+    const shell = document.querySelector<HTMLElement>(".shell");
+    const work = shell?.querySelector<HTMLElement>(":scope > .work");
+    if (!shell || !work) return Infinity;
+    const px = (v: string) => parseFloat(v) || 0;
+    const cs = getComputedStyle(shell);
+    const ws = getComputedStyle(work);
+    return L.rowRoom({
+      shellInner: shell.clientWidth - px(cs.paddingLeft) - px(cs.paddingRight),
+      spine: SIDEBAR_SPINE,
+      gap: px(cs.columnGap),
+      marginX: px(ws.marginLeft) + px(ws.marginRight),
+      paddingX: px(ws.paddingLeft) + px(ws.paddingRight),
+    });
   }
 
   /** Déplace le séparateur `sep` (entre les zones `sep` et `sep + 1`) de `delta` (part de la largeur), chaque zone gardant `min`. */
@@ -502,6 +588,8 @@ class AppState {
     this.sidebarCollapsedOverride = null;
     this.commentsPage = null;
     this.commentDraft = null;
+    this.commentNotes.clear();
+    this.dropPreview = null;
     this.drafts = {}; // brouillons de l'ancien workspace : perte confirmée par switchWorkspace
     this.lastMeta = {};
     this.draftKeeper.reset();
@@ -797,19 +885,124 @@ class AppState {
     if (i >= 0) this.moveTab(i, i + delta);
   }
 
-  /** Ferme l'onglet `i` de la zone `groupId` (zone active par défaut) ; une zone vidée se ferme (sauf la dernière). */
-  async closeTab(i: number, groupId?: string) {
-    const tab = this.layout.groups[this.groupAt(groupId)]?.tabs[i];
+  /** Zone et position de l'onglet `tabId` (toutes zones), `null` s'il n'existe plus. */
+  private findTab(tabId: string): { gi: number; index: number } | null {
+    for (let gi = 0; gi < this.layout.groups.length; gi++) {
+      const index = this.layout.groups[gi].tabs.findIndex((t) => t.id === tabId);
+      if (index >= 0) return { gi, index };
+    }
+    return null;
+  }
+
+  /**
+   * Dépôt d'un onglet glissé hors de sa barre : dans la barre d'une autre zone
+   * (à `index`), au bout des onglets d'une zone (centre), ou dans une nouvelle
+   * colonne à gauche ou à droite d'une zone (bord). L'onglet garde son
+   * identifiant (curseur, défilement et historique le suivent, viewStates.ts),
+   * devient l'onglet actif de sa zone, qui devient active ; une zone vidée se
+   * ferme. `false` si rien n'a changé (zone ou onglet disparus, refus).
+   */
+  /**
+   * Onglet qui vient de changer de zone (glisser, menu) : ni repli dans sa barre
+   * de départ ni élargissement dans celle d'arrivée (les onglets s'y sont déjà
+   * écartés ou refermés pendant le glisser). Pas réactif, oublié aussitôt.
+   */
+  movedTab: string | null = null;
+
+  private markMoved(tabId: string) {
+    this.movedTab = tabId;
+    setTimeout(() => (this.movedTab = null), 0);
+  }
+
+  dropTab(tabId: string, target: DropTarget): boolean {
+    const src = this.findTab(tabId);
+    const tgi = this.groupAt(target.groupId);
+    if (!src || tgi < 0) return false;
+    if (target.kind === "edge") return this.splitWith({ group: src.gi, index: src.index }, tgi, target.side, tabId);
+    const to = target.kind === "bar" ? target.index : this.layout.groups[tgi].tabs.length;
+    let next = L.moveTab(this.layout, src.gi, src.index, tgi, to);
+    // Même zone (barre ou centre) : l'onglet déposé devient actif, comme un réordonnancement.
+    if (src.gi === tgi) next = L.activate(next, tgi, next.groups[tgi].tabs.findIndex((t) => t.id === tabId));
+    if (next === this.layout) return false;
+    this.focusTabOnMount = null;
+    this.markMoved(tabId);
+    this.layout = next;
+    this.scheduleSession();
+    return true;
+  }
+
+  /**
+   * Menu contextuel de l'onglet `i` de la zone `groupId` : nouvelle colonne,
+   * déplacement vers la zone voisine (s'il y en a une), fermer, fermer les autres.
+   */
+  tabMenuItems(i: number, groupId?: string): TabMenuItem[] {
+    const gi = this.groupAt(groupId);
+    const g = this.layout.groups[gi];
+    if (!g?.tabs[i]) return [];
+    const id = g.id;
+    const items: TabMenuItem[] = [{ label: "Ouvrir dans une nouvelle colonne", action: () => this.openTabInNewColumn(i, id) }];
+    if (gi > 0) items.push({ label: "Déplacer vers la colonne de gauche", action: () => this.moveTabToNeighbour(i, -1, id) });
+    if (gi < this.layout.groups.length - 1) items.push({ label: "Déplacer vers la colonne de droite", action: () => this.moveTabToNeighbour(i, 1, id) });
+    items.push({ label: "", separator: true });
+    items.push({ label: "Fermer", action: () => void this.closeTab(i, id) });
+    if (g.tabs.length > 1) items.push({ label: "Fermer les autres onglets de la zone", action: () => void this.closeOtherTabs(i, id) });
+    return items;
+  }
+
+  /** « Ouvrir dans une nouvelle colonne » (menu d'un onglet) : copie de l'onglet `i` (page et panneaux) dans une nouvelle zone à droite de la sienne. */
+  openTabInNewColumn(i: number, groupId?: string) {
+    const gi = this.groupAt(groupId);
+    const tab = this.layout.groups[gi]?.tabs[i];
     if (!tab) return;
-    if (!(await this.canClose(T.columnsOf(tab), { tabId: tab.id, fromColumn: 0 }))) return;
+    this.splitWith({ pageId: tab.pageId, panes: [...tab.panes] }, gi, "right");
+  }
+
+  /** « Déplacer vers la colonne de gauche / droite » (menu d'un onglet) : au bout des onglets de la zone voisine (`delta` = -1 ou 1). */
+  moveTabToNeighbour(i: number, delta: -1 | 1, groupId?: string) {
+    const gi = this.groupAt(groupId);
+    const g = this.layout.groups[gi];
+    const dst = this.layout.groups[gi + delta];
+    const tab = g?.tabs[i];
+    if (!tab || !dst) return;
+    this.dropTab(tab.id, { kind: "center", groupId: dst.id });
+  }
+
+  /**
+   * « Fermer les autres onglets de la zone » : chacun comme Ctrl+W (texte non
+   * enregistré : confirmation). Une confirmation refusée arrête la série.
+   */
+  async closeOtherTabs(i: number, groupId?: string) {
+    const g = this.layout.groups[this.groupAt(groupId)];
+    const keep = g?.tabs[i];
+    if (!g || !keep) return;
+    for (const t of g.tabs.filter((x) => x.id !== keep.id)) {
+      const cur = this.layout.groups[this.groupAt(g.id)];
+      const idx = cur ? cur.tabs.findIndex((x) => x.id === t.id) : -1;
+      if (idx >= 0 && !(await this.closeTab(idx, g.id))) break;
+    }
+    const cur = this.groupAt(g.id);
+    const at = cur >= 0 ? this.layout.groups[cur].tabs.findIndex((x) => x.id === keep.id) : -1;
+    if (at >= 0) this.activateTab(at, g.id);
+  }
+
+  /**
+   * Ferme l'onglet `i` de la zone `groupId` (zone active par défaut) ; une zone
+   * vidée se ferme (sauf la dernière). `false` si la fermeture a été annulée
+   * (texte non enregistré gardé) ou si l'onglet n'existe pas.
+   */
+  async closeTab(i: number, groupId?: string): Promise<boolean> {
+    const tab = this.layout.groups[this.groupAt(groupId)]?.tabs[i];
+    if (!tab) return false;
+    if (!(await this.canClose(T.columnsOf(tab), { tabId: tab.id, fromColumn: 0 }))) return false;
     // L'onglet a pu bouger pendant la confirmation (déplacé, autre zone) : retrouvé par son identifiant.
     const gi = this.layout.groups.findIndex((g) => g.tabs.some((t) => t.id === tab.id && t.pageId === tab.pageId));
-    if (gi < 0) return;
+    if (gi < 0) return true;
     const idx = this.layout.groups[gi].tabs.findIndex((t) => t.id === tab.id);
     this.layout = L.closeTab(this.layout, gi, idx);
     this.focusTabOnMount = null;
     viewStates.forgetTab(tab.id);
     this.scheduleSession();
+    return true;
   }
 
   toggleExpanded(id: string) {
@@ -1520,6 +1713,32 @@ class AppState {
     this.commentsPage = pageId;
     this.commentsGroup = groupId ?? this.focusedGroup.id;
     this.focusThread = threadId;
+  }
+
+  /**
+   * Texte en cours de rédaction dans le panneau des commentaires, par page :
+   * le panneau se remonte quand il change de zone ou de page, sans perdre le
+   * nouveau commentaire, les réponses ni la modification commencés. En mémoire
+   * seulement, propre à l'espace de travail (vidé à la bascule).
+   */
+  readonly commentNotes = new Map<string, CommentNotes>();
+
+  /**
+   * Note (ou oublie, s'il n'y a rien) le texte en cours du panneau des
+   * commentaires de `pageId` dans l'espace `W` ; ignoré si l'espace a changé
+   * (panneau détruit après la bascule).
+   */
+  keepCommentNotes(W: string, pageId: string, n: CommentNotes) {
+    if (W !== this.W) return;
+    const replies = Object.fromEntries(Object.entries(n.replies).filter(([, v]) => v.length > 0));
+    if (!n.draftBody && !Object.keys(replies).length && !n.editing) this.commentNotes.delete(pageId);
+    else this.commentNotes.set(pageId, { draftBody: n.draftBody, replies, editing: n.editing ? { ...n.editing } : null });
+  }
+
+  /** Texte en cours gardé pour `pageId` (vide s'il n'y en a pas). */
+  commentNotesOf(pageId: string): CommentNotes {
+    const n = this.commentNotes.get(pageId);
+    return n ? { draftBody: n.draftBody, replies: { ...n.replies }, editing: n.editing ? { ...n.editing } : null } : { draftBody: "", replies: {}, editing: null };
   }
 
   bumpComments(pageId: string) {

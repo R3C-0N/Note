@@ -9,7 +9,10 @@
   // - un fond unique (`.ind`) glisse vers l'onglet actif ;
   // - un onglet ouvert s'élargit (tabIn), un onglet fermé se replie (tabOut) ;
   // - glisser un onglet le déplace : il suit le pointeur, les onglets qu'il croise
-  //   s'écartent (tabDrag.svelte.ts) ; au relâché il se pose à sa nouvelle place.
+  //   s'écartent (tabDrag.svelte.ts) ; au relâché il se pose à sa nouvelle place ;
+  // - sorti de la barre (vue scindée), il devient une pilule qui suit le pointeur et
+  //   se dépose dans une autre zone ou une nouvelle colonne (`app.dropPreview` : les
+  //   onglets de la barre visée s'écartent, EditorGroup montre la colonne à venir).
   // La fermeture est immédiate dans `app.layout` (envoi des modifications, session,
   // indices : rien ne change) ; l'onglet replié est un « fantôme » inerte gardé
   // ~190 ms ici, à son ancienne place. Une seconde fermeture pendant l'animation
@@ -19,7 +22,10 @@
   import { tick, untrack } from "svelte";
   import { app, motionReduced } from "../lib/app.svelte";
   import type { Group } from "../lib/layout";
+  import type { DropPreview, DropTarget } from "../lib/app.svelte";
+  import type { Box, SplitTarget, ZoneGeom } from "../lib/splitTarget";
   import { TabDrag } from "../lib/tabDrag.svelte";
+  import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
   import PageIcon from "./PageIcon.svelte";
   import Svg from "./Svg.svelte";
 
@@ -73,6 +79,7 @@
       const removed = before.filter((k) => !now.includes(k));
       const added = now.filter((k) => !before.includes(k));
       if (removed.length + added.length !== 1) return; // changement de masse : pas d'animation
+      if ((added[0] ?? removed[0]) === app.movedTab) return; // onglet passé d'une zone à l'autre
       if (added.length) {
         const k = added[0];
         entering = [...entering, k];
@@ -114,7 +121,53 @@
   const EASE = "cubic-bezier(0.2, 0.8, 0.2, 1)";
   /** Onglet déplacé par un glisser : sa pose est animée par `drop`, pas par le FLIP générique. */
   let dropped: string | null = null;
+
+  // Zones mesurées au dernier déplacement (identifiants, dans l'ordre de la rangée).
+  let zoneIds: string[] = [];
+  /** Géométrie des zones pour le mode détaché (positions de mise en page des onglets). */
+  function measureZones(): { zones: ZoneGeom[]; source: number; rowWidth: number; view: Box } | null {
+    const els = [...document.querySelectorAll<HTMLElement>(".zone[data-group]")];
+    if (!els.length) return null;
+    zoneIds = els.map((z) => z.dataset.group ?? "");
+    const zones = els.map((z): ZoneGeom => {
+      const zr = z.getBoundingClientRect();
+      const head = z.querySelector<HTMLElement>(".titlebar");
+      const hr = head?.getBoundingClientRect() ?? zr;
+      const b = z.querySelector<HTMLElement>("[data-testid='tabbar']");
+      const br = b?.getBoundingClientRect();
+      const mids = b && br ? [...b.querySelectorAll<HTMLElement>(":scope > .tab[data-key]")].map((t) => br.left + t.offsetLeft - b.scrollLeft + t.offsetWidth / 2) : [];
+      return { zone: { left: zr.left, right: zr.right, top: zr.top, bottom: zr.bottom }, bar: { left: hr.left, right: hr.right, top: hr.top, bottom: hr.bottom }, mids };
+    });
+    // Partie visible de la rangée (elle défile si les zones ne tiennent pas) ;
+    // largeur disponible comptée panneau latéral replié (app.rowRoom).
+    const vr = (els[0].parentElement ?? els[0]).getBoundingClientRect();
+    return { zones, source: zoneIds.indexOf(group.id), rowWidth: app.rowRoom(), view: { left: vr.left, right: vr.right, top: vr.top, bottom: vr.bottom } };
+  }
+  const samePreview = (a: DropPreview | null, b: DropPreview | null): boolean =>
+    a === b || (!!a && !!b && a.tabId === b.tabId && a.width === b.width && JSON.stringify(a.target) === JSON.stringify(b.target));
+  /** Cible du contrôleur (index de zone) en cible de l'app (identifiant de zone). */
+  function byId(t: SplitTarget): DropTarget | { kind: "refuse"; groupId: string } {
+    const groupId = zoneIds[t.group] ?? "";
+    if (t.kind === "bar") return { kind: "bar", groupId, index: t.index };
+    if (t.kind === "edge") return { kind: "edge", groupId, side: t.side };
+    if (t.kind === "center") return { kind: "center", groupId };
+    return { kind: "refuse", groupId };
+  }
+
   const drag = new TabDrag({
+    out: {
+      zones: measureZones,
+      row: () => bar?.closest<HTMLElement>(".zone")?.parentElement ?? null,
+      preview: (t, detached, step) => {
+        const next = detached && drag.dragId ? { tabId: drag.dragId, width: step, target: t ? byId(t) : null } : null;
+        // Réaffecté seulement si la cible change (pas de mise à jour à chaque déplacement du pointeur).
+        if (!samePreview(app.dropPreview, next)) app.dropPreview = next;
+      },
+      drop: (id, t) => {
+        const target = byId(t);
+        if (target.kind !== "refuse") app.dropTab(id, target);
+      },
+    },
     bar: () => bar,
     tabEls: () => (bar ? [...bar.querySelectorAll<HTMLElement>(":scope > .tab[data-key]")] : []),
     ids: () => group.tabs.map((t) => t.id),
@@ -169,10 +222,28 @@
     });
   });
 
+  /** Onglet venu d'une autre zone au-dessus de cette barre : les onglets à partir de `index` s'écartent. */
+  const incoming = $derived.by(() => {
+    const p = app.dropPreview;
+    return p && p.target?.kind === "bar" && p.target.groupId === group.id ? { index: p.target.index, width: p.width } : null;
+  });
+  const inShift = (i: number): number => (incoming && i >= incoming.index ? incoming.width : 0);
+  /** Décalage total d'un onglet : glisser dans la barre, ou onglet venu d'ailleurs. */
+  const shiftAt = (i: number): number => drag.shift(i) + inShift(i);
+
   /** Appui sur un onglet : début possible d'un glisser (pas depuis la croix de fermeture). */
   function tabDown(e: PointerEvent, id: string) {
     if ((e.target as Element | null)?.closest?.(".x")) return;
     drag.down(e, id);
+  }
+
+  // --- Menu contextuel d'un onglet -------------------------------------------------
+  let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+
+  function tabMenu(e: MouseEvent, i: number) {
+    if (drag.active) return;
+    e.preventDefault();
+    menu = { x: e.clientX, y: e.clientY, items: app.tabMenuItems(i, group.id) };
   }
 
   // --- Indicateur glissant et défilement -----------------------------------------
@@ -190,11 +261,15 @@
     // Première apparition, recalage (redimensionnement) ou animations coupées : sans glisser.
     // Onglet actif tenu : le fond le suit sans retard.
     const held = drag.active && drag.from === group.active;
-    snap ||= !indInit || ind.style.opacity === "0" || motionReduced() || held;
+    if (held && drag.detached) {
+      ind.style.opacity = "0"; // onglet actif parti en pilule
+      return;
+    }
+    snap ||= !indInit || ind.style.opacity === "0" || motionReduced() || (held && !drag.detached);
     if (snap) ind.style.transition = "none";
     ind.style.width = `${a.offsetWidth}px`;
     ind.style.height = `${a.offsetHeight}px`;
-    ind.style.transform = `translate(${a.offsetLeft + drag.shift(group.active)}px, ${a.offsetTop}px)`;
+    ind.style.transform = `translate(${a.offsetLeft + shiftAt(group.active)}px, ${a.offsetTop}px)`;
     ind.style.opacity = "1";
     if (snap) {
       void ind.offsetWidth;
@@ -233,6 +308,8 @@
     void drag.dx;
     void drag.to;
     void drag.returning;
+    void drag.detached;
+    void incoming;
     untrack(() => syncInd());
   });
 
@@ -277,19 +354,22 @@
         {:else}
           {@const i = it.index}
           {@const active = i === group.active}
-          {@const dx = drag.shift(i)}
+          {@const dx = shiftAt(i)}
+          {@const held = drag.active && drag.from === i}
           <div
             class="tab"
             class:active
             class:in={entering.includes(it.key)}
-            class:held={drag.active && drag.from === i}
-            class:moving={(drag.active || drag.returning) && !(drag.active && drag.from === i)}
+            class:held
+            class:gone={held && drag.detached}
+            class:moving={(drag.active || drag.returning || app.dropPreview !== null) && !(held && !drag.detached)}
             style:transform={dx ? `translateX(${dx}px)` : undefined}
             role="presentation"
             data-key={it.key}
             data-tauri-drag-region="false"
             onpointerdown={(e) => tabDown(e, it.key)}
             onauxclick={(e) => e.button === 1 && app.closeTab(i, group.id)}
+            oncontextmenu={(e) => tabMenu(e, i)}
           >
             <button type="button" role="tab" aria-selected={active} class="u lbl" title={m?.title} onclick={() => app.activateTab(i, group.id)}>
               <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} pageId={it.pageId} /></span>
@@ -308,6 +388,17 @@
   <div class="drag" aria-hidden="true"></div>
   {#if caps}<div class="capspace" aria-hidden="true"></div>{/if}
 </header>
+
+{#if drag.detached && drag.dragId}
+  <!-- Onglet sorti de la barre : pilule qui suit le pointeur (vue scindée). -->
+  {@const t = group.tabs.find((x) => x.id === drag.dragId)}
+  {@const m = t ? app.shownMeta(t.pageId) : undefined}
+  <div class="pill" class:refuse={drag.target?.kind === "refuse"} aria-hidden="true" data-testid="tab-drag-pill" style:left="{drag.px}px" style:top="{drag.py}px">
+    <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} pageId={t?.pageId} /></span>
+    <span class="ell">{m?.title ?? "…"}</span>
+  </div>
+{/if}
+{#if menu}<ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => (menu = null)} />{/if}
 
 <style>
   .titlebar {
@@ -398,6 +489,34 @@
   }
   .tab.held {
     z-index: 2;
+  }
+  /* Onglet parti en pilule (mode détaché) : sa place se referme (les suivants avancent). */
+  .tab.gone {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .pill {
+    position: fixed;
+    z-index: 70;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 240px;
+    min-height: 36px;
+    padding: 0 14px 0 12px;
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: var(--shadow-pop);
+    color: var(--text);
+    font-weight: 600;
+    white-space: nowrap;
+    opacity: 0.95;
+    transition: opacity 0.15s;
+  }
+  .pill.refuse {
+    opacity: 0.6;
   }
   .tab.held:not(.active) {
     background: rgba(255, 255, 255, 0.55);

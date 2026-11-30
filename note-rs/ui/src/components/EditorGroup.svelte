@@ -160,6 +160,16 @@
     });
   });
 
+  // Onglet glissé hors de sa barre au-dessus de cette zone (app.dropPreview) :
+  // aperçu fantôme de la colonne à venir (moitié gauche ou droite : elle prendra
+  // la moitié de la zone), ou de la zone entière qui recevra l'onglet (centre).
+  const ghost = $derived.by((): "left" | "right" | "center" | null => {
+    const t = app.dropPreview?.target;
+    if (!t || t.groupId !== group.id) return null;
+    if (t.kind === "edge") return t.side;
+    return t.kind === "center" ? "center" : null;
+  });
+
   /** Zone touchée (focus, appui) : elle devient la zone active. */
   const take = () => app.focusGroup(index);
 </script>
@@ -179,6 +189,7 @@
   onpointerdowncapture={take}
 >
   <TabBar {group} {caps} />
+  {#if ghost}<div class="dropghost {ghost}" aria-hidden="true" data-testid="drop-ghost" data-side={ghost}></div>{/if}
   <div class="cols" bind:this={colsEl}>
     <!-- Clé : onglet + page + colonne. Une même page à la même colonne de deux
          onglets donne deux panneaux distincts (curseur, défilement et
@@ -214,6 +225,7 @@
 
 <style>
   .zone {
+    position: relative;
     flex: 1 1 0;
     min-width: 0;
     min-height: 0;
@@ -231,6 +243,36 @@
   }
   .zone.focused {
     outline-color: var(--accent-line);
+  }
+  /* Aperçu fantôme du dépôt d'un onglet (au-dessus des panneaux, sans capter le pointeur). */
+  .dropghost {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 5;
+    pointer-events: none;
+    border-radius: 14px;
+    border: 2px dashed var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    animation: ghostIn 0.14s ease-out;
+  }
+  .dropghost.left {
+    left: 0;
+    width: 50%;
+  }
+  .dropghost.right {
+    right: 0;
+    width: 50%;
+  }
+  .dropghost.center {
+    left: 0;
+    right: 0;
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
+  }
+  @keyframes ghostIn {
+    from {
+      opacity: 0;
+    }
   }
   .cols {
     flex: 1;

@@ -260,6 +260,25 @@ export function moveTab(l: Layout, fromGroup: number, from: number, toGroup: num
   return next.groups[fromGroup].tabs.length === 0 ? dropGroup(next, fromGroup) : next;
 }
 
+/** L'onglet `source` est déplacé et c'est le seul de sa zone (elle se fermera). */
+export function freesGroup(l: Layout, source: SplitSource): boolean {
+  return source.group !== undefined && l.groups[source.group]?.tabs.length === 1;
+}
+
+/**
+ * Largeur (px) disponible pour la rangée de zones si le panneau latéral est
+ * replié en dos (il se replie d'abord quand les zones ne tiennent pas) :
+ * contenu de la fenêtre, moins le dos et l'espace qui le suit, moins les marges
+ * et la marge intérieure de la rangée. `Infinity` si la fenêtre n'est pas mesurée.
+ */
+export function rowRoom(p: { shellInner: number; spine: number; gap: number; marginX: number; paddingX: number }): number {
+  if (!(p.shellInner > 0)) return Infinity;
+  return p.shellInner - p.spine - p.gap - p.marginX - p.paddingX;
+}
+
+/** Une zone de plus (`n` → `n + 1`) tiendrait-elle à MIN_ZONE_PX dans `room` px ? */
+export const fitsAnother = (n: number, room: number): boolean => zonesNeed(n + 1) <= room;
+
 /** Onglet à placer dans une nouvelle zone : déplacé (`group`, `index`) ou nouveau sur une page. */
 export type SplitSource = { group: number; index: number } | (TabState & { group?: undefined });
 
@@ -269,12 +288,13 @@ export type SplitSource = { group: number; index: number } | (TabState & { group
  * nouvel onglet sur une page (« nouvelle colonne », doublon permis). La
  * nouvelle zone prend la moitié de la part de `target` (au moins
  * `MIN_GROUP_SIZE`, parts ramenées à une somme de 1) et devient active.
- * Sans effet au-delà de `MAX_GROUPS` zones, ou pour déplacer le seul onglet
- * d'une zone à côté d'elle-même.
+ * Sans effet au-delà de `MAX_GROUPS` zones (le seul onglet d'une zone déplacé
+ * ne compte pas : sa zone se ferme), ou pour déplacer le seul onglet d'une zone
+ * à côté d'elle-même.
  */
 export function split(l: Layout, source: SplitSource, target: number, side: "left" | "right"): Layout {
   const tg = l.groups[target];
-  if (!tg || l.groups.length >= MAX_GROUPS) return l;
+  if (!tg || l.groups.length - (freesGroup(l, source) ? 1 : 0) >= MAX_GROUPS) return l;
   let tab: Tab;
   let next = l;
   if (source.group !== undefined) {

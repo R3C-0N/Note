@@ -28,6 +28,9 @@ import {
   resize,
   singleGroup,
   split,
+  rowRoom,
+  fitsAnother,
+  zonesNeed,
   toSession,
   type Layout,
 } from "../layout";
@@ -263,6 +266,22 @@ describe("zones : scinder, redimensionner", () => {
     const full = layout(Array.from({ length: MAX_GROUPS }, (_, i) => [`p${i}`]));
     expect(split(full, { pageId: "z", panes: [] }, 0, "right")).toBe(full);
     expect(split(one, { group: 0, index: 3 }, 0, "right")).toBe(one);
+  });
+
+  it("split avec MAX_GROUPS zones : permis pour le seul onglet d'une zone (elle se ferme, le total reste MAX_GROUPS)", () => {
+    const full = layout(Array.from({ length: MAX_GROUPS }, (_, i) => (i === 0 ? ["a", "b"] : [`p${i}`])));
+    expect(split(full, { group: 0, index: 0 }, 3, "right")).toBe(full);
+    const r = split(full, { group: 2, index: 0 }, 5, "left");
+    expect(r.groups).toHaveLength(MAX_GROUPS);
+    expect(pages(r)).toEqual([["a", "b"], ["p1"], ["p3"], ["p4"], ["p2"], ["p5"], ["p6"], ["p7"]]);
+    expect(r.focused).toBe(4);
+  });
+
+  it("rowRoom / fitsAnother : largeur des zones, panneau latéral replié", () => {
+    expect(rowRoom({ shellInner: 1000, spine: 52, gap: 8, marginX: -6, paddingX: 6 })).toBe(940);
+    expect(rowRoom({ shellInner: 0, spine: 52, gap: 8, marginX: 0, paddingX: 0 })).toBe(Infinity);
+    expect(fitsAnother(1, zonesNeed(2))).toBe(true);
+    expect(fitsAnother(1, zonesNeed(2) - 1)).toBe(false);
   });
 
   it("resize : déplace la frontière, chaque zone gardant sa part minimale", () => {
