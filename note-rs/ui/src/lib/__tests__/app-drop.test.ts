@@ -1,5 +1,5 @@
 // AppState.applyDrop / move : commandes du backend simulées (aucune app, aucun IPC).
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TreeNode } from "$bindings";
 
 const calls = vi.hoisted(() => ({
@@ -46,6 +46,12 @@ async function fresh() {
   app.dropping = false;
   return app;
 }
+
+// Premier chargement de l'app : plus d'une seconde, au-delà des 5 s du délai
+// d'un test quand toute la suite tourne en parallèle. Fait une fois, hors délai.
+beforeAll(async () => {
+  await import("../app.svelte");
+}, 60_000);
 
 describe("applyDrop", () => {
   beforeEach(() => vi.restoreAllMocks());

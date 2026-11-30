@@ -702,6 +702,8 @@
   // Fichiers de l'Explorateur déposés sur l'éditeur (zone `data-file-drop="editor"`) :
   // copiés à côté du `.md` (`app.attachDropped`, qui transmet les fichiers pendant
   // l'événement), liens insérés à la position du dépôt suivie pendant la copie.
+  // En copie, avec leurs jetons : Ctrl+Z / Ctrl+Y passent par les mêmes rappels
+  // que le collage (`pasteOptions`) ; jetons relâchés si l'insertion échoue.
   const editorReadOnly = (ed: MarkdownEditor) => app.switching || ed.view.state.readOnly;
 
   function fileDragOver(e: DragEvent) {
@@ -720,11 +722,12 @@
         readOnly: () => editorReadOnly(ed),
         dropPos: (ev) => ed.dropPos(ev),
         trackPos: (pos) => ed.trackPos(pos),
-        insertLinks: (at, links) => ed.insertLinks(at, links),
+        insertLinks: (at, links, tokens) => ed.insertLinks(at, links, tokens),
       },
       { clientX: e.clientX, clientY: e.clientY, shiftKey: e.shiftKey, files: e.dataTransfer?.files },
       {
         attach: (id, files, mode) => app.attachDropped(id, files, mode),
+        release: (tokens) => app.releasePasteTokens(W, tokens),
         toast: (kind, text) => app.toast(kind, text),
         copy: copyToClipboard,
       },

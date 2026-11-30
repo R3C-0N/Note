@@ -1424,6 +1424,9 @@ async function scenario(child) {
 async function importScenarios(step, ids) {
   const src = (...p) => path.join(SRC, ...p);
   const ws1 = (...p) => path.join(WS1, ...p);
+  /** Entrées de `.note/paste-undo` (dossiers de jetons, marqueurs) ; mises de côté comptées par différence. */
+  const stashList = () => (fs.existsSync(ws1(".note", "paste-undo")) ? fs.readdirSync(ws1(".note", "paste-undo")) : []);
+  const stashedSince = (before) => stashList().some((n) => !before.includes(n));
   const W = ids.W;
   const visible = (t) => `!!${treeRow(t)}`;
   const toasts = () => ev(`[...document.querySelectorAll('[role="status"]')].map((t) => t.textContent.trim())`);
@@ -1455,6 +1458,7 @@ async function importScenarios(step, ids) {
   fs.writeFileSync(src("~$x.docx"), "verrou Office");
   fs.writeFileSync(src("photo.png"), png(40, 30, [220, 40, 40]));
   fs.writeFileSync(src("notes.txt"), "notes jointes\n");
+  fs.writeFileSync(src("lien-seul.txt"), "déposé avec Maj sur l'éditeur\n");
   fs.writeFileSync(src("schema.png"), png(64, 48, [40, 90, 220]));
 
   // Garde : un clic sur une ligne de pièce jointe ne doit jamais arriver (il l'ouvrirait).
@@ -1586,7 +1590,11 @@ async function importScenarios(step, ids) {
     const r = document.createRange(); r.selectNodeContents(l); const b = r.getBoundingClientRect(), lr = l.getBoundingClientRect();
     return { x: Math.min(b.right + 30, lr.right - 4), y: (lr.top + lr.bottom) / 2 }; })()`);
 
-  await step("éditeur : « photo.png » + « notes.txt » déposés au bout de « Ligne deux » ⇒ copiés dans le dossier de la page, liens ![…](<…>) / […](<…>) insérés sous cette ligne ; un Ctrl+Z retire tout (fichier .md = original)", async () => {
+  // Lot L6 (décisions du 27/11/2026, section 8) : un dépôt en COPIE se comporte comme
+  // un collage : Ctrl+Z retire les liens ET met les fichiers de côté
+  // (.note/paste-undo), Ctrl+Y les remet. L'étape finit liens et fichiers remis
+  // (« photo.png » sert ensuite au protocole noteatt).
+  await step("éditeur : « photo.png » + « notes.txt » déposés (copie) au bout de « Ligne deux » ⇒ copiés dans le dossier de la page, liens ![…](<…>) / […](<…>) insérés sous cette ligne ; Ctrl+Z ⇒ liens retirés (.md = original) ET fichiers mis de côté ; Ctrl+Y ⇒ fichiers (mêmes octets) et liens remis", async () => {
     await closeToasts();
     await click(`document.querySelector('.row[data-node="Galerie"] .name')`);
     await waitFor(`document.querySelector(${J(GAL + " .cm-content")})?.textContent.includes("Ligne deux")`);
@@ -1599,14 +1607,46 @@ async function importScenarios(step, ids) {
     const inserted = await waitDisk(() => lf(body(galFile).body) === want, 8000);
     const files = sameBytes(src("photo.png"), ws1("photo.png")) && sameBytes(src("notes.txt"), ws1("notes.txt"));
     const afterDrop = body(galFile).body;
+    const stash0 = stashList(); // relatif : un reste d'une étape précédente ne compte pas
     await ev(`document.querySelector(${J(GAL + " .cm-content")}).focus()`);
     await key("z", CTRL);
     const undone = await waitDisk(() => body(galFile).body === before, 6000);
     const editor = await ev(`document.querySelector(${J(GAL + " .cm-content")}).textContent`);
+    const setAside = await waitDisk(() => !fs.existsSync(ws1("photo.png")) && !fs.existsSync(ws1("notes.txt")), 6000);
+    const stashed = stashedSince(stash0);
+    await key("y", CTRL);
+    const back = await waitDisk(() => sameBytes(src("photo.png"), ws1("photo.png")) && sameBytes(src("notes.txt"), ws1("notes.txt")) && lf(body(galFile).body) === want, 6000);
+    await sleep(1200);
+    const stable = fs.existsSync(ws1("photo.png")) && fs.existsSync(ws1("notes.txt")) && lf(body(galFile).body) === want;
     await ev(`document.activeElement && document.activeElement.blur()`);
     return {
-      ok: !!inserted && files && !!undone && !editor.includes("photo.png") && !editor.includes("notes.txt"),
-      detail: { afterDrop: lf(afterDrop), files, undoneExact: !!undone, editor: editor.slice(0, 80), toasts: await toasts() },
+      ok: !!inserted && files && !!undone && !editor.includes("photo.png") && !editor.includes("notes.txt") && !!setAside && stashed && !!back && stable,
+      detail: { afterDrop: lf(afterDrop), files, undoneExact: !!undone, editor: editor.slice(0, 80), setAside: !!setAside, stashed, back: !!back, stable, toasts: await toasts() },
+    };
+  });
+
+  // Lot L6 : dépôt avec Maj (déplacement) sur l'éditeur : aucun jeton, Ctrl+Z ne retire
+  // que le lien ; le fichier déplacé reste dans le dossier de la page.
+  await step("éditeur : « lien-seul.txt » déposé avec Maj (déplacement) au bout de « Ligne trois » ⇒ source déplacée, lien inséré ; Ctrl+Z ⇒ lien retiré, fichier GARDÉ (pas mis de côté)", async () => {
+    await closeToasts();
+    const before = body(galFile).body;
+    const stash = () => stashList().sort().join("|");
+    const stash0 = stash();
+    const p = await lineEnd("Ligne trois");
+    if (!p) throw new Error("ligne « Ligne trois » introuvable");
+    await dropFiles(p, [src("lien-seul.txt")], { modifiers: 8 });
+    const linked = await waitDisk(() => lf(body(galFile).body).includes("[lien-seul.txt](<lien-seul.txt>)"), 8000);
+    const moved = fs.existsSync(ws1("lien-seul.txt")) && !fs.existsSync(src("lien-seul.txt"));
+    await ev(`document.querySelector(${J(GAL + " .cm-content")}).focus()`);
+    await key("z", CTRL);
+    const undone = await waitDisk(() => body(galFile).body === before, 6000);
+    await sleep(1500); // un undoPaste éventuel aurait le temps de passer
+    const kept = fs.existsSync(ws1("lien-seul.txt"));
+    const noStash = stash() === stash0;
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    return {
+      ok: !!linked && moved && !!undone && kept && noStash,
+      detail: { linked: !!linked, moved, undone: !!undone, kept, noStash, toasts: await toasts() },
     };
   });
 
@@ -1677,11 +1717,12 @@ async function importScenarios(step, ids) {
     const created = await waitDisk(() => { const n = pasted().filter((x) => !already.includes(x)); return n.length === 1 ? n[0] : null; }, 8000);
     const linked = created && (await waitDisk(() => lf(body(galFile).body).includes(`![${created}](<${created}>)`), 8000));
     const bytesOk = !!created && fs.readFileSync(ws1(created)).equals(png(32, 24, [200, 40, 40]));
+    const stash0 = stashList(); // relatif : les dépôts précédents ont pu laisser des entrées
     await ev(`document.querySelector(${J(GAL + " .cm-content")}).focus()`);
     await key("z", CTRL);
     const undone = await waitDisk(() => body(galFile).body === before, 6000);
     const setAside = !!created && (await waitDisk(() => !fs.existsSync(ws1(created)), 6000));
-    const stashed = fs.existsSync(ws1(".note", "paste-undo")) && fs.readdirSync(ws1(".note", "paste-undo")).length > 0;
+    const stashed = stashedSince(stash0);
     await key("y", CTRL);
     const back = !!created && (await waitDisk(() => fs.existsSync(ws1(created)) && lf(body(galFile).body).includes(`![${created}](<${created}>)`), 6000));
     // Ctrl+Z puis Ctrl+Y rapprochés (Mod-y : historyKeymap de CodeMirror) : opérations du

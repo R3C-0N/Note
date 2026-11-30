@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
 // Lot 4b : import de fichiers déposés depuis l'Explorateur, branché sur l'arbre
 // (`app.importDropped`) et sur l'éditeur (`app.attachDropped` + `dropOnEditor`).
+// Lot L6 : dépôt sur l'éditeur aligné sur le collage (jetons d'annulation en
+// copie, Ctrl+Z ⇒ undoPaste, Ctrl+Y ⇒ redoPaste ; aucun jeton en déplacement ;
+// jetons relâchés si l'insertion échoue ; aucun dépôt orphelin).
 // Commandes du backend simulées (aucune app, aucun IPC) ; pont WebView2 simulé.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { redo, undo } from "@codemirror/commands";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttachReport, ImportProgress, ImportReport, TreeNode } from "$bindings";
-import { MarkdownEditor } from "../markdown/editor";
+import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
 import { type EditorDropTarget, PAGE_CHANGED, READ_ONLY_REFUSAL, dropOnEditor } from "../editorDrop";
 import { applyProgress, jobLabel, jobPercent, newJob } from "../importJobs";
 
@@ -25,10 +29,17 @@ function deferred<T>() {
 }
 
 const calls = vi.hoisted(() => ({
+  /** Ordre des appels (flushAll, cancelImport, attachFiles, undoPaste…). */
+  log: [] as string[],
   importFiles: [] as unknown[][],
   attachFiles: [] as unknown[][],
   cancelImport: [] as unknown[][],
+  undoPaste: [] as unknown[][],
+  redoPaste: [] as unknown[][],
+  releasePastes: [] as unknown[][],
   getTree: 0,
+  /** Réponse de `cancelImport` (`true` : un import de ce dropId est déjà en cours). */
+  cancelRes: false,
   /** Réponses en attente, dans l'ordre des appels. */
   pending: [] as { resolve: (v: unknown) => void }[],
 }));
@@ -49,8 +60,11 @@ vi.mock("../api", async (importOriginal) => {
       recent: () => ok([]),
       setSession: () => ok(null),
       importFiles: (...a: unknown[]) => (calls.importFiles.push(a), later()),
-      attachFiles: (...a: unknown[]) => (calls.attachFiles.push(a), later()),
-      cancelImport: (...a: unknown[]) => (calls.cancelImport.push(a), ok(true)),
+      attachFiles: (...a: unknown[]) => (calls.log.push("attachFiles"), calls.attachFiles.push(a), later()),
+      cancelImport: (...a: unknown[]) => (calls.log.push("cancelImport"), calls.cancelImport.push(a), ok(calls.cancelRes)),
+      undoPaste: (...a: unknown[]) => (calls.log.push("undoPaste"), calls.undoPaste.push(a), ok({ done: a[1], kept: [] })),
+      redoPaste: (...a: unknown[]) => (calls.log.push("redoPaste"), calls.redoPaste.push(a), ok({ done: a[1], kept: [] })),
+      releasePastes: (...a: unknown[]) => (calls.log.push("releasePastes"), calls.releasePastes.push(a), ok(null)),
     },
   };
 });
@@ -81,14 +95,26 @@ async function fresh() {
   app.imports = [];
   app.switching = false;
   app.dropping = false;
+  calls.log = [];
   calls.importFiles = [];
   calls.attachFiles = [];
   calls.cancelImport = [];
+  calls.undoPaste = [];
+  calls.redoPaste = [];
+  calls.releasePastes = [];
   calls.getTree = 0;
+  calls.cancelRes = true; // import de l'arbre en cours (tests d'annulation)
   calls.pending = [];
-  vi.spyOn(app, "flushAll").mockResolvedValue(true);
+  vi.spyOn(app, "flushAll").mockImplementation(async () => (calls.log.push("flushAll"), true));
   return app;
 }
+
+// Premier chargement de l'app (et de CodeMirror) : plus d'une seconde, et
+// au-delà des 5 s du délai d'un test quand toute la suite tourne en parallèle.
+// Fait une fois, hors du délai des tests (les `import()` suivants sont en cache).
+beforeAll(async () => {
+  await import("../app.svelte");
+}, 60_000);
 
 /** Résout la plus ancienne commande en attente. */
 async function answer<T>(data: T) {
@@ -310,7 +336,7 @@ describe("importJobs", () => {
 
 const editors: MarkdownEditor[] = [];
 
-function makeEditor(doc: string) {
+function makeEditor(doc: string, extra: Partial<EditorOptions> = {}) {
   const parent = document.body.appendChild(document.createElement("div"));
   const ed = new MarkdownEditor(parent, {
     doc,
@@ -322,6 +348,7 @@ function makeEditor(doc: string) {
     onOpenLink: () => {},
     onSelection: () => {},
     onCommentClick: () => {},
+    ...extra,
   });
   editors.push(ed);
   return ed;
@@ -349,10 +376,13 @@ function targetFor(ed: MarkdownEditor, state: { page: string | null; ro: boolean
         },
       };
     },
-    insertLinks: (at, links) => ed.insertLinks(at, links),
+    insertLinks: (at, links, tokens) => ed.insertLinks(at, links, tokens),
   };
   return { target, release };
 }
+
+/** Liens d'un import sans jeton (déplacement, ou page / dossier). */
+const linksOnly = (links: string[]) => ({ links, tokens: [] as string[] });
 
 const ev = (f: File[] | null = files("a.png")) => ({ clientX: 10, clientY: 10, shiftKey: false, files: f });
 
@@ -367,11 +397,11 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
     const ed = makeEditor("abc\ndef");
     const state = { page: "P", ro: false, at: 4 }; // début de « def »
     const { target, release } = targetFor(ed, state);
-    const attach = deferred<string[] | null>();
+    const attach = deferred<{ links: string[]; tokens: string[] } | null>();
     const toast = vi.fn();
-    const done = dropOnEditor(target, ev(), { attach: () => attach.promise, toast });
+    const done = dropOnEditor(target, ev(), { attach: () => attach.promise, toast, release: vi.fn() });
     ed.view.dispatch({ changes: { from: 0, insert: "XX" } }); // frappe pendant la copie
-    attach.resolve(["![a](<a.png>)", "[b](<b.pdf>)"]);
+    attach.resolve(linksOnly(["![a](<a.png>)", "[b](<b.pdf>)"]));
     expect(await done).toBe("inserted");
     expect(ed.text).toBe("XXabc\n![a](<a.png>)\n[b](<b.pdf>)\ndef");
     expect(toast).not.toHaveBeenCalled();
@@ -381,13 +411,15 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
   it("position périmée (document remplacé) ⇒ toast « Liens non insérés », liens copiés", async () => {
     const ed = makeEditor("abc");
     const { target, release } = targetFor(ed, { page: "P", ro: false, at: 1 });
-    const attach = deferred<string[] | null>();
+    const attach = deferred<{ links: string[]; tokens: string[] } | null>();
     const toast = vi.fn();
     const copy = vi.fn().mockResolvedValue(true);
-    const done = dropOnEditor(target, ev(), { attach: () => attach.promise, toast, copy });
+    const rel = vi.fn();
+    const done = dropOnEditor(target, ev(), { attach: () => attach.promise, toast, copy, release: rel });
     ed.setText("rechargé depuis le disque");
-    attach.resolve(["[b](<b.pdf>)"]);
+    attach.resolve({ links: ["[b](<b.pdf>)"], tokens: ["tb"] });
     expect(await done).toBe("notInserted");
+    expect(rel).toHaveBeenCalledWith(["tb"]); // fichier gardé : plus rien ne le mettra de côté
     expect(ed.text).toBe("rechargé depuis le disque");
     expect(copy).toHaveBeenCalledWith("[b](<b.pdf>)");
     expect(toast).toHaveBeenCalledWith("warn", `Liens non insérés (${PAGE_CHANGED}, copiés dans le presse-papiers) : [b](<b.pdf>)`);
@@ -398,11 +430,11 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
     const ed = makeEditor("même texte");
     const state = { page: "P" as string | null, ro: false, at: 0 };
     const { target, release } = targetFor(ed, state);
-    const attach = deferred<string[] | null>();
+    const attach = deferred<{ links: string[]; tokens: string[] } | null>();
     const toast = vi.fn();
-    const done = dropOnEditor(target, ev(), { attach: () => attach.promise, toast });
+    const done = dropOnEditor(target, ev(), { attach: () => attach.promise, toast, release: vi.fn() });
     state.page = "Q";
-    attach.resolve(["[[Q]]"]);
+    attach.resolve(linksOnly(["[[Q]]"]));
     expect(await done).toBe("notInserted");
     expect(ed.text).toBe("même texte");
     expect(toast.mock.calls[0][1]).toBe(`Liens non insérés (${PAGE_CHANGED}) : [[Q]]`);
@@ -414,7 +446,7 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
     const { target } = targetFor(ed, { page: "P", ro: true, at: 0 });
     const attach = vi.fn();
     const toast = vi.fn();
-    expect(await dropOnEditor(target, ev(), { attach, toast })).toBe("refused");
+    expect(await dropOnEditor(target, ev(), { attach, toast, release: vi.fn() })).toBe("refused");
     expect(attach).not.toHaveBeenCalled();
     expect(toast).toHaveBeenCalledWith("warn", READ_ONLY_REFUSAL);
   });
@@ -422,7 +454,7 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
   it("import en échec (null) ⇒ rien d'inséré, suivi relâché", async () => {
     const ed = makeEditor("abc");
     const { target, release } = targetFor(ed, { page: "P", ro: false, at: 0 });
-    expect(await dropOnEditor(target, ev(), { attach: async () => null, toast: vi.fn() })).toBe("failed");
+    expect(await dropOnEditor(target, ev(), { attach: async () => null, toast: vi.fn(), release: vi.fn() })).toBe("failed");
     expect(ed.text).toBe("abc");
     expect(release).toHaveBeenCalledTimes(1);
   });
@@ -436,6 +468,7 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
     const done = dropOnEditor(target, { ...ev(files("a.png")), shiftKey: true }, {
       attach: (id, f, mode) => app.attachDropped(id, f, mode),
       toast: (k, t) => app.toast(k, t),
+      release: (t) => app.releasePasteTokens("W", t),
     });
     expect(post).toHaveBeenCalledTimes(1); // synchrone
     const dropId = String(post.mock.calls[0][0]).replace("note-drop:", "");
@@ -449,16 +482,95 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
     expect(app.imports).toEqual([]);
   });
 
-  it("attachDropped : texte non enregistré ⇒ import annulé, attachFiles non appelé", async () => {
+  it("attachDropped : texte non enregistré ⇒ import annulé, dépôt consommé sans import (cancelImport PUIS attachFiles), aucun orphelin", async () => {
+    vi.restoreAllMocks();
+    bridge();
+    const app = await fresh();
+    vi.spyOn(app, "flushAll").mockImplementation(async () => (calls.log.push("flushAll"), false));
+    calls.cancelRes = false; // pré-annulation notée (cas normal côté Rust)
+    for (const mode of ["copy", "move"] as const) {
+      calls.log = [];
+      post.mockClear();
+      const done = app.attachDropped("A", files("a.png"), mode);
+      const dropId = String(post.mock.calls[0][0]).replace("note-drop:", "");
+      await tick();
+      // Pré-annulation enregistrée AVANT la consommation : l'import s'arrête avant le premier élément.
+      expect(calls.log).toEqual(["flushAll", "cancelImport", "attachFiles"]);
+      expect(calls.cancelImport.at(-1)).toEqual(["W", dropId]);
+      expect(calls.attachFiles.at(-1)).toEqual(["W", dropId, "A", mode]);
+      expect(app.imports.map((j) => j.dropId)).toEqual([dropId]); // suivi jusqu'à la consommation
+      await answer({ ...report({ cancelled: true }), links: [], undoTokens: [] } satisfies AttachReport);
+      expect(await done).toBeNull();
+      expect(app.imports).toEqual([]);
+    }
+    expect(app.toasts).toHaveLength(2); // un avertissement par dépôt, rien sur la consommation
+    expect(app.toasts.every((t) => t.kind === "warn" && /^Import annulé/.test(t.text))).toBe(true);
+    expect(calls.releasePastes).toEqual([]);
+  });
+
+  it("attachDropped : texte non enregistré puis consommation en échec ⇒ silencieux (erreur en console), rien d'inséré", async () => {
     vi.restoreAllMocks();
     bridge();
     const app = await fresh();
     vi.spyOn(app, "flushAll").mockResolvedValue(false);
-    expect(await app.attachDropped("A", files("a.png"), "copy")).toBeNull();
+    calls.cancelRes = false;
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const done = app.attachDropped("A", files("a.png"), "copy");
+    await tick();
+    calls.pending.shift()!.resolve({ status: "error", error: { kind: "invalidInput", message: "dépôt inconnu, expiré ou déjà utilisé" } });
+    expect(await done).toBeNull();
+    expect(err).toHaveBeenCalled();
+    expect(app.toasts).toHaveLength(1);
+    expect(app.imports).toEqual([]);
+  });
+
+  it("attachDropped : texte non enregistré, cancelImport rend true (import de ce dropId déjà en cours) ⇒ attachFiles NON appelé, dépôt laissé expirer, journalisé", async () => {
+    vi.restoreAllMocks();
+    bridge();
+    const app = await fresh();
+    vi.spyOn(app, "flushAll").mockImplementation(async () => (calls.log.push("flushAll"), false));
+    calls.cancelRes = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await app.attachDropped("A", files("a.png"), "move")).toBeNull();
+    expect(calls.log).toEqual(["flushAll", "cancelImport"]);
     expect(calls.attachFiles).toEqual([]);
-    expect(app.toasts[0]).toMatchObject({ kind: "warn" });
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/laissé expirer/));
+    expect(app.toasts.map((t) => t.kind)).toEqual(["warn"]);
     expect(app.toasts[0].text).toMatch(/^Import annulé/);
     expect(app.imports).toEqual([]);
+  });
+
+  it("attachDropped : texte non enregistré mais attachFiles importe malgré tout (pré-annulation non prise) ⇒ toast d'information honnête, pas « Import annulé »", async () => {
+    vi.restoreAllMocks();
+    bridge();
+    const app = await fresh();
+    vi.spyOn(app, "flushAll").mockResolvedValue(false);
+    calls.cancelRes = false;
+    const done = app.attachDropped("A", files("a.png", "b.pdf"), "copy");
+    await tick();
+    await answer({
+      ...report({ imported: [{ id: "a", name: "a.png", kind: "attachment", warning: null }, { id: "b", name: "b.pdf", kind: "attachment", warning: null }] }),
+      links: ["![a.png](<a.png>)", "[b.pdf](<b.pdf>)"],
+      undoTokens: ["ta", "tb"],
+    } satisfies AttachReport);
+    expect(await done).toBeNull();
+    expect(app.toasts).toHaveLength(1);
+    expect(app.toasts[0].kind).toBe("info");
+    expect(app.toasts[0].text).toMatch(/^2 éléments importés malgré l'annulation \(des modifications ne sont pas enregistrées/);
+    expect(app.toasts[0].text).not.toMatch(/Import annulé/);
+    expect(calls.releasePastes).toEqual([["W", ["ta", "tb"]]]); // liens non insérés : jetons relâchés
+    expect(calls.getTree).toBe(1);
+  });
+
+  it("attachDropped : déplacement ET bascule en cours ⇒ « un déplacement » prioritaire (ordre d'avant L6)", async () => {
+    vi.restoreAllMocks();
+    bridge();
+    const app = await fresh();
+    app.dropping = true;
+    app.switching = true;
+    expect(await app.attachDropped("A", files("a.png"), "copy")).toBeNull();
+    expect(app.toasts.map((t) => t.text)).toEqual(["Import impossible pendant un déplacement."]);
+    expect(post).not.toHaveBeenCalled();
   });
 
   it("attachDropped : workspace changé pendant l'enregistrement ⇒ toast neutre, attachFiles non appelé", async () => {
@@ -470,7 +582,9 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
       return true;
     });
     expect(await app.attachDropped("A", files("a.png"), "copy")).toBeNull();
+    // Dépôt inconsommable hors de l'espace actif (attach_files refuse avant drops.take) : Rust l'oublie après 60 s.
     expect(calls.attachFiles).toEqual([]);
+    expect(calls.cancelImport).toEqual([]);
     expect(app.toasts).toHaveLength(1);
     expect(app.toasts[0]).toMatchObject({ kind: "info", text: "Import abandonné : l'espace de travail a changé." });
     expect(app.imports).toEqual([]);
@@ -483,5 +597,137 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
     expect(app.flushAll).not.toHaveBeenCalled();
     expect(calls.attachFiles).toEqual([]);
     expect(app.toasts[0].text).toMatch(/^Import impossible/);
+  });
+});
+
+// ------------------------------------------------------------------ L6 : annulation d'un dépôt
+
+/** Éditeur branché comme `PagePane` : dépôt (`dropOnEditor` + `attachDropped`) et rappels d'historique du collage. */
+async function wired(doc: string) {
+  const app = await fresh();
+  let ed!: MarkdownEditor;
+  ed = makeEditor(doc, {
+    onPasteUndo: (rec) => queueMicrotask(() => void app.undoPasted("W", rec)),
+    onPasteRedo: (rec) => queueMicrotask(() => void app.redoPasted("W", rec, (t) => ed.dropLinks(t))),
+    onReleasePastes: (t) => app.releasePasteTokens("W", t),
+  });
+  const state = { page: "A" as string | null, ro: false, at: doc.length };
+  const { target } = targetFor(ed, state);
+  const drop = (names: string[], shiftKey = false) =>
+    dropOnEditor(target, { clientX: 1, clientY: 1, shiftKey, files: files(...names) }, {
+      attach: (id, f, mode) => app.attachDropped(id, f, mode),
+      toast: (k, t) => app.toast(k, t),
+      release: (t) => app.releasePasteTokens("W", t),
+    });
+  return { app, ed, state, drop };
+}
+
+const attached = (links: string[], undoTokens: string[]): AttachReport => ({
+  imported: links.map((l, i) => ({ id: `i${i}`, name: l, kind: "attachment" as const, warning: null })),
+  failed: [],
+  cancelled: false,
+  links,
+  undoTokens,
+});
+
+describe("dépôt sur l'éditeur aligné sur le collage (L6)", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    bridge();
+  });
+  afterEach(() => {
+    editors.splice(0).forEach((e) => e.destroy());
+    document.body.innerHTML = "";
+    delete (globalThis as { chrome?: unknown }).chrome;
+  });
+
+  it("copie : liens insérés AVEC les jetons ; Ctrl+Z ⇒ flushAll PUIS undoPaste(W, jetons) ; Ctrl+Y ⇒ redoPaste, liens remis", async () => {
+    const { ed, drop } = await wired("x");
+    const done = drop(["a.png", "b.pdf"]);
+    await tick();
+    expect(calls.attachFiles.at(-1)?.[3]).toBe("copy");
+    await answer(attached(["![a.png](<a.png>)", "[b.pdf](<b.pdf>)"], ["ta", "tb"]));
+    expect(await done).toBe("inserted");
+    expect(ed.lfText).toBe("x\n![a.png](<a.png>)\n[b.pdf](<b.pdf>)");
+    expect(ed.pasteTokens()).toEqual(["ta", "tb"]);
+    calls.log = [];
+    expect(undo(ed.view)).toBe(true);
+    for (let i = 0; i < 4; i++) await tick();
+    expect(ed.lfText).toBe("x");
+    expect(calls.log).toEqual(["flushAll", "undoPaste"]);
+    expect(calls.undoPaste).toEqual([["W", ["ta", "tb"]]]);
+    expect(redo(ed.view)).toBe(true);
+    for (let i = 0; i < 4; i++) await tick();
+    expect(calls.redoPaste).toEqual([["W", ["ta", "tb"]]]);
+    expect(ed.lfText).toBe("x\n![a.png](<a.png>)\n[b.pdf](<b.pdf>)");
+    expect(calls.releasePastes).toEqual([]);
+  });
+
+  it("Ctrl+Z puis Ctrl+Y rapprochés après un dépôt : undoPaste PUIS redoPaste (même série que le collage)", async () => {
+    const { ed, drop } = await wired("x");
+    const done = drop(["a.png"]);
+    await tick();
+    await answer(attached(["![a.png](<a.png>)"], ["ta"]));
+    expect(await done).toBe("inserted");
+    calls.log = [];
+    undo(ed.view);
+    redo(ed.view);
+    for (let i = 0; i < 6; i++) await tick();
+    expect(calls.log).toEqual(["flushAll", "undoPaste", "redoPaste"]);
+  });
+
+  it("déplacement (Maj) : aucun jeton ; Ctrl+Z ne retire que le lien (ni undoPaste ni flushAll)", async () => {
+    const { ed, drop } = await wired("x");
+    const done = drop(["a.png"], true);
+    await tick();
+    expect(calls.attachFiles.at(-1)?.[3]).toBe("move");
+    await answer(attached(["![a.png](<a.png>)"], []));
+    expect(await done).toBe("inserted");
+    expect(ed.pasteTokens()).toEqual([]);
+    calls.log = [];
+    expect(undo(ed.view)).toBe(true);
+    for (let i = 0; i < 4; i++) await tick();
+    expect(ed.lfText).toBe("x");
+    expect(calls.log).toEqual([]);
+    expect(redo(ed.view)).toBe(true);
+    for (let i = 0; i < 4; i++) await tick();
+    expect(calls.redoPaste).toEqual([]);
+    expect(ed.lfText).toBe("x\n![a.png](<a.png>)");
+  });
+
+  it("déplacement : un jeton rendu malgré tout par Rust est relâché, jamais joint au lien", async () => {
+    const app = await fresh();
+    const done = app.attachDropped("A", files("a.png"), "move");
+    await tick();
+    await answer(attached(["![a.png](<a.png>)"], ["inattendu"]));
+    expect(await done).toEqual({ links: ["![a.png](<a.png>)"], tokens: [] });
+    expect(calls.releasePastes).toEqual([["W", ["inattendu"]]]);
+  });
+
+  it("insertion périmée (texte remplacé pendant la copie) : jetons relâchés (releasePastes), toast « Liens non insérés »", async () => {
+    const { app, ed, drop } = await wired("abc");
+    const done = drop(["a.png"]);
+    await tick();
+    ed.setText("rechargé");
+    await answer(attached(["![a.png](<a.png>)"], ["ta"]));
+    expect(await done).toBe("notInserted");
+    expect(ed.lfText).toBe("rechargé");
+    expect(calls.releasePastes).toEqual([["W", ["ta"]]]);
+    expect(app.toasts.at(-1)).toMatchObject({ kind: "warn" });
+    expect(app.toasts.at(-1)?.text).toMatch(/^Liens non insérés \(la page a changé/);
+  });
+
+  it("page changée ou lecture seule pendant la copie : jetons relâchés, rien d'inséré", async () => {
+    for (const change of ["page", "ro"] as const) {
+      const { ed, state, drop } = await wired("abc");
+      const done = drop(["a.png"]);
+      await tick();
+      if (change === "page") state.page = "B";
+      else state.ro = true;
+      await answer(attached(["![a.png](<a.png>)"], [`t-${change}`]));
+      expect(await done).toBe("notInserted");
+      expect(ed.lfText).toBe("abc");
+      expect(calls.releasePastes).toEqual([["W", [`t-${change}`]]]);
+    }
   });
 });

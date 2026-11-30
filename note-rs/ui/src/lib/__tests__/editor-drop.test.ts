@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 // Éditeur réel sous jsdom : insertion des liens d'un dépôt de fichiers
-// (dropPos / trackPos / insertLinks) et aperçu des images en mode « Riche ».
-import { undo } from "@codemirror/commands";
+// (dropPos / trackPos / insertLinks), cœur commun dépôt / collage
+// (`insertImported`, lot L6) et aperçu des images en mode « Riche ».
+import { redo, undo } from "@codemirror/commands";
 import { EditorState } from "@codemirror/state";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type EditorOptions, MarkdownEditor, dropPos, insertLinks, trackPos } from "../markdown/editor";
+import { type EditorLinkTarget, dropOnEditor, insertImported } from "../editorDrop";
+import { type EditorOptions, MarkdownEditor, type PasteRec, dropPos, insertLinks, trackPos } from "../markdown/editor";
 import { buildRichDecorations } from "../markdown/livePreview";
 
 // jsdom n'a pas la géométrie des Range : CodeMirror mesure le texte dans un
@@ -227,6 +229,88 @@ describe("trackPos / dropPos", () => {
       throw new Error("pas de mise en page");
     });
     expect(dropPos(ed.view, { clientX: 1, clientY: 1 })).toBe(4);
+  });
+});
+
+describe("insertImported (cœur commun dépôt / collage, L6)", () => {
+  function sink(ed: MarkdownEditor, state: { page: string | null; ro: boolean }): EditorLinkTarget {
+    return {
+      currentPageId: () => state.page,
+      readOnly: () => state.ro,
+      insertLinks: (at, links, tokens) => ed.insertLinks(at, links, tokens),
+    };
+  }
+
+  it("inséré : une transaction, jetons joints à l'historique (Ctrl+Z ⇒ onPasteUndo, Ctrl+Y ⇒ onPasteRedo), rien de relâché", () => {
+    const undone: PasteRec[] = [];
+    const redone: PasteRec[] = [];
+    const { ed } = make("ab", { onPasteUndo: (r) => void undone.push(r), onPasteRedo: (r) => void redone.push(r) });
+    const t = ed.trackPos(2);
+    const release = vi.fn();
+    expect(insertImported(sink(ed, { page: "P", ro: false }), "P", t, [L1, L2], ["t1", "t2"], release)).toBe("inserted");
+    t.release();
+    expect(ed.text).toBe(`ab\n${L1}\n${L2}`);
+    expect(ed.pasteTokens()).toEqual(["t1", "t2"]);
+    expect(release).not.toHaveBeenCalled();
+    undo(ed.view);
+    expect(ed.text).toBe("ab");
+    expect(undone.map((r) => r.tokens)).toEqual([["t1", "t2"]]);
+    redo(ed.view);
+    expect(redone.map((r) => r.tokens)).toEqual([["t1", "t2"]]);
+  });
+
+  it("sans jeton (déplacement) : inséré, Ctrl+Z ne prévient pas (lien seul)", () => {
+    const undone: PasteRec[] = [];
+    const { ed } = make("ab", { onPasteUndo: (r) => void undone.push(r) });
+    const t = ed.trackPos(2);
+    expect(insertImported(sink(ed, { page: "P", ro: false }), "P", t, [L1], [], vi.fn())).toBe("inserted");
+    t.release();
+    undo(ed.view);
+    expect(ed.text).toBe("ab");
+    expect(undone).toEqual([]);
+  });
+
+  it("page changée / lecture seule / position périmée : motif rendu, jetons relâchés une fois, document intact", () => {
+    for (const [why, state, stale] of [
+      ["pageChanged", { page: "Q", ro: false }, false],
+      ["pageChanged", { page: null, ro: false }, false],
+      ["readOnly", { page: "P", ro: true }, false],
+      ["stale", { page: "P", ro: false }, true],
+    ] as const) {
+      const { ed } = make("abc");
+      const t = ed.trackPos(1);
+      if (stale) ed.setText("autre");
+      const release = vi.fn();
+      expect(insertImported(sink(ed, { ...state }), "P", t, [L1], ["t1"], release)).toBe(why);
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledWith(["t1"]);
+      expect(ed.pasteTokens()).toEqual([]);
+      t.release();
+    }
+  });
+
+  it("échec sans jeton : rien à relâcher", () => {
+    const { ed } = make("abc");
+    const t = ed.trackPos(1);
+    t.release(); // suivi relâché ⇒ périmé
+    const release = vi.fn();
+    expect(insertImported(sink(ed, { page: "P", ro: false }), "P", t, [L1], [], release)).toBe("stale");
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("dropOnEditor : jetons d'une copie joints à l'insertion ; liens vides avec jetons ⇒ relâchés, « empty »", async () => {
+    const { ed } = make("x");
+    const target = { ...sink(ed, { page: "P", ro: false }), dropPos: () => 1, trackPos: (p: number) => ed.trackPos(p) };
+    const release = vi.fn();
+    const files = [{ name: "a.png" }];
+    const e = { clientX: 0, clientY: 0, shiftKey: false, files };
+    const deps = { attach: async () => ({ links: [L1], tokens: ["t1"] }), toast: vi.fn(), release };
+    expect(await dropOnEditor(target, e, deps)).toBe("inserted");
+    expect(ed.pasteTokens()).toEqual(["t1"]);
+    expect(release).not.toHaveBeenCalled();
+    const empty = { ...deps, attach: async () => ({ links: [], tokens: ["t2"] }) };
+    expect(await dropOnEditor(target, e, empty)).toBe("empty");
+    expect(release).toHaveBeenCalledWith(["t2"]);
   });
 });
 

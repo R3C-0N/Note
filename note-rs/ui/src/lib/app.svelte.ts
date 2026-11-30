@@ -22,6 +22,7 @@ import { type ImportJob, applyProgress, newJob } from "./importJobs";
 import { importReportToast } from "./importReport";
 import { linkedFileName } from "./linkTarget";
 import type { EditorMode, PasteRec, TrackedPos } from "./markdown/editor";
+import { type AttachedLinks, type EditorLinkTarget, insertImported } from "./editorDrop";
 import { pasteTokens } from "./markdown/pasteUndo";
 import { type PastePlan, confirmDownloadText, confirmLargeText, ignoredLines, keptText, nameList, settleUnpathed, splitByPath } from "./editorPaste";
 import { pasteImage } from "./pasteTransport";
@@ -108,16 +109,17 @@ export const PASTE_WS_CHANGED = "Collage interrompu : l'espace de travail a chan
  * Éditeur visé par un collage (`PagePane` le fournit autour de `MarkdownEditor`).
  * `W` et `pageId` : capturés à l'événement.
  */
-export interface PasteTarget {
+export interface PasteTarget extends EditorLinkTarget {
   W: string;
   pageId: string;
-  /** Page affichée MAINTENANT par cet éditeur ; `null` : panneau détruit, éditeur remplacé, espace changé. */
-  currentPageId(): string | null;
-  /** Éditeur en lecture seule. */
-  readOnly(): boolean;
-  /** `insertLinks` de l'éditeur ; `false` : position périmée, lecture seule. */
-  insertLinks(at: TrackedPos, links: readonly string[], tokens: readonly string[]): boolean;
 }
+
+/**
+ * Refus commun au dépôt et au collage dans l'éditeur (`editorImportBlock`),
+ * dans cet ordre : espace de travail changé, page pièce jointe, bascule
+ * d'espace en cours, déplacement interne en cours. Chaque geste a ses textes.
+ */
+export type EditorImportBlock = "wsChanged" | "attachment" | "switching" | "moving";
 
 /** Issue d'un collage (`app.pasteIntoPage`). */
 export type PasteOutcome = "inserted" | "refused" | "empty" | "notInserted" | "aborted";
@@ -1383,28 +1385,56 @@ class AppState {
     }
   }
 
+  /** Refus commun au dépôt et au collage dans l'éditeur de `pageId` de l'espace `W` (voir `EditorImportBlock`). */
+  private editorImportBlock(W: string, pageId: string): EditorImportBlock | null {
+    if (W !== this.W) return "wsChanged";
+    if (this.isAttachment(pageId)) return "attachment";
+    if (this.switching) return "switching";
+    if (this.dropping) return "moving";
+    return null;
+  }
+
   /**
    * Fichiers déposés sur l'éditeur de la page `pageId` : copiés à côté de son
    * `.md` (`attachFiles`), renvoie les liens à insérer (un par élément importé,
-   * dans l'ordre du dépôt), ou `null` (rien d'importé à insérer : erreur déjà
+   * dans l'ordre du dépôt) et, en copie, leurs jetons d'annulation (Ctrl+Z met
+   * les fichiers de côté, comme pour un collage ; en déplacement, aucun : Ctrl+Z
+   * ne retire que le lien) ; ou `null` (rien d'importé à insérer : erreur déjà
    * signalée, ou annulé). Fichiers transmis tout de suite (synchrone) ; puis,
-   * comme `applyDrop`, le texte en cours est enregistré d'abord (`flushAll`) :
-   * s'il reste du non-enregistré, import annulé avec un avertissement.
+   * comme `applyDrop`, le texte en cours est enregistré d'abord (`flushAll` :
+   * un `.md` déposé devient une page sœur, `relink_all` peut s'appliquer) :
+   * s'il reste du non-enregistré, import annulé avec un avertissement et dépôt
+   * consommé sans rien importer (`discardDrop`).
    */
-  async attachDropped(pageId: string, files: DroppedFiles | null | undefined, mode: DropMode): Promise<string[] | null> {
+  async attachDropped(pageId: string, files: DroppedFiles | null | undefined, mode: DropMode): Promise<AttachedLinks | null> {
     const W = this.W;
-    if (!W || this.isAttachment(pageId)) return null;
-    if (this.refuseWhileBusy()) return null;
+    if (!W) return null;
+    const block = this.editorImportBlock(W, pageId);
+    if (block === "attachment") return null;
+    if (block === "switching" || block === "moving") {
+      // Ordre d'avant L6 (`refuseWhileBusy`) : le déplacement prime sur la bascule.
+      this.toast("warn", `Import impossible pendant ${this.dropping ? "un déplacement" : "le changement d'espace de travail"}.`);
+      return null;
+    }
     const dropId = this.postDrop(files);
     if (!dropId) return null;
     this.addJob(newJob(dropId, W, "editor", files!.length));
     try {
       if (!(await this.flushAll())) {
-        this.toast("warn", `Import annulé : des modifications ne sont pas enregistrées (${this.unsavedTitles().join(", ")}). Réglez-les d'abord.`);
+        const unsaved = `des modifications ne sont pas enregistrées (${this.unsavedTitles().join(", ")})`;
+        const imported = await this.discardDrop(W, dropId, pageId, mode);
+        if (imported > 0) {
+          // Ne devrait pas arriver (pré-annulation non prise) : le dire, sans prétendre avoir annulé.
+          this.toast("info", `${imported} ${imported > 1 ? "éléments importés" : "élément importé"} malgré l'annulation (${unsaved}) : liens non insérés, fichiers dans le dossier de la note.`);
+        } else {
+          this.toast("warn", `Import annulé : ${unsaved}. Réglez-les d'abord.`);
+        }
         return null;
       }
       if (this.W !== W) {
-        // bascule pendant l'envoi des brouillons
+        // Bascule pendant l'envoi des brouillons. Le dépôt ne peut plus être
+        // consommé (`attach_files` exige l'espace actif avant `drops.take`) :
+        // Rust l'oublie après `DROP_TTL` (60 s), sans rien importer.
         this.toast("info", "Import abandonné : l'espace de travail a changé.");
         return null;
       }
@@ -1412,12 +1442,52 @@ class AppState {
       this.reportToast(r);
       // Pièces jointes et pages sœurs nouvelles : arbre relu sans retarder l'insertion des liens.
       if (this.W === W) void this.refreshTree();
-      return r.links;
+      // Déplacement : aucun jeton (Rust n'en rend pas ; garde-fou si cela changeait).
+      if (mode === "move") {
+        this.releasePasteTokens(W, r.undoTokens);
+        return { links: r.links, tokens: [] };
+      }
+      return { links: r.links, tokens: r.undoTokens };
     } catch (e) {
       this.handle(e);
       return null;
     } finally {
       this.endJob(dropId);
+    }
+  }
+
+  /**
+   * Dépôt `dropId` déjà transmis à Rust mais abandonné avant l'import (texte
+   * non enregistré) : pré-annulé (`cancelImport` : l'import s'arrête avant le
+   * premier élément) puis consommé par `attachFiles`, qui n'importe rien, ne
+   * supprime aucune source (Maj) et retire le dépôt du registre (`drops.take`)
+   * au lieu de le laisser en attente jusqu'à `DROP_TTL`. Renvoie le nombre
+   * d'éléments importés malgré tout (0 attendu ; l'appelant choisit le toast).
+   *
+   * `cancelImport` rend `false` quand la pré-annulation est notée (cas
+   * normal) ET quand la table des imports est pleine (`MAX_IMPORT_SLOTS`) :
+   * Rust ne permet pas de les distinguer. `true` (un import de ce `dropId` est
+   * déjà en cours) est la seule anomalie visible : le dépôt n'est alors pas
+   * touché, et expire seul. Le cas « table pleine » est couvert par le compte
+   * rendu (`imported` non vide ⇒ toast honnête).
+   */
+  private async discardDrop(W: string, dropId: string, pageId: string, mode: DropMode): Promise<number> {
+    if (this.W !== W) {
+      console.warn(`dépôt ${dropId} abandonné hors de l'espace actif : expire seul (DROP_TTL)`);
+      return 0;
+    }
+    try {
+      if (await call(commands.cancelImport(W, dropId))) {
+        console.warn(`dépôt ${dropId} : import déjà en cours, pré-annulation impossible ; dépôt laissé expirer`);
+        return 0;
+      }
+      const r = await call(commands.attachFiles(W, dropId, pageId, mode));
+      this.releasePasteTokens(W, r.undoTokens);
+      if (r.imported.length && this.W === W) void this.refreshTree();
+      return r.imported.length;
+    } catch (e) {
+      console.error(e);
+      return 0;
     }
   }
 
@@ -1462,10 +1532,11 @@ class AppState {
       if (text) this.toast(kind, text);
       return "refused";
     };
-    if (W !== this.W) return refuse("info", PASTE_WS_CHANGED);
-    if (this.isAttachment(pageId)) return refuse("warn", PASTE_ON_ATTACHMENT);
-    if (this.switching || target.readOnly()) return refuse("warn", PASTE_READ_ONLY);
-    if (this.dropping) return refuse("warn", "Collage impossible pendant un déplacement.");
+    const block = this.editorImportBlock(W, pageId);
+    if (block === "wsChanged") return refuse("info", PASTE_WS_CHANGED);
+    if (block === "attachment") return refuse("warn", PASTE_ON_ATTACHMENT);
+    if (block === "switching" || target.readOnly()) return refuse("warn", PASTE_READ_ONLY);
+    if (block === "moving") return refuse("warn", "Collage impossible pendant un déplacement.");
     // Pendant l'événement : les fichiers ne sont transmissibles que maintenant.
     const split = splitByPath(plan.files, (batch) => {
       const id = newDropId();
@@ -1574,11 +1645,11 @@ class AppState {
       const tokens = parts.flatMap((x) => x.tokens);
       if (links.length) void this.refreshTree();
       if (!links.length) return "empty";
-      const here = target.currentPageId() === pageId && !target.readOnly();
-      if (here && target.insertLinks(at, links, tokens)) return "inserted";
-      this.releasePasteTokens(W, tokens);
+      // Cœur commun avec le dépôt : une insertion, jetons joints, relâchés sinon.
+      const ins = insertImported(target, pageId, at, links, tokens, (t) => this.releasePasteTokens(W, t));
+      if (ins === "inserted") return "inserted";
       failed = true;
-      lines.push(`Liens non insérés (${here ? "le texte a été remplacé entre-temps" : "la page a changé"}) : les fichiers sont dans le dossier de la note.`);
+      lines.push(`Liens non insérés (${ins === "stale" ? "le texte a été remplacé entre-temps" : "la page a changé"}) : les fichiers sont dans le dossier de la note.`);
       return "notInserted";
     } finally {
       at.release(); // idempotent (`trackPos`)
