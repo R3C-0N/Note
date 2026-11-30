@@ -126,14 +126,41 @@ pub struct TabState {
     pub panes: Vec<Uuid>,
 }
 
+/// Zone (groupe d'onglets) de la vue scindée : sa barre d'onglets, son onglet
+/// actif et sa part de la largeur.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TabGroupState {
+    pub tabs: Vec<TabState>,
+    /// Index dans `tabs`.
+    pub active_tab: Option<u32>,
+    /// Part de la largeur des zones (poids flex, borné à [`MIN_GROUP_SIZE`], [`MAX_GROUP_SIZE`]).
+    pub size: Option<f64>,
+}
+
 /// État de session d'un workspace sur cette machine (restitué tel quel,
 /// après filtrage des pages supprimées). Objet complet en entrée comme en sortie.
+///
+/// Vue scindée : les zones sont dans `groups`. `openTabs` / `activeTab` sont un
+/// **miroir hérité** (onglets de toutes les zones à la suite, onglet actif de la
+/// zone active), recalculé depuis `groups` : une version précédente de l'app,
+/// qui ignore `groups`, retrouve ainsi tous les onglets dans une seule barre.
+/// `groups` vide = session d'avant la vue scindée (une zone, faite de `openTabs`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionState {
+    /// Miroir hérité : onglets de toutes les zones, à la suite.
     pub open_tabs: Vec<TabState>,
-    /// Index dans `openTabs`.
+    /// Miroir hérité : index dans `openTabs` de l'onglet actif de la zone active.
     pub active_tab: Option<u32>,
+    /// Zones, de gauche à droite (absent ou vide = ancienne session, voir
+    /// `openTabs`). Omis s'il est vide : une session sans zone garde la forme
+    /// d'avant la vue scindée, en entrée comme en sortie.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<TabGroupState>,
+    /// Index dans `groups` de la zone active (omis s'il est absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_group: Option<u32>,
     /// Surcharge par workspace du réglage global (`null` = suivre le réglage).
     pub sidebar_collapsed: Option<bool>,
     /// Largeur de la barre latérale en px.
@@ -145,56 +172,138 @@ pub struct SessionState {
 
 pub const MIN_SIDEBAR_WIDTH: f64 = 120.0;
 pub const MAX_SIDEBAR_WIDTH: f64 = 1200.0;
+/// Nombre maximal de zones (Ctrl+1…8).
+pub const MAX_GROUPS: usize = 8;
+pub const MIN_GROUP_SIZE: f64 = 0.05;
+pub const MAX_GROUP_SIZE: f64 = 0.95;
+
+/// Index `active` borné à une liste de `n` éléments (`None` si elle est vide).
+fn clamp_index(active: Option<u32>, n: usize) -> Option<u32> {
+    match active {
+        _ if n == 0 => None,
+        Some(i) if (i as usize) < n => Some(i),
+        Some(_) => u32::try_from(n - 1).ok(),
+        None => None,
+    }
+}
+
+/// Garde les éléments qui vérifient `keep`. L'élément actif suit son élément,
+/// ou se replie sur le précédent s'il a disparu (le premier restant à défaut) ;
+/// pas d'élément actif → reste sans élément actif.
+fn retain_active<T>(items: Vec<T>, active: Option<u32>, mut keep: impl FnMut(&mut T) -> bool) -> (Vec<T>, Option<u32>) {
+    let active = active.map(|i| i as usize);
+    let mut new_active = None;
+    let mut kept = Vec::with_capacity(items.len());
+    for (i, mut item) in items.into_iter().enumerate() {
+        if !keep(&mut item) {
+            continue;
+        }
+        if let Some(a) = active
+            && i <= a
+        {
+            new_active = Some(kept.len());
+        }
+        kept.push(item);
+    }
+    let active = match active {
+        None => None,
+        Some(_) if kept.is_empty() => None,
+        Some(_) => new_active.and_then(|i| u32::try_from(i).ok()).or(Some(0)),
+    };
+    (kept, active)
+}
+
+/// Retire des onglets les pages qui n'existent plus : onglet fermé si sa page a
+/// disparu, panneaux disparus retirés. L'onglet actif suit son onglet (ou se
+/// replie sur le précédent s'il a disparu).
+fn filter_tabs(tabs: Vec<TabState>, active: Option<u32>, exists: &HashSet<Uuid>) -> (Vec<TabState>, Option<u32>) {
+    retain_active(tabs, active, |tab| {
+        if !exists.contains(&tab.page_id) {
+            return false;
+        }
+        tab.panes.retain(|p| exists.contains(p));
+        true
+    })
+}
 
 impl SessionState {
-    /// Validation légère : largeur bornée, `activeTab` dans les bornes.
+    /// Champs omis à l'écriture quand ils sont vides (relus par `read_json_lenient`).
+    const OPTIONAL_KEYS: &'static [&'static str] = &["groups", "activeGroup"];
+
+    /// Validation légère : largeur bornée, zones vides retirées, au plus
+    /// [`MAX_GROUPS`] zones (les onglets des zones en trop rabattus dans la
+    /// dernière : aucun onglet perdu), parts bornées, index actifs dans les
+    /// bornes, miroir hérité recalculé depuis les zones.
     pub fn validated(mut self) -> Self {
         self.sidebar_width = self
             .sidebar_width
             .filter(|w| w.is_finite())
             .map(|w| w.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
-        self.clamp_active_tab();
+        let (groups, active_group) = retain_active(std::mem::take(&mut self.groups), self.active_group, |g| !g.tabs.is_empty());
+        self.groups = groups;
+        self.active_group = active_group;
+        for g in &mut self.groups {
+            g.active_tab = clamp_index(g.active_tab, g.tabs.len());
+            g.size = g.size.filter(|s| s.is_finite()).map(|s| s.clamp(MIN_GROUP_SIZE, MAX_GROUP_SIZE));
+        }
+        self.fold_extra_groups();
+        self.active_group = clamp_index(self.active_group, self.groups.len());
+        self.sync_mirror();
+        self.active_tab = clamp_index(self.active_tab, self.open_tabs.len());
         self
     }
 
-    fn clamp_active_tab(&mut self) {
-        let n = self.open_tabs.len();
-        self.active_tab = match self.active_tab {
-            _ if n == 0 => None,
-            Some(i) if (i as usize) < n => Some(i),
-            Some(_) => u32::try_from(n - 1).ok(),
-            None => None,
-        };
+    /// Au-delà de [`MAX_GROUPS`] zones, rabat les onglets des zones en trop (à
+    /// la suite) dans la dernière zone gardée. Si la zone active était en trop,
+    /// la dernière zone devient active, sur le même onglet actif.
+    fn fold_extra_groups(&mut self) {
+        if self.groups.len() <= MAX_GROUPS {
+            return;
+        }
+        let extra = self.groups.split_off(MAX_GROUPS);
+        let focused = self.active_group.map(|i| i as usize);
+        let last = &mut self.groups[MAX_GROUPS - 1];
+        for (k, g) in extra.into_iter().enumerate() {
+            if focused == Some(MAX_GROUPS + k) {
+                last.active_tab = g.active_tab.and_then(|i| u32::try_from(last.tabs.len() + i as usize).ok());
+            }
+            last.tabs.extend(g.tabs);
+        }
+        if focused.is_some_and(|f| f >= MAX_GROUPS) {
+            self.active_group = u32::try_from(MAX_GROUPS - 1).ok();
+        }
     }
 
-    /// Retire les pages qui n'existent plus. L'onglet actif suit son onglet
-    /// (ou se replie sur le précédent s'il a disparu).
-    pub fn filtered(mut self, exists: &HashSet<Uuid>) -> Self {
-        let active = self.active_tab.map(|i| i as usize);
-        let mut new_active = None;
-        let mut kept = Vec::with_capacity(self.open_tabs.len());
-        for (i, mut tab) in std::mem::take(&mut self.open_tabs).into_iter().enumerate() {
-            if !exists.contains(&tab.page_id) {
-                continue;
-            }
-            tab.panes.retain(|p| exists.contains(p));
-            if let Some(a) = active
-                && i <= a
-            {
-                new_active = Some(kept.len());
-            }
-            kept.push(tab);
+    /// Recalcule le miroir hérité (`openTabs`, `activeTab`) depuis les zones.
+    /// Sans zone (ancienne session), le miroir est la seule source : inchangé.
+    fn sync_mirror(&mut self) {
+        if self.groups.is_empty() {
+            return;
         }
-        self.open_tabs = kept;
-        // Pas d'onglet actif → reste sans onglet actif ; onglet actif (et ceux
-        // d'avant) disparus → premier onglet restant.
-        self.active_tab = match active {
-            None => None,
-            Some(_) if self.open_tabs.is_empty() => None,
-            Some(_) => new_active.and_then(|i| u32::try_from(i).ok()).or(Some(0)),
-        };
+        let focused = self.active_group.map_or(0, |i| i as usize);
+        let mut active = None;
+        let mut tabs = Vec::new();
+        for (gi, g) in self.groups.iter().enumerate() {
+            if gi == focused {
+                active = g.active_tab.and_then(|i| u32::try_from(tabs.len() + i as usize).ok());
+            }
+            tabs.extend(g.tabs.iter().cloned());
+        }
+        self.open_tabs = tabs;
+        self.active_tab = active;
+    }
+
+    /// Retire les pages qui n'existent plus, zone par zone puis dans le miroir
+    /// hérité. Une zone vidée est retirée ; la zone active suit sa zone (ou se
+    /// replie sur la précédente).
+    pub fn filtered(mut self, exists: &HashSet<Uuid>) -> Self {
+        for g in &mut self.groups {
+            (g.tabs, g.active_tab) = filter_tabs(std::mem::take(&mut g.tabs), g.active_tab, exists);
+        }
+        (self.open_tabs, self.active_tab) = filter_tabs(std::mem::take(&mut self.open_tabs), self.active_tab, exists);
         self.expanded_nodes.retain(|id| exists.contains(id));
         self.last_page_id = self.last_page_id.filter(|id| exists.contains(id));
+        // Retire les zones vidées, recale la zone active et recalcule le miroir.
         self.validated()
     }
 }
@@ -252,7 +361,7 @@ impl ConfigStore {
     }
 
     pub fn load_settings(&self) -> Settings {
-        read_json_lenient::<Settings>(&self.dir.join(SETTINGS_FILE)).normalized()
+        read_json_lenient::<Settings>(&self.dir.join(SETTINGS_FILE), &[]).normalized()
     }
 
     pub fn save_settings(&self, settings: Settings) -> AppResult<Settings> {
@@ -266,7 +375,7 @@ impl ConfigStore {
     }
 
     pub fn load_session(&self, workspace: Uuid) -> SessionState {
-        read_json_lenient::<SessionState>(&self.session_path(workspace)).validated()
+        read_json_lenient::<SessionState>(&self.session_path(workspace), SessionState::OPTIONAL_KEYS).validated()
     }
 
     pub fn save_session(&self, workspace: Uuid, session: SessionState) -> AppResult<SessionState> {
@@ -299,7 +408,12 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
 /// autres (absents, mal typés, inconnus) gardent leur valeur par défaut. Un
 /// fichier illisible donne les valeurs par défaut. Permet aux types exposés au
 /// front d'avoir tous leurs champs requis.
-fn read_json_lenient<T: Serialize + DeserializeOwned + Default>(path: &Path) -> T {
+///
+/// Seuls les champs connus sont repris : ceux de la valeur par défaut, plus
+/// `optional` (champs que la valeur par défaut omet à l'écriture,
+/// `skip_serializing_if`, ex. `SessionState::groups`). Une clé inconnue n'est
+/// jamais gardée (pas de travail par clé inconnue au-delà du test d'appartenance).
+fn read_json_lenient<T: Serialize + DeserializeOwned + Default>(path: &Path, optional: &[&str]) -> T {
     let Some(serde_json::Value::Object(file)) = read_json::<serde_json::Value>(path) else {
         return T::default();
     };
@@ -307,15 +421,16 @@ fn read_json_lenient<T: Serialize + DeserializeOwned + Default>(path: &Path) -> 
         return T::default();
     };
     for (key, value) in file {
-        if !merged.contains_key(&key) {
+        if !merged.contains_key(&key) && !optional.contains(&key.as_str()) {
             continue;
         }
         let previous = merged.insert(key.clone(), value);
         if serde_json::from_value::<T>(serde_json::Value::Object(merged.clone())).is_err() {
             eprintln!("note-app: {} : champ « {key} » invalide, valeur par défaut", path.display());
-            if let Some(prev) = previous {
-                merged.insert(key, prev);
-            }
+            match previous {
+                Some(prev) => merged.insert(key, prev),
+                None => merged.remove(&key),
+            };
         }
     }
     serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default()
@@ -521,6 +636,7 @@ mod tests {
             sidebar_width: Some(5.0),
             expanded_nodes: vec![a, gone],
             last_page_id: Some(gone),
+            ..Default::default()
         };
         let saved = cfg.save_session(ws, session).unwrap();
         assert_eq!(saved.active_tab, Some(2));
@@ -564,5 +680,264 @@ mod tests {
 
         cfg.delete_session(ws);
         assert_eq!(cfg.load_session(ws), SessionState::default());
+    }
+
+    fn tab(page_id: Uuid) -> TabState {
+        TabState { page_id, panes: vec![] }
+    }
+
+    fn group(tabs: Vec<TabState>, active_tab: Option<u32>, size: Option<f64>) -> TabGroupState {
+        TabGroupState { tabs, active_tab, size }
+    }
+
+    #[test]
+    fn old_session_without_groups_is_read_as_is() {
+        // Fichier écrit avant la vue scindée : pas de `groups` ni d'`activeGroup`.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(dir.path());
+        let ws = Uuid::new_v4();
+        let [a, b] = [Uuid::new_v4(), Uuid::new_v4()];
+        fs::create_dir_all(dir.path().join(SESSIONS_DIR)).unwrap();
+        fs::write(
+            dir.path().join(SESSIONS_DIR).join(format!("{ws}.json")),
+            format!(
+                r#"{{"openTabs":[{{"pageId":"{a}","panes":["{b}"]}},{{"pageId":"{b}","panes":[]}}],"activeTab":1,"sidebarCollapsed":null,"sidebarWidth":250,"expandedNodes":[],"lastPageId":"{b}"}}"#
+            ),
+        )
+        .unwrap();
+        let s = cfg.load_session(ws);
+        assert!(s.groups.is_empty(), "ancienne session : pas de zone (le front en fait une seule)");
+        assert_eq!(s.active_group, None);
+        assert_eq!(s.open_tabs, vec![TabState { page_id: a, panes: vec![b] }, tab(b)]);
+        assert_eq!(s.active_tab, Some(1));
+        assert_eq!(s.sidebar_width, Some(250.0));
+
+        // Sans zone, la session garde sa forme d'avant (ni `groups` ni `activeGroup`).
+        let json = serde_json::to_value(&s).unwrap();
+        assert!(json.get("groups").is_none() && json.get("activeGroup").is_none(), "{json}");
+        let back: SessionState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, s);
+
+        // Zones illisibles : ignorées, le reste est conservé.
+        fs::write(
+            dir.path().join(SESSIONS_DIR).join(format!("{ws}.json")),
+            format!(r#"{{"groups":"oups","activeGroup":-1,"openTabs":[{{"pageId":"{a}","panes":[]}}],"activeTab":0,"inconnu":1}}"#),
+        )
+        .unwrap();
+        let bad = cfg.load_session(ws);
+        assert!(bad.groups.is_empty());
+        assert_eq!(bad.active_group, None);
+        assert_eq!(bad.open_tabs, vec![tab(a)]);
+        assert_eq!(bad.active_tab, Some(0));
+
+        // Filtrage d'une ancienne session : inchangé (miroir seul).
+        let exists: HashSet<Uuid> = [b].into_iter().collect();
+        let f = s.filtered(&exists);
+        assert!(f.groups.is_empty());
+        assert_eq!(f.open_tabs, vec![tab(b)]);
+        assert_eq!(f.active_tab, Some(0));
+    }
+
+    #[test]
+    fn groups_rebuild_the_legacy_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(dir.path());
+        let ws = Uuid::new_v4();
+        let [a, b, c] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let session = SessionState {
+            // Miroir faux exprès : recalculé depuis les zones.
+            open_tabs: vec![tab(c)],
+            active_tab: Some(0),
+            groups: vec![group(vec![tab(a), tab(b)], Some(0), Some(0.6)), group(vec![tab(c), tab(a)], Some(1), Some(0.4))],
+            active_group: Some(1),
+            ..Default::default()
+        };
+        let saved = cfg.save_session(ws, session).unwrap();
+        assert_eq!(saved.open_tabs, vec![tab(a), tab(b), tab(c), tab(a)], "onglets de toutes les zones à la suite");
+        assert_eq!(saved.active_tab, Some(3), "onglet actif de la zone active");
+        assert_eq!(cfg.load_session(ws), saved);
+
+        // Une ancienne version de l'app (sans `groups`) lit le miroir : tous les onglets dans une barre.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldSession {
+            open_tabs: Vec<TabState>,
+            active_tab: Option<u32>,
+        }
+        let text = fs::read_to_string(dir.path().join(SESSIONS_DIR).join(format!("{ws}.json"))).unwrap();
+        let old: OldSession = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.open_tabs.len(), 4);
+        assert_eq!(old.active_tab, Some(3));
+    }
+
+    #[test]
+    fn groups_are_bounded() {
+        let [a, b] = [Uuid::new_v4(), Uuid::new_v4()];
+        let s = SessionState {
+            groups: vec![
+                group(vec![tab(a)], Some(5), Some(0.0)),
+                group(vec![], Some(0), Some(0.5)),
+                group(vec![tab(a), tab(b)], None, Some(f64::NAN)),
+                group(vec![tab(b)], Some(0), Some(2.0)),
+            ],
+            active_group: Some(9),
+            ..Default::default()
+        }
+        .validated();
+        assert_eq!(s.groups.len(), 3, "zone vide retirée");
+        assert_eq!(s.groups[0].active_tab, Some(0), "onglet actif borné");
+        assert_eq!(s.groups[0].size, Some(MIN_GROUP_SIZE));
+        assert_eq!(s.groups[1].active_tab, None);
+        assert_eq!(s.groups[1].size, None, "part non finie oubliée");
+        assert_eq!(s.groups[2].size, Some(MAX_GROUP_SIZE));
+        assert_eq!(s.active_group, Some(2), "zone active bornée");
+        assert_eq!(s.active_tab, Some(3));
+
+        // Plus de MAX_GROUPS zones : les onglets des zones en trop sont rabattus
+        // dans la dernière (aucun onglet perdu) ; la zone active en trop devient
+        // la dernière, sur le même onglet.
+        let pages: Vec<Uuid> = (0..12).map(|_| Uuid::new_v4()).collect();
+        let many = SessionState {
+            groups: pages.iter().map(|&p| group(vec![tab(a), tab(p)], Some(1), None)).collect(),
+            active_group: Some(10),
+            ..Default::default()
+        }
+        .validated();
+        assert_eq!(many.groups.len(), MAX_GROUPS);
+        assert_eq!(many.open_tabs.len(), 24, "aucun onglet perdu");
+        let last = &many.groups[MAX_GROUPS - 1];
+        assert_eq!(last.tabs.len(), 10, "zones 8 à 12 rabattues dans la 8e");
+        assert_eq!(many.active_group, Some(u32::try_from(MAX_GROUPS - 1).unwrap()));
+        assert_eq!(last.active_tab, Some(7), "onglet actif de l'ancienne zone 11");
+        assert_eq!(last.tabs[7].page_id, pages[10]);
+        let kept = SessionState { active_group: Some(2), ..many.clone() }.validated();
+        assert_eq!(kept.active_group, Some(2));
+
+        let empty = SessionState { groups: vec![group(vec![], None, None)], active_group: Some(0), ..Default::default() }.validated();
+        assert!(empty.groups.is_empty());
+        assert_eq!(empty.active_group, None);
+    }
+
+    #[test]
+    fn groups_are_filtered_one_by_one() {
+        let [a, b, c, gone] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let exists: HashSet<Uuid> = [a, b, c].into_iter().collect();
+        let s = SessionState {
+            groups: vec![
+                group(vec![TabState { page_id: a, panes: vec![gone, b] }, tab(gone), tab(b)], Some(1), Some(0.5)),
+                group(vec![tab(c)], Some(0), Some(0.5)),
+            ],
+            active_group: Some(0),
+            ..Default::default()
+        }
+        .validated()
+        .filtered(&exists);
+        let a_b = TabState { page_id: a, panes: vec![b] };
+        assert_eq!(s.groups[0].tabs, vec![a_b.clone(), tab(b)], "onglet disparu fermé, panneau disparu retiré");
+        assert_eq!(s.groups[0].active_tab, Some(0), "onglet actif disparu : replié sur le précédent");
+        assert_eq!(s.groups[1].tabs, vec![tab(c)]);
+        assert_eq!(s.open_tabs, vec![a_b, tab(b), tab(c)]);
+        assert_eq!(s.active_tab, Some(0));
+        assert_eq!(s.active_group, Some(0));
+
+        // Zone vidée : retirée, la zone active suit sa zone.
+        let s = SessionState {
+            groups: vec![group(vec![tab(gone)], Some(0), None), group(vec![tab(a)], Some(0), None), group(vec![tab(b), tab(c)], Some(1), None)],
+            active_group: Some(2),
+            ..Default::default()
+        }
+        .validated()
+        .filtered(&exists);
+        assert_eq!(s.groups.len(), 2);
+        assert_eq!(s.active_group, Some(1));
+        assert_eq!(s.open_tabs, vec![tab(a), tab(b), tab(c)]);
+        assert_eq!(s.active_tab, Some(2));
+
+        // Zone active vidée : repli sur la précédente.
+        let s = SessionState {
+            groups: vec![group(vec![tab(a)], Some(0), None), group(vec![tab(gone)], Some(0), None)],
+            active_group: Some(1),
+            ..Default::default()
+        }
+        .validated()
+        .filtered(&exists);
+        assert_eq!(s.groups.len(), 1);
+        assert_eq!(s.active_group, Some(0));
+        assert_eq!(s.active_tab, Some(0));
+
+        // Toutes les zones vidées : plus de zone ni d'onglet.
+        let s = SessionState { groups: vec![group(vec![tab(gone)], Some(0), None)], active_group: Some(0), ..Default::default() }
+            .validated()
+            .filtered(&exists);
+        assert!(s.groups.is_empty() && s.open_tabs.is_empty());
+        assert_eq!((s.active_group, s.active_tab), (None, None));
+    }
+
+    #[test]
+    fn many_unknown_keys_are_skipped_quickly() {
+        // Fichier corrompu : des dizaines de milliers de clés inconnues ne
+        // doivent pas rendre la lecture quadratique (aucune n'est gardée).
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(dir.path());
+        let ws = Uuid::new_v4();
+        let a = Uuid::new_v4();
+        let mut file = serde_json::Map::new();
+        for i in 0..50_000 {
+            file.insert(format!("inconnu{i}"), serde_json::Value::from(i));
+        }
+        file.insert("openTabs".into(), serde_json::json!([{ "pageId": a, "panes": [] }]));
+        file.insert("activeTab".into(), serde_json::json!(0));
+        fs::create_dir_all(dir.path().join(SESSIONS_DIR)).unwrap();
+        fs::write(dir.path().join(SESSIONS_DIR).join(format!("{ws}.json")), serde_json::Value::Object(file).to_string()).unwrap();
+        let start = std::time::Instant::now();
+        let s = cfg.load_session(ws);
+        let took = start.elapsed();
+        assert_eq!(s.open_tabs, vec![tab(a)]);
+        assert_eq!(s.active_tab, Some(0));
+        assert!(took < std::time::Duration::from_secs(2), "lecture trop lente : {took:?}");
+    }
+
+    #[test]
+    fn session_rewritten_by_an_old_app_is_one_group() {
+        // La nouvelle app écrit deux zones ; une ancienne app relit le miroir,
+        // ferme un onglet et réécrit la session sans `groups` (champ inconnu
+        // d'elle). Relue par la nouvelle app : une seule zone (celle du miroir),
+        // sans onglet perdu ni ressuscité.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(dir.path());
+        let ws = Uuid::new_v4();
+        let [a, b, c] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        cfg.save_session(
+            ws,
+            SessionState {
+                groups: vec![group(vec![tab(a), tab(b)], Some(0), Some(0.5)), group(vec![tab(c)], Some(0), Some(0.5))],
+                active_group: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldSession {
+            open_tabs: Vec<TabState>,
+            active_tab: Option<u32>,
+            sidebar_collapsed: Option<bool>,
+            sidebar_width: Option<f64>,
+            expanded_nodes: Vec<Uuid>,
+            last_page_id: Option<Uuid>,
+        }
+        let path = dir.path().join(SESSIONS_DIR).join(format!("{ws}.json"));
+        let mut old: OldSession = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(old.open_tabs, vec![tab(a), tab(b), tab(c)]);
+        old.open_tabs.remove(1); // l'ancienne app ferme b
+        old.active_tab = Some(1);
+        fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+
+        let s = cfg.load_session(ws);
+        assert!(s.groups.is_empty(), "plus de zone : le front en fait une seule");
+        assert_eq!(s.active_group, None);
+        assert_eq!(s.open_tabs, vec![tab(a), tab(c)], "b reste fermé, a et c gardés");
+        assert_eq!(s.active_tab, Some(1));
     }
 }

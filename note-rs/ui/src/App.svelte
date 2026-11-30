@@ -116,8 +116,8 @@
   // lu par PagePane à son montage, puis oublié. Onglets repérés par leur identifiant.
   let prevTabs: { ids: string[]; active: number } | null = null;
   $effect.pre(() => {
-    const ids = app.tabs.tabs.map((t) => t.id);
-    const active = app.tabs.active;
+    const ids = app.focusedGroup.tabs.map((t) => t.id);
+    const active = app.focusedGroup.active;
     untrack(() => {
       const before = prevTabs;
       prevTabs = { ids, active };
@@ -183,7 +183,7 @@
   $effect.pre(() => {
     const ids = cols;
     const ff = firstFull;
-    const active = app.tabs.active;
+    const active = app.focusedGroup.active;
     untrack(() => {
       const before = prevCols;
       prevCols = { active, ids: [...ids], firstFull: ff };
@@ -221,7 +221,7 @@
       app.moveActiveTab(e.key === "PageUp" ? -1 : 1);
     } else if (e.ctrlKey && k === "w") {
       e.preventDefault();
-      if (app.tabs.active >= 0) app.closeTab(app.tabs.active);
+      if (app.focusedGroup.active >= 0) app.closeTab(app.focusedGroup.active);
     } else if (e.ctrlKey && e.key === ",") {
       e.preventDefault();
       app.settingsOpen = true;

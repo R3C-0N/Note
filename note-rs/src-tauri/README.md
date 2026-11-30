@@ -246,7 +246,7 @@ d'enregistrement), `e7317ce` / `daa049e` / `cf30b96` / `884ddd0` / `11ad619` /
   `cubic-bezier(.2,.8,.2,1)`), recalé sans glissement au redimensionnement.
   Ouverture `tabIn` .24s ; fermeture `tabOut` .18s sur un **fantôme inerte**
   (sans rôle `tab`) gardé ~190 ms : l'onglet est retiré tout de suite de
-  `app.tabs` (envoi, session et seconde fermeture inchangés).
+  `app.layout` (envoi, session et seconde fermeture inchangés).
 - Clé stable par onglet (même page ouverte deux fois : le bon onglet se
   replie) ; pas d'animation au chargement de session ni au changement d'espace.
 - Raccourcis inchangés (Ctrl+Tab, Ctrl+W, Ctrl+N, Ctrl+K, Ctrl+,) ; l'aide
@@ -975,9 +975,16 @@ n'est émis qu'une fois ; l'échec de recherche aussi (remis à zéro à chaque 
 - Sur `page-changed` pour une page en cours d'édition avec des modifications
   non envoyées : proposer de recharger plutôt qu'écraser.
 - Sur `pages-rewritten` : recharger les onglets/panneaux de ces ids.
-- `get_session` filtre les pages disparues ; `set_session` attend l'objet
-  complet (`openTabs[{pageId, panes[]}]`, `activeTab`, `sidebarCollapsed`,
-  `sidebarWidth`, `expandedNodes`, `lastPageId`).
+- `get_session` filtre les pages disparues (zone par zone ; une zone vidée est
+  retirée) ; `set_session` attend l'objet complet (`openTabs[{pageId, panes[]}]`,
+  `activeTab`, `sidebarCollapsed`, `sidebarWidth`, `expandedNodes`,
+  `lastPageId`), plus, facultatifs, les zones de la vue scindée :
+  `groups[{tabs[], activeTab, size}]` (8 au plus) et `activeGroup`. Avec des
+  zones, `openTabs` / `activeTab` sont un **miroir hérité** recalculé par le
+  backend (onglets de toutes les zones à la suite, onglet actif de la zone
+  active) : une version précédente de l'app les lit dans une seule barre.
+  Sans zone (`groups` absent ou vide, omis en sortie), la session a la forme
+  d'avant la vue scindée et le front en fait une seule zone.
 
 ## Architecture
 

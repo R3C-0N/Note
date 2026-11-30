@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TreeNode } from "$bindings";
 import { attachmentMenu } from "../attachmentMenu";
 import { linkedFileName } from "../linkTarget";
-import { emptyTabs } from "../tabs";
+import { emptyLayout } from "../layout";
 
 type Err = { kind: string; message: string };
 
@@ -57,7 +57,7 @@ async function fresh() {
     node("pdf", "rapport.pdf", { canOpen: true, isImage: false }),
     node("zip", "archive.zip", { canOpen: false, isImage: false }),
   ];
-  app.tabs = emptyTabs();
+  app.layout = emptyLayout();
   app.toasts = [];
   app.confirmReq = null;
   for (const k of ["openAttachment", "revealAttachment", "createPage", "markOpened"] as const) calls[k] = [];
@@ -147,7 +147,7 @@ describe("followLink vers une pièce jointe", () => {
     await app.followLink("P", 0, "rapport.pdf", false);
     await app.followLink("P", 0, "rapport.pdf", true);
     expect(calls.openAttachment).toEqual([["W", "pdf"], ["W", "pdf"]]);
-    expect(app.tabs.tabs.length).toBe(0);
+    expect(app.focusedGroup.tabs.length).toBe(0);
     expect(calls.markOpened).toEqual([]);
   });
 
@@ -161,7 +161,7 @@ describe("followLink vers une pièce jointe", () => {
     expect(calls.getTree).toBe(1);
     expect(calls.openAttachment).toEqual([]);
     expect(calls.revealAttachment).toEqual([]);
-    expect(app.tabs.tabs.length).toBe(0);
+    expect(app.focusedGroup.tabs.length).toBe(0);
   });
 
   it("pièce jointe non ouvrable ⇒ Explorateur", async () => {
@@ -175,7 +175,7 @@ describe("followLink vers une pièce jointe", () => {
     const app = await fresh();
     calls.resolved = "Q";
     await app.followLink("P", 0, "Q.md", true);
-    expect(app.tabs.tabs.length).toBe(1);
+    expect(app.focusedGroup.tabs.length).toBe(1);
     expect(calls.openAttachment).toEqual([]);
   });
 

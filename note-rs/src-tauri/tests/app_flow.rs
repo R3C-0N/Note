@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use note_app_lib::config::{SessionState, Settings, TabState, Theme};
+use note_app_lib::config::{SessionState, Settings, TabGroupState, TabState, Theme};
 use note_app_lib::dto::CommentAnchor;
 use note_app_lib::error::ErrorKind;
 use note_app_lib::events::{AppEvent, CollectingSink, EventSink, PageChanged, StoreWarning, TreeChanged};
@@ -654,6 +654,33 @@ fn settings_and_session_are_filtered() {
     assert_eq!(session.sidebar_width, Some(280.0));
     assert_eq!(session.last_page_id, None);
     assert!(e.cfg.join("sessions").join(format!("{ws}.json")).is_file());
+
+    // Vue scindée : deux zones ; la zone qui ne contenait que la page supprimée
+    // est retirée, le miroir hérité suit.
+    let c = e.core.create_page(ws, None, "C").unwrap().meta.id;
+    let d = e.core.create_page(ws, None, "D").unwrap().meta.id;
+    let group = |tabs: Vec<TabState>, active_tab, size| TabGroupState { tabs, active_tab, size };
+    let tab = |page_id| TabState { page_id, panes: vec![] };
+    let saved = e
+        .core
+        .set_session(
+            ws,
+            SessionState {
+                groups: vec![group(vec![tab(a), tab(c)], Some(1), Some(0.5)), group(vec![tab(d)], Some(0), Some(0.5))],
+                active_group: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(saved.open_tabs, vec![tab(a), tab(c), tab(d)], "miroir : les zones à la suite");
+    assert_eq!(saved.active_tab, Some(2));
+    assert_eq!(e.core.get_session(ws).unwrap(), saved);
+    e.core.delete_page(ws, d).unwrap();
+    let session = e.core.get_session(ws).unwrap();
+    assert_eq!(session.groups, vec![group(vec![tab(a), tab(c)], Some(1), Some(0.5))]);
+    assert_eq!(session.active_group, Some(0), "zone active vidée : repli sur la précédente");
+    assert_eq!(session.open_tabs, vec![tab(a), tab(c)]);
+    assert_eq!(session.active_tab, Some(1));
 }
 
 #[test]

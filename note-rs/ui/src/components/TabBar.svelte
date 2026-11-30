@@ -10,7 +10,7 @@
   // - un onglet ouvert s'élargit (tabIn), un onglet fermé se replie (tabOut) ;
   // - glisser un onglet le déplace : il suit le pointeur, les onglets qu'il croise
   //   s'écartent (tabDrag.svelte.ts) ; au relâché il se pose à sa nouvelle place.
-  // La fermeture est immédiate dans `app.tabs` (envoi des modifications, session,
+  // La fermeture est immédiate dans `app.layout` (envoi des modifications, session,
   // indices : rien ne change) ; l'onglet replié est un « fantôme » inerte gardé
   // ~190 ms ici, à son ancienne place. Une seconde fermeture pendant l'animation
   // agit donc sur les vrais onglets. Rien n'est animé si les animations sont coupées
@@ -35,7 +35,7 @@
   // Clé stable par onglet : son identifiant (`Tab.id`). Une même page peut être
   // ouverte deux fois, et un onglet déplacé garde son nœud (pas d'animation
   // d'ouverture ni de fermeture pour un simple réordonnancement).
-  const keys = $derived(app.tabs.tabs.map((t) => t.id));
+  const keys = $derived(app.focusedGroup.tabs.map((t) => t.id));
 
   let bar = $state<HTMLElement | null>(null);
   let ind = $state<HTMLElement | null>(null);
@@ -61,7 +61,7 @@
       const before = prevKeys;
       const pageOf = prevPage;
       prevKeys = now;
-      prevPage = new Map(now.map((k, i) => [k, app.tabs.tabs[i]?.pageId ?? ""]));
+      prevPage = new Map(now.map((k, i) => [k, app.focusedGroup.tabs[i]?.pageId ?? ""]));
       // Pas d'animation au premier affichage ni au chargement d'une session (0 → n onglets).
       if (!before || before.length === 0 || motionReduced()) return;
       const removed = before.filter((k) => !now.includes(k));
@@ -96,7 +96,7 @@
     };
     place(null);
     keys.forEach((key, index) => {
-      out.push({ ghost: false, key, pageId: app.tabs.tabs[index].pageId, index });
+      out.push({ ghost: false, key, pageId: app.focusedGroup.tabs[index].pageId, index });
       place(key);
     });
     for (const g of ghosts) if (!placed.has(g.id)) out.push({ ghost: true, key: `~${g.id}`, pageId: g.pageId, width: g.width });
@@ -111,9 +111,9 @@
   const drag = new TabDrag({
     bar: () => bar,
     tabEls: () => (bar ? [...bar.querySelectorAll<HTMLElement>(":scope > .tab[data-key]")] : []),
-    ids: () => app.tabs.tabs.map((t) => t.id),
+    ids: () => app.focusedGroup.tabs.map((t) => t.id),
     drop: (id, to, left) => {
-      const from = app.tabs.tabs.findIndex((t) => t.id === id);
+      const from = app.focusedGroup.tabs.findIndex((t) => t.id === id);
       if (from < 0) return;
       dropped = id;
       // Comme Chrome et VS Code : l'onglet glissé devient l'onglet actif.
@@ -183,12 +183,12 @@
     }
     // Première apparition, recalage (redimensionnement) ou animations coupées : sans glisser.
     // Onglet actif tenu : le fond le suit sans retard.
-    const held = drag.active && drag.from === app.tabs.active;
+    const held = drag.active && drag.from === app.focusedGroup.active;
     snap ||= !indInit || ind.style.opacity === "0" || motionReduced() || held;
     if (snap) ind.style.transition = "none";
     ind.style.width = `${a.offsetWidth}px`;
     ind.style.height = `${a.offsetHeight}px`;
-    ind.style.transform = `translate(${a.offsetLeft + drag.shift(app.tabs.active)}px, ${a.offsetTop}px)`;
+    ind.style.transform = `translate(${a.offsetLeft + drag.shift(app.focusedGroup.active)}px, ${a.offsetTop}px)`;
     ind.style.opacity = "1";
     if (snap) {
       void ind.offsetWidth;
@@ -217,7 +217,7 @@
   // Après la mise à jour du DOM : onglet actif, liste ou titres changés.
   $effect(() => {
     void items;
-    void app.tabs.active;
+    void app.focusedGroup.active;
     for (const it of items) void app.shownMeta(it.pageId)?.title;
     untrack(() => runInd(motionReduced() ? 0 : IND_MS));
   });
@@ -270,7 +270,7 @@
           </div>
         {:else}
           {@const i = it.index}
-          {@const active = i === app.tabs.active}
+          {@const active = i === app.focusedGroup.active}
           {@const dx = drag.shift(i)}
           <div
             class="tab"

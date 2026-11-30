@@ -1,4 +1,5 @@
-// Onglets et panneaux empilés (fonctions pures, testées). Un onglet = une page
+// Onglets et panneaux empilés d'une zone (fonctions pures, testées ; les zones
+// de la vue scindée sont dans `layout.ts`). Un onglet = une page
 // + la pile des panneaux ouverts à sa droite en suivant des liens (`TabState`
 // du backend). Les « colonnes » d'un onglet sont [page, ...panes].
 //
@@ -124,24 +125,10 @@ export function prune(s: Tabs, exists: (id: string) => boolean): Tabs {
   return changed ? { tabs, active: cur.active } : cur;
 }
 
-export function fromSession(sess: SessionState): Tabs {
+/** Onglets d'une zone enregistrée (ou de l'ancienne session à une zone) ; identifiants neufs. */
+export function fromSession(sess: Pick<SessionState, "openTabs" | "activeTab">): Tabs {
   const tabs = sess.openTabs.map((t) => newTab(t.pageId, [...t.panes]));
   let active = sess.activeTab ?? (tabs.length ? 0 : -1);
   if (active >= tabs.length || active < 0) active = tabs.length ? 0 : -1;
   return { tabs, active };
-}
-
-export function toSession(
-  s: Tabs,
-  rest: Pick<SessionState, "sidebarCollapsed" | "sidebarWidth" | "expandedNodes">,
-): SessionState {
-  const cur = s.active >= 0 ? s.tabs[s.active] : null;
-  return {
-    openTabs: s.tabs.map((t) => ({ pageId: t.pageId, panes: [...t.panes] })),
-    activeTab: s.active >= 0 ? s.active : null,
-    sidebarCollapsed: rest.sidebarCollapsed,
-    sidebarWidth: rest.sidebarWidth,
-    expandedNodes: [...rest.expandedNodes],
-    lastPageId: cur ? cur.pageId : null,
-  };
 }

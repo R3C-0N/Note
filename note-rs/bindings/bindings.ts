@@ -570,11 +570,26 @@ export type SearchHit = {
 /**
  *  État de session d'un workspace sur cette machine (restitué tel quel,
  *  après filtrage des pages supprimées). Objet complet en entrée comme en sortie.
+ * 
+ *  Vue scindée : les zones sont dans `groups`. `openTabs` / `activeTab` sont un
+ *  **miroir hérité** (onglets de toutes les zones à la suite, onglet actif de la
+ *  zone active), recalculé depuis `groups` : une version précédente de l'app,
+ *  qui ignore `groups`, retrouve ainsi tous les onglets dans une seule barre.
+ *  `groups` vide = session d'avant la vue scindée (une zone, faite de `openTabs`).
  */
 export type SessionState = {
+	/**  Miroir hérité : onglets de toutes les zones, à la suite. */
 	openTabs: TabState[],
-	/**  Index dans `openTabs`. */
+	/**  Miroir hérité : index dans `openTabs` de l'onglet actif de la zone active. */
 	activeTab: number | null,
+	/**
+	 *  Zones, de gauche à droite (absent ou vide = ancienne session, voir
+	 *  `openTabs`). Omis s'il est vide : une session sans zone garde la forme
+	 *  d'avant la vue scindée, en entrée comme en sortie.
+	 */
+	groups?: TabGroupState[],
+	/**  Index dans `groups` de la zone active (omis s'il est absent). */
+	activeGroup?: number | null,
 	/**  Surcharge par workspace du réglage global (`null` = suivre le réglage). */
 	sidebarCollapsed: boolean | null,
 	/**  Largeur de la barre latérale en px. */
@@ -607,6 +622,18 @@ export type Settings = {
 export type StoreWarning = {
 	workspaceId: string | null,
 	messages: string[],
+};
+
+/**
+ *  Zone (groupe d'onglets) de la vue scindée : sa barre d'onglets, son onglet
+ *  actif et sa part de la largeur.
+ */
+export type TabGroupState = {
+	tabs: TabState[],
+	/**  Index dans `tabs`. */
+	activeTab: number | null,
+	/**  Part de la largeur des zones (poids flex, borné à [`MIN_GROUP_SIZE`], [`MAX_GROUP_SIZE`]). */
+	size: number | null,
 };
 
 /**

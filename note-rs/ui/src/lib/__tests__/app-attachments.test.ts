@@ -78,7 +78,7 @@ describe("pièces jointes dans AppState", () => {
     app.openPage("att");
     app.openPane(0, "att");
     await app.toggleFavorite("att");
-    expect(app.tabs.tabs.length).toBe(0);
+    expect(app.focusedGroup.tabs.length).toBe(0);
     expect(calls.markOpened).toEqual([]);
     expect(calls.toggleFavorite).toEqual([]);
   });

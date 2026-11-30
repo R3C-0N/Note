@@ -15,6 +15,7 @@
   import { MarkdownEditor, type CursorState, type SelectionInfo } from "../lib/markdown/editor";
   import { editedLabel } from "../lib/time";
   import { fly, saveThenFly } from "../lib/fly";
+  import { allTabs } from "../lib/layout";
   import { columnsOf } from "../lib/tabs";
   import { type PaneScroll, ScrollKeeper, shouldRemember, viewKey, viewStates } from "../lib/viewStates";
   import EmojiPicker from "./EmojiPicker.svelte";
@@ -580,7 +581,7 @@
   const nextColumn = () => (app.activeTab ? columnsOf(app.activeTab)[column + 1] : undefined);
 
   function flyToPane(src: HTMLElement, text: string, before: string | undefined, tabBefore: number) {
-    if (!src.isConnected || !text || app.tabs.active !== tabBefore) return;
+    if (!src.isConnected || !text || app.focusedGroup.active !== tabBefore) return;
     const after = nextColumn();
     if (!after || after === before) return;
     const cs = getComputedStyle(src);
@@ -602,7 +603,7 @@
     const src = !newTab && linkSrc && performance.now() - linkSrc.at < 1000 ? linkSrc.el : null;
     linkSrc = null;
     const before = nextColumn();
-    const tabBefore = app.tabs.active;
+    const tabBefore = app.focusedGroup.active;
     await app.followLink(pageId, column, raw, newTab);
     if (src) flyToPane(src, src.textContent?.trim() ?? "", before, tabBefore);
   }
@@ -610,7 +611,7 @@
   function openFrom(e: MouseEvent, id: string, text: string) {
     const src = e.currentTarget as HTMLElement;
     const before = nextColumn();
-    const tabBefore = app.tabs.active;
+    const tabBefore = app.focusedGroup.active;
     app.openPane(column, id);
     flyToPane(src, text, before, tabBefore);
   }
@@ -687,7 +688,7 @@
     // vie du panneau (défilement) ou par l'éditeur (focus) : le DOM est déjà
     // retiré ici. Jamais bloquant : la suite protège le texte.
     try {
-      if (editor && shouldRemember({ tabs: app.tabs.tabs, tabId, column, pageId, sameWorkspace: app.W === W, abandoned: app.abandoned.has(pageId) })) {
+      if (editor && shouldRemember({ tabs: allTabs(app.layout), tabId, column, pageId, sameWorkspace: app.W === W, abandoned: app.abandoned.has(pageId) })) {
         viewStates.save(viewKey(tabId, column, pageId), { editor: editor.snapshot(), scroll: scrollKeeper.value });
       }
     } catch (e) {

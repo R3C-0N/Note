@@ -11,6 +11,7 @@ import type { Autosaver } from "./autosave";
 import { coalesce, forWorkspace } from "./events";
 import { type LiveText, latestOnly } from "./sync";
 import { type Draft, DraftKeeper, afterRetry, withoutDrafts } from "./drafts";
+import * as L from "./layout";
 import * as T from "./tabs";
 import { viewStates } from "./viewStates";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
@@ -130,8 +131,9 @@ class AppState {
   favorites = $state<PageMeta[]>([]);
   recent = $state<RecentPage[]>([]);
 
-  // ---- session (onglets, panneaux, barre latérale)
-  tabs = $state<T.Tabs>(T.emptyTabs());
+  // ---- session (zones, onglets, panneaux, barre latérale)
+  /** Zones de la vue scindée et leurs onglets (une seule zone affichée jusqu'au lot 5). */
+  layout = $state<L.Layout>(L.emptyLayout());
   expanded = $state<string[]>([]);
   /** Un déplacement (glisser-déposer ou « Déplacer vers ») est en cours : pas d'autre avant sa fin. */
   dropping = $state(false);
@@ -197,10 +199,10 @@ class AppState {
 
   /** Ferme onglets, panneaux et commentaires de pages qui n'existent plus. */
   forgetPages(ids: string[]) {
-    const pruned = T.prune(this.tabs, (id) => !ids.includes(id));
-    if (pruned !== this.tabs) {
+    const pruned = L.prune(this.layout, (id) => !ids.includes(id));
+    if (pruned !== this.layout) {
       this.abandoned = new Set([...this.abandoned, ...ids]); // pas de brouillon pour une page disparue
-      this.tabs = pruned;
+      this.layout = pruned;
       this.scheduleSession();
     }
     if (this.commentsPage && ids.includes(this.commentsPage)) this.commentsPage = null;
@@ -216,8 +218,19 @@ class AppState {
     return this.ws?.id ?? null;
   }
 
-  get activeTab(): T.Tabs["tabs"][number] | null {
-    return this.tabs.active >= 0 ? (this.tabs.tabs[this.tabs.active] ?? null) : null;
+  /** Zone active (celle sur laquelle agissent Ctrl+W, Ctrl+Tab, l'arbre, la recherche). */
+  get focusedGroup(): L.Group {
+    return L.focusedGroup(this.layout);
+  }
+
+  /** Onglet actif de la zone active. */
+  get activeTab(): T.Tab | null {
+    return L.activeTab(this.layout);
+  }
+
+  /** Index de la zone `groupId` (`undefined` = zone active), -1 si elle n'existe plus. */
+  private groupAt(groupId?: string): number {
+    return L.groupIndex(this.layout, groupId);
   }
 
   get theme(): "light" | "dark" {
@@ -359,7 +372,7 @@ class AppState {
     this.tree = [];
     this.favorites = [];
     this.recent = [];
-    this.tabs = T.emptyTabs();
+    this.layout = L.emptyLayout();
     this.expanded = [];
     // Barre latérale réglée par workspace : rien n'est hérité de l'ancien (session illisible comprise).
     this.sidebarWidth = null;
@@ -382,7 +395,7 @@ class AppState {
       try {
         const s = await call(commands.getSession(ws.id));
         if (this.W !== ws.id) return;
-        this.tabs = T.prune(T.fromSession(s), (id) => this.index.has(id));
+        this.layout = L.prune(L.fromSession(s), (id) => this.index.has(id));
         this.expanded = s.expandedNodes.filter((id) => this.index.has(id));
         this.sidebarCollapsedOverride = s.sidebarCollapsed;
         this.sidebarWidth = s.sidebarWidth;
@@ -497,7 +510,7 @@ class AppState {
       // R1 / V1 / F1 : une page absente de cet arbre peut n'être absente qu'un
       // instant (git checkout, synchro…). Ses onglets, panneaux, commentaires et
       // brouillon ne sont retirés qu'une fois la disparition confirmée (onGone).
-      const watched = this.tabs.tabs.flatMap(T.columnsOf);
+      const watched = L.allTabs(this.layout).flatMap(T.columnsOf);
       if (this.commentsPage) watched.push(this.commentsPage);
       this.draftKeeper.reconcile(watched);
     } catch (e) {
@@ -544,15 +557,18 @@ class AppState {
   openPage(id: string, opts: { newTab?: boolean } = {}) {
     if (!this.index.has(id) || this.isAttachment(id)) return;
     this.focusTabOnMount = null;
-    this.tabs = opts.newTab === false ? T.replaceActive(this.tabs, id) : T.openPage(this.tabs, id);
+    this.layout = opts.newTab === false ? L.replaceActive(this.layout, id) : L.openPage(this.layout, id);
     this.revealInTree(id);
     this.markOpened(id);
     this.scheduleSession();
   }
 
-  openPane(fromColumn: number, id: string) {
+  /** Suit un lien depuis la colonne `fromColumn` de l'onglet actif de la zone `groupId` (zone active par défaut). */
+  openPane(fromColumn: number, id: string, groupId?: string) {
     if (this.isAttachment(id)) return;
-    this.tabs = T.openPane(this.tabs, fromColumn, id);
+    const gi = this.groupAt(groupId);
+    if (gi < 0) return;
+    this.layout = L.openPane(this.layout, fromColumn, id, gi);
     // Panneau ouvert par l'utilisateur : seul celui-ci s'élargit à son montage (paneIn).
     this.paneEnter = id;
     setTimeout(() => (this.paneEnter = null), 0);
@@ -586,11 +602,16 @@ class AppState {
    */
   abandoned = new Set<string>();
 
-  async closePane(column: number) {
-    const tab = this.activeTab;
-    if (!tab) return;
+  /** Ferme la colonne `column` (≥ 1) de l'onglet actif de la zone `groupId` (zone active par défaut) et les suivantes. */
+  async closePane(column: number, groupId?: string) {
+    const g = this.layout.groups[this.groupAt(groupId)];
+    const tab = g && g.active >= 0 ? g.tabs[g.active] : undefined;
+    if (!g || !tab) return;
     if (!(await this.canClose(T.columnsOf(tab).slice(column)))) return;
-    this.tabs = T.closePane(this.tabs, column);
+    // La zone a pu bouger (ou partir) pendant la confirmation : retrouvée par son identifiant.
+    const gi = this.groupAt(g.id);
+    if (gi < 0) return;
+    this.layout = L.closePane(this.layout, column, gi);
     viewStates.forgetTab(tab.id, column);
     this.scheduleSession();
   }
@@ -602,14 +623,15 @@ class AppState {
    */
   focusTabOnMount: string | null = null;
 
-  activateTab(i: number) {
+  /** Active l'onglet `i` de la zone `groupId` (zone active par défaut), qui devient active. */
+  activateTab(i: number, groupId?: string) {
     this.focusTabOnMount = null;
-    this.tabs = T.activate(this.tabs, i);
+    this.layout = L.activate(this.layout, this.groupAt(groupId), i);
     this.scheduleSession();
   }
 
   cycleTab(delta: number) {
-    this.tabs = T.cycle(this.tabs, delta);
+    this.layout = L.cycle(this.layout, delta);
     this.focusTabOnMount = this.activeTab?.id ?? null;
     this.scheduleSession();
   }
@@ -619,29 +641,33 @@ class AppState {
    * Ctrl+Maj+PgPréc/PgSuiv). `activate` : l'onglet déplacé devient l'onglet
    * actif (glisser, comme Chrome et VS Code), même s'il est reposé à sa place.
    */
-  moveTab(from: number, to: number, opts: { activate?: boolean } = {}) {
-    const tab = this.tabs.tabs[from];
+  moveTab(from: number, to: number, opts: { activate?: boolean; groupId?: string } = {}) {
+    const gi = this.groupAt(opts.groupId);
+    const tab = this.layout.groups[gi]?.tabs[from];
     if (!tab) return;
-    let next = T.moveTab(this.tabs, from, to);
-    if (opts.activate) next = T.activate(next, next.tabs.indexOf(tab));
-    if (next === this.tabs) return;
-    this.tabs = next;
+    let next = L.moveTab(this.layout, gi, from, gi, to);
+    if (opts.activate) next = L.activate(next, gi, next.groups[gi].tabs.indexOf(tab));
+    if (next === this.layout) return;
+    this.layout = next;
     this.scheduleSession();
   }
 
   /** Déplace l'onglet actif d'un cran (`delta` = -1 : vers la gauche, 1 : vers la droite), sans boucler. */
   moveActiveTab(delta: number) {
-    const i = this.tabs.active;
+    const i = this.focusedGroup.active;
     if (i >= 0) this.moveTab(i, i + delta);
   }
 
-  async closeTab(i: number) {
-    const tab = this.tabs.tabs[i];
+  /** Ferme l'onglet `i` de la zone `groupId` (zone active par défaut) ; une zone vidée se ferme (sauf la dernière). */
+  async closeTab(i: number, groupId?: string) {
+    const tab = this.layout.groups[this.groupAt(groupId)]?.tabs[i];
     if (!tab) return;
     if (!(await this.canClose(T.columnsOf(tab)))) return;
-    const idx = this.tabs.tabs.findIndex((t) => t.id === tab.id && t.pageId === tab.pageId); // l'index a pu bouger pendant la confirmation (onglet déplacé)
-    if (idx < 0) return;
-    this.tabs = T.closeTab(this.tabs, idx);
+    // L'onglet a pu bouger pendant la confirmation (déplacé, autre zone) : retrouvé par son identifiant.
+    const gi = this.layout.groups.findIndex((g) => g.tabs.some((t) => t.id === tab.id && t.pageId === tab.pageId));
+    if (gi < 0) return;
+    const idx = this.layout.groups[gi].tabs.findIndex((t) => t.id === tab.id);
+    this.layout = L.closeTab(this.layout, gi, idx);
     this.focusTabOnMount = null;
     viewStates.forgetTab(tab.id);
     this.scheduleSession();
@@ -1237,7 +1263,7 @@ class AppState {
     this.sessionTimer = null;
     const W = this.W;
     if (!W) return;
-    const s = T.toSession(this.tabs, {
+    const s = L.toSession(this.layout, {
       sidebarCollapsed: this.sidebarCollapsedOverride,
       sidebarWidth: this.sidebarWidth,
       expandedNodes: this.expanded,

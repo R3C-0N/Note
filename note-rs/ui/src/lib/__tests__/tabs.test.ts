@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activate, closePane, closeTab, cycle, emptyTabs, fromSession, moveTab, openPage, openPane, prune, replaceActive, toSession, type Tabs } from "../tabs";
+import { activate, closePane, closeTab, cycle, emptyTabs, fromSession, moveTab, openPage, openPane, prune, replaceActive, type Tabs } from "../tabs";
 
 /** Onglets sans leur identifiant (comparaisons). */
 const plain = (s: Tabs) => s.tabs.map((t) => ({ pageId: t.pageId, panes: t.panes }));
@@ -76,21 +76,11 @@ describe("onglets et panneaux empilés", () => {
     expect(prune(s, () => true)).toBe(s);
   });
 
-  it("aller-retour session", () => {
-    let s = openPane(openPage(emptyTabs(), "a"), 0, "b");
-    s = openPage(s, "c");
-    const sess = toSession(s, { sidebarCollapsed: null, sidebarWidth: 280, expandedNodes: ["f"] });
-    expect(sess).toEqual({
-      openTabs: [{ pageId: "a", panes: ["b"] }, { pageId: "c", panes: [] }],
-      activeTab: 1,
-      sidebarCollapsed: null,
-      sidebarWidth: 280,
-      expandedNodes: ["f"],
-      lastPageId: "c",
-    });
+  it("onglets d'une zone enregistrée (aller-retour de session : layout.test.ts)", () => {
+    const sess = { openTabs: [{ pageId: "a", panes: ["b"] }, { pageId: "c", panes: [] }], activeTab: 1 };
     const back = fromSession(sess);
-    expect(plain(back)).toEqual(plain(s));
-    expect(back.active).toBe(s.active);
+    expect(plain(back)).toEqual(sess.openTabs);
+    expect(back.active).toBe(1);
     expect(new Set(back.tabs.map((t) => t.id)).size).toBe(2); // identifiants neufs et distincts
     expect(fromSession({ ...sess, activeTab: 9 }).active).toBe(0);
     expect(fromSession({ ...sess, openTabs: [], activeTab: null }).active).toBe(-1);
@@ -103,7 +93,7 @@ describe("onglets et panneaux empilés", () => {
     s = openPane(activate(s, 0), 0, "c");
     s = closePane(cycle(s, 1), 1);
     expect(s.tabs.map((t) => t.id)).toEqual(ids);
-    const twice = fromSession({ ...toSession(s, { sidebarCollapsed: null, sidebarWidth: null, expandedNodes: [] }), openTabs: [{ pageId: "a", panes: [] }, { pageId: "a", panes: [] }] });
+    const twice = fromSession({ openTabs: [{ pageId: "a", panes: [] }, { pageId: "a", panes: [] }], activeTab: null });
     expect(twice.tabs[0].id).not.toBe(twice.tabs[1].id);
   });
 

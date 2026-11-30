@@ -2,6 +2,7 @@
 // commandes du backend simulées (aucune app, aucun IPC).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TreeNode } from "$bindings";
+import { singleGroup } from "../layout";
 
 const state = vi.hoisted(() => ({
   tree: [] as unknown[],
@@ -94,19 +95,19 @@ describe("V1 : refreshTree ne purge pas un brouillon sur un arbre transitoire", 
   it("F1 : onglet d'une page absente d'un relevé ⇒ gardé ; réapparue ⇒ toujours ouvert ; disparition confirmée ⇒ fermé", async () => {
     const app = await fresh();
     app.drafts = {};
-    app.tabs = { tabs: [{ id: "t-p", pageId: "p", panes: [] }, { id: "t-q", pageId: "q", panes: [] }], active: 0 };
+    app.layout = singleGroup({ tabs: [{ id: "t-p", pageId: "p", panes: [] }, { id: "t-q", pageId: "q", panes: [] }], active: 0 });
     state.tree = [page("q")];
     state.getPage = "notFound";
     await app.refreshTree();
-    expect(app.tabs.tabs.map((t) => t.pageId)).toEqual(["p", "q"]); // pas fermé sur un relevé transitoire
+    expect(app.focusedGroup.tabs.map((t) => t.pageId)).toEqual(["p", "q"]); // pas fermé sur un relevé transitoire
     state.tree = [page("p"), page("q")];
     await app.refreshTree();
     await vi.advanceTimersByTimeAsync(3000);
-    expect(app.tabs.tabs.map((t) => t.pageId)).toEqual(["p", "q"]);
+    expect(app.focusedGroup.tabs.map((t) => t.pageId)).toEqual(["p", "q"]);
     state.tree = [page("q")];
     await app.refreshTree();
     await vi.advanceTimersByTimeAsync(2000);
-    expect(app.tabs.tabs.map((t) => t.pageId)).toEqual(["q"]); // confirmé ⇒ fermé
+    expect(app.focusedGroup.tabs.map((t) => t.pageId)).toEqual(["q"]); // confirmé ⇒ fermé
   });
 
   it("v5 : onglet d'une page momentanément absente ⇒ garde son dernier titre (pas « … »)", async () => {

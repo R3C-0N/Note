@@ -10,16 +10,17 @@ vi.mock("../api", async (importOriginal) => {
 });
 
 import { app } from "../app.svelte";
+import { singleGroup } from "../layout";
 import type { Tab } from "../tabs";
 
 const tab = (pageId: string): Tab => ({ id: `t-${pageId}`, pageId, panes: [] });
-const pages = () => app.tabs.tabs.map((t) => t.pageId);
-const activePage = () => app.tabs.tabs[app.tabs.active]?.pageId;
+const pages = () => app.focusedGroup.tabs.map((t) => t.pageId);
+const activePage = () => app.focusedGroup.tabs[app.focusedGroup.active]?.pageId;
 
 beforeEach(() => {
   vi.useFakeTimers();
   app.ws = { id: "W", name: "Test", icon: "", root: "C:\tmp\ws", missing: false, active: true };
-  app.tabs = { tabs: ["a", "b", "c"].map(tab), active: 1 };
+  app.layout = singleGroup({ tabs: ["a", "b", "c"].map(tab), active: 1 });
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -36,11 +37,11 @@ describe("onglets (app) : déplacement", () => {
     app.moveActiveTab(-1);
     app.moveActiveTab(-1);
     expect(pages()).toEqual(["b", "a", "c"]);
-    expect(app.tabs.active).toBe(0);
-    const before = app.tabs;
+    expect(app.focusedGroup.active).toBe(0);
+    const before = app.layout;
     app.moveActiveTab(-1); // déjà au début : état inchangé
-    expect(app.tabs).toBe(before);
-    app.tabs = { tabs: app.tabs.tabs, active: -1 };
+    expect(app.layout).toBe(before);
+    app.layout = singleGroup({ tabs: app.focusedGroup.tabs, active: -1 });
     app.moveActiveTab(1); // aucun onglet actif
     expect(pages()).toEqual(["b", "a", "c"]);
   });
@@ -76,7 +77,7 @@ describe("onglets (app) : déplacement", () => {
     const pending = new Promise<boolean>((r) => (confirm = r));
     vi.spyOn(app as unknown as { canClose: (ids: string[]) => Promise<boolean> }, "canClose").mockReturnValue(pending);
     const closing = app.closeTab(1);
-    app.tabs = { tabs: app.tabs.tabs.map((t) => (t.pageId === "b" ? { ...t, pageId: "z" } : t)), active: 1 }; // même onglet, autre page
+    app.layout = singleGroup({ tabs: app.focusedGroup.tabs.map((t) => (t.pageId === "b" ? { ...t, pageId: "z" } : t)), active: 1 }); // même onglet, autre page
     confirm(true);
     await closing;
     expect(pages()).toEqual(["a", "z", "c"]);
