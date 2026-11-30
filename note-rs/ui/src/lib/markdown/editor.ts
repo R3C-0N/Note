@@ -27,6 +27,7 @@ import { insertLink, linkBubble, linkBubbleFocus, linkBubbleTheme, linkOpener, o
 import { insertBlockSpec } from "./mermaid/blocks";
 import { mermaidRich, openGallery } from "./mermaid/extension";
 import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
+import { type PastePlan, analyzePaste, hasPasteWork, snapshotClipboard } from "../editorPaste";
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
@@ -34,6 +35,7 @@ import { Highlight, WikiLink } from "./syntax";
 export type EditorMode = "rich" | "markdown";
 export type { BlockKind, CursorState, InlineMark, ListKind } from "./format";
 export type { PasteRec } from "./pasteUndo";
+export type { PastePlan } from "../editorPaste";
 
 export interface SelectionInfo {
   from: number;
@@ -100,6 +102,55 @@ export interface EditorOptions {
    *   ne passent jamais par ici : l'app les relâche avec `pasteTokens(snap.state)`.
    */
   onReleasePastes?: (tokens: string[]) => void;
+  /**
+   * Ctrl+V avec des fichiers ou des images (décisions du 27/11/2026, section 8 ;
+   * plan : `analyzePaste`, `ui/src/lib/editorPaste.ts`). Appelé de façon
+   * SYNCHRONE pendant l'événement `paste`, jamais en lecture seule (CodeMirror
+   * ignore alors le collage ; l'app, qui connaît la lecture seule, affiche le
+   * refus elle-même). Absent : collage ordinaire de CodeMirror (texte seul).
+   *
+   * `at` : position suivie où insérer les liens. Collage sans texte : curseur
+   * (`preventDefault` fait, CodeMirror ne colle rien). Collage avec texte
+   * (`plan.letTextThrough`) : CodeMirror colle le texte lui-même juste après
+   * ce rappel, avec ses filtres ; `at` vaut alors la fin du texte collé dès
+   * que ce collage est appliqué (pendant le rappel : la fin de la sélection).
+   *
+   * Contrat pour le branchement (L5b) :
+   * 1. Pendant l'appel, avant tout `await` : `splitByPath(plan.files, post)`
+   *    (`post` = nouveau `dropId` puis
+   *    `postMessageWithAdditionalObjects("note-drop:<id>", batch)`, qui rend
+   *    l'id ; l'exception d'un `File` sans chemin remonte jusqu'à
+   *    `splitByPath`), puis `settleUnpathed(plan, unpathed, skipped)`. Les
+   *    `File` et les chaînes base64 de `dataImages` restent valides après
+   *    l'événement, le presse-papiers non.
+   * 2. Refus (page pièce jointe, aucun espace de travail) : toast, puis
+   *    `at.release()` ; le texte éventuel est collé par CodeMirror quand même.
+   * 3. Confirmations D'ABORD, octets ENSUITE :
+   *    - `needsConfirmLarge` : confirmation (« plus de 50 Mo ») ; refus ⇒ ni
+   *      `images` ni `dataImages` envoyées. Accord : pour chaque `File` de
+   *      `images`, `await f.arrayBuffer()` ; pour chaque `dataImages[i]`,
+   *      `decode()` (allocation des octets à ce moment seulement, une image à
+   *      la fois), puis `pasteImage(W, pageId, bytes, true)` ;
+   *    - `remoteImages` : confirmation « Télécharger N images depuis <hôte> ? »
+   *      (`groupHosts`), puis `commands.downloadImages(W, pageId, urls)` ;
+   *      `failure` ⇒ lien non inséré, toast récapitulatif ;
+   *    - chaque lot de `pathed` : `commands.attachFiles(W, dropId, pageId,
+   *      "copy")` (`links`, `undoTokens`). Un lot peut échouer seul (dépôt
+   *      expiré, refusé par Rust parce que 16 dépôts attendaient déjà) : les
+   *      autres lots continuent, toast pour celui-là ;
+   *    - `ignored` dont la raison est dans `NOTIFIED_REASONS` : un toast
+   *      récapitulatif. Les autres raisons (`officeRender`, `duplicateOfFile`,
+   *      `decorative`, `placeholder`, `unreachableImage`) restent silencieuses.
+   * 4. Liens : UN appel `insertLinks(at, links, tokens)` avec tous les liens et
+   *    jetons (ordre du presse-papiers), puis `at.release()` dans tous les cas
+   *    (`finally`). `false` (position périmée : document remplacé entre-temps,
+   *    ou lecture seule) : liens non insérés ⇒ `releasePastes(W, tokens)` et
+   *    toast. `W` : espace de travail capturé à l'appel du rappel, pas `app.W`.
+   * 5. Ctrl+Z / Ctrl+Y de ces liens : `onPasteUndo` (`flushAll` d'abord, puis
+   *    `undoPaste`) et `onPasteRedo` ; jetons d'un instantané jeté par
+   *    `viewStates` sans être repris : voir `onReleasePastes`.
+   */
+  onPasteFiles?: (plan: PastePlan, at: TrackedPos) => void;
 }
 
 /**
@@ -212,6 +263,7 @@ export class MarkdownEditor {
       }),
       EditorView.domEventHandlers({
         mousedown: (e, view) => this.onMouseDown(e, view),
+        paste: (e, view) => this.onPaste(e, view),
         click: (e) => {
           if (taskBoxOf(e.target)) e.preventDefault();
         },
@@ -303,6 +355,32 @@ export class MarkdownEditor {
     const cm = el.closest<HTMLElement>(".cm-comment");
     if (cm?.dataset.thread) this.opts.onCommentClick(cm.dataset.thread);
     return false;
+  }
+
+  /**
+   * Ctrl+V (voir `onPasteFiles`). Instantané pris tout de suite (le
+   * presse-papiers n'est lisible que pendant l'événement). Rien à importer,
+   * pas de rappel, ou lecture seule : `false`, CodeMirror colle normalement.
+   */
+  private onPaste(e: ClipboardEvent, view: EditorView): boolean {
+    const cb = this.opts.onPasteFiles;
+    if (!cb || view.state.readOnly) return false;
+    const snap = snapshotClipboard(e.clipboardData);
+    if (!snap) return false;
+    const plan = analyzePaste(snap);
+    if (!hasPasteWork(plan)) return false;
+    const sel = view.state.selection.main;
+    // Avec texte : fin de la sélection, poussée après le texte par le collage
+    // de CodeMirror qui suit (`untilPaste`). Sans texte : le curseur.
+    const at = plan.letTextThrough ? trackPos(view, sel.to, { untilPaste: true }) : trackPos(view, sel.head);
+    if (!plan.letTextThrough) e.preventDefault();
+    try {
+      cb(plan, at);
+    } catch (err) {
+      at.release();
+      throw err;
+    }
+    return !plan.letTextThrough;
   }
 
   private lastCursor = "";
@@ -583,7 +661,7 @@ export interface TrackedPos {
   release(): void;
 }
 
-const addTracked = StateEffect.define<{ id: number; pos: number }>();
+const addTracked = StateEffect.define<{ id: number; pos: number; untilPaste?: boolean }>();
 /** Oublie toutes les positions suivies (état repris par un autre éditeur). */
 const resetTracked = StateEffect.define<null>();
 const removeTracked = StateEffect.define<number>();
@@ -591,6 +669,14 @@ const removeTracked = StateEffect.define<number>();
 interface Tracked {
   readonly pos: number;
   readonly stale: boolean;
+  /**
+   * En attente du collage de texte de CodeMirror (`trackPos(…, { untilPaste })`) :
+   * la prochaine modification, si c'est ce collage (`input.paste`), place la
+   * position au curseur qu'il laisse (après le texte collé, filtres de
+   * transaction compris), sans la rendre périmée même s'il remplace
+   * tout le document (Ctrl+A puis Ctrl+V). Ensuite : suivi ordinaire.
+   */
+  readonly untilPaste?: boolean;
 }
 
 /** Transaction qui remplace le document entier (`setText`, marquée `External`, ou tout le texte remplacé). */
@@ -622,14 +708,21 @@ export const trackedPositions = StateField.define<ReadonlyMap<number, Tracked>>(
       const wipe = replacesDocument(tr);
       if (tr.docChanged || wipe) {
         const m = new Map<number, Tracked>();
-        for (const [id, t] of map) m.set(id, { pos: tr.changes.mapPos(t.pos, -1), stale: t.stale || wipe });
+        const paste = tr.docChanged && tr.isUserEvent("input.paste") && !tr.annotation(External);
+        for (const [id, t] of map) {
+          // Fin du collage : curseur posé par CodeMirror (filtres compris :
+          // editFilter peut déplacer un espace hors des marques).
+          if (t.untilPaste && paste) m.set(id, { pos: tr.selection ? tr.selection.main.head : tr.changes.mapPos(t.pos, 1), stale: t.stale });
+          else m.set(id, { pos: tr.changes.mapPos(t.pos, -1), stale: t.stale || wipe });
+        }
         next = m;
       }
     }
     for (const e of tr.effects) {
       if (e.is(addTracked)) {
         if (next === map) next = new Map(map);
-        (next as Map<number, Tracked>).set(e.value.id, { pos: Math.max(0, Math.min(e.value.pos, tr.state.doc.length)), stale: false });
+        const pos = Math.max(0, Math.min(e.value.pos, tr.state.doc.length));
+        (next as Map<number, Tracked>).set(e.value.id, e.value.untilPaste ? { pos, stale: false, untilPaste: true } : { pos, stale: false });
       } else if (e.is(removeTracked) && next.has(e.value)) {
         if (next === map) next = new Map(map);
         (next as Map<number, Tracked>).delete(e.value);
@@ -644,14 +737,15 @@ let trackSeq = 0;
 /**
  * Suit `pos` jusqu'à l'insertion des liens (la copie prend du temps, l'utilisateur
  * peut taper entre-temps). Aucune modification du document : pas d'autosave.
+ * `untilPaste` : collage texte + images, voir `Tracked.untilPaste`.
  */
-export function trackPos(view: EditorView, pos: number): TrackedPos {
+export function trackPos(view: EditorView, pos: number, opts: { untilPaste?: boolean } = {}): TrackedPos {
   const id = ++trackSeq;
   // Champ absent (vue hors `MarkdownEditor`) : l'installer d'abord. Un champ
   // ajouté par `appendConfig` est créé par `create()` sans voir les effets de
   // la même transaction : `addTracked` doit partir dans une transaction suivante.
   if (!view.state.field(trackedPositions, false)) view.dispatch({ effects: StateEffect.appendConfig.of(trackedPositions) });
-  view.dispatch({ effects: addTracked.of({ id, pos }) });
+  view.dispatch({ effects: addTracked.of(opts.untilPaste ? { id, pos, untilPaste: true } : { id, pos }) });
   let last = Math.max(0, Math.min(pos, view.state.doc.length));
   let released = false;
   const entry = () => (released ? undefined : view.state.field(trackedPositions, false)?.get(id));
