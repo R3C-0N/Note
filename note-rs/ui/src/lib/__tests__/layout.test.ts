@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { SessionState } from "$bindings";
 import {
   MAX_GROUPS,
+  MIN_ZONE_PX,
   activate,
   activeTab,
   allTabs,
@@ -9,9 +10,12 @@ import {
   closeTab,
   cycle,
   emptyLayout,
+  equalize,
   focus,
   fromSession,
   groupIndex,
+  groupShowing,
+  minGroupShare,
   moveTab,
   newGroup,
   normalizeSizes,
@@ -431,5 +435,40 @@ describe("zones : session", () => {
     const l = singleGroup({ tabs, active: 1 });
     expect(l.groups[0].tabs).toBe(tabs);
     expect(activeTab(l)?.pageId).toBe("b");
+  });
+});
+
+describe("zones : affichage (lot 5)", () => {
+  it("replaceActive : règle « page déjà ouverte » (pas de doublon), sinon remplacement", () => {
+    const l = layout([["a"], ["b", "x"]], 0);
+    const m = replaceActive(l, "x");
+    expect(pages(m)).toEqual([["a"], ["b", "x"]]);
+    expect(m.focused).toBe(1);
+    expect(activeTab(m)?.pageId).toBe("x");
+    expect(pages(replaceActive(l, "z"))).toEqual([["z"], ["b", "x"]]);
+  });
+
+  it("equalize : parts égales ; inchangé si déjà égales", () => {
+    const l = resize(layout([["a"], ["b"], ["c"]]), 0, 0.2);
+    expect(sizes(equalize(l))).toEqual([0.333, 0.333, 0.333]);
+    const eq = layout([["a"], ["b"]]);
+    expect(equalize(eq)).toBe(eq);
+  });
+
+  it("groupShowing : zone préférée, puis zone active, puis une autre ; panneaux empilés compris", () => {
+    const l = layout([["a"], ["b"], ["a"]], 1);
+    expect(groupShowing(l, "a", l.groups[2].id)).toBe(2);
+    expect(groupShowing(l, "a")).toBe(0);
+    expect(groupShowing(l, "b", l.groups[0].id)).toBe(1);
+    expect(groupShowing(l, "z")).toBe(-1);
+    const p = openPane(l, 0, "z", 0);
+    expect(groupShowing(p, "z")).toBe(0);
+  });
+
+  it("minGroupShare : MIN_ZONE_PX converti en part, au plus la moitié", () => {
+    expect(minGroupShare(3200)).toBeCloseTo(MIN_ZONE_PX / 3200);
+    expect(minGroupShare(500)).toBe(0.5);
+    expect(minGroupShare(100000)).toBe(0.05);
+    expect(minGroupShare(0)).toBe(0.05);
   });
 });

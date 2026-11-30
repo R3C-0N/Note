@@ -95,6 +95,7 @@ const KEYS = {
   Enter: { code: "Enter", vk: 13, text: "\r" }, Escape: { code: "Escape", vk: 27 }, End: { code: "End", vk: 35 },
   k: { code: "KeyK", vk: 75 }, z: { code: "KeyZ", vk: 90 }, w: { code: "KeyW", vk: 87 }, a: { code: "KeyA", vk: 65 },
   PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
+  ArrowRight: { code: "ArrowRight", vk: 39 }, 1: { code: "Digit1", vk: 49 }, 2: { code: "Digit2", vk: 50 },
 };
 async function key(k, modifiers = 0) {
   const d = KEYS[k];
@@ -1135,6 +1136,109 @@ async function scenario(child) {
     // 0s (thème) ou 0.01ms (règle globale d'app.css, « 1e-05s ») : coupée.
     const offOk = typeof off === "string" && off.split(",").every((d) => parseFloat(d) <= 1e-5);
     return { ok: ok && offOk, detail: { checks, motionOffTransition: off, colors: v.map((t) => t.color), outside: v.map((t) => t.strikeOutside), strike: v.map((t) => [t.display, t.bgSize, t.visualLines]) } };
+  });
+
+  // ---- vue scindée : zones côte à côte (lot 5). Sélecteurs ciblant une zone :
+  // [data-testid="zone"] (de gauche à droite), chacune avec sa barre d'onglets.
+  const ZONES = `[...document.querySelectorAll('[data-testid="zone"]')]`;
+  const zoneSel = (i) => `${ZONES}[${i}]`;
+  const zoneEditor = (i) => `${zoneSel(i)}?.querySelector('section.main .cm-content')`;
+  const sessionGroups = () => {
+    try {
+      return JSON.parse(rd(path.join(process.env.APPDATA, "com.noteapp.desktop", "sessions", `${ids.W}.json`))).groups ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  await step("AltGr+8 (AZERTY, = Ctrl+Alt sous Windows) ⇒ « \\ » tapé dans l'éditeur, aucune colonne ouverte", async () => {
+    await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    await type(" C:");
+    // Touche « 8 » avec Ctrl+Alt (AltGr) produisant « \ » : vrai keyDown avec texte.
+    const base = { key: "\\", code: "Digit8", windowsVirtualKeyCode: 56, nativeVirtualKeyCode: 56, modifiers: 3 };
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", ...base, text: "\\", unmodifiedText: "8" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+    await sleep(200);
+    await type("x");
+    const BS = "C:\\x"; // « C:\x »
+    const typed = await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes(${J(BS)})`);
+    const zones = await ev(`${ZONES}.length`);
+    const disk = await waitDisk(() => body(q3File).body.includes(BS) || null, 8000);
+    return { ok: typed && zones === 1 && !!disk, detail: { typed, zones, disk: !!disk } };
+  });
+
+  await step("vue scindée : Ctrl+Alt+→ ⇒ deux barres d'onglets, « Planning T3 » dans les deux zones, zone de droite active (contour) ; boutons de fenêtre uniques, au coin de la fenêtre (place gardée dans la barre de droite)", async () => {
+    await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+    await key("ArrowRight", CTRL | 1);
+    const two = await waitFor(`document.querySelectorAll('[data-testid="tabbar"]').length === 2 && document.querySelectorAll('section.main[data-page="Planning T3"]').length === 2`);
+    await sleep(400);
+    const v = await ev(`(() => { const z = ${ZONES};
+      const caps = [...document.querySelectorAll('[role="group"][aria-label="Fenêtre"]')];
+      const r = caps[0]?.getBoundingClientRect();
+      const w = document.querySelector(".work");
+      return { zones: z.length, splitter: !!document.querySelector('[data-testid="splitter"]'),
+        focused: z.map((x) => x.classList.contains("focused")),
+        caps: caps.length, capsInZone: caps.some((c) => !!c.closest('[data-testid="zone"]')),
+        capsCorner: !!r && Math.round(r.right) === window.innerWidth && Math.round(r.top) === 0,
+        capspace: z.map((x) => !!x.querySelector(".capspace")),
+        scroll: w ? { x: w.scrollWidth > w.clientWidth, y: w.scrollHeight > w.clientHeight } : null,
+        selected: z.map((x) => [...x.querySelectorAll('[role="tab"][aria-selected="true"]')].map((t) => t.textContent.trim())) }; })()`);
+    const sess = await waitDisk(() => { const g = sessionGroups(); return g && g.length === 2 ? g : null; });
+    await shot("16-vue-scindee.png", "vue scindée : deux zones côte à côte, même note");
+    return {
+      ok: two && v.zones === 2 && v.splitter && v.focused.join() === "false,true" && v.caps === 1 && !v.capsInZone && v.capsCorner && v.capspace.join() === "false,true"
+        && v.selected.every((s) => s.length === 1 && s[0].includes("Planning T3")) && !!sess,
+      detail: { v, sess },
+    };
+  });
+
+  await step("vue scindée : même note dans deux zones ⇒ frappe dans la zone de gauche (Ctrl+1), zone de droite synchronisée après l'enregistrement", async () => {
+    await key("1", CTRL);
+    const leftActive = await waitFor(`${zoneSel(0)}?.classList.contains("focused") && document.activeElement === ${zoneEditor(0)}`);
+    if (!leftActive) await ev(`${zoneEditor(0)}.focus()`);
+    await key("End", CTRL);
+    await type(" Zones côte à côte.");
+    const disk = await waitDisk(() => body(q3File).body.includes("Zones côte à côte.") || null, 8000);
+    const synced = await waitFor(`${zoneEditor(1)}?.textContent.includes("Zones côte à côte.")`, 8000);
+    const saved = await waitFor(`${zoneSel(0)}?.querySelector('section.main')?.dataset.saveState === "idle"`, 8000);
+    await key("2", CTRL);
+    const rightActive = await waitFor(`${zoneSel(1)}?.classList.contains("focused")`);
+    return { ok: !!leftActive && !!disk && synced && saved && rightActive, detail: { leftActive, disk: !!disk, synced, saved, rightActive } };
+  });
+
+  await step("vue scindée : glisser le séparateur ⇒ parts changées ; relance de l'interface ⇒ deux zones, tailles conservées", async () => {
+    const sp = await center($('[data-testid="splitter"]'));
+    if (!sp) return { ok: false, detail: "séparateur introuvable" };
+    const w0 = await ev(`${ZONES}.map((z) => z.offsetWidth)`);
+    await mouse("mouseMoved", sp.x, sp.y, { button: "none" });
+    await mouse("mousePressed", sp.x, sp.y);
+    for (let k = 1; k <= 8; k++) {
+      await mouse("mouseMoved", sp.x + (120 * k) / 8, sp.y, { buttons: 1 });
+      await sleep(25);
+    }
+    await mouse("mouseReleased", sp.x + 120, sp.y);
+    await sleep(300);
+    const w1 = await ev(`${ZONES}.map((z) => z.offsetWidth)`);
+    const sess = await waitDisk(() => { const g = sessionGroups(); return g && g.length === 2 && g[0].size > g[1].size + 0.05 ? g : null; });
+    await ev("location.reload()").catch(() => {});
+    await sleep(800);
+    await waitUiReady(cdp);
+    const back = await waitFor(`${ZONES}.length === 2 && document.querySelectorAll('[data-testid="tabbar"]').length === 2`, 8000);
+    await sleep(500);
+    const w2 = await ev(`${ZONES}.map((z) => z.offsetWidth)`);
+    const ratio = (w) => w[0] / (w[0] + w[1]);
+    const kept = !!w2 && w2.length === 2 && Math.abs(ratio(w2) - ratio(w1)) < 0.02;
+    return { ok: w1[0] > w0[0] + 60 && !!sess && back && kept, detail: { w0, w1, w2, sess } };
+  });
+
+  await step("vue scindée : fermer le dernier onglet d'une zone ⇒ la zone se ferme (une seule barre, plus de séparateur, session à une zone)", async () => {
+    const before = await ev(`${ZONES}.length`);
+    await click(`${zoneSel(1)}.querySelector('.tab[data-key] .x')`);
+    const one = await waitFor(`${ZONES}.length === 1 && document.querySelectorAll('[data-testid="tabbar"]').length === 1 && !document.querySelector('[data-testid="splitter"]')`);
+    const sess = await waitDisk(() => { const g = sessionGroups(); return g === null || g.length <= 1 ? { groups: g } : null; });
+    const main = await waitFor(`document.querySelectorAll(${J(MAIN)}).length === 1 && document.querySelectorAll('[role="tab"][aria-selected="true"]').length === 1`);
+    return { ok: before === 2 && one && !!sess && main, detail: { before, one, sess, main } };
   });
 
   // Dernière frappe, fenêtre fermée tout de suite : l'autosave en attente doit partir (onCloseRequested).

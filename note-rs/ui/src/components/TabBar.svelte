@@ -18,10 +18,16 @@
   // d'un changement de masse (chargement de session, changement d'espace).
   import { tick, untrack } from "svelte";
   import { app, motionReduced } from "../lib/app.svelte";
+  import type { Group } from "../lib/layout";
   import { TabDrag } from "../lib/tabDrag.svelte";
   import PageIcon from "./PageIcon.svelte";
   import Svg from "./Svg.svelte";
-  import WindowControls from "./WindowControls.svelte";
+
+  // Une barre par zone de la vue scindée : elle montre et agit sur `group`. Les
+  // boutons de fenêtre sont posés par App au coin haut-droit de la fenêtre
+  // (toujours visibles) ; la barre de la zone la plus à droite (`caps`) leur
+  // garde la place. Chaque barre reste déplaçable par son espace vide.
+  let { group, caps = true }: { group: Group; caps?: boolean } = $props();
 
   const OUT_MS = 190; // durée de tabOut (180 ms) + marge
   const IN_MS = 300; // durée de tabIn (240 ms) + marge
@@ -35,7 +41,7 @@
   // Clé stable par onglet : son identifiant (`Tab.id`). Une même page peut être
   // ouverte deux fois, et un onglet déplacé garde son nœud (pas d'animation
   // d'ouverture ni de fermeture pour un simple réordonnancement).
-  const keys = $derived(app.focusedGroup.tabs.map((t) => t.id));
+  const keys = $derived(group.tabs.map((t) => t.id));
 
   let bar = $state<HTMLElement | null>(null);
   let ind = $state<HTMLElement | null>(null);
@@ -61,7 +67,7 @@
       const before = prevKeys;
       const pageOf = prevPage;
       prevKeys = now;
-      prevPage = new Map(now.map((k, i) => [k, app.focusedGroup.tabs[i]?.pageId ?? ""]));
+      prevPage = new Map(now.map((k, i) => [k, group.tabs[i]?.pageId ?? ""]));
       // Pas d'animation au premier affichage ni au chargement d'une session (0 → n onglets).
       if (!before || before.length === 0 || motionReduced()) return;
       const removed = before.filter((k) => !now.includes(k));
@@ -96,7 +102,7 @@
     };
     place(null);
     keys.forEach((key, index) => {
-      out.push({ ghost: false, key, pageId: app.focusedGroup.tabs[index].pageId, index });
+      out.push({ ghost: false, key, pageId: group.tabs[index].pageId, index });
       place(key);
     });
     for (const g of ghosts) if (!placed.has(g.id)) out.push({ ghost: true, key: `~${g.id}`, pageId: g.pageId, width: g.width });
@@ -111,13 +117,13 @@
   const drag = new TabDrag({
     bar: () => bar,
     tabEls: () => (bar ? [...bar.querySelectorAll<HTMLElement>(":scope > .tab[data-key]")] : []),
-    ids: () => app.focusedGroup.tabs.map((t) => t.id),
+    ids: () => group.tabs.map((t) => t.id),
     drop: (id, to, left) => {
-      const from = app.focusedGroup.tabs.findIndex((t) => t.id === id);
+      const from = group.tabs.findIndex((t) => t.id === id);
       if (from < 0) return;
       dropped = id;
       // Comme Chrome et VS Code : l'onglet glissé devient l'onglet actif.
-      app.moveTab(from, to, { activate: true });
+      app.moveTab(from, to, { activate: true, groupId: group.id });
       // Pose : l'onglet part de là où il a été lâché et glisse jusqu'à sa place.
       void tick().then(() => {
         dropped = null;
@@ -183,12 +189,12 @@
     }
     // Première apparition, recalage (redimensionnement) ou animations coupées : sans glisser.
     // Onglet actif tenu : le fond le suit sans retard.
-    const held = drag.active && drag.from === app.focusedGroup.active;
+    const held = drag.active && drag.from === group.active;
     snap ||= !indInit || ind.style.opacity === "0" || motionReduced() || held;
     if (snap) ind.style.transition = "none";
     ind.style.width = `${a.offsetWidth}px`;
     ind.style.height = `${a.offsetHeight}px`;
-    ind.style.transform = `translate(${a.offsetLeft + drag.shift(app.focusedGroup.active)}px, ${a.offsetTop}px)`;
+    ind.style.transform = `translate(${a.offsetLeft + drag.shift(group.active)}px, ${a.offsetTop}px)`;
     ind.style.opacity = "1";
     if (snap) {
       void ind.offsetWidth;
@@ -217,7 +223,7 @@
   // Après la mise à jour du DOM : onglet actif, liste ou titres changés.
   $effect(() => {
     void items;
-    void app.focusedGroup.active;
+    void group.active;
     for (const it of items) void app.shownMeta(it.pageId)?.title;
     untrack(() => runInd(motionReduced() ? 0 : IND_MS));
   });
@@ -270,7 +276,7 @@
           </div>
         {:else}
           {@const i = it.index}
-          {@const active = i === app.focusedGroup.active}
+          {@const active = i === group.active}
           {@const dx = drag.shift(i)}
           <div
             class="tab"
@@ -283,13 +289,13 @@
             data-key={it.key}
             data-tauri-drag-region="false"
             onpointerdown={(e) => tabDown(e, it.key)}
-            onauxclick={(e) => e.button === 1 && app.closeTab(i)}
+            onauxclick={(e) => e.button === 1 && app.closeTab(i, group.id)}
           >
-            <button type="button" role="tab" aria-selected={active} class="u lbl" title={m?.title} onclick={() => app.activateTab(i)}>
+            <button type="button" role="tab" aria-selected={active} class="u lbl" title={m?.title} onclick={() => app.activateTab(i, group.id)}>
               <span class="ti"><PageIcon icon={m?.icon ?? ""} folder={m?.isFolder} size={15} pageId={it.pageId} /></span>
               <span class="ell">{m?.title ?? "…"}</span>
             </button>
-            <button type="button" class="u x" aria-label="Fermer {m?.title ?? 'l’onglet'}" title="Fermer (Ctrl+W)" onclick={() => app.closeTab(i)}>
+            <button type="button" class="u x" aria-label="Fermer {m?.title ?? 'l’onglet'}" title="Fermer (Ctrl+W)" onclick={() => app.closeTab(i, group.id)}>
               <Svg name="tab-close" size={16} color="var(--muted)" />
             </button>
           </div>
@@ -297,10 +303,10 @@
       {/each}
     </div>
     <!-- Hors de la zone qui défile : toujours visible. -->
-    <button type="button" aria-label="Nouvel onglet (nouvelle note)" title="Nouvelle note (Ctrl+N)" class="u plus" onclick={() => app.newNote(null)}>+</button>
+    <button type="button" aria-label="Nouvel onglet (nouvelle note)" title="Nouvelle note (Ctrl+N)" class="u plus" onclick={() => app.newNote(null, group.id)}>+</button>
   </div>
   <div class="drag" aria-hidden="true"></div>
-  <div class="caps"><WindowControls /></div>
+  {#if caps}<div class="capspace" aria-hidden="true"></div>{/if}
 </header>
 
 <style>
@@ -343,10 +349,11 @@
     align-self: stretch;
     min-width: 24px;
   }
-  /* Boutons de fenêtre collés au coin haut-droit (marge de la fenêtre : 8 px). */
-  .caps {
-    align-self: flex-start;
-    margin: -4px -8px 0 0;
+  /* Place des boutons de fenêtre (3 × 46 px, posés par App au coin de la fenêtre,
+     8 px de marge de fenêtre déduits) : déplaçable comme l'espace vide. */
+  .capspace {
+    flex: 0 0 130px;
+    align-self: stretch;
   }
   /* Fond de l'onglet actif : un seul, qui glisse (translate + largeur). */
   .ind {

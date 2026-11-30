@@ -116,6 +116,7 @@
     const items: MenuItem[] = [
       { label: "Ouvrir", action: () => app.openPage(n.id) },
       { label: "Ouvrir à côté", action: () => app.openPane(app.activeTab ? app.activeTab.panes.length : 0, n.id) },
+      { label: "Ouvrir dans une nouvelle colonne", action: () => app.openInNewColumn(n.id) },
       { separator: true, label: "" },
     ];
     if (n.isFolder) {

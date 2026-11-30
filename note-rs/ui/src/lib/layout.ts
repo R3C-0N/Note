@@ -31,6 +31,61 @@ export const MAX_GROUPS = 8;
 /** Part minimale d'une zone au redimensionnement (bornes Rust : [0,05 ; 0,95]). */
 export const MIN_GROUP_SIZE = 0.05;
 
+/** Largeur minimale d'une zone affichée (px) ; en dessous, la rangée de zones défile. */
+export const MIN_ZONE_PX = 320;
+/** Largeur d'une zone (px) à partir de laquelle elle montre deux colonnes pleines (sinon une). */
+export const TWO_COLUMNS_PX = 2 * 360;
+
+/** Part minimale d'une zone pour `total` px partagés (MIN_ZONE_PX, au plus la moitié). */
+export function minGroupShare(total: number): number {
+  if (!(total > 0)) return MIN_GROUP_SIZE;
+  return Math.min(0.5, Math.max(MIN_GROUP_SIZE, MIN_ZONE_PX / total));
+}
+
+/** Seuils (px) de la règle « deux colonnes pleines » avec hystérésis : passer à 1 sous 700, revenir à 2 au-dessus de 740. */
+export const TWO_COLUMNS_LOW = 700;
+export const TWO_COLUMNS_HIGH = 740;
+
+/**
+ * Nombre de colonnes pleines d'une zone de `width` px. `prev` : valeur
+ * actuelle (hystérésis, pour ne pas détruire l'éditeur actif à chaque pixel
+ * d'un glisser de séparateur) ; sans valeur, seuil TWO_COLUMNS_PX.
+ */
+export function fullColumns(width: number, prev?: 1 | 2): 1 | 2 {
+  if (prev === 2) return width < TWO_COLUMNS_LOW ? 1 : 2;
+  if (prev === 1) return width > TWO_COLUMNS_HIGH ? 2 : 1;
+  return width >= TWO_COLUMNS_PX ? 2 : 1;
+}
+
+/** Espace (px) entre deux zones, entre le panneau latéral et les zones, et marge de la fenêtre. */
+export const ZONE_GAP = 8;
+
+/** Largeur (px) qu'il faut aux `n` zones pour tenir à MIN_ZONE_PX chacune. */
+export const zonesNeed = (n: number): number => n * MIN_ZONE_PX + Math.max(0, n - 1) * ZONE_GAP;
+
+/**
+ * Largeur maximale (px) du panneau latéral pour que les `n` zones tiennent à
+ * côté de lui dans une fenêtre de `shellWidth` px (marges comprises) ;
+ * `Infinity` pour une seule zone ou une largeur inconnue.
+ */
+export function navFitMax(shellWidth: number, n: number): number {
+  if (n <= 1 || !(shellWidth > 0)) return Infinity;
+  return shellWidth - 3 * ZONE_GAP - zonesNeed(n);
+}
+
+/** Les zones ne tiennent pas à côté d'un panneau latéral de `navWidth` px. */
+export const isSqueezed = (shellWidth: number, navWidth: number, n: number): boolean => navWidth > navFitMax(shellWidth, n);
+
+/**
+ * Panneau latéral ouvert ? Replié par des panneaux empilés, par le réglage, ou
+ * par une fenêtre trop étroite pour les zones ; dans ce dernier cas, une
+ * demande explicite de l'utilisateur (`forced` : dos, Ctrl+K, dépliage) gagne
+ * (les zones défilent).
+ */
+export function navOpenFor(p: { anyStacked: boolean; collapsed: boolean; squeezed: boolean; forced: boolean }): boolean {
+  return !p.anyStacked && !p.collapsed && (!p.squeezed || p.forced);
+}
+
 let groupSeq = 0;
 /** Nouvel identifiant de zone, unique dans la session de l'app. */
 export const newGroupId = (): string => `g${++groupSeq}`;
@@ -143,12 +198,16 @@ export function openIn(l: Layout, gi: number, pageId: string, index?: number, pa
   );
 }
 
-/** Remplace la page de l'onglet actif de la zone active (ou ouvre un onglet s'il n'y en a pas). */
-// TODO lot 5 : règle « page déjà ouverte » (décisions 27/11, compléments) — ouvrir
-// une page déjà ouverte active l'onglet existant (zone active d'abord, sinon
-// l'autre zone, qui devient active). `replaceActive` (openPage avec
-// `newTab: false`) ne l'applique pas encore : comportement d'avant la vue scindée.
-export const replaceActive = (l: Layout, pageId: string): Layout => withGroup(l, l.focused, (s) => T.replaceActive(s, pageId));
+/**
+ * Remplace la page de l'onglet actif de la zone active (ou ouvre un onglet s'il
+ * n'y en a pas). Règle « page déjà ouverte » : si la page est déjà ouverte, son
+ * onglet est activé (zone active d'abord, sinon l'autre zone, qui devient
+ * active) au lieu d'en faire un doublon.
+ */
+export function replaceActive(l: Layout, pageId: string): Layout {
+  if (l.groups.some((g) => g.tabs.some((t) => t.pageId === pageId))) return openPage(l, pageId);
+  return withGroup(l, l.focused, (s) => T.replaceActive(s, pageId));
+}
 
 /** Suit un lien depuis la colonne `fromColumn` de l'onglet actif de la zone `gi` (zone active par défaut). */
 export const openPane = (l: Layout, fromColumn: number, pageId: string, gi = l.focused): Layout =>
@@ -259,6 +318,22 @@ export function resize(l: Layout, sep: number, delta: number, min = MIN_GROUP_SI
   groups[sep] = { ...a, size: sa };
   groups[sep + 1] = { ...b, size: total - sa };
   return { groups, focused: l.focused };
+}
+
+/** Parts égales pour toutes les zones (double-clic sur un séparateur). */
+export function equalize(l: Layout): Layout {
+  const n = l.groups.length;
+  if (l.groups.every((g) => g.size === 1 / n)) return l;
+  return { groups: l.groups.map((g) => ({ ...g, size: 1 / n })), focused: l.focused };
+}
+
+/** Index de la zone qui affiche la page `pageId` dans son onglet actif (zone `prefer` d'abord, puis la zone active), -1 sinon. */
+export function groupShowing(l: Layout, pageId: string, prefer?: string): number {
+  const shows = (g: Group | undefined) => !!g && g.active >= 0 && T.columnsOf(g.tabs[g.active]).includes(pageId);
+  const p = prefer === undefined ? -1 : l.groups.findIndex((g) => g.id === prefer);
+  if (p >= 0 && shows(l.groups[p])) return p;
+  if (shows(l.groups[l.focused])) return l.focused;
+  return l.groups.findIndex(shows);
 }
 
 /**

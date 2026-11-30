@@ -99,6 +99,23 @@ export function motionReduced(): boolean {
  * page peut être ouverte deux fois) : une fermeture qui active le voisin de
  * droite donne 1.
  */
+export type ZoneShortcut = { kind: "split" } | { kind: "group"; index: number } | null;
+
+/**
+ * Raccourci de zone d'une touche (décisions du 27/11, compléments) :
+ * - Ctrl+Alt+→ : scinder à droite ;
+ * - Ctrl+\ par la touche PHYSIQUE (`code` Backslash) et jamais avec Alt : sur un
+ *   clavier AZERTY, AltGr+8 (= Ctrl+Alt sous Windows) tape « \ » et ne doit rien scinder ;
+ * - Ctrl+1…8 (rangée ou pavé numérique, sans Maj ni Alt) : aller à la zone N.
+ */
+export function zoneShortcut(e: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">): ZoneShortcut {
+  if (!e.ctrlKey || e.shiftKey || e.metaKey) return null;
+  if (e.altKey) return e.key === "ArrowRight" ? { kind: "split" } : null;
+  if (e.code === "Backslash") return { kind: "split" };
+  const m = /^(?:Digit|Numpad)([1-8])$/.exec(e.code);
+  return m ? { kind: "group", index: Number(m[1]) - 1 } : null;
+}
+
 export function slideDirection(prevIds: readonly string[], prevActive: number, ids: readonly string[], active: number): -1 | 0 | 1 {
   if (active < 0 || prevActive < 0) return 0;
   const id = ids[active];
@@ -132,8 +149,16 @@ class AppState {
   recent = $state<RecentPage[]>([]);
 
   // ---- session (zones, onglets, panneaux, barre latérale)
-  /** Zones de la vue scindée et leurs onglets (une seule zone affichée jusqu'au lot 5). */
+  /** Zones de la vue scindée (colonnes côte à côte) et leurs onglets. */
   layout = $state<L.Layout>(L.emptyLayout());
+  /** Zone où le panneau des commentaires a été ouvert (il s'affiche à sa droite). */
+  commentsGroup = $state<string | null>(null);
+  /**
+   * L'utilisateur a demandé le panneau latéral (dos, Ctrl+K, dépliage) : il reste
+   * ouvert même si les zones ne tiennent plus à côté (elles défilent). Oublié
+   * quand il replie le panneau ou quand les zones tiennent de nouveau.
+   */
+  navForced = $state(false);
   expanded = $state<string[]>([]);
   /** Un déplacement (glisser-déposer ou « Déplacer vers ») est en cours : pas d'autre avant sa fin. */
   dropping = $state(false);
@@ -141,11 +166,6 @@ class AppState {
   imports = $state<readonly ImportJob[]>([]);
   sidebarCollapsedOverride = $state<boolean | null>(null);
   sidebarWidth = $state<number | null>(null);
-  /**
-   * Sens du dernier changement d'onglet (`slideDirection`), lu une seule fois par la
-   * page principale qui se monte (glissement inR / inL) : pas réactif.
-   */
-  slideDir: -1 | 0 | 1 = 0;
   /** Page du panneau que l'utilisateur vient d'ouvrir (animation paneIn), pas réactif. */
   paneEnter: string | null = null;
 
@@ -231,6 +251,107 @@ class AppState {
   /** Index de la zone `groupId` (`undefined` = zone active), -1 si elle n'existe plus. */
   private groupAt(groupId?: string): number {
     return L.groupIndex(this.layout, groupId);
+  }
+
+  /** Une zone a des panneaux empilés (la barre latérale se replie vers son dos). */
+  get anyStacked(): boolean {
+    return this.layout.groups.some((g) => g.active >= 0 && (g.tabs[g.active]?.panes.length ?? 0) > 0);
+  }
+
+  /**
+   * Zone qui affiche le panneau des commentaires : celle où il a été ouvert si
+   * elle montre encore la page, sinon la zone active, sinon une autre zone qui
+   * la montre (il suit la page) ; `null` si aucune zone ne la montre (masqué).
+   */
+  get commentsHost(): string | null {
+    const p = this.commentsPage;
+    if (!p) return null;
+    const gi = L.groupShowing(this.layout, p, this.commentsGroup ?? undefined);
+    return gi >= 0 ? this.layout.groups[gi].id : null;
+  }
+
+  /** Rend la zone `gi` active (clic, focus, Ctrl+1…8). */
+  focusGroup(gi: number) {
+    const next = L.focus(this.layout, gi);
+    if (next === this.layout) return;
+    this.layout = next;
+    this.scheduleSession();
+  }
+
+  /** Ctrl+Alt+→ (ou Ctrl+\ physique) : l'onglet actif de la zone active est ouvert aussi dans une nouvelle colonne à sa droite. */
+  splitRight() {
+    const tab = this.activeTab;
+    if (!tab) return;
+    this.splitWith({ pageId: tab.pageId, panes: [...tab.panes] });
+  }
+
+  /** « Ouvrir dans une nouvelle colonne » (arbre) : nouvelle zone à droite de la zone active. */
+  openInNewColumn(id: string) {
+    if (!this.index.has(id) || this.isAttachment(id)) return;
+    if (this.splitWith({ pageId: id, panes: [] })) {
+      this.revealInTree(id);
+      this.markOpened(id);
+    }
+  }
+
+  private splitWith(source: L.SplitSource): boolean {
+    const next = L.split(this.layout, source, this.layout.focused, "right");
+    if (next === this.layout) {
+      if (this.layout.groups.length >= L.MAX_GROUPS) this.toast("info", `${L.MAX_GROUPS} colonnes au plus.`);
+      return false;
+    }
+    this.focusTabOnMount = null;
+    this.layout = next;
+    this.scheduleSession();
+    return true;
+  }
+
+  /** Déplace le séparateur `sep` (entre les zones `sep` et `sep + 1`) de `delta` (part de la largeur), chaque zone gardant `min`. */
+  resizeGroups(sep: number, delta: number, min?: number) {
+    const next = L.resize(this.layout, sep, delta, min);
+    if (next === this.layout) return;
+    this.layout = next;
+    this.scheduleSession();
+  }
+
+  /** Parts égales (double-clic sur un séparateur). */
+  equalizeGroups() {
+    const next = L.equalize(this.layout);
+    if (next === this.layout) return;
+    this.layout = next;
+    this.scheduleSession();
+  }
+
+  /** Un dialogue modal est ouvert (confirmation, saisie, réglages, fenêtre `aria-modal` comme le zoom Mermaid). */
+  get modalOpen(): boolean {
+    if (this.confirmReq || this.promptReq || this.settingsOpen) return true;
+    return typeof document !== "undefined" && !!document.querySelector('[aria-modal="true"]');
+  }
+
+  /**
+   * Raccourcis des zones (Ctrl+Alt+→ ou Ctrl+\ : scinder à droite ; Ctrl+1…8 :
+   * aller à la zone N). Ignorés sous un dialogue modal. `true` si traité (touche
+   * consommée) ; sinon la touche suit son cours (AltGr+8 tape « \ »).
+   */
+  zoneKey(e: KeyboardEvent): boolean {
+    const sc = zoneShortcut(e);
+    if (!sc || this.modalOpen) return false;
+    if (sc.kind === "split") {
+      e.preventDefault();
+      this.splitRight();
+      return true;
+    }
+    const g = this.layout.groups[sc.index];
+    if (!g) return false;
+    e.preventDefault();
+    this.focusGroup(sc.index);
+    // Son éditeur reprend le focus (après la mise à jour du DOM).
+    setTimeout(() => {
+      const zone = typeof document !== "undefined" ? document.querySelector<HTMLElement>(`[data-group="${g.id}"]`) : null;
+      zone?.querySelector<HTMLElement>("section.main .cm-content")?.focus();
+      zone?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+    }, 0);
+    return true;
   }
 
   get theme(): "light" | "dark" {
@@ -373,6 +494,8 @@ class AppState {
     this.favorites = [];
     this.recent = [];
     this.layout = L.emptyLayout();
+    this.commentsGroup = null;
+    this.navForced = false;
     this.expanded = [];
     // Barre latérale réglée par workspace : rien n'est hérité de l'ancien (session illisible comprise).
     this.sidebarWidth = null;
@@ -554,9 +677,11 @@ class AppState {
     return !!this.index.get(id)?.attachment;
   }
 
-  openPage(id: string, opts: { newTab?: boolean } = {}) {
+  /** Ouvre une page (règle « page déjà ouverte », voir `layout.openPage`) ; `groupId` : zone rendue active d'abord. */
+  openPage(id: string, opts: { newTab?: boolean; groupId?: string } = {}) {
     if (!this.index.has(id) || this.isAttachment(id)) return;
     this.focusTabOnMount = null;
+    if (opts.groupId !== undefined) this.layout = L.focus(this.layout, this.groupAt(opts.groupId));
     this.layout = opts.newTab === false ? L.replaceActive(this.layout, id) : L.openPage(this.layout, id);
     this.revealInTree(id);
     this.markOpened(id);
@@ -580,7 +705,7 @@ class AppState {
    * Avant de fermer des colonnes : envoie leur texte en attente ; s'il reste du
    * non-enregistré (échec, conflit), demande confirmation (B3).
    */
-  private async canClose(pageIds: string[]): Promise<boolean> {
+  private async canClose(pageIds: string[], closing?: { tabId: string; fromColumn: number }): Promise<boolean> {
     if (await this.flushPages(pageIds)) return true;
     const ok = await this.confirm({
       title: "Fermer sans enregistrer ?",
@@ -590,10 +715,24 @@ class AppState {
       danger: true,
     });
     if (ok) {
-      this.abandoned = new Set([...this.abandoned, ...pageIds]);
-      this.dropDrafts(pageIds);
+      // Même page encore ouverte ailleurs (autre zone, autre onglet) : son texte
+      // y vit toujours ; ni abandonnée ni brouillon supprimé.
+      const elsewhere = closing ? this.openElsewhere(closing.tabId, closing.fromColumn) : new Set<string>();
+      const gone = pageIds.filter((id) => !elsewhere.has(id));
+      this.abandoned = new Set([...this.abandoned, ...gone]);
+      this.dropDrafts(gone);
     }
     return ok;
+  }
+
+  /** Pages ouvertes en dehors des colonnes `fromColumn`… de l'onglet `tabId` (toutes zones, tous onglets). */
+  private openElsewhere(tabId: string, fromColumn: number): Set<string> {
+    const out = new Set<string>();
+    for (const t of L.allTabs(this.layout)) {
+      const cols = T.columnsOf(t);
+      (t.id === tabId ? cols.slice(0, fromColumn) : cols).forEach((id) => out.add(id));
+    }
+    return out;
   }
 
   /**
@@ -607,7 +746,7 @@ class AppState {
     const g = this.layout.groups[this.groupAt(groupId)];
     const tab = g && g.active >= 0 ? g.tabs[g.active] : undefined;
     if (!g || !tab) return;
-    if (!(await this.canClose(T.columnsOf(tab).slice(column)))) return;
+    if (!(await this.canClose(T.columnsOf(tab).slice(column), { tabId: tab.id, fromColumn: column }))) return;
     // La zone a pu bouger (ou partir) pendant la confirmation : retrouvée par son identifiant.
     const gi = this.groupAt(g.id);
     if (gi < 0) return;
@@ -662,7 +801,7 @@ class AppState {
   async closeTab(i: number, groupId?: string) {
     const tab = this.layout.groups[this.groupAt(groupId)]?.tabs[i];
     if (!tab) return;
-    if (!(await this.canClose(T.columnsOf(tab)))) return;
+    if (!(await this.canClose(T.columnsOf(tab), { tabId: tab.id, fromColumn: 0 }))) return;
     // L'onglet a pu bouger pendant la confirmation (déplacé, autre zone) : retrouvé par son identifiant.
     const gi = this.layout.groups.findIndex((g) => g.tabs.some((t) => t.id === tab.id && t.pageId === tab.pageId));
     if (gi < 0) return;
@@ -679,17 +818,40 @@ class AppState {
   }
 
   async expandSidebar() {
-    if (this.activeTab && this.activeTab.panes.length) {
-      // Maquette : le dos replié referme les panneaux empilés.
-      await this.closePane(1);
+    this.navForced = true; // demande explicite : gagne sur une fenêtre trop étroite
+    if (this.anyStacked) {
+      // Maquette : le dos replié referme les panneaux empilés, ceux de la zone
+      // active (sinon ceux d'une zone qui en a : le dos ne resterait pas sans effet).
+      const g = this.activeTab?.panes.length ? this.focusedGroup : this.layout.groups.find((x) => x.active >= 0 && x.tabs[x.active]?.panes.length);
+      if (g) await this.closePane(1, g.id);
       return;
     }
     this.sidebarCollapsedOverride = false;
     this.scheduleSession();
   }
 
+  /**
+   * Ctrl+K avec le panneau latéral fermé : le rouvre quoi qu'il arrive (panneaux
+   * empilés de toutes les zones refermés, réglage de repli levé, fenêtre étroite
+   * ignorée), puis donne le focus à la recherche. Rien si une fermeture est annulée.
+   */
+  async openSearch() {
+    this.navForced = true;
+    for (;;) {
+      const g = this.layout.groups.find((x) => x.active >= 0 && (x.tabs[x.active]?.panes.length ?? 0) > 0);
+      if (!g) break;
+      const before = this.layout;
+      await this.closePane(1, g.id);
+      if (this.layout === before) return; // fermeture annulée (texte non enregistré gardé)
+    }
+    this.sidebarCollapsedOverride = false;
+    this.scheduleSession();
+    setTimeout(() => this.searchFocus++, 0);
+  }
+
   /** Replie la navigation vers son dos pour ce workspace (poignée de la barre latérale). */
   collapseSidebar() {
+    this.navForced = false;
     this.sidebarCollapsedOverride = true;
     this.scheduleSession();
   }
@@ -702,7 +864,7 @@ class AppState {
   }
 
   /** Suit un lien (`[[…]]` ou `[…](…)`) cliqué dans la colonne `column` de l'onglet actif. */
-  async followLink(fromId: string, column: number, raw: string, newTab: boolean) {
+  async followLink(fromId: string, column: number, raw: string, newTab: boolean, groupId?: string) {
     const W = this.W;
     if (!W) return;
     try {
@@ -716,8 +878,8 @@ class AppState {
         }
         // Pièce jointe (décision 29) : ouverte ou affichée, jamais en onglet ni panneau.
         if (this.isAttachment(target) || (file && !this.index.has(target))) return this.activateAttachment(target);
-        if (newTab) this.openPage(target);
-        else this.openPane(column, target);
+        if (newTab) this.openPage(target, { groupId });
+        else this.openPane(column, target, groupId);
         return;
       }
       // Fichier (extension autre que .md) absent : pas de page à créer.
@@ -736,20 +898,21 @@ class AppState {
       const parent = this.meta(fromId)?.parentId ?? null;
       const page = await call(commands.createPage(W, parent, title));
       await this.refreshTree();
-      this.openPane(column, page.id);
+      this.openPane(column, page.id, groupId);
     } catch (e) {
       this.handle(e);
     }
   }
 
   // ================================================================ mutations
-  async newNote(parentId: string | null = null) {
+  /** Nouvelle note, ouverte dans la zone `groupId` (zone active par défaut ; « + » d'une barre d'onglets). */
+  async newNote(parentId: string | null = null, groupId?: string) {
     const W = this.W;
     if (!W) return;
     try {
       const page = await call(commands.createQuickNote(W, parentId));
       await this.refreshTree();
-      this.openPage(page.id);
+      this.openPage(page.id, { groupId });
       this.renameFocus = page.id;
     } catch (e) {
       this.handle(e);
@@ -1352,8 +1515,10 @@ class AppState {
   }
 
   // ================================================================ commentaires
-  openComments(pageId: string, threadId: string | null = null) {
+  /** Ouvre les commentaires de `pageId`, à droite de la zone `groupId` (zone active par défaut). */
+  openComments(pageId: string, threadId: string | null = null, groupId?: string) {
     this.commentsPage = pageId;
+    this.commentsGroup = groupId ?? this.focusedGroup.id;
     this.focusThread = threadId;
   }
 

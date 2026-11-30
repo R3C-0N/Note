@@ -28,8 +28,19 @@
     pageId,
     column,
     tabId,
+    groupId,
     variant,
-  }: { pageId: string; column: number; tabId: string; variant: "main" | "stacked" } = $props();
+    slide = 0,
+  }: {
+    pageId: string;
+    column: number;
+    tabId: string;
+    /** Zone (vue scindée) de l'onglet : liens, panneaux et commentaires y restent. */
+    groupId: string;
+    variant: "main" | "stacked";
+    /** Sens du changement d'onglet de la zone (inR / inL), lu une fois au montage. */
+    slide?: -1 | 0 | 1;
+  } = $props();
 
   const token = Math.random();
   const W = app.W!;
@@ -52,7 +63,7 @@
   // s'élargit (paneIn, contenu rogné jusqu'à la fin) ; contenu de la page principale
   // qui glisse selon le sens du changement d'onglet (inR / inL, sinon simple fondu).
   let entering = $state(untrack(() => variant === "stacked" && app.paneEnter === pageId) && !motionReduced());
-  const enterCls = untrack(() => (variant === "main" && app.slideDir ? (app.slideDir > 0 ? "inR" : "inL") : "fadein"));
+  const enterCls = untrack(() => (variant === "main" && slide ? (slide > 0 ? "inR" : "inL") : "fadein"));
   let host = $state<HTMLDivElement | null>(null);
   let scroller = $state<HTMLDivElement | null>(null);
   let titleEl = $state<HTMLHeadingElement | null>(null);
@@ -227,7 +238,7 @@
       onOpenLink: (raw, _kind, newTab) => openLink(raw, newTab),
       onSelection: onSel,
       onCursor: onCursor,
-      onCommentClick: (id) => app.openComments(pageId, id),
+      onCommentClick: (id) => app.openComments(pageId, id, groupId),
     });
     if (draft) adoptDraft(draft, false);
     applyComments();
@@ -339,7 +350,7 @@
       onOpenLink: (raw, _kind, newTab) => openLink(raw, newTab),
       onSelection: onSel,
       onCursor: onCursor,
-      onCommentClick: (id) => app.openComments(pageId, id),
+      onCommentClick: (id) => app.openComments(pageId, id, groupId),
     });
   });
 
@@ -544,7 +555,7 @@
     if (!editor || !sel) return;
     const s = editor.selection();
     app.commentDraft = { pageId, anchor: makeAnchor(editor.lfText, s.from, s.to) };
-    app.openComments(pageId);
+    app.openComments(pageId, null, groupId);
   }
 
   // Maquette : l'emoji choisi vole de la grille jusqu'à l'icône de la page (380 ms).
@@ -578,10 +589,18 @@
     const el = (e.target as Element | null)?.closest?.<HTMLElement>(".cm-wl, .cm-link");
     if (el) linkSrc = { el, at: performance.now() };
   }
-  const nextColumn = () => (app.activeTab ? columnsOf(app.activeTab)[column + 1] : undefined);
+  /** Onglet actif de la zone de ce panneau (`null` si la zone est partie). */
+  const groupTab = () => {
+    const g = app.layout.groups.find((x) => x.id === groupId);
+    return g && g.active >= 0 ? (g.tabs[g.active] ?? null) : null;
+  };
+  const nextColumn = () => {
+    const t = groupTab();
+    return t ? columnsOf(t)[column + 1] : undefined;
+  };
 
-  function flyToPane(src: HTMLElement, text: string, before: string | undefined, tabBefore: number) {
-    if (!src.isConnected || !text || app.focusedGroup.active !== tabBefore) return;
+  function flyToPane(src: HTMLElement, text: string, before: string | undefined, tabBefore: string | undefined) {
+    if (!src.isConnected || !text || groupTab()?.id !== tabBefore) return;
     const after = nextColumn();
     if (!after || after === before) return;
     const cs = getComputedStyle(src);
@@ -589,7 +608,8 @@
       text,
       kind: "text",
       from: src.getBoundingClientRect(),
-      target: () => document.querySelector<HTMLElement>(`.cols > section[data-col="${column + 1}"] h1`),
+      // Panneau d'arrivée cherché dans la zone de ce panneau seulement.
+      target: () => scroller?.closest(".cols")?.querySelector<HTMLElement>(`:scope > section[data-col="${column + 1}"] h1`) ?? null,
       anchor: "tl",
       fs0: parseFloat(cs.fontSize) || 17,
       c0: cs.color,
@@ -603,16 +623,16 @@
     const src = !newTab && linkSrc && performance.now() - linkSrc.at < 1000 ? linkSrc.el : null;
     linkSrc = null;
     const before = nextColumn();
-    const tabBefore = app.focusedGroup.active;
-    await app.followLink(pageId, column, raw, newTab);
+    const tabBefore = groupTab()?.id;
+    await app.followLink(pageId, column, raw, newTab, groupId);
     if (src) flyToPane(src, src.textContent?.trim() ?? "", before, tabBefore);
   }
 
   function openFrom(e: MouseEvent, id: string, text: string) {
     const src = e.currentTarget as HTMLElement;
     const before = nextColumn();
-    const tabBefore = app.focusedGroup.active;
-    app.openPane(column, id);
+    const tabBefore = groupTab()?.id;
+    app.openPane(column, id, groupId);
     flyToPane(src, text, before, tabBefore);
   }
 
@@ -784,7 +804,7 @@
         class:on={app.commentsPage === pageId}
         aria-label="Commentaires ({openThreads.length})"
         title="Commentaires"
-        onclick={() => (app.commentsPage === pageId ? (app.commentsPage = null) : app.openComments(pageId))}
+        onclick={() => (app.commentsPage === pageId ? (app.commentsPage = null) : app.openComments(pageId, null, groupId))}
         data-testid="comments-button"
       >
         <Svg name="comment" size={16} color={openThreads.length ? "var(--accent)" : "var(--text-2)"} />
@@ -795,7 +815,7 @@
           <Svg name={isFav ? "star" : "star-outline"} size={16} color={isFav ? "var(--accent)" : "var(--text-2)"} />
         </button>
       {:else}
-        <button type="button" class="u ib" aria-label="Fermer le panneau" onclick={() => app.closePane(column)} data-testid="close-pane">
+        <button type="button" class="u ib" aria-label="Fermer le panneau" onclick={() => app.closePane(column, groupId)} data-testid="close-pane">
           <Svg name="close-lg" size={14} color="var(--text-2)" />
         </button>
       {/if}
@@ -819,7 +839,7 @@
     {#if missing}
       <div class="missing">
         <p>{missing}</p>
-        {#if variant === "stacked"}<button type="button" class="u btn" onclick={() => app.closePane(column)}>Fermer le panneau</button>{/if}
+        {#if variant === "stacked"}<button type="button" class="u btn" onclick={() => app.closePane(column, groupId)}>Fermer le panneau</button>{/if}
       </div>
     {:else}
       {#if variant === "main"}

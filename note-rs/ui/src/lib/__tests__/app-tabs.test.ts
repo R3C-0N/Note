@@ -63,7 +63,7 @@ describe("onglets (app) : déplacement", () => {
     const pending = new Promise<boolean>((r) => (confirm = r));
     const spy = vi.spyOn(app as unknown as { canClose: (ids: string[]) => Promise<boolean> }, "canClose").mockReturnValue(pending);
     const closing = app.closeTab(0); // « a », confirmation en attente
-    expect(spy).toHaveBeenCalledWith(["a"]);
+    expect(spy).toHaveBeenCalledWith(["a"], { tabId: "t-a", fromColumn: 0 });
     app.moveTab(0, 2); // « a » glissé au bout pendant la confirmation
     expect(pages()).toEqual(["b", "c", "a"]);
     confirm(true);

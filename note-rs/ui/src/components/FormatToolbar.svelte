@@ -500,8 +500,11 @@
     const popupFocus = !!(listEl?.contains(a) || paletteEl?.contains(a) || moreEl?.contains(a));
     let closed = false;
     if (palette && !paletteEl?.parentElement?.contains(t)) (palette = false), (closed = true);
-    if (menu && !t.closest?.(".menuwrap")) (menu = false), (closed = true);
-    if (more && !t.closest?.(".morewrap")) (more = false), (closed = true);
+    // Menus de CETTE barre (une barre par zone de la vue scindée) : un clic dans
+    // le menu d'une autre zone ferme celui-ci.
+    const inside = (sel: string) => !!(root?.contains(t) && t.closest?.(sel));
+    if (menu && !inside(".menuwrap")) (menu = false), (closed = true);
+    if (more && !inside(".morewrap")) (more = false), (closed = true);
     if (closed && popupFocus && root?.contains(t)) focusEditor();
   }}
 />
