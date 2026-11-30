@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -45,7 +45,11 @@ use crate::fsutil::{
 use crate::import::{
     Copied, ImportControl, ImportDest, ImportFailure, ImportMode, ImportReport, ImportedItem, ImportedKind, SourceKind,
     HeldSource, WARN_SOURCE_KEPT, attachment_link, check_top_source, classify_child, clear_readonly, copy_chunked,
-    find_index_file, rename_no_replace, source_name,
+    find_index_file, rename_no_replace, source_name, write_tmp_bytes,
+};
+use crate::paste::{
+    FileStamp, MAX_PASTE_BYTES, STAMP_HASH_LIMIT, file_stamp, hash_bytes, mark_confirmed, paste_confirm_marker, paste_token_dir,
+    pasted_image_name, quick_stamp, sniff_image, stamp_matches, write_keep_note,
 };
 use crate::links::{self, Backlink, LinkKind, LinkResolver, PageLink, parse_links};
 use crate::model::{AttachmentMeta, DEFAULT_PAGE_ICON, NEW_FOLDER_ICON, Page, PageMeta, TreeNode};
@@ -167,6 +171,44 @@ pub struct DeletePreview {
     pub other_files: usize,
 }
 
+/// Issue de l'annulation ou du rétablissement d'un collage, pour un fichier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteUndoOutcome {
+    /// Fichier mis de côté (`.note/paste-undo/<jeton>/`).
+    Stashed,
+    /// Fichier remis en place, sous ce nouvel id (chemin relatif `rel`).
+    Restored { id: Uuid, rel: String },
+    /// Fichier laissé où il est (en place pour une annulation, de côté pour
+    /// un rétablissement) : motif exploitable et raison à afficher.
+    Kept { code: KeptCode, reason: String },
+}
+
+/// Motif d'un fichier laissé où il est par l'annulation ou le rétablissement
+/// d'un collage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptCode {
+    /// Renommé, déplacé ou supprimé depuis le collage.
+    Missing,
+    /// Contenu, taille ou date changés.
+    Modified,
+    /// Une autre page (enregistrée) y renvoie.
+    LinkedElsewhere,
+    /// Rétablissement : un fichier du même nom occupe la place.
+    NameTaken,
+    /// Rétablissement : la page ou son dossier n'existe plus.
+    PageMissing,
+    /// Rétablissement : le fichier mis de côté a disparu.
+    StashMissing,
+    /// Modifié pendant l'annulation et impossible à remettre en place :
+    /// gardé dans `.note/paste-undo/<jeton>/`, jamais purgé.
+    Pinned,
+    /// Erreur d'entrée-sortie (renommage, lecture).
+    Io,
+}
+
+/// Rappel de test de [`FsPageStore::set_stash_hook`].
+pub type StashHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
 /// Options d'ouverture.
 #[derive(Clone)]
 pub struct StoreOptions {
@@ -283,6 +325,8 @@ pub struct FsPageStore {
     reserved: Mutex<HashSet<String>>,
     /// Tests : Maj sans `rename` direct ([`FsPageStore::set_import_move_by_copy`]).
     move_by_copy: std::sync::atomic::AtomicBool,
+    /// Tests : appelé après la mise de côté d'un fichier ([`FsPageStore::set_stash_hook`]).
+    stash_hook: Mutex<Option<StashHook>>,
 }
 
 impl std::fmt::Debug for FsPageStore {
@@ -366,6 +410,7 @@ impl FsPageStore {
             warnings: Mutex::new(Vec::new()),
             reserved: Mutex::new(HashSet::new()),
             move_by_copy: std::sync::atomic::AtomicBool::new(false),
+            stash_hook: Mutex::new(None),
         };
         for p in cleanup_temp_files(&store.root, Duration::from_secs(60)) {
             store.warn(format!("temporaire orphelin non supprimé : {}", p.display()));
@@ -1705,7 +1750,12 @@ impl ImportRun<'_> {
     }
 
     fn done(&mut self, id: Uuid, name: String, kind: ImportedKind, warning: Option<String>) -> Step {
-        self.report.imported.push(ImportedItem { id, name, kind, warning });
+        self.done_hashed(id, name, kind, warning, None)
+    }
+
+    /// Comme [`Self::done`], avec le hachage du contenu écrit (pièce jointe copiée).
+    fn done_hashed(&mut self, id: Uuid, name: String, kind: ImportedKind, warning: Option<String>, content_hash: Option<u64>) -> Step {
+        self.report.imported.push(ImportedItem { id, name, kind, warning, content_hash });
         Step { id: Some(id), cancelled: false }
     }
 
@@ -1888,7 +1938,10 @@ impl FsPageStore {
                 }),
                 ImportedKind::Attachment | ImportedKind::Folder => Some(attachment_link(name)),
             };
-            run.report.links.extend(link);
+            if let Some(link) = link {
+                run.report.links.push(link);
+                run.report.linked.push(*id);
+            }
         }
     }
 
@@ -2043,23 +2096,45 @@ impl FsPageStore {
         // Temporaire à la racine du workspace (jamais renommée ni supprimée) :
         // le dossier visé n'a aucun fichier ouvert pendant la copie et peut être
         // renommé, déplacé ou supprimé ; il est relu ci-dessous.
-        let (tmp, len) = match copy_chunked(&held, src, &self.root, label, run.ctl) {
-            Ok(Copied::Done { tmp, len }) => (tmp, len),
+        let (tmp, len, hash) = match copy_chunked(&held, src, &self.root, label, run.ctl) {
+            Ok(Copied::Done { tmp, len, hash }) => (tmp, len, hash),
             Ok(Copied::Cancelled) => return Step { id: None, cancelled: true },
             Err(e) => return run.fail(label, e),
         };
+        match self.place_att_tmp(run, tmp, reservation, label, place) {
+            Ok((id, final_name, dst)) => {
+                let warning = run.remove_source(held, src, &dst, Some(len));
+                run.done_hashed(id, final_name, ImportedKind::Attachment, warning, Some(hash))
+            }
+            Err(step) => step,
+        }
+    }
+
+    /// Place le temporaire complet `tmp` (à la racine) sous le nom réservé par
+    /// `reservation`, dans le dossier de `place` **recalculé** (il a pu être
+    /// renommé, déplacé ou supprimé pendant la copie), sans jamais écraser
+    /// (nom pris entre-temps : nouveau nom), puis met la pièce jointe en cache.
+    /// Le temporaire est supprimé sur tout échec. `Ok((id, nom final, chemin))`.
+    fn place_att_tmp(
+        &self,
+        run: &mut ImportRun<'_>,
+        tmp: PathBuf,
+        reservation: Reservation<'_>,
+        label: &str,
+        place: &Place,
+    ) -> std::result::Result<(Uuid, String, PathBuf), Step> {
         let mut inner = self.lock();
         let wanted = last_component(&reservation.rel).to_string();
         drop(reservation);
         // Temporaire supprimé sur tout échec ci-dessous.
         let mut tmp = TmpFile(Some(tmp));
         if let Err(e) = self.ensure_loaded(&mut inner) {
-            return run.fail(label, e);
+            return Err(run.fail(label, e));
         }
         // Dossier recalculé : il a pu être renommé ou déplacé pendant la copie,
         // ou supprimé (import arrêté).
         let Some(container) = self.import_container(&inner, place.parent) else {
-            return run.fail_stopped(label);
+            return Err(run.fail_stopped(label));
         };
         let tmp_path = tmp.0.clone().unwrap_or_default();
         // Un fichier du même nom a pu apparaître pendant la copie : jamais écrasé
@@ -2070,7 +2145,7 @@ impl FsPageStore {
             let final_name = if names.contains(&wanted.to_lowercase()) { make_unique(&wanted, &names, true) } else { wanted.clone() };
             let rel = join_rel(&container, &final_name);
             if let Err(e) = self.check_path_len(&rel) {
-                return run.fail(label, e);
+                return Err(run.fail(label, e));
             }
             let dst = self.abs(&rel);
             self.tracker.begin_write(&dst);
@@ -2079,9 +2154,7 @@ impl FsPageStore {
                     tmp.0 = None;
                     self.tracker.end_write(&dst);
                     let id = self.cache_attachment(&mut inner, run, &rel, place);
-                    drop(inner);
-                    let warning = run.remove_source(held, src, &dst, Some(len));
-                    return run.done(id, final_name, ImportedKind::Attachment, warning);
+                    return Ok((id, final_name, dst));
                 }
                 Err(e) => {
                     self.tracker.cancel_write(&dst);
@@ -2093,7 +2166,285 @@ impl FsPageStore {
                 }
             }
         }
-        run.fail(label, last_err.unwrap_or_else(|| CoreError::InvalidImport(format!("« {label} » : nom indisponible"))))
+        Err(run.fail(label, last_err.unwrap_or_else(|| CoreError::InvalidImport(format!("« {label} » : nom indisponible")))))
+    }
+
+    /// Image collée sans chemin (capture d'écran…), posée comme un dépôt sur
+    /// l'éditeur de `page` (dossier de son `.md` réel ; page-dossier : dans son
+    /// dossier), sous le nom horodaté de `at` ([`pasted_image_name`]). Format lu
+    /// dans la signature (liste fermée, [`sniff_image`]), jamais dans un nom ;
+    /// au plus [`MAX_PASTE_BYTES`]. Octets écrits dans un temporaire à la racine
+    /// (`sync_all`, taille vérifiée), puis renommés sans écrasement (doublon :
+    /// « (2) »). Même fin de lot qu'un dépôt : ordre, `attachments.json`, liens
+    /// re-résolus, `index.json`, lien à insérer dans `links`. Erreur (rien
+    /// d'écrit) si le contenu est refusé ou si l'écriture échoue.
+    pub fn import_bytes(&self, page: Uuid, data: &[u8], at: NaiveDateTime) -> Result<ImportReport> {
+        let len = data.len() as u64;
+        if len > MAX_PASTE_BYTES {
+            return Err(CoreError::InvalidImport(format!(
+                "image collée trop volumineuse ({} Mo, au plus {} Mo)",
+                len.div_ceil(1024 * 1024),
+                MAX_PASTE_BYTES / (1024 * 1024)
+            )));
+        }
+        let kind = sniff_image(data).ok_or_else(|| {
+            CoreError::InvalidImport("contenu collé refusé : ce n'est pas une image reconnue (PNG, JPEG, GIF, WebP, BMP, AVIF)".into())
+        })?;
+        let name = pasted_image_name(at, kind);
+        let (parent, base) = {
+            let mut inner = self.lock();
+            self.ensure_loaded(&mut inner)?;
+            let e = Self::entry(&inner, page)?;
+            let parent = if e.meta.is_folder { Some(page) } else { e.meta.parent_id };
+            (parent, Self::next_sort_order(&inner, parent))
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let progress = |_: &str, _: u64, _: u64| {};
+        let ctl = ImportControl { cancel: &cancel, progress: &progress };
+        let mut run =
+            ImportRun { mode: ImportMode::Copy, ctl: &ctl, report: ImportReport::default(), att_orders: Vec::new(), stopped: false };
+        let place = Place { parent, sort: base };
+        let step = self.import_att_bytes(&mut run, data, &name, &place);
+        let top: Vec<(Uuid, ImportedKind, String)> = step
+            .id
+            .and_then(|id| run.report.imported.iter().find(|i| i.id == id).map(|i| (id, i.kind, i.name.clone())))
+            .into_iter()
+            .collect();
+        self.finish_import(&mut run, parent, usize::MAX, &top, Some(page));
+        if run.report.imported.is_empty()
+            && let Some(f) = run.report.failed.pop()
+        {
+            return Err(f.error);
+        }
+        Ok(run.report)
+    }
+
+    /// Octets ⇒ pièce jointe nommée `name` dans le dossier de `place`.
+    fn import_att_bytes(&self, run: &mut ImportRun<'_>, data: &[u8], name: &str, place: &Place) -> Step {
+        let reservation = {
+            let mut inner = self.lock();
+            if let Err(e) = self.ensure_loaded(&mut inner) {
+                return run.fail(name, e);
+            }
+            let Some(container) = self.import_container(&inner, place.parent) else {
+                return run.fail_stopped(name);
+            };
+            let unique = make_unique(name, &self.existing_names(&container, None), true);
+            let rel = join_rel(&container, &unique);
+            if let Err(e) = self.check_path_len(&rel) {
+                return run.fail(name, e);
+            }
+            self.reserve(&rel, true);
+            Reservation { store: self, rel }
+        };
+        let tmp = match write_tmp_bytes(&self.root, data) {
+            Ok(t) => t,
+            Err(e) => return run.fail(name, e),
+        };
+        match self.place_att_tmp(run, tmp, reservation, name, place) {
+            Ok((id, final_name, _)) => run.done_hashed(id, final_name, ImportedKind::Attachment, None, Some(hash_bytes(data))),
+            Err(step) => step,
+        }
+    }
+
+    // ------------------------------------------------------ annuler un collage
+
+    /// **Tests uniquement** : appelé juste après la mise de côté d'un fichier
+    /// (chemin mis de côté en argument), avant sa revérification complète :
+    /// permet de simuler une écriture glissée pendant l'annulation.
+    #[doc(hidden)]
+    pub fn set_stash_hook(&self, hook: Option<StashHook>) {
+        *self.stash_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Pièce jointe `id` et son empreinte, prise juste après un collage ou un
+    /// dépôt pour l'annuler plus tard sans risque. `known_hash` : hachage déjà
+    /// calculé pendant l'écriture (octets collés, copie par blocs) ; sinon le
+    /// fichier est relu, hors du verrou du store. Au-delà de
+    /// [`crate::paste::STAMP_HASH_LIMIT`], taille et date seulement.
+    pub fn attachment_stamp(&self, id: Uuid, known_hash: Option<u64>) -> Result<(AttachmentMeta, FileStamp)> {
+        let a = {
+            let mut inner = self.lock();
+            self.ensure_loaded(&mut inner)?;
+            inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?
+        };
+        let path = self.abs(&a.relative_path);
+        let mut stamp = match known_hash {
+            Some(h) => FileStamp { hash: Some(h), ..quick_stamp(&path).at(&path)? },
+            None => file_stamp(&path).at(&path)?,
+        };
+        if stamp.len > STAMP_HASH_LIMIT {
+            stamp.hash = None;
+        }
+        Ok((a, stamp))
+    }
+
+    /// Annulation d'un collage : met de côté la pièce jointe `id` (chemin
+    /// relatif `rel`, empreinte `stamp` prise à sa création) dans
+    /// `.note/paste-undo/<token>/`, **seulement si** elle est toujours au même
+    /// chemin, inchangée, et si aucune page autre que `page` n'y renvoie (liens
+    /// **enregistrés** seulement : le front enregistre d'abord les autres pages).
+    /// Sinon rien ne bouge : `Kept`. Le fichier n'est jamais supprimé ici.
+    ///
+    /// Sous le verrou du store : contrôles rapides (chemin, liens, taille et
+    /// date), renommage dans le même volume, retrait du cache. Hors verrou :
+    /// relecture complète du fichier mis de côté ; contenu différent ⇒ remis en
+    /// place (`Kept`, `modified`). S'il ne peut pas être remis en place, il
+    /// reste de côté **sans** marqueur positif (jamais purgé, voir
+    /// [`crate::paste::paste_confirm_marker`]) : `Kept`,
+    /// `pinned`, avec son emplacement.
+    pub fn stash_pasted(&self, page: Uuid, id: Uuid, rel: &str, stamp: &FileStamp, token: Uuid) -> Result<PasteUndoOutcome> {
+        let kept = |code: KeptCode, why: String| Ok(PasteUndoOutcome::Kept { code, reason: why });
+        let (meta, abs, dir, dst) = {
+            let mut inner = self.lock();
+            self.ensure_loaded(&mut inner)?;
+            let Some(a) = inner.attachments.get(&id).cloned() else {
+                return kept(KeptCode::Missing, "le fichier a été renommé, déplacé ou supprimé depuis".into());
+            };
+            if a.relative_path != rel {
+                return kept(KeptCode::Missing, "le fichier a été renommé depuis".into());
+            }
+            let mut others: Vec<String> = inner
+                .links
+                .iter()
+                .filter(|(src, links)| **src != page && links.iter().any(|l| l.target == Some(id)))
+                .filter_map(|(src, _)| inner.pages.get(src).map(|e| e.meta.title.clone()))
+                .collect();
+            if !others.is_empty() {
+                others.sort_by_key(|t| t.to_lowercase());
+                return kept(KeptCode::LinkedElsewhere, format!("d'autres pages pointent vers ce fichier ({})", others.join(", ")));
+            }
+            let abs = self.abs(rel);
+            match quick_stamp(&abs) {
+                Ok(q) if q.quick_eq(stamp) => {}
+                Ok(_) => return kept(KeptCode::Modified, "le fichier a été modifié depuis".into()),
+                Err(e) => return kept(KeptCode::Io, format!("fichier illisible ({e})")),
+            }
+            let dir = paste_token_dir(&self.root, token);
+            if let Err(e) = fs::create_dir_all(&dir) {
+                return kept(KeptCode::Io, format!("mise de côté impossible ({e})"));
+            }
+            let dst = dir.join(&a.name);
+            self.tracker.mark_removed(&abs);
+            if let Err(e) = rename_no_replace(&abs, &dst) {
+                let _ = fs::remove_dir(&dir);
+                return kept(KeptCode::Io, format!("mise de côté impossible ({e})"));
+            }
+            inner.attachments.remove(&id);
+            inner.att_dirty = true;
+            Self::relink_all(&mut inner);
+            self.sync_att_order(&mut inner);
+            (a, abs, dir, dst)
+        };
+        let hook = self.stash_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = hook {
+            h(&dst);
+        }
+        // Relecture complète hors verrou (jusqu'à 256 Mo).
+        if stamp_matches(&dst, stamp) {
+            // Vérifié : seulement maintenant, le dossier devient purgeable. Si
+            // le marqueur ne peut pas être écrit, le fichier ne sera jamais
+            // purgé (et le rétablissement reste possible).
+            if let Err(e) = mark_confirmed(&self.root, token) {
+                self.warn(format!("« {} » mis de côté, mais ne sera pas purgé (marqueur non écrit : {e})", meta.name));
+            }
+            return Ok(PasteUndoOutcome::Stashed);
+        }
+        // Contenu différent (écriture glissée avant ou pendant le renommage) :
+        // remis en place, sans jamais écraser.
+        let mut inner = self.lock();
+        self.tracker.begin_write(&abs);
+        match rename_no_replace(&dst, &abs) {
+            Ok(()) => {
+                self.tracker.end_write(&abs);
+                let _ = fs::remove_dir(&dir);
+                if let Err(e) = self.ensure_loaded(&mut inner) {
+                    self.warn(format!("« {} » remis en place, cache non relu : {e}", meta.name));
+                } else {
+                    inner.attachments.insert(id, meta);
+                    inner.att_dirty = true;
+                    Self::relink_all(&mut inner);
+                    self.sync_att_order(&mut inner);
+                }
+                kept(KeptCode::Modified, "le fichier a été modifié pendant l'annulation".into())
+            }
+            Err(e) => {
+                self.tracker.cancel_write(&abs);
+                // Aucun marqueur positif : jamais purgé ; note explicative au mieux.
+                let _ = write_keep_note(&self.root, token, &meta.name);
+                let why = format!(
+                    "le fichier a été modifié pendant l'annulation et n'a pas pu être remis en place ({e}) : il est gardé dans {}",
+                    dir.display()
+                );
+                self.warn(why.clone());
+                kept(KeptCode::Pinned, why)
+            }
+        }
+    }
+
+    /// Rétablissement d'un collage annulé : remet le fichier `name` mis de côté
+    /// sous `token` dans le dossier **actuel** de la page `page` (le lien inséré
+    /// est relatif à ce dossier), s'il est inchangé (`stamp`, relu **hors** du
+    /// verrou) et si le nom est libre (jamais d'écrasement, jamais de nom changé
+    /// en silence : le lien rétabli ne correspondrait plus). Sinon `Kept`,
+    /// fichier gardé de côté.
+    pub fn unstash_pasted(&self, page: Uuid, token: Uuid, name: &str, stamp: &FileStamp) -> Result<PasteUndoOutcome> {
+        let kept = |code: KeptCode, why: String| Ok(PasteUndoOutcome::Kept { code, reason: why });
+        let dir = paste_token_dir(&self.root, token);
+        let src = dir.join(name);
+        if !src.is_file() {
+            return kept(KeptCode::StashMissing, "le fichier mis de côté a disparu".into());
+        }
+        if !stamp_matches(&src, stamp) {
+            return kept(KeptCode::Modified, "le fichier mis de côté a été modifié".into());
+        }
+        let mut inner = self.lock();
+        self.ensure_loaded(&mut inner)?;
+        // Contrôle rapide sous le verrou : rien n'a bougé depuis la relecture.
+        if !quick_stamp(&src).is_ok_and(|q| q.quick_eq(stamp)) {
+            return kept(KeptCode::Modified, "le fichier mis de côté a été modifié".into());
+        }
+        let Ok(e) = Self::entry(&inner, page) else {
+            return kept(KeptCode::PageMissing, "la page n'existe plus".into());
+        };
+        let parent = if e.meta.is_folder { Some(page) } else { e.meta.parent_id };
+        let Some(container) = self.import_container(&inner, parent) else {
+            return kept(KeptCode::PageMissing, "le dossier de la page n'existe plus".into());
+        };
+        let rel = join_rel(&container, name);
+        self.check_path_len(&rel)?;
+        let dst = self.abs(&rel);
+        self.tracker.begin_write(&dst);
+        if let Err(e) = rename_no_replace(&src, &dst) {
+            self.tracker.cancel_write(&dst);
+            return if e.kind() == std::io::ErrorKind::AlreadyExists {
+                kept(KeptCode::NameTaken, format!("un fichier « {name} » existe déjà à cet endroit"))
+            } else {
+                kept(KeptCode::Io, format!("remise en place impossible ({e})"))
+            };
+        }
+        self.tracker.end_write(&dst);
+        let _ = fs::remove_dir(&dir);
+        let _ = fs::remove_file(paste_confirm_marker(&self.root, token));
+        let id = attachment_id(&rel);
+        let now = Utc::now();
+        let sort = Self::next_sort_order(&inner, parent);
+        inner.attachments.insert(
+            id,
+            AttachmentMeta {
+                id,
+                name: last_component(&rel).to_string(),
+                parent_id: parent,
+                sort_order: sort,
+                relative_path: rel.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+        );
+        inner.att_dirty = true;
+        Self::relink_all(&mut inner);
+        self.sync_att_order(&mut inner);
+        Ok(PasteUndoOutcome::Restored { id, rel })
     }
 
     /// Dossier ⇒ page-dossier (`_index.md` source repris : texte, en-tête relu,

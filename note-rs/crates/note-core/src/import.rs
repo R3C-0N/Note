@@ -78,6 +78,10 @@ pub struct ImportedItem {
     pub kind: ImportedKind,
     /// Ex. [`WARN_SOURCE_KEPT`].
     pub warning: Option<String>,
+    /// Hachage du contenu écrit ([`crate::paste::ContentHasher`]), calculé
+    /// pendant la copie : empreinte d'annulation sans relire le fichier.
+    /// `None` : non calculé (page, dossier, déplacement par renommage).
+    pub content_hash: Option<u64>,
 }
 
 /// Élément non importé. `name` = nom source (chemin depuis l'élément déposé
@@ -99,6 +103,9 @@ pub struct ImportReport {
     /// dans l'ordre du dépôt (`![nom](<chemin>)` pour une image, `[nom](<chemin>)`
     /// sinon, `[[Titre]]` pour une page).
     pub links: Vec<String>,
+    /// Ids des éléments **de premier niveau** qui ont reçu un lien, dans
+    /// l'ordre de `links` (même longueur) : jamais le contenu d'un dossier.
+    pub linked: Vec<Uuid>,
 }
 
 /// Nature d'une source à importer.
@@ -373,7 +380,7 @@ pub(crate) fn clear_readonly(path: &Path) {
 #[derive(Debug)]
 pub(crate) enum Copied {
     /// Temporaire complet (`TMP_PREFIX`, ignoré du scanner et du watcher), à renommer.
-    Done { tmp: PathBuf, len: u64 },
+    Done { tmp: PathBuf, len: u64, hash: u64 },
     /// Annulé entre deux blocs : le temporaire est déjà supprimé.
     Cancelled,
 }
@@ -403,6 +410,24 @@ impl Drop for TmpGuard {
     }
 }
 
+/// Écrit `data` (image collée sans chemin) dans un temporaire neuf de `dir`
+/// (`TMP_PREFIX`, ignoré du scanner et du watcher), `sync_all`, taille écrite
+/// vérifiée. Sur échec ou panique, aucun temporaire ne reste.
+pub(crate) fn write_tmp_bytes(dir: &Path, data: &[u8]) -> Result<PathBuf> {
+    let tmp = dir.join(format!("{TMP_PREFIX}{}.tmp", Uuid::new_v4().simple()));
+    let mut out = fs::File::create_new(&tmp).at(&tmp)?;
+    let mut guard = TmpGuard(Some(tmp.clone()));
+    out.write_all(data).at(&tmp)?;
+    out.sync_all().at(&tmp)?;
+    let written = out.metadata().map(|m| m.len()).ok();
+    drop(out);
+    if written != Some(data.len() as u64) {
+        return Err(CoreError::Io { path: tmp, source: std::io::Error::other("écriture incomplète de l'image collée") });
+    }
+    guard.0 = None;
+    Ok(tmp)
+}
+
 /// Copie la source ouverte `src` (chemin `src_path`) dans un temporaire de
 /// `dir` par blocs de [`CHUNK_SIZE`] : annulation testée avant chaque bloc,
 /// progression après chaque bloc, `sync_all`, puis vérification (écrit = lu =
@@ -415,6 +440,7 @@ pub(crate) fn copy_chunked(src: &HeldSource, src_path: &Path, dir: &Path, label:
     let mut guard = TmpGuard(Some(tmp.clone()));
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut done = 0u64;
+    let mut hasher = crate::paste::ContentHasher::default();
     (ctl.progress)(label, 0, total);
     loop {
         if ctl.is_cancelled() {
@@ -425,6 +451,7 @@ pub(crate) fn copy_chunked(src: &HeldSource, src_path: &Path, dir: &Path, label:
             break;
         }
         out.write_all(&buf[..n]).at(&tmp)?;
+        hasher.update(&buf[..n]);
         done += n as u64;
         (ctl.progress)(label, done, total.max(done));
     }
@@ -435,7 +462,7 @@ pub(crate) fn copy_chunked(src: &HeldSource, src_path: &Path, dir: &Path, label:
     drop(out);
     if written == Some(done) && done == total && src.unchanged(src_path) {
         guard.0 = None;
-        return Ok(Copied::Done { tmp, len: done });
+        return Ok(Copied::Done { tmp, len: done, hash: hasher.finish() });
     }
     Err(CoreError::Io {
         path: src_path.to_path_buf(),

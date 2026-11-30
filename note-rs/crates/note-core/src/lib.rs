@@ -22,6 +22,7 @@ pub mod fsutil;
 pub mod import;
 pub mod links;
 pub mod model;
+pub mod paste;
 pub mod recent;
 pub mod scanner;
 pub mod search;
@@ -44,7 +45,8 @@ pub use model::{
     NEW_FOLDER_ICON, Page, PageMeta, PageTree, TreeNode, Workspace,
 };
 pub use search::{IndexDoc, SearchHit, SearchIndexer};
-pub use store::{DeletePreview, FsPageStore, PageStore, StoreOptions};
+pub use paste::{FileStamp, ImageKind};
+pub use store::{DeletePreview, FsPageStore, KeptCode, PageStore, PasteUndoOutcome, StoreOptions};
 pub use watcher::{PathResolver, WatchEvent, WatchOptions, WorkspaceWatcher};
 pub use workspace::{init_workspace, is_workspace, load_workspace, read_workspace, update_workspace};
 
