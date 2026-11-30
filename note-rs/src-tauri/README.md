@@ -612,6 +612,92 @@ Maj, sauf mention contraire.
   error: expected ident… » (dépôts note-drop) filtré(s) » : 7 par exécution, un
   par dépôt) et n'affiche que les autres messages de la console.
 
+### Coller une image ou un fichier (décisions du 27/11/2026, section 8) — lots L1 à L3 (Rust)
+
+Règles : `note-rs/docs/decisions-2026-11-27.md`, section 8. Partie Rust seulement ;
+le front (gestionnaire `paste`, historique CodeMirror) vient ensuite.
+
+- **Transport (étape 0 mesurée)** : un fichier copié dans l'Explorateur arrive
+  comme un `File` avec chemin ⇒ transport existant (`note-drop:<id>` puis
+  `attach_files`). Une image en pixels (capture, « Copier l'image ») arrive
+  comme un `File` **sans chemin** : `postMessageWithAdditionalObjects` lève
+  une exception ⇒ **canal d'octets** `paste_image`.
+- **`paste_image`** (`src/commands.rs`, `src/paste.rs`) : corps binaire
+  (`tauri::ipc::Request`, `InvokeBody::Raw`), en-têtes `x-note-workspace`,
+  `x-note-page`, `x-note-confirmed-large: 1` (au-delà de 50 Mo). `Request`
+  n'a pas d'implémentation specta : la commande est servie par un second
+  `generate_handler!` aiguillé par nom (`invoke_handler`, `src/lib.rs`), et son
+  enveloppe TS est écrite à la main (`ui/src/lib/pasteTransport.ts`) ; seul le
+  type `PasteReport` est exporté dans les bindings (`.typ::<PasteReport>()`).
+  Aucun nom transmis : format lu dans la **signature** (liste fermée PNG, JPEG,
+  GIF, WebP, BMP, AVIF ; SVG refusé, `note-core/src/paste.rs`, `sniff_image`),
+  nom « Image collée AAAA-MM-JJ HH-MM-SS.<ext> » (heure locale), « (2) » en cas
+  de doublon. Taille : 50 Mo sans confirmation (`invalidInput`), 256 Mo au plus
+  (`invalidImport`), contrôlée avant toute écriture ; contrôlée à nouveau par
+  note-core. Écriture : temporaire `.~note-*.tmp` à la racine (`sync_all`,
+  taille vérifiée), puis renommage sans écrasement ; même fin de lot qu'un
+  dépôt (`FsPageStore::import_bytes`). Le corps du message IPC est emprunté :
+  il est copié une fois pour le fil bloquant (pic mémoire = 2 × la taille).
+- **Annulation (Ctrl+Z / Ctrl+Y)** : `paste_image` renvoie `undoToken`, et
+  `attach_files` renvoie `undoTokens` (un par **fichier de premier niveau qui a
+  reçu un lien**, importé en **copie** — `ImportReport.linked` côté note-core ;
+  jamais pour une page `.md`, un dossier ou le contenu d'un dossier, ni en Maj :
+  on ne retire alors que le lien). Empreinte prise sans relire le fichier :
+  hachage calculé sur les octets collés ou pendant la copie par blocs
+  (`ContentHasher`, `ImportedItem.content_hash`). Le front ne renvoie que ces jetons (`undo_paste`, `redo_paste`,
+  `release_pastes`), jamais un chemin. Registre en mémoire par workspace
+  ouvert (`PasteRegistry`, 200 jetons au plus, les plus anciens évincés).
+  - `undo_paste` **ne supprime jamais** : il met le fichier de côté dans
+    `.note/paste-undo/<jeton>/` (renommage dans le même volume, dossier
+    masqué), seulement si la pièce jointe est toujours au même chemin (id
+    uuid v5 du chemin), **inchangée** (taille, date de modification, hachage
+    du contenu jusqu'à 256 Mo ; au-delà : taille et date) et si **aucune autre
+    page** n'y renvoie (la page du collage peut encore porter le lien). Sinon
+    `kept` avec un **motif** (`PasteKeptCode`) et la raison, fichier intact.
+    Sous le verrou du store : contrôles rapides (chemin, liens, taille et date)
+    et renommage ; relecture complète **hors verrou** sur le fichier mis de
+    côté ; contenu différent ⇒ remis en place (`modified`). Impossible à
+    remettre en place ⇒ gardé dans `.note/paste-undo/<jeton>/`, **jamais
+    purgé** (`pinned`, note explicative `<jeton>.A-GARDER.txt` à côté). La purge
+    ne touche que les dossiers **confirmés** par un marqueur positif
+    `.note/paste-undo/<jeton>.ok`, posé après la vérification complète et placé
+    hors du dossier du jeton (aucun fichier de l'utilisateur ne peut le porter) :
+    toute défaillance (arrêt brutal, marqueur non écrit, fichier modifié) laisse
+    le fichier en place.
+  - **Contrat front** (détaillé sur `PasteUndoReport`, `src/dto.rs`) : après
+    `redo_paste`, tout `kept` signifie que le lien rétabli est **cassé** (le
+    front annule le rétablissement du lien ou avertit). Avant `undo_paste`, le
+    front enregistre les autres pages modifiées (`flushAll`) : le contrôle
+    « une autre page y renvoie » ne voit que les liens **enregistrés**. Deux
+    Ctrl+Z concurrents : le second répond `busy`.
+  - `redo_paste` remet le fichier dans le dossier **actuel** de la page (qui a
+    pu être déplacée), jamais en écrasant ni sous un autre nom : nom pris ⇒
+    `kept`, fichier gardé de côté.
+  - Jeton inconnu (app redémarrée, jeton relâché ou évincé) : fichier jamais touché.
+  - **Purge dans la corbeille Windows, jamais de suppression définitive**
+    (`src/recycle.rs`, trois gardes) des fichiers mis de côté : jeton relâché
+    (`release_pastes`), jeton évincé, fermeture ou bascule du workspace, et à
+    l'ouverture (reste d'une session interrompue). **Avant** toute opération,
+    contrôle du volume (`precheck`, pur) : disque fixe (`GetDriveTypeW`),
+    corbeille qui répond (`SHQueryRecycleBinW`), stratégie `NoRecycleFiles`
+    absente, `NukeOnDelete` du volume à 0, fichier sous `MaxCapacity` (sinon
+    5 % du volume, estimation prudente) ; tout doute ⇒ refus. Puis `IFileOperation`
+    (`FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE`)
+    sur un fil dédié initialisé en STA, avec un `IFileOperationProgressSink` :
+    `PreDeleteItem` sans `TSF_DELETE_RECYCLE_IF_POSSIBLE` (l'élément serait
+    détruit : volume sans corbeille, fichier trop gros…) ⇒ `E_ABORT`, opération
+    annulée ; succès seulement si `PostDeleteItem` confirme un élément créé dans
+    la corbeille. Tout cas douteux : fichier gardé, alerte une fois par fichier
+    et par session, nouvel essai à la prochaine ouverture ou fermeture. Attente
+    bornée à 30 s (`RECYCLE_TIMEOUT`) : au-delà, fichier tenu pour gardé, le fil
+    de corbeille continue en arrière-plan. Essai manuel sur clé USB : test
+    ignoré `recycle::manual::recycle_on_removable_drive_keeps_file`.
+    `SHFileOperationW` est écarté : avec `FOF_NOCONFIRMATION`, il répond « oui »
+    à « supprimer définitivement ? ». Features `windows-sys` :
+    `Win32_System_Com`, `Win32_System_Registry`, `Win32_UI_Shell`.
+  - Le watcher ne signale ni la mise de côté ni la remise en place
+    (`SelfWriteTracker`) ; `tree-changed` est émis par la commande.
+
 ## E2E (app réelle)
 
 Deux scénarios dans le **vrai binaire** (vraie WebView2, vrai IPC Tauri sous la
@@ -834,6 +920,7 @@ await events.pageChanged.listen((e) => {
 | Pages | `get_tree(W)`, `get_page(W, id)`, `create_page(W, parentId, title)`, `create_folder(W, parentId, title)`, `create_quick_note(W, parentId)`, `update_content(W, id, content)`, `update_icon(W, id, icon)`, `rename_page(W, id, title)`, `move_page(W, id, newParentId, index)`, `reorder(W, parentId, orderedIds)`, `delete_preview(W, id)`, `delete_page(W, id)` |
 | Pièces jointes | `rename_attachment(W, id, name)` (nom complet ; renvoie la pièce jointe avec son **nouvel id**), `delete_attachment(W, id)`. Déplacer une pièce jointe (`move_page`) lui donne aussi un nouvel id. |
 | Import (Explorateur) | `import_files(W, dropId, parentId, index, mode)` (arbre), `attach_files(W, dropId, pageId, mode)` (éditeur, renvoie les liens à insérer), `cancel_import(W, dropId)` (sans verrou du workspace). `mode` : `copy` \| `move`. `dropId` inconnu, expiré ou déjà utilisé : `invalidInput`. |
+| Collage | `paste_image` (**corps binaire**, hors bindings : en-têtes `x-note-workspace`, `x-note-page`, `x-note-confirmed-large` ; renvoie `PasteReport`), `undo_paste(W, tokens)`, `redo_paste(W, tokens)` (renvoient `PasteUndoReport` : `done`, `kept`), `release_pastes(W, tokens)`. Jetons : `PasteReport.undoToken`, `AttachReport.undoTokens`. |
 | Favoris / recherche | `list_favorites(W)`, `toggle_favorite(W, id)`, `search(W, query, limit)` |
 | Navigation | `outgoing_links(W, id)`, `backlinks(W, id)`, `resolve_link(W, fromId, raw)`, `mark_opened(W, id)`, `recent(W, limit)`, `breadcrumb(W, id)` |
 | Commentaires | `list_comments(W, pageId)`, `add_comment_thread(W, pageId, anchor, body, author)`, `reply_comment(W, pageId, threadId, body, author)`, `edit_comment(W, pageId, threadId, messageId, body)`, `set_thread_resolved(W, pageId, threadId, resolved)`, `delete_comment(W, pageId, threadId, messageId)`, `delete_thread(W, pageId, threadId)` |

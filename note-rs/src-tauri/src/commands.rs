@@ -16,9 +16,10 @@ use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
     AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, ImportMode, ImportReport,
-    Page, PageLink, PageMeta, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
+    Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorKind};
+use crate::paste::{HEADER_PAGE, HEADER_WORKSPACE, check_paste_size, header_confirmed, header_uuid};
 use crate::state::AppCore;
 
 /// Boîte de dialogue de choix de dossier (injectée : plugin dialog en production,
@@ -332,6 +333,58 @@ pub async fn attach_files(
 #[specta::specta]
 pub async fn cancel_import(state: State<'_, AppState>, expected_workspace_id: Uuid, drop_id: String) -> AppResult<bool> {
     blocking(&state, move |c| c.cancel_import(expected_workspace_id, &drop_id)).await
+}
+
+/// Image collée sans chemin (capture d'écran…) sur l'éditeur de la page :
+/// **corps binaire** (`InvokeBody::Raw`), en-têtes `x-note-workspace` (id du
+/// workspace attendu), `x-note-page` (id de la page) et, au-delà de 50 Mo,
+/// `x-note-confirmed-large: 1`. Aucun nom transmis : format lu dans la
+/// signature (PNG, JPEG, GIF, WebP, BMP, AVIF), nom horodaté (heure locale),
+/// au plus 256 Mo. **Hors specta** (`tauri::ipc::Request` n'a pas de type
+/// TypeScript) : servie par [`crate::invoke_handler`], enveloppe TS écrite à
+/// la main (`ui/src/lib/pasteTransport.ts`).
+#[tauri::command]
+pub async fn paste_image(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> AppResult<PasteReport> {
+    let headers = request.headers();
+    let ws = header_uuid(headers, HEADER_WORKSPACE)?;
+    let page = header_uuid(headers, HEADER_PAGE)?;
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err(AppError::new(ErrorKind::InvalidInput, "image collée : corps binaire attendu"));
+    };
+    // Taille contrôlée avant toute copie ou écriture.
+    check_paste_size(data.len() as u64, header_confirmed(headers))?;
+    // Copie volontaire (pic mémoire = 2 × la taille, 512 Mo au plus) :
+    // `Request::body()` ne rend qu'un emprunt du message IPC, qui ne peut pas
+    // franchir `spawn_blocking` ; écrire ici, sur un fil du runtime async,
+    // bloquerait ce fil pendant toute l'écriture (et le hachage).
+    let data = data.clone();
+    let at = chrono::Local::now().naive_local();
+    blocking(&state, move |c| c.paste_image(ws, page, &data, at)).await
+}
+
+/// Ctrl+Z d'un collage (ou d'un dépôt en copie sur l'éditeur) : fichier de
+/// chaque jeton mis de côté s'il est inchangé, au même chemin, et sans autre
+/// page qui y renvoie ; sinon laissé en place (`kept`, avec la raison).
+#[tauri::command]
+#[specta::specta]
+pub async fn undo_paste(state: State<'_, AppState>, expected_workspace_id: Uuid, tokens: Vec<Uuid>) -> AppResult<PasteUndoReport> {
+    blocking(&state, move |c| c.undo_paste(expected_workspace_id, &tokens)).await
+}
+
+/// Ctrl+Y d'un collage annulé : fichier remis dans le dossier actuel de la
+/// page si le nom est libre ; sinon gardé de côté (`kept`, avec la raison).
+#[tauri::command]
+#[specta::specta]
+pub async fn redo_paste(state: State<'_, AppState>, expected_workspace_id: Uuid, tokens: Vec<Uuid>) -> AppResult<PasteUndoReport> {
+    blocking(&state, move |c| c.redo_paste(expected_workspace_id, &tokens)).await
+}
+
+/// Jetons dont l'historique a disparu : oubliés ; fichier mis de côté envoyé
+/// à la corbeille.
+#[tauri::command]
+#[specta::specta]
+pub async fn release_pastes(state: State<'_, AppState>, expected_workspace_id: Uuid, tokens: Vec<Uuid>) -> AppResult<()> {
+    blocking(&state, move |c| c.release_pastes(expected_workspace_id, &tokens)).await
 }
 
 #[tauri::command]

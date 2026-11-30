@@ -96,6 +96,22 @@ export const commands = {
 	 *  un rapport partiel. `true` si un import était en cours.
 	 */
 	cancelImport: (expectedWorkspaceId: string, dropId: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("cancel_import", { expectedWorkspaceId, dropId }, options)),
+	/**
+	 *  Ctrl+Z d'un collage (ou d'un dépôt en copie sur l'éditeur) : fichier de
+	 *  chaque jeton mis de côté s'il est inchangé, au même chemin, et sans autre
+	 *  page qui y renvoie ; sinon laissé en place (`kept`, avec la raison).
+	 */
+	undoPaste: (expectedWorkspaceId: string, tokens: string[], options?: InvokeOptions) => typedError<PasteUndoReport, AppError>(__TAURI_INVOKE("undo_paste", { expectedWorkspaceId, tokens }, options)),
+	/**
+	 *  Ctrl+Y d'un collage annulé : fichier remis dans le dossier actuel de la
+	 *  page si le nom est libre ; sinon gardé de côté (`kept`, avec la raison).
+	 */
+	redoPaste: (expectedWorkspaceId: string, tokens: string[], options?: InvokeOptions) => typedError<PasteUndoReport, AppError>(__TAURI_INVOKE("redo_paste", { expectedWorkspaceId, tokens }, options)),
+	/**
+	 *  Jetons dont l'historique a disparu : oubliés ; fichier mis de côté envoyé
+	 *  à la corbeille.
+	 */
+	releasePastes: (expectedWorkspaceId: string, tokens: string[], options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("release_pastes", { expectedWorkspaceId, tokens }, options)),
 	listFavorites: (expectedWorkspaceId: string, options?: InvokeOptions) => typedError<PageMeta[], AppError>(__TAURI_INVOKE("list_favorites", { expectedWorkspaceId }, options)),
 	/**  Bascule l'épingle ; renvoie le nouvel état. */
 	toggleFavorite: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("toggle_favorite", { expectedWorkspaceId, id }, options)),
@@ -168,6 +184,13 @@ export type AttachReport = {
 	 *  `[[Titre]]` (page) ; un par ligne à l'insertion.
 	 */
 	links: string[],
+	/**
+	 *  Jetons d'annulation (`undoPaste` / `redoPaste` / `releasePastes`), un
+	 *  par **pièce jointe** importée en copie (jamais pour une page ni en Maj :
+	 *  on ne retire alors que le lien), à joindre à l'entrée d'historique de
+	 *  l'insertion des liens.
+	 */
+	undoTokens: string[],
 };
 
 /**  Propriétés d'un noeud « pièce jointe ». */
@@ -441,6 +464,87 @@ export type PageMeta = {
 export type PagesRewritten = {
 	workspaceId: string,
 	ids: string[],
+};
+
+/**
+ *  Fichier d'un collage laissé où il est par `undoPaste` (en place) ou
+ *  `redoPaste` (de côté), avec son motif et la raison à afficher.
+ */
+export type PasteKept = {
+	token: string,
+	/**  Nom du fichier (vide si le jeton est inconnu ou occupé). */
+	name: string,
+	code: PasteKeptCode,
+	reason: string,
+};
+
+/**  Motif d'un fichier laissé où il est par `undoPaste` / `redoPaste`. */
+export type PasteKeptCode = 
+/**  Jeton inconnu (application redémarrée, jeton relâché ou évincé). */
+"unknown" | 
+/**  Annulation ou rétablissement déjà en cours sur ce jeton. */
+"busy" | 
+/**  Renommé, déplacé ou supprimé depuis le collage. */
+"missing" | 
+/**  Contenu, taille ou date changés. */
+"modified" | 
+/**  Une autre page (enregistrée) y renvoie. */
+"linkedElsewhere" | 
+/**  Rétablissement : un fichier du même nom occupe la place. */
+"nameTaken" | 
+/**  Rétablissement : la page ou son dossier n'existe plus. */
+"pageMissing" | 
+/**  Rétablissement : le fichier mis de côté a disparu. */
+"stashMissing" | 
+/**
+ *  Modifié pendant l'annulation, impossible à remettre en place : gardé
+ *  dans `.note/paste-undo/<jeton>/` (jamais purgé), à signaler.
+ */
+"pinned" | 
+/**  Erreur d'entrée-sortie. */
+"io";
+
+/**
+ *  Réponse de `paste_image` (commande à corps binaire, hors bindings générés :
+ *  enveloppe écrite à la main dans `ui/src/lib/pasteTransport.ts`).
+ */
+export type PasteReport = {
+	/**  Id de la pièce jointe créée. */
+	id: string,
+	/**  Nom final (« Image collée AAAA-MM-JJ HH-MM-SS.png », « (2) » si doublon). */
+	name: string,
+	/**  Lien à insérer au curseur : `![nom](<nom>)`. */
+	link: string,
+	/**
+	 *  Jeton d'annulation ; `null` si l'empreinte du fichier n'a pas pu être
+	 *  prise (Ctrl+Z retirera alors seulement le lien).
+	 */
+	undoToken: string | null,
+};
+
+/**
+ *  Résultat de `undoPaste` / `redoPaste` : jetons traités (`done`) et fichiers
+ *  laissés où ils sont (`kept`).
+ * 
+ *  Contrat pour le front :
+ *  - `undoPaste` : le lien est déjà retiré par l'annulation. `done` : fichier
+ *    mis de côté. `kept` : fichier **en place** (rien perdu) ; avertir
+ *    (« lien retiré, fichier gardé : … »). `pinned` : le fichier a quitté son
+ *    dossier et reste dans `.note/paste-undo/<jeton>/` (marqué « à garder ») :
+ *    avertir avec la raison, qui donne l'emplacement.
+ *  - `redoPaste` : le lien est déjà rétabli. `done` : fichier remis en place.
+ *    **Tout `kept` signifie que le fichier N'EST PAS en place : le lien rétabli
+ *    est cassé** (`nameTaken` : un autre fichier porte ce nom ; `pageMissing`,
+ *    `stashMissing`, `modified`, `pinned`…). Le front annule alors le
+ *    rétablissement du lien (ou avertit), sans rappeler `undoPaste`.
+ *  - `busy` : un autre Ctrl+Z / Ctrl+Y est en cours sur ce jeton ; rien n'a bougé.
+ *  - Avant `undoPaste`, le front enregistre les autres pages modifiées
+ *    (`flushAll`) : le contrôle « une autre page y renvoie » ne voit que les
+ *    liens enregistrés.
+ */
+export type PasteUndoReport = {
+	done: string[],
+	kept: PasteKept[],
 };
 
 /**  Page récente (`openedAt` = `null` si elle complète la liste par date de modification). */

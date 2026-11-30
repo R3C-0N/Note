@@ -493,14 +493,115 @@ pub struct AttachReport {
     /// `![nom](<chemin>)` (image), `[nom](<chemin>)` (autre fichier),
     /// `[[Titre]]` (page) ; un par ligne à l'insertion.
     pub links: Vec<String>,
+    /// Jetons d'annulation (`undoPaste` / `redoPaste` / `releasePastes`), un
+    /// par **pièce jointe** importée en copie (jamais pour une page ni en Maj :
+    /// on ne retire alors que le lien), à joindre à l'entrée d'historique de
+    /// l'insertion des liens.
+    pub undo_tokens: Vec<Uuid>,
 }
 
 impl From<note_core::ImportReport> for AttachReport {
     fn from(r: note_core::ImportReport) -> Self {
         let links = r.links.clone();
         let base = ImportReport::from(r);
-        Self { imported: base.imported, failed: base.failed, cancelled: base.cancelled, links }
+        Self { imported: base.imported, failed: base.failed, cancelled: base.cancelled, links, undo_tokens: Vec::new() }
     }
+}
+
+/// Réponse de `paste_image` (commande à corps binaire, hors bindings générés :
+/// enveloppe écrite à la main dans `ui/src/lib/pasteTransport.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PasteReport {
+    /// Id de la pièce jointe créée.
+    pub id: Uuid,
+    /// Nom final (« Image collée AAAA-MM-JJ HH-MM-SS.png », « (2) » si doublon).
+    pub name: String,
+    /// Lien à insérer au curseur : `![nom](<nom>)`.
+    pub link: String,
+    /// Jeton d'annulation ; `null` si l'empreinte du fichier n'a pas pu être
+    /// prise (Ctrl+Z retirera alors seulement le lien).
+    pub undo_token: Option<Uuid>,
+}
+
+/// Motif d'un fichier laissé où il est par `undoPaste` / `redoPaste`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum PasteKeptCode {
+    /// Jeton inconnu (application redémarrée, jeton relâché ou évincé).
+    Unknown,
+    /// Annulation ou rétablissement déjà en cours sur ce jeton.
+    Busy,
+    /// Renommé, déplacé ou supprimé depuis le collage.
+    Missing,
+    /// Contenu, taille ou date changés.
+    Modified,
+    /// Une autre page (enregistrée) y renvoie.
+    LinkedElsewhere,
+    /// Rétablissement : un fichier du même nom occupe la place.
+    NameTaken,
+    /// Rétablissement : la page ou son dossier n'existe plus.
+    PageMissing,
+    /// Rétablissement : le fichier mis de côté a disparu.
+    StashMissing,
+    /// Modifié pendant l'annulation, impossible à remettre en place : gardé
+    /// dans `.note/paste-undo/<jeton>/` (jamais purgé), à signaler.
+    Pinned,
+    /// Erreur d'entrée-sortie.
+    Io,
+}
+
+impl From<note_core::KeptCode> for PasteKeptCode {
+    fn from(c: note_core::KeptCode) -> Self {
+        use note_core::KeptCode as K;
+        match c {
+            K::Missing => Self::Missing,
+            K::Modified => Self::Modified,
+            K::LinkedElsewhere => Self::LinkedElsewhere,
+            K::NameTaken => Self::NameTaken,
+            K::PageMissing => Self::PageMissing,
+            K::StashMissing => Self::StashMissing,
+            K::Pinned => Self::Pinned,
+            K::Io => Self::Io,
+        }
+    }
+}
+
+/// Fichier d'un collage laissé où il est par `undoPaste` (en place) ou
+/// `redoPaste` (de côté), avec son motif et la raison à afficher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PasteKept {
+    pub token: Uuid,
+    /// Nom du fichier (vide si le jeton est inconnu ou occupé).
+    pub name: String,
+    pub code: PasteKeptCode,
+    pub reason: String,
+}
+
+/// Résultat de `undoPaste` / `redoPaste` : jetons traités (`done`) et fichiers
+/// laissés où ils sont (`kept`).
+///
+/// Contrat pour le front :
+/// - `undoPaste` : le lien est déjà retiré par l'annulation. `done` : fichier
+///   mis de côté. `kept` : fichier **en place** (rien perdu) ; avertir
+///   (« lien retiré, fichier gardé : … »). `pinned` : le fichier a quitté son
+///   dossier et reste dans `.note/paste-undo/<jeton>/` (marqué « à garder ») :
+///   avertir avec la raison, qui donne l'emplacement.
+/// - `redoPaste` : le lien est déjà rétabli. `done` : fichier remis en place.
+///   **Tout `kept` signifie que le fichier N'EST PAS en place : le lien rétabli
+///   est cassé** (`nameTaken` : un autre fichier porte ce nom ; `pageMissing`,
+///   `stashMissing`, `modified`, `pinned`…). Le front annule alors le
+///   rétablissement du lien (ou avertit), sans rappeler `undoPaste`.
+/// - `busy` : un autre Ctrl+Z / Ctrl+Y est en cours sur ce jeton ; rien n'a bougé.
+/// - Avant `undoPaste`, le front enregistre les autres pages modifiées
+///   (`flushAll`) : le contrôle « une autre page y renvoie » ne voit que les
+///   liens enregistrés.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PasteUndoReport {
+    pub done: Vec<Uuid>,
+    pub kept: Vec<PasteKept>,
 }
 
 /// Workspace tel que vu par le front (entrée du registre + état).

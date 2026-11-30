@@ -442,7 +442,7 @@ describe("dépôt sur l'éditeur (dropOnEditor)", () => {
     await tick();
     expect(app.flushAll).toHaveBeenCalled();
     expect(calls.attachFiles).toEqual([["W", dropId, "A", "move"]]);
-    const r: AttachReport = { imported: [{ id: "i", name: "a.png", kind: "attachment", warning: null }], failed: [], cancelled: false, links: ["![a.png](<a.png>)"] };
+    const r: AttachReport = { imported: [{ id: "i", name: "a.png", kind: "attachment", warning: null }], failed: [], cancelled: false, links: ["![a.png](<a.png>)"], undoTokens: [] };
     await answer(r);
     expect(await done).toBe("inserted");
     expect(ed.text).toBe("x\n![a.png](<a.png>)");

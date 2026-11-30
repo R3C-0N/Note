@@ -15,7 +15,9 @@ pub mod dto;
 pub mod error;
 pub mod events;
 pub mod indexer;
+pub mod paste;
 pub mod paths;
+pub mod recycle;
 pub mod state;
 #[cfg(windows)]
 mod webview_drop;
@@ -63,6 +65,9 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::import_files,
             commands::attach_files,
             commands::cancel_import,
+            commands::undo_paste,
+            commands::redo_paste,
+            commands::release_pastes,
             commands::list_favorites,
             commands::toggle_favorite,
             commands::search,
@@ -96,9 +101,21 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
         ])
         // Promesses typées `{ status: "ok", data } | { status: "error", error: AppError }`.
         .error_handling(ErrorHandlingMode::Result)
+        // Réponse de `paste_image` (commande hors specta) : type exporté seul.
+        .typ::<dto::PasteReport>()
         // Un seul type TS par type Rust (sinon `Foo_Serialize`/`Foo_Deserialize`
         // dès qu'un `Option` ou un `#[serde(default)]` rend un champ omissible en entrée).
         .disable_serde_phases()
+}
+
+/// Gestionnaire IPC complet : commandes typées (specta, `typed`) plus
+/// `paste_image`, qui prend un corps binaire (`tauri::ipc::Request`, sans type
+/// specta) et passe donc par son propre `generate_handler!`, aiguillé par nom.
+pub fn invoke_handler<R: Runtime>(
+    typed: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    let raw: fn(tauri::ipc::Invoke<R>) -> bool = tauri::generate_handler![commands::paste_image];
+    move |invoke: tauri::ipc::Invoke<R>| if invoke.message.command() == paste::PASTE_IMAGE_COMMAND { raw(invoke) } else { typed(invoke) }
 }
 
 const BINDINGS_HEADER: &str = "// Fichier généré par `cargo run -p note-app --features export-bindings --bin export-bindings` — ne pas modifier à la main.\n";
@@ -150,7 +167,7 @@ pub fn run() {
                 responder.respond(response);
             });
         })
-        .invoke_handler(builder.invoke_handler())
+        .invoke_handler(invoke_handler(builder.invoke_handler()))
         .setup(move |app| {
             builder.mount_events(app);
             let config_dir = app.path().app_config_dir()?;

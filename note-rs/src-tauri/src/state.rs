@@ -37,9 +37,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
+use note_core::paste::purge_paste_stash;
 use note_core::{
-    FsPageStore, ImportControl, ImportDest, PageStore, StoreOptions, WatchEvent, WatchOptions, Workspace, WorkspaceWatcher,
-    can_open, init_workspace, is_workspace, load_workspace, read_workspace, update_workspace,
+    FsPageStore, ImportControl, ImportDest, KeptCode, PageStore, PasteUndoOutcome, StoreOptions, WatchEvent, WatchOptions, Workspace,
+    WorkspaceWatcher, can_open, init_workspace, is_workspace, load_workspace, read_workspace, update_workspace,
 };
 use uuid::Uuid;
 
@@ -48,7 +49,7 @@ use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntr
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
     AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, ImportMode, ImportReport,
-    Page, PageLink, PageMeta, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
+    Page, PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::events::{
@@ -56,6 +57,7 @@ use crate::events::{
     WorkspaceUpdated,
 };
 use crate::indexer::{ErrorCallback, TantivyIndexer, open_index};
+use crate::paste::{Discard, PasteEntry, PasteRegistry, begin_busy, default_discard};
 use crate::paths::{PathPolicy, is_within, normalize};
 
 /// Nombre de résultats de recherche par défaut / maximal.
@@ -192,6 +194,12 @@ pub struct ActiveWorkspace {
     pub indexer: Option<Arc<TantivyIndexer>>,
     watcher: Option<WorkspaceWatcher>,
     gate: Arc<CallbackGate>,
+    /// Feuille : jetons d'annulation des collages de cette session.
+    pastes: Mutex<PasteRegistry>,
+    /// Mise au rebut des fichiers mis de côté (corbeille).
+    discard: Discard,
+    /// Feuille : échecs de purge déjà signalés pendant cette session.
+    purge_warned: Mutex<HashSet<String>>,
 }
 
 impl Drop for ActiveWorkspace {
@@ -203,6 +211,11 @@ impl Drop for ActiveWorkspace {
         }
         if let Some(ix) = &self.indexer {
             ix.shutdown();
+        }
+        // Collages annulés de la session : plus aucun historique ne peut les
+        // rétablir, fichiers mis de côté envoyés à la corbeille.
+        for e in purge_paste_stash(self.store.root(), None, &*self.discard) {
+            eprintln!("note-app: fichier mis de côté non purgé : {e}");
         }
     }
 }
@@ -234,6 +247,9 @@ pub struct AppCore {
     /// Bascule, retrait de l'actif ou fermeture en attente du verrou en
     /// écriture : un import qui démarre maintenant est annulé d'emblée.
     closing: AtomicBool,
+    /// Feuille : mise au rebut des fichiers mis de côté par l'annulation d'un
+    /// collage (corbeille Windows ; remplaçable en test).
+    discard: Mutex<Discard>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -292,6 +308,16 @@ fn workspace_changed(expected: Uuid, actual: Option<Uuid>) -> AppError {
     )
 }
 
+/// Jeton inconnu (fichier jamais touché) ou déjà en cours de traitement.
+fn refused_paste(token: Uuid, busy: bool) -> PasteKept {
+    let (code, reason) = if busy {
+        (PasteKeptCode::Busy, "annulation déjà en cours pour ce collage")
+    } else {
+        (PasteKeptCode::Unknown, "collage inconnu (application redémarrée ou historique expiré) : fichier laissé en place")
+    };
+    PasteKept { token, name: String::new(), code, reason: reason.into() }
+}
+
 fn info(entry: &WorkspaceEntry, active: Option<Uuid>) -> WorkspaceInfo {
     WorkspaceInfo {
         id: entry.id,
@@ -326,6 +352,7 @@ impl AppCore {
             drops: DropRegistry::new(),
             imports: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
+            discard: Mutex::new(default_discard()),
         }
     }
 
@@ -652,7 +679,13 @@ impl AppCore {
             }
         };
         messages.extend(drain_warnings(&store));
-        Ok((ActiveWorkspace { id, store, indexer, watcher, gate }, messages))
+        // Fichiers mis de côté par une session interrompue : aucun historique
+        // ne peut plus les rétablir.
+        let discard = Arc::clone(&*lock(&self.discard));
+        messages.extend(purge_paste_stash(store.root(), None, &*discard));
+        let pastes = Mutex::new(PasteRegistry::default());
+        let purge_warned = Mutex::new(HashSet::new());
+        Ok((ActiveWorkspace { id, store, indexer, watcher, gate, pastes, discard, purge_warned }, messages))
     }
 
     /// Mémorise l'actif dans le registre. L'état en mémoire fait foi : en cas
@@ -920,8 +953,222 @@ impl AppCore {
 
     /// Dépôt sur l'éditeur de `page` : fichiers dans le dossier de son `.md`
     /// réel, `.md` ⇒ pages sœurs ; renvoie les liens à insérer (ordre du dépôt).
+    /// En copie, un jeton d'annulation par pièce jointe importée (`undoTokens`) ;
+    /// en Maj, aucun (l'annulation ne retire que le lien).
     pub fn attach_files(&self, ws: Uuid, drop_id: &str, page: Uuid, mode: ImportMode) -> AppResult<AttachReport> {
-        self.run_import(ws, drop_id, ImportDest::Beside { page }, mode).map(Into::into)
+        let r = self.run_import(ws, drop_id, ImportDest::Beside { page }, mode)?;
+        // Seulement les fichiers DE PREMIER NIVEAU qui ont reçu un lien (jamais
+        // une page, un dossier ni le contenu d'un dossier), avec le hachage
+        // calculé pendant la copie.
+        let atts: Vec<(Uuid, Option<u64>)> = r
+            .linked
+            .iter()
+            .filter_map(|id| r.imported.iter().find(|i| i.id == *id))
+            .filter(|i| i.kind == note_core::ImportedKind::Attachment)
+            .map(|i| (i.id, i.content_hash))
+            .collect();
+        let mut report = AttachReport::from(r);
+        if mode == ImportMode::Copy && !atts.is_empty() {
+            // Workspace changé entre-temps : pas de jeton (lien seul à l'annulation).
+            report.undo_tokens = self
+                .with_active(ws, |a| Ok(atts.iter().filter_map(|&(id, hash)| self.register_paste(a, page, id, hash)).collect()))
+                .unwrap_or_default();
+        }
+        Ok(report)
+    }
+
+    // ------------------------------------------------------------- collages
+
+    /// **Tests uniquement** : remplace la mise au rebut des fichiers mis de
+    /// côté (corbeille Windows par défaut), pour les workspaces ouverts ensuite.
+    #[doc(hidden)]
+    pub fn set_discard(&self, discard: Discard) {
+        *lock(&self.discard) = discard;
+    }
+
+    /// Image collée sans chemin sur l'éditeur de `page` (workspace actif `ws`) :
+    /// écrite à côté de son `.md` sous un nom horodaté (heure locale `at`),
+    /// format lu dans la signature, au plus 256 Mo ; un jeton d'annulation est
+    /// enregistré (empreinte tirée des octets reçus, sans relire le fichier).
+    /// `tree-changed` émis.
+    pub fn paste_image(&self, ws: Uuid, page: Uuid, data: &[u8], at: chrono::NaiveDateTime) -> AppResult<PasteReport> {
+        self.with_active(ws, |a| {
+            let res = a.store.import_bytes(page, data, at);
+            self.after_mutation(a, res.is_ok());
+            let r = res?;
+            let (Some(item), Some(link)) = (r.imported.first(), r.links.first()) else {
+                return Err(AppError::internal("image collée sans élément importé"));
+            };
+            let undo_token = self.register_paste(a, page, item.id, item.content_hash);
+            Ok(PasteReport { id: item.id, name: item.name.clone(), link: link.clone(), undo_token })
+        })
+    }
+
+    /// Jeton d'annulation pour la pièce jointe `att` créée sur la page `page`.
+    /// `known_hash` : hachage calculé pendant l'écriture (sinon fichier relu).
+    /// `None` (avertissement) si l'empreinte ne peut pas être prise :
+    /// l'annulation ne retirera alors que le lien.
+    fn register_paste(&self, a: &ActiveWorkspace, page: Uuid, att: Uuid, known_hash: Option<u64>) -> Option<Uuid> {
+        match a.store.attachment_stamp(att, known_hash) {
+            Ok((meta, stamp)) => {
+                let entry =
+                    PasteEntry { page, att, name: meta.name, rel: meta.relative_path, stamp, stashed: false, pinned: false, busy: false };
+                let (token, evicted) = lock(&a.pastes).insert(entry);
+                for (old, e) in evicted {
+                    if e.purgeable() {
+                        self.purge_token(a, old);
+                    }
+                }
+                Some(token)
+            }
+            Err(e) => {
+                self.warn(Some(a.id), vec![format!("annulation du collage indisponible (empreinte du fichier impossible) : {e}")]);
+                None
+            }
+        }
+    }
+
+    /// Envoie à la corbeille le fichier mis de côté sous `token`. Échec :
+    /// fichier gardé (retenté à la prochaine ouverture ou fermeture), une seule
+    /// alerte par fichier et par session.
+    fn purge_token(&self, a: &ActiveWorkspace, token: Uuid) {
+        let errors = purge_paste_stash(a.store.root(), Some(token), &*a.discard);
+        let fresh: Vec<String> = {
+            let mut warned = lock(&a.purge_warned);
+            errors.into_iter().filter(|e| warned.insert(e.clone())).collect()
+        };
+        self.warn(Some(a.id), fresh);
+    }
+
+    /// Ctrl+Z d'un collage : met de côté le fichier de chaque jeton (voir
+    /// [`FsPageStore::stash_pasted`]) ; sinon il reste en place, avec le motif
+    /// (`kept`) — le front a déjà retiré le lien. Jeton inconnu (application
+    /// redémarrée, jeton relâché ou évincé) : fichier jamais touché. Le front
+    /// enregistre d'abord les autres pages : le contrôle « une autre page y
+    /// renvoie » ne voit que les liens enregistrés.
+    pub fn undo_paste(&self, ws: Uuid, tokens: &[Uuid]) -> AppResult<PasteUndoReport> {
+        self.with_active(ws, |a| {
+            let mut report = PasteUndoReport::default();
+            let mut changed = false;
+            for &token in tokens {
+                let (entry, mut guard) = match begin_busy(&a.pastes, token) {
+                    Ok(g) => g,
+                    Err(busy) => {
+                        report.kept.push(refused_paste(token, busy));
+                        continue;
+                    }
+                };
+                if entry.stashed {
+                    report.done.push(token);
+                    continue;
+                }
+                let res = a.store.stash_pasted(entry.page, entry.att, &entry.rel, &entry.stamp, token);
+                match res {
+                    Ok(PasteUndoOutcome::Stashed) => {
+                        guard.on_release(|e| e.stashed = true);
+                        report.done.push(token);
+                        changed = true;
+                    }
+                    Ok(PasteUndoOutcome::Kept { code, reason }) => {
+                        if code == KeptCode::Pinned {
+                            // Le fichier a quitté son dossier : retiré de l'arbre.
+                            guard.on_release(|e| {
+                                e.stashed = true;
+                                e.pinned = true;
+                            });
+                            changed = true;
+                        } else if code == KeptCode::Modified {
+                            // Remis en place après un aller-retour : arbre relu.
+                            changed = true;
+                        }
+                        report.kept.push(PasteKept { token, name: entry.name, code: code.into(), reason });
+                    }
+                    Ok(PasteUndoOutcome::Restored { .. }) => report.done.push(token),
+                    Err(e) => report.kept.push(PasteKept {
+                        token,
+                        name: entry.name,
+                        code: PasteKeptCode::Io,
+                        reason: AppError::from(e).message,
+                    }),
+                }
+                drop(guard);
+            }
+            self.after_mutation(a, changed);
+            Ok(report)
+        })
+    }
+
+    /// Ctrl+Y d'un collage annulé : remet chaque fichier mis de côté dans le
+    /// dossier actuel de sa page (voir [`FsPageStore::unstash_pasted`]) ;
+    /// sinon il reste de côté, avec le motif (`kept`) : le lien que le front
+    /// vient de rétablir est alors **cassé** (voir [`PasteUndoReport`]).
+    pub fn redo_paste(&self, ws: Uuid, tokens: &[Uuid]) -> AppResult<PasteUndoReport> {
+        self.with_active(ws, |a| {
+            let mut report = PasteUndoReport::default();
+            let mut changed = false;
+            for &token in tokens {
+                let (entry, mut guard) = match begin_busy(&a.pastes, token) {
+                    Ok(g) => g,
+                    Err(busy) => {
+                        report.kept.push(refused_paste(token, busy));
+                        continue;
+                    }
+                };
+                if !entry.stashed {
+                    report.done.push(token);
+                    continue;
+                }
+                if entry.pinned {
+                    report.kept.push(PasteKept {
+                        token,
+                        name: entry.name,
+                        code: PasteKeptCode::Pinned,
+                        reason: "fichier modifié pendant l'annulation, gardé dans .note/paste-undo".into(),
+                    });
+                    continue;
+                }
+                let res = a.store.unstash_pasted(entry.page, token, &entry.name, &entry.stamp);
+                match res {
+                    Ok(PasteUndoOutcome::Restored { id, rel }) => {
+                        guard.on_release(move |e| {
+                            e.att = id;
+                            e.rel = rel;
+                            e.stashed = false;
+                        });
+                        report.done.push(token);
+                        changed = true;
+                    }
+                    Ok(PasteUndoOutcome::Kept { code, reason }) => {
+                        report.kept.push(PasteKept { token, name: entry.name, code: code.into(), reason });
+                    }
+                    Ok(PasteUndoOutcome::Stashed) => report.done.push(token),
+                    Err(e) => report.kept.push(PasteKept {
+                        token,
+                        name: entry.name,
+                        code: PasteKeptCode::Io,
+                        reason: AppError::from(e).message,
+                    }),
+                }
+                drop(guard);
+            }
+            self.after_mutation(a, changed);
+            Ok(report)
+        })
+    }
+
+    /// Jetons dont l'historique a disparu (éditeur détruit, historique restauré
+    /// sans ses effets…) : oubliés ; un fichier mis de côté part à la corbeille
+    /// (jamais un fichier « à garder »).
+    pub fn release_pastes(&self, ws: Uuid, tokens: &[Uuid]) -> AppResult<()> {
+        self.with_active(ws, |a| {
+            for token in tokens {
+                let entry = lock(&a.pastes).remove(token);
+                if entry.is_some_and(|e| e.purgeable()) {
+                    self.purge_token(a, *token);
+                }
+            }
+            Ok(())
+        })
     }
 
     // ----------------------------------------------------------------- pages
