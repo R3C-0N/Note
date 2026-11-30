@@ -26,12 +26,14 @@ import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, 
 import { insertLink, linkBubble, linkBubbleFocus, linkBubbleTheme, linkOpener, openLinkBubble } from "./linkBubble";
 import { insertBlockSpec } from "./mermaid/blocks";
 import { mermaidRich, openGallery } from "./mermaid/extension";
+import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
 
 export type EditorMode = "rich" | "markdown";
 export type { BlockKind, CursorState, InlineMark, ListKind } from "./format";
+export type { PasteRec } from "./pasteUndo";
 
 export interface SelectionInfo {
   from: number;
@@ -74,6 +76,30 @@ export interface EditorOptions {
    * toujours les frappes de l'utilisateur, pas la modification externe.
    */
   restore?: EditorSnapshot | null;
+  /**
+   * Ctrl+Z vient de retirer les liens d'un collage ou d'un dépôt en copie
+   * (`insertLinks` avec jetons) : mettre ses fichiers de côté (`undoPaste`,
+   * après `flushAll`). Pas appelé si les liens ont été entamés entre-temps
+   * hors historique (rechargement, autre colonne) : rien n'est retiré.
+   */
+  onPasteUndo?: (rec: PasteRec) => void;
+  /**
+   * Ctrl+Y vient de remettre ces liens (`rec` : plage du texte remis) :
+   * remettre les fichiers (`redoPaste`). Un `kept` = lien cassé : `dropLinks`.
+   */
+  onPasteRedo?: (rec: PasteRec) => void;
+  /**
+   * Éditeur détruit sans que son état soit repris (`snapshot()`) : jetons de
+   * collage qu'il est seul à connaître, à relâcher (`releasePastes`).
+   * À FAIRE au câblage (L5) :
+   * - appeler `releasePastes` avec l'espace de travail capturé à la création
+   *   de l'éditeur, pas `app.W` courant (la destruction suit souvent un
+   *   changement d'espace de travail) ;
+   * - les jetons d'un instantané jeté par `viewStates` sans être repris
+   *   (débordement de `save`, remplacement d'une entrée, `forgetTab`, `clear`)
+   *   ne passent jamais par ici : l'app les relâche avec `pasteTokens(snap.state)`.
+   */
+  onReleasePastes?: (tokens: string[]) => void;
 }
 
 /**
@@ -136,6 +162,13 @@ export class MarkdownEditor {
   /** Dernier état de focus connu tant que la vue est dans le DOM (lu par `snapshot`). */
   private focused = false;
   /**
+   * État remis à la mémoire d'onglet par `snapshot()` : ses jetons de collage
+   * ne sont pas relâchés par `destroy()`. S'il est ensuite jeté par
+   * `viewStates` sans être repris, c'est à l'app de les relâcher
+   * (`pasteTokens(state)`, voir `onReleasePastes`).
+   */
+  private handedOff: EditorState | null = null;
+  /**
    * Écart appliqué au texte d'un instantané repris (`restore`) pour rejoindre
    * le texte courant, `null` sinon : de quoi recaler des positions notées
    * avant (ancre de défilement).
@@ -160,6 +193,9 @@ export class MarkdownEditor {
       placeholder("Commencez à écrire…"),
       commentField,
       trackedPositions,
+      // Rappels lus sur les options courantes : un état repris (mémoire
+      // d'onglet) prévient cet éditeur-ci, pas celui qui l'a quitté.
+      pasteUndo(() => this.opts),
       this.imgC.of(imageUrlFacet.of(opts.imageUrl ?? null)),
       this.modeC.of(this.modeExt(opts.mode)),
       this.attrC.of(this.attrExt(opts.spellcheck, opts.lang)),
@@ -425,9 +461,27 @@ export class MarkdownEditor {
     return trackPos(this.view, pos);
   }
 
-  /** Insère les liens d'un dépôt (voir `insertLinks` ; position suivie périmée ⇒ `false`). */
-  insertLinks(at: number | TrackedPos, links: readonly string[]): boolean {
-    return insertLinks(this.view, at, links);
+  /**
+   * Insère les liens d'un dépôt ou d'un collage (voir `insertLinks` ; position
+   * suivie périmée ⇒ `false`). `tokens` : jetons d'annulation du coeur
+   * (`undoToken(s)`) rattachés à l'insertion (Ctrl+Z ⇒ `onPasteUndo`).
+   */
+  insertLinks(at: number | TrackedPos, links: readonly string[], tokens?: readonly string[]): boolean {
+    return insertLinks(this.view, at, links, tokens);
+  }
+
+  /**
+   * Retire, hors historique, les liens remis par Ctrl+Y du collage `tokens`
+   * (fichier non remis : `kept` de `redoPaste`). `false` : liens modifiés ou
+   * déjà retirés depuis (avertir plutôt).
+   */
+  dropLinks(tokens: readonly string[]): boolean {
+    return dropPasteLinks(this.view, tokens);
+  }
+
+  /** Jetons de collage connus de l'état courant (historique compris). */
+  pasteTokens(): string[] {
+    return pasteTokens(this.view.state);
   }
 
   setComments(ranges: CommentRange[]) {
@@ -440,6 +494,7 @@ export class MarkdownEditor {
 
   /** État à restituer au prochain éditeur de cette colonne (option `restore`). */
   snapshot(): EditorSnapshot {
+    this.handedOff = this.view.state;
     return { state: this.view.state, focused: this.view.dom.isConnected ? this.view.hasFocus : this.focused };
   }
 
@@ -447,7 +502,12 @@ export class MarkdownEditor {
     // Fenêtres Mermaid ouvertes par cet éditeur : fermées d'abord (frappes en
     // attente poussées dans le document tant que la vue vit encore).
     closeMermaidWindows(this.view);
+    // Jetons que plus aucun état ne porte : relâchés (ceux d'un instantané
+    // remis à la mémoire d'onglet restent, l'historique repris en a besoin).
+    const kept = new Set(this.handedOff ? pasteTokens(this.handedOff) : []);
+    const released = pasteTokens(this.view.state).filter((t) => !kept.has(t));
     this.view.destroy();
+    if (released.length) this.opts.onReleasePastes?.(released);
   }
 }
 
@@ -622,8 +682,11 @@ export function trackPos(view: EditorView, pos: number): TrackedPos {
  * position sur sa ligne, après s'il y en a après. Curseur placé à la fin du
  * dernier lien. `false` : rien à insérer, lecture seule, ou position suivie
  * périmée (`TrackedPos.stale` : document remplacé, suivi relâché).
+ * `tokens` (collage, dépôt en copie) : effet `pasteCreated` joint à la même
+ * transaction, plage = tout le texte inséré ; Ctrl+Z retire les liens et
+ * prévient l'éditeur (`onPasteUndo`) avec tous les jetons à la fois.
  */
-export function insertLinks(view: EditorView, at: number | TrackedPos, links: readonly string[]): boolean {
+export function insertLinks(view: EditorView, at: number | TrackedPos, links: readonly string[], tokens?: readonly string[]): boolean {
   if (typeof at !== "number" && at.stale) return false;
   const pos = typeof at === "number" ? at : at.pos;
   const list = links.filter((l) => l.length > 0);
@@ -634,8 +697,10 @@ export function insertLinks(view: EditorView, at: number | TrackedPos, links: re
   const before = where > line.from ? "\n" : "";
   const after = where < line.to ? "\n" : "";
   const body = list.join("\n");
+  const text = before + body + after;
   view.dispatch({
-    changes: { from: where, insert: before + body + after },
+    changes: { from: where, insert: text },
+    effects: tokens?.length ? pasteCreated.of({ tokens: [...tokens], from: where, to: where + text.length }) : [],
     selection: { anchor: where + before.length + body.length },
     scrollIntoView: true,
     userEvent: "input.drop",
