@@ -32,7 +32,17 @@ export class ScrollKeeper {
 export interface PaneView {
   editor: EditorSnapshot | null;
   scroll: PaneScroll;
+  /** Espace de travail de l'éditeur noté (jetons de collage à relâcher dans cet espace). */
+  W?: string;
 }
+
+/**
+ * État jeté sans être repris (débordement, remplacement, `forgetTab`,
+ * `clear`). `replacedBy` : nouvel état de la même colonne (remplacement),
+ * dont les jetons de collage ne sont pas à relâcher. Branché par l'app sur
+ * `releasePastes` (jetons de `pasteTokens(view.editor.state)`).
+ */
+export type DiscardListener = (view: PaneView, replacedBy: PaneView | null) => void;
 
 /** Clé d'une colonne : onglet, colonne (0 = page de l'onglet), page affichée. */
 export const viewKey = (tabId: string, column: number, pageId: string) => `${tabId}|${column}|${pageId}`;
@@ -41,6 +51,17 @@ export const MAX_VIEWS = 50;
 
 export class ViewStates {
   private readonly map = new Map<string, PaneView>();
+  /** Rappel des états jetés sans être repris (voir `DiscardListener`). */
+  onDiscard: DiscardListener | null = null;
+
+  private discard(view: PaneView | undefined, replacedBy: PaneView | null = null) {
+    if (!view || !this.onDiscard) return;
+    try {
+      this.onDiscard(view, replacedBy);
+    } catch (e) {
+      console.error(e);
+    }
+  }
 
   constructor(private readonly max = MAX_VIEWS) {}
 
@@ -50,12 +71,16 @@ export class ViewStates {
 
   /** Enregistre (ou remplace) l'état d'une colonne ; la plus ancienne entrée part au-delà du maximum. */
   save(key: string, view: PaneView) {
+    const old = this.map.get(key);
     this.map.delete(key);
     this.map.set(key, view);
+    if (old && old !== view) this.discard(old, view);
     while (this.map.size > this.max) {
       const oldest = this.map.keys().next().value;
       if (oldest === undefined) break;
+      const v = this.map.get(oldest);
       this.map.delete(oldest);
+      this.discard(v);
     }
   }
 
@@ -82,12 +107,18 @@ export class ViewStates {
   forgetTab(tabId: string, fromColumn = 0) {
     for (const k of [...this.map.keys()]) {
       const [t, c] = k.split("|");
-      if (t === tabId && Number(c) >= fromColumn) this.map.delete(k);
+      if (t === tabId && Number(c) >= fromColumn) {
+        const v = this.map.get(k);
+        this.map.delete(k);
+        this.discard(v);
+      }
     }
   }
 
   clear() {
+    const all = [...this.map.values()];
     this.map.clear();
+    for (const v of all) this.discard(v);
   }
 }
 

@@ -143,6 +143,11 @@ export interface PastePlan {
   remoteImages: RemoteImage[];
   /** Images `data:`, à décoder (`decode()`) puis envoyer par le canal d'octets. */
   dataImages: DataImage[];
+  /**
+   * Ordre du HTML entre `dataImages` et `remoteImages` : `htmlOrder[k]` dit
+   * d'où vient la k-ième image retenue (liens insérés dans cet ordre).
+   */
+  htmlOrder: ("data" | "remote")[];
   ignored: Ignored[];
   /** Contenu sans chemin au-delà de 50 Mo : confirmer, puis `pasteImage(…, true)`. */
   needsConfirmLarge: boolean;
@@ -524,6 +529,7 @@ export function analyzePaste(
   // 3. Classement des <img> retenues.
   const remoteImages: RemoteImage[] = [];
   const dataImages: DataImage[] = [];
+  const htmlOrder: ("data" | "remote")[] = [];
   let dataTotal = 0;
   for (const { src, data } of cands) {
     if (dupes) {
@@ -536,6 +542,7 @@ export function analyzePaste(
       else {
         dataTotal += data.ok.size;
         dataImages.push(data.ok);
+        htmlOrder.push("data");
       }
       continue;
     }
@@ -553,6 +560,7 @@ export function analyzePaste(
       continue;
     }
     remoteImages.push({ url: src, host });
+    htmlOrder.push("remote");
   }
 
   return {
@@ -561,6 +569,7 @@ export function analyzePaste(
     images: fileImages,
     remoteImages,
     dataImages,
+    htmlOrder,
     ignored,
     ...totals(fileImages, dataImages),
   };
@@ -653,4 +662,86 @@ export function settleUnpathed(plan: PastePlan, unpathed: readonly File[], skipp
   }
   for (const f of skipped) ignored.push({ reason: "tooManyFiles", detail: f.name });
   return { ...plan, files: [], images, ignored, ...totals(images, plan.dataImages) };
+}
+
+// ------------------------------------------------------------ messages (branchement L5b)
+
+const plural = (n: number, one: string, many: string) => (n > 1 ? many : one);
+const quote = (s: string) => `« ${s} »`;
+/** Noms cités au plus dans un message ; au-delà : « et N autres ». */
+const MAX_NAMES = 3;
+
+/** Liste courte de noms : « a », « b », « c » et 2 autres. */
+export function nameList(names: readonly string[]): string {
+  const shown = names.slice(0, MAX_NAMES).map(quote).join(", ");
+  const rest = names.length - MAX_NAMES;
+  return rest > 0 ? `${shown} et ${rest} ${plural(rest, "autre", "autres")}` : shown;
+}
+
+/** Mégaoctets affichés (Mio arrondis, au moins 1). */
+export function megabytes(bytes: number): number {
+  return Math.max(1, Math.round(bytes / (1024 * 1024)));
+}
+
+/** Confirmation d'un collage sans chemin de plus de 50 Mo : « Coller N images (72 Mo) ? ». */
+export function confirmLargeText(count: number, bytes: number): { title: string; message: string; confirmLabel: string } {
+  return {
+    title: `Coller ${count} ${plural(count, "image", "images")} (${megabytes(bytes)} Mo) ?`,
+    message: "Le contenu collé est volumineux : il sera copié dans le dossier de la note.",
+    confirmLabel: "Coller",
+  };
+}
+
+/** Confirmation du téléchargement : « Télécharger N images depuis exemple.com (et 2 autres sites) ? ». */
+export function confirmDownloadText(remote: readonly RemoteImage[]): { title: string; message: string; details: string[]; confirmLabel: string } {
+  const hosts = groupHosts(remote);
+  const others = hosts.length - 1;
+  const more = others > 0 ? ` (et ${others} ${plural(others, "autre site", "autres sites")})` : "";
+  const n = remote.length;
+  return {
+    title: `Télécharger ${n} ${plural(n, "image", "images")} depuis ${hosts[0]?.host ?? "le web"}${more} ?`,
+    message: "Les images de la sélection ne sont que des adresses : elles seront téléchargées dans le dossier de la note.",
+    details: hosts.map((h) => `${h.host} : ${h.count} ${plural(h.count, "image", "images")}`),
+    confirmLabel: "Télécharger",
+  };
+}
+
+const IGNORED_TEXT: Partial<Record<IgnoredReason, (n: number) => string>> = {
+  localFileImage: (n) => `${n} ${plural(n, "image locale de Word n'a pas été importée", "images locales de Word n'ont pas été importées")}`,
+  unsupportedImage: (n) => `${n} ${plural(n, "image de format non pris en charge ignorée", "images de format non pris en charge ignorées")} (SVG…)`,
+  tooLarge: (n) => `${n} ${plural(n, "élément trop volumineux ignoré", "éléments trop volumineux ignorés")}`,
+  tooManyRemote: (n) => `${n} ${plural(n, "image web ignorée", "images web ignorées")} (${MAX_DOWNLOAD_URLS} au plus par collage)`,
+  tooManyFiles: (n) => `${n} ${plural(n, "fichier non importé", "fichiers non importés")} (trop de fichiers à la fois)`,
+  notAnImage: (n) => `${n} ${plural(n, "fichier sans chemin refusé", "fichiers sans chemin refusés")} (seules les images peuvent être collées ainsi)`,
+};
+
+/** Phrases du toast récapitulatif pour les éléments écartés à signaler (motifs silencieux omis). */
+export function ignoredLines(ignored: readonly Ignored[]): string[] {
+  const counts = new Map<IgnoredReason, number>();
+  for (const i of ignored) if (NOTIFIED_REASONS.has(i.reason)) counts.set(i.reason, (counts.get(i.reason) ?? 0) + 1);
+  return [...counts].map(([r, n]) => `${IGNORED_TEXT[r]!(n)}.`);
+}
+
+/** Motif lisible d'un fichier laissé en place par `undoPaste` / `redoPaste` (`PasteKeptCode`). */
+export const KEPT_LABEL: Record<string, string> = {
+  unknown: "collage trop ancien ou oublié",
+  busy: "opération déjà en cours",
+  missing: "fichier renommé, déplacé ou supprimé depuis",
+  modified: "fichier modifié depuis le collage",
+  linkedElsewhere: "une autre page y renvoie",
+  nameTaken: "un fichier du même nom occupe la place",
+  pageMissing: "la page ou son dossier n'existe plus",
+  stashMissing: "le fichier mis de côté a disparu",
+  pinned: "gardé dans .note/paste-undo (modifié pendant l'annulation)",
+  io: "erreur disque",
+};
+
+/** Avertissement après `undoPaste` (`undo`) ou `redoPaste` (`redo`) avec des fichiers laissés en place. */
+export function keptText(kept: readonly { name: string; code: string; reason?: string }[], op: "undo" | "redo"): string {
+  const parts = kept.slice(0, MAX_NAMES).map((k) => `${k.name ? quote(k.name) : "fichier"} (${KEPT_LABEL[k.code] ?? k.reason ?? k.code})`);
+  const rest = kept.length - MAX_NAMES;
+  const more = rest > 0 ? ` et ${rest} ${plural(rest, "autre", "autres")}` : "";
+  return op === "undo"
+    ? `Lien retiré, ${plural(kept.length, "fichier gardé", "fichiers gardés")} : ${parts.join(", ")}${more}.`
+    : `Les liens du collage ont été retirés : ${plural(kept.length, "fichier non remis", "fichiers non remis")} : ${parts.join(", ")}${more}.`;
 }

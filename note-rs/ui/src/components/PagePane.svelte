@@ -1,7 +1,7 @@
 <script lang="ts">
   // Une colonne : la page de l'onglet (variant « main ») ou un panneau empilé (« stacked »).
   import { onDestroy, untrack } from "svelte";
-  import { app, motionReduced, type Draft } from "../lib/app.svelte";
+  import { app, motionReduced, PASTE_READ_ONLY, type Draft } from "../lib/app.svelte";
   import { ApiError, call, commands, DEFAULT_FOLDER_ICON, DEFAULT_PAGE_ICON, errorText, isDefaultIcon, isKind } from "../lib/api";
   import type { ErrorKind } from "../lib/api";
   import type { Backlink, CommentThread, Page, PageMeta } from "../lib/api";
@@ -12,7 +12,7 @@
   import { Autosaver, type AutosaveState } from "../lib/autosave";
   import { shouldApplyLive } from "../lib/sync";
   import { needsCheck, shouldKeepDraft } from "../lib/drafts";
-  import { MarkdownEditor, type CursorState, type SelectionInfo } from "../lib/markdown/editor";
+  import { MarkdownEditor, type CursorState, type EditorOptions, type SelectionInfo } from "../lib/markdown/editor";
   import { editedLabel } from "../lib/time";
   import { fly, saveThenFly } from "../lib/fly";
   import { allTabs } from "../lib/layout";
@@ -247,6 +247,7 @@
       onSelection: onSel,
       onCursor: onCursor,
       onCommentClick: (id) => app.openComments(pageId, id, groupId),
+      ...pasteOptions(),
     });
     if (draft) adoptDraft(draft, false);
     applyComments();
@@ -263,6 +264,37 @@
       if (saved?.editor?.focused) editor.focus();
     }
   });
+
+  // Collage de fichiers et d'images (Ctrl+V, `app.pasteIntoPage`) et
+  // annulation / rétablissement / relâchement de ses fichiers. `W` : celui
+  // de ce panneau (capturé à sa création). Les rappels d'historique sont
+  // appelés pendant la mise à jour de la vue : traités en microtâche.
+  function pasteOptions(): Pick<EditorOptions, "onPasteFiles" | "onPasteRefused" | "onPasteUndo" | "onPasteRedo" | "onReleasePastes"> {
+    return {
+      onPasteFiles: (plan, at) => {
+        const ed = editor;
+        if (!ed) return at.release();
+        void app.pasteIntoPage(
+          {
+            W,
+            pageId,
+            currentPageId: () => (editor === ed && app.W === W ? pageId : null),
+            readOnly: () => editorReadOnly(ed),
+            insertLinks: (a, links, tokens) => ed.insertLinks(a, links, tokens),
+          },
+          plan,
+          at,
+        );
+      },
+      onPasteRefused: () => app.toast("warn", PASTE_READ_ONLY),
+      onPasteUndo: (rec) => queueMicrotask(() => void app.undoPasted(W, rec)),
+      onPasteRedo: (rec) => {
+        const ed = editor;
+        queueMicrotask(() => void app.redoPasted(W, rec, (tokens) => (ed && editor === ed ? ed.dropLinks(tokens) : false)));
+      },
+      onReleasePastes: (tokens) => app.releasePasteTokens(W, tokens),
+    };
+  }
 
   // Défilement noté PENDANT la vie du panneau (à chaque défilement, sélection,
   // frappe ou changement de mise en page, au plus une fois par image) : à la
@@ -359,6 +391,7 @@
       onSelection: onSel,
       onCursor: onCursor,
       onCommentClick: (id) => app.openComments(pageId, id, groupId),
+      ...pasteOptions(),
     });
   });
 
@@ -717,7 +750,7 @@
     // retiré ici. Jamais bloquant : la suite protège le texte.
     try {
       if (editor && shouldRemember({ tabs: allTabs(app.layout), tabId, column, pageId, sameWorkspace: app.W === W, abandoned: app.abandoned.has(pageId) })) {
-        viewStates.save(viewKey(tabId, column, pageId), { editor: editor.snapshot(), scroll: scrollKeeper.value });
+        viewStates.save(viewKey(tabId, column, pageId), { editor: editor.snapshot(), scroll: scrollKeeper.value, W });
       }
     } catch (e) {
       console.error(e);

@@ -21,7 +21,11 @@ import { type DropMode, newDropId, postDroppedFiles } from "./fileDrop";
 import { type ImportJob, applyProgress, newJob } from "./importJobs";
 import { importReportToast } from "./importReport";
 import { linkedFileName } from "./linkTarget";
-import type { EditorMode } from "./markdown/editor";
+import type { EditorMode, PasteRec, TrackedPos } from "./markdown/editor";
+import { pasteTokens } from "./markdown/pasteUndo";
+import { type PastePlan, confirmDownloadText, confirmLargeText, ignoredLines, keptText, nameList, settleUnpathed, splitByPath } from "./editorPaste";
+import { pasteImage } from "./pasteTransport";
+import type { PaneView } from "./viewStates";
 
 /** Cible d'un onglet glissé hors de sa barre, par zone (voir `splitTarget.ts`). */
 export type DropTarget =
@@ -90,6 +94,31 @@ export interface CommentDraft {
 
 /** Fichiers déposés (`DataTransfer.files`, ou liste simulée par les tests). */
 export type DroppedFiles = FileList | readonly File[];
+
+/** Collage refusé : éditeur en lecture seule (bascule d'espace de travail en cours…). */
+export const PASTE_READ_ONLY = "Note en lecture seule : collage impossible.";
+/** Collage refusé sur une page pièce jointe. */
+export const PASTE_ON_ATTACHMENT = "Collage impossible : cette page est une pièce jointe.";
+/** Collage interrompu : l'espace de travail a changé pendant l'import. */
+export const PASTE_WS_CHANGED = "Collage interrompu : l'espace de travail a changé.";
+
+/**
+ * Éditeur visé par un collage (`PagePane` le fournit autour de `MarkdownEditor`).
+ * `W` et `pageId` : capturés à l'événement.
+ */
+export interface PasteTarget {
+  W: string;
+  pageId: string;
+  /** Page affichée MAINTENANT par cet éditeur ; `null` : panneau détruit, éditeur remplacé, espace changé. */
+  currentPageId(): string | null;
+  /** Éditeur en lecture seule. */
+  readOnly(): boolean;
+  /** `insertLinks` de l'éditeur ; `false` : position périmée, lecture seule. */
+  insertLinks(at: TrackedPos, links: readonly string[], tokens: readonly string[]): boolean;
+}
+
+/** Issue d'un collage (`app.pasteIntoPage`). */
+export type PasteOutcome = "inserted" | "refused" | "empty" | "notInserted" | "aborted";
 
 /** Message quand les fichiers ne peuvent pas être transmis à Rust (hors WebView2). */
 export const DROP_UNAVAILABLE = "Import impossible : les fichiers déposés n'ont pas pu être transmis à l'application (dépôt de fichiers disponible seulement dans l'application de bureau).";
@@ -573,9 +602,9 @@ class AppState {
 
   // ================================================================ workspace
   private unloadWorkspace() {
+    this.ws = null; // d'abord : les jetons des états jetés ci-dessous ne sont pas relâchés (Rust purge à la fermeture)
     viewStates.clear(); // curseurs, défilements, historiques : propres aux onglets de cet espace
     this.focusTabOnMount = null;
-    this.ws = null;
     this.tree = [];
     this.favorites = [];
     this.recent = [];
@@ -1382,6 +1411,236 @@ class AppState {
     }
   }
 
+  // ================================================================ collage (Ctrl+V)
+  /**
+   * Collage de fichiers ou d'images dans l'éditeur de `target.pageId`
+   * (décisions du 27/11/2026, section 8 ; contrat : `onPasteFiles`,
+   * `markdown/editor.ts`). Partie SYNCHRONE (pendant l'événement `paste`) :
+   * refus, envoi par chemin (`splitByPath`, un `dropId` par lot), tri des
+   * fichiers sans chemin (`settleUnpathed`) et LANCEMENT de tous les
+   * `attachFiles`, en parallèle : Rust consomme le dépôt (`drops.take`) dès
+   * le début de la commande, sur un fil bloquant à part, avant toute copie ;
+   * aucun `dropId` n'attend donc une confirmation ou la copie d'un autre lot
+   * (durée de vie : 60 s, `DROP_TTL`). Puis : confirmations (plus de 50 Mo,
+   * téléchargement), `pasteImage` une image à la fois, `downloadImages` ;
+   * liens insérés en une fois, dans l'ordre du presse-papiers, à la position
+   * suivie `at` (relâchée dans tous les cas). Un seul toast récapitulatif.
+   */
+  async pasteIntoPage(target: PasteTarget, plan: PastePlan, at: TrackedPos): Promise<PasteOutcome> {
+    const { W, pageId } = target;
+    const refuse = (kind: Toast["kind"], text: string | null): PasteOutcome => {
+      at.release();
+      if (text) this.toast(kind, text);
+      return "refused";
+    };
+    if (W !== this.W) return refuse("info", PASTE_WS_CHANGED);
+    if (this.isAttachment(pageId)) return refuse("warn", PASTE_ON_ATTACHMENT);
+    if (this.switching || target.readOnly()) return refuse("warn", PASTE_READ_ONLY);
+    if (this.dropping) return refuse("warn", "Collage impossible pendant un déplacement.");
+    // Pendant l'événement : les fichiers ne sont transmissibles que maintenant.
+    const split = splitByPath(plan.files, (batch) => {
+      const id = newDropId();
+      return postDroppedFiles(id, batch) ? id : null;
+    });
+    const p = settleUnpathed(plan, split.unpathed, split.skipped);
+    // Chaque lot posté reçoit son `attachFiles` tout de suite (aucun dépôt orphelin).
+    const attaching = split.pathed.map((b) => {
+      this.addJob(newJob(b.result, W, "editor", b.files.length));
+      return call(commands.attachFiles(W, b.result, pageId, "copy"))
+        .then(
+          (r) => ({ b, r, e: null as unknown }),
+          (e: unknown) => ({ b, r: null, e }),
+        )
+        .finally(() => this.endJob(b.result));
+    });
+    // Rang de chaque fichier dans le presse-papiers (ordre des liens) ; images du HTML ensuite.
+    const rank = new Map(plan.files.map((f, i) => [f, i] as const));
+    const htmlRank = (k: number) => plan.files.length + k;
+    const lines: string[] = ignoredLines(p.ignored);
+    let failed = false;
+    const parts: { rank: number; links: string[]; tokens: string[] }[] = [];
+    const abort = (): PasteOutcome => {
+      lines.length = 0; // un seul toast sur cette branche
+      this.toast("info", PASTE_WS_CHANGED);
+      return "aborted";
+    };
+    try {
+      // 1. Confirmations (les lots avec chemin sont déjà en cours).
+      const unpathed = p.images.length + p.dataImages.length;
+      let sendBytes = unpathed > 0;
+      if (sendBytes && p.needsConfirmLarge) {
+        sendBytes = await this.confirm(confirmLargeText(unpathed, p.totalUnpathedBytes));
+        if (!sendBytes) lines.push("Collage des images annulé.");
+      }
+      let download = p.remoteImages.length > 0;
+      if (download) download = await this.confirm(confirmDownloadText(p.remoteImages));
+      if (this.W !== W) return abort();
+      // 2. Résultats des lots avec chemin : un échec n'arrête pas les autres.
+      for (const { b, r, e } of await Promise.all(attaching)) {
+        if (r) {
+          parts.push({ rank: rank.get(b.files[0]) ?? 0, links: r.links, tokens: r.undoTokens });
+          if (r.failed.length) {
+            failed = true;
+            lines.push(`${r.failed.length} ${r.failed.length > 1 ? "fichiers non importés" : "fichier non importé"} : ${nameList(r.failed.map((f) => f.name))}.`);
+          }
+        } else if (!isKind(e, "workspaceChanged")) {
+          failed = true;
+          lines.push(`${nameList(b.files.map((f) => f.name))} non ${b.files.length > 1 ? "importés" : "importé"} (${errorText(e)}).`);
+        }
+      }
+      if (this.W !== W) return abort();
+      // 3. Octets : une image à la fois, lus (ou décodés) juste avant l'envoi.
+      const bytesFailed: string[] = [];
+      if (sendBytes) {
+        const sends: { rank: number; name: string; bytes: () => Promise<Uint8Array> }[] = [
+          ...p.images.map((f) => ({ rank: rank.get(f) ?? 0, name: f.name, bytes: async () => new Uint8Array(await f.arrayBuffer()) })),
+        ];
+        let d = 0;
+        p.htmlOrder.forEach((kind, k) => {
+          if (kind !== "data") return;
+          const img = p.dataImages[d++];
+          if (img) sends.push({ rank: htmlRank(k), name: "image", bytes: async () => img.decode() });
+        });
+        for (const s of sends) {
+          if (this.W !== W) break;
+          try {
+            const res = await pasteImage(W, pageId, await s.bytes(), p.needsConfirmLarge);
+            if (res.status === "ok") parts.push({ rank: s.rank, links: [res.data.link], tokens: res.data.undoToken ? [res.data.undoToken] : [] });
+            else if (res.error.kind !== "workspaceChanged") bytesFailed.push(`${s.name} (${errorText(new ApiError(res.error))})`);
+          } catch (e) {
+            bytesFailed.push(`${s.name} (${errorText(e)})`);
+          }
+        }
+      }
+      if (bytesFailed.length) {
+        failed = true;
+        lines.push(`${bytesFailed.length} ${bytesFailed.length > 1 ? "images non collées" : "image non collée"} : ${bytesFailed.slice(0, 3).join(", ")}.`);
+      }
+      // 4. Images web, après confirmation.
+      if (download && this.W === W) {
+        const ranks: number[] = [];
+        p.htmlOrder.forEach((kind, k) => kind === "remote" && ranks.push(htmlRank(k)));
+        try {
+          const res = await call(commands.downloadImages(W, pageId, p.remoteImages.map((r) => r.url)));
+          const bad: string[] = [];
+          res.forEach((r, i) => {
+            if (r.pasted) parts.push({ rank: ranks[i] ?? htmlRank(i), links: [r.pasted.link], tokens: r.pasted.undoToken ? [r.pasted.undoToken] : [] });
+            else bad.push(r.failure?.message || r.url);
+          });
+          if (bad.length) {
+            failed = true;
+            lines.push(`${bad.length} ${bad.length > 1 ? "images web non téléchargées" : "image web non téléchargée"} : ${bad.slice(0, 3).join(" ; ")}${bad.length > 3 ? "…" : ""}.`);
+          }
+        } catch (e) {
+          if (!isKind(e, "workspaceChanged")) {
+            failed = true;
+            lines.push(`Images web non téléchargées (${errorText(e)}).`);
+          }
+        }
+      }
+      if (this.W !== W) return abort();
+      // 5. Liens : une seule insertion, dans l'ordre du presse-papiers.
+      parts.sort((a, b) => a.rank - b.rank);
+      const links = parts.flatMap((x) => x.links);
+      const tokens = parts.flatMap((x) => x.tokens);
+      if (links.length) void this.refreshTree();
+      if (!links.length) return "empty";
+      const here = target.currentPageId() === pageId && !target.readOnly();
+      if (here && target.insertLinks(at, links, tokens)) return "inserted";
+      this.releasePasteTokens(W, tokens);
+      failed = true;
+      lines.push(`Liens non insérés (${here ? "le texte a été remplacé entre-temps" : "la page a changé"}) : les fichiers sont dans le dossier de la note.`);
+      return "notInserted";
+    } finally {
+      at.release(); // idempotent (`trackPos`)
+      if (lines.length) this.toast(failed ? "error" : "warn", lines.join(" "));
+    }
+  }
+
+  /**
+   * Opérations d'annulation / rétablissement d'un même collage (mêmes
+   * jetons) exécutées l'une après l'autre : un Ctrl+Z puis Ctrl+Y rapides
+   * arrivent à Rust dans cet ordre (`undoPaste` attend `flushAll`). Deux
+   * collages différents restent indépendants.
+   */
+  private pasteOps = new Map<string, Promise<void>>();
+
+  private serialPaste(tokens: readonly string[], op: () => Promise<void>): Promise<void> {
+    const key = tokens.join("\n");
+    const prev = this.pasteOps.get(key) ?? Promise.resolve();
+    const next = prev.then(op, op);
+    this.pasteOps.set(key, next);
+    void next.finally(() => {
+      if (this.pasteOps.get(key) === next) this.pasteOps.delete(key);
+    });
+    return next;
+  }
+
+  /**
+   * Ctrl+Z a retiré les liens d'un collage (`onPasteUndo`) : texte enregistré
+   * d'abord (`flushAll` : Rust ne voit que les liens enregistrés des autres
+   * pages), puis `undoPaste` met les fichiers de côté. `kept` : toast avec le
+   * motif. Espace de travail changé (`W` capturé par l'éditeur) : rien.
+   * Sérialisé avec les autres opérations du même collage (`serialPaste`).
+   */
+  undoPasted(W: string, rec: PasteRec): Promise<void> {
+    if (!rec.tokens.length) return Promise.resolve();
+    return this.serialPaste(rec.tokens, async () => {
+      if (W !== this.W) return;
+      if (!(await this.flushAll())) {
+        const titles = this.unsavedTitles();
+        this.toast("warn", `Lien retiré, fichiers gardés : des modifications ne sont pas enregistrées${titles.length ? ` (${titles.join(", ")})` : ""}.`);
+        return;
+      }
+      if (W !== this.W) return;
+      try {
+        const r = await call(commands.undoPaste(W, [...rec.tokens]));
+        if (r.kept.length) this.toast("warn", keptText(r.kept, "undo"));
+        if (r.done.length && this.W === W) void this.refreshTree();
+      } catch (e) {
+        this.handle(e);
+      }
+    });
+  }
+
+  /**
+   * Ctrl+Y a remis les liens d'un collage (`onPasteRedo`) : `redoPaste` remet
+   * les fichiers. Fichier non remis (`kept`) ou échec : lien cassé, tous les
+   * liens du collage retirés (`dropLinks`, hors historique) avec un toast.
+   * Sérialisé avec les autres opérations du même collage (`serialPaste`).
+   */
+  redoPasted(W: string, rec: PasteRec, dropLinks: (tokens: readonly string[]) => boolean): Promise<void> {
+    if (!rec.tokens.length) return Promise.resolve();
+    return this.serialPaste(rec.tokens, async () => {
+      if (W !== this.W) return;
+      try {
+        const r = await call(commands.redoPaste(W, [...rec.tokens]));
+        if (r.done.length && this.W === W) void this.refreshTree();
+        if (!r.kept.length) return;
+        if (this.W === W) dropLinks(rec.tokens);
+        this.toast("warn", keptText(r.kept, "redo"));
+      } catch (e) {
+        if (isKind(e, "workspaceChanged") || this.W !== W) return;
+        dropLinks(rec.tokens);
+        this.handle(e);
+      }
+    });
+  }
+
+  /** Jetons de collage abandonnés (éditeur détruit, état jeté) : relâchés dans `W` s'il est toujours ouvert. */
+  releasePasteTokens(W: string, tokens: readonly string[]) {
+    // Espace fermé ou changé : Rust a déjà purgé ses jetons à la bascule.
+    if (!tokens.length || W !== this.W) return;
+    call(commands.releasePastes(W, [...tokens])).catch((e) => console.error(e));
+  }
+
+  /** État d'éditeur jeté par `viewStates` sans être repris : jetons qu'il est seul à porter, relâchés. */
+  releaseView(view: PaneView, replacedBy: PaneView | null) {
+    if (!view.editor || !view.W) return;
+    const kept = new Set(replacedBy?.editor ? pasteTokens(replacedBy.editor.state) : []);
+    this.releasePasteTokens(view.W, pasteTokens(view.editor.state).filter((t) => !kept.has(t)));
+  }
+
   /** Déplie le dossier `id` (sans effet s'il l'est déjà). */
   expandFolder(id: string) {
     if (this.expanded.includes(id)) return;
@@ -1746,7 +2005,9 @@ class AppState {
   }
 
   // ================================================================ dialogues, notifications
+  /** Confirmation ; si une autre est déjà ouverte, la nouvelle demande est refusée (`false`) tout de suite. */
   confirm(req: Omit<ConfirmRequest, "resolve">): Promise<boolean> {
+    if (this.confirmReq) return Promise.resolve(false);
     return new Promise((resolve) => {
       this.confirmReq = {
         ...req,
@@ -1782,5 +2043,6 @@ class AppState {
 }
 
 export const app = new AppState();
+viewStates.onDiscard = (view, replacedBy) => app.releaseView(view, replacedBy);
 applyMotion(app.motion);
 export { ApiError };

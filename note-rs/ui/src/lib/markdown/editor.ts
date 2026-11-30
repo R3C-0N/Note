@@ -105,9 +105,9 @@ export interface EditorOptions {
   /**
    * Ctrl+V avec des fichiers ou des images (décisions du 27/11/2026, section 8 ;
    * plan : `analyzePaste`, `ui/src/lib/editorPaste.ts`). Appelé de façon
-   * SYNCHRONE pendant l'événement `paste`, jamais en lecture seule (CodeMirror
-   * ignore alors le collage ; l'app, qui connaît la lecture seule, affiche le
-   * refus elle-même). Absent : collage ordinaire de CodeMirror (texte seul).
+   * SYNCHRONE pendant l'événement `paste`, jamais en lecture seule (voir
+   * `onPasteRefused`). Absent : collage ordinaire de CodeMirror (texte seul).
+   * Branché par `PagePane` sur `app.pasteIntoPage`.
    *
    * `at` : position suivie où insérer les liens. Collage sans texte : curseur
    * (`preventDefault` fait, CodeMirror ne colle rien). Collage avec texte
@@ -151,6 +151,12 @@ export interface EditorOptions {
    *    `viewStates` sans être repris : voir `onReleasePastes`.
    */
   onPasteFiles?: (plan: PastePlan, at: TrackedPos) => void;
+  /**
+   * Ctrl+V en lecture seule avec des fichiers ou des images à importer :
+   * l'app affiche le refus (CodeMirror ne colle rien). Appelé pendant
+   * l'événement, sans position suivie.
+   */
+  onPasteRefused?: (plan: PastePlan) => void;
 }
 
 /**
@@ -364,7 +370,16 @@ export class MarkdownEditor {
    */
   private onPaste(e: ClipboardEvent, view: EditorView): boolean {
     const cb = this.opts.onPasteFiles;
-    if (!cb || view.state.readOnly) return false;
+    const refused = this.opts.onPasteRefused;
+    if (view.state.readOnly) {
+      // CodeMirror ignore le collage ; refus signalé s'il y avait à importer.
+      if (!refused) return false;
+      const snap = snapshotClipboard(e.clipboardData);
+      const plan = snap ? analyzePaste(snap) : null;
+      if (plan && (plan.files.length || plan.dataImages.length || plan.remoteImages.length)) refused(plan);
+      return false;
+    }
+    if (!cb) return false;
     const snap = snapshotClipboard(e.clipboardData);
     if (!snap) return false;
     const plan = analyzePaste(snap);

@@ -1582,6 +1582,55 @@ async function importScenarios(step, ids) {
     return { ok: v.focused && v.img && v.selected && v.line === "" && !v.syntax && back && same && clicks.length === 0, detail: { ...v, imageBackAfterBlur: back, mdIdentical: same, attachmentClicks: clicks } };
   });
 
+  // Lot L5b (décisions du 27/11/2026, section 8) : Ctrl+V d'une capture (File PNG en
+  // mémoire, sans chemin) ⇒ canal d'octets `paste_image`, nom horodaté ; Ctrl+Z met
+  // le fichier de côté (.note/paste-undo), Ctrl+Y le remet. ClipboardEvent simulé.
+  await step("collage : capture PNG (ClipboardEvent, File en mémoire) au bout de « Ligne trois » ⇒ « Image collée … .png » dans le dossier de la note et lien dans le .md ; Ctrl+Z ⇒ fichier mis de côté (absent du dossier), lien retiré ; Ctrl+Y ⇒ fichier et lien remis ; Ctrl+Z puis Ctrl+Y rapprochés ⇒ fichier et lien présents", async () => {
+    await closeToasts();
+    const pasted = () => fs.readdirSync(WS1).filter((n) => /^Image collée .+\.png$/.test(n));
+    const before = body(galFile).body;
+    const already = pasted();
+    await ev(`(() => {
+      const view = document.querySelector(${J(GAL + " .cm-content")});
+      view.focus();
+      const line = [...view.querySelectorAll(".cm-line")].find((l) => l.textContent.includes("Ligne trois"));
+      const sel = getSelection(); const r = document.createRange(); r.selectNodeContents(line); r.collapse(false); sel.removeAllRanges(); sel.addRange(r);
+    })()`);
+    await sleep(200);
+    const b64 = png(32, 24, [200, 40, 40]).toString("base64");
+    await ev(`(() => {
+      const bin = atob(${J(b64)}); const bytes = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const dt = new DataTransfer(); dt.items.add(new File([bytes], "image.png", { type: "image/png" }));
+      document.querySelector(${J(GAL + " .cm-content")}).dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    })()`);
+    const created = await waitDisk(() => { const n = pasted().filter((x) => !already.includes(x)); return n.length === 1 ? n[0] : null; }, 8000);
+    const linked = created && (await waitDisk(() => lf(body(galFile).body).includes(`![${created}](<${created}>)`), 8000));
+    const bytesOk = !!created && fs.readFileSync(ws1(created)).equals(png(32, 24, [200, 40, 40]));
+    await ev(`document.querySelector(${J(GAL + " .cm-content")}).focus()`);
+    await key("z", CTRL);
+    const undone = await waitDisk(() => body(galFile).body === before, 6000);
+    const setAside = !!created && (await waitDisk(() => !fs.existsSync(ws1(created)), 6000));
+    const stashed = fs.existsSync(ws1(".note", "paste-undo")) && fs.readdirSync(ws1(".note", "paste-undo")).length > 0;
+    await key("y", CTRL);
+    const back = !!created && (await waitDisk(() => fs.existsSync(ws1(created)) && lf(body(galFile).body).includes(`![${created}](<${created}>)`), 6000));
+    // Ctrl+Z puis Ctrl+Y rapprochés (Mod-y : historyKeymap de CodeMirror) : opérations du
+    // même collage en série (undoPaste attend flushAll) ⇒ fichier et lien présents, et stables.
+    await key("z", CTRL);
+    await key("y", CTRL);
+    const linkedAgain = () => !!created && fs.existsSync(ws1(created)) && lf(body(galFile).body).includes(`![${created}](<${created}>)`);
+    const rapid = await waitDisk(linkedAgain, 6000);
+    await sleep(1500);
+    const rapidStable = linkedAgain();
+    // État de départ rendu aux étapes suivantes : nouveau Ctrl+Z (lien retiré, fichier de côté).
+    await key("z", CTRL);
+    await waitDisk(() => body(galFile).body === before, 6000);
+    await ev(`document.activeElement && document.activeElement.blur()`);
+    return {
+      ok: !!created && !!linked && bytesOk && !!undone && !!setAside && stashed && !!back && !!rapid && rapidStable,
+      detail: { created, linked: !!linked, bytesOk, undone: !!undone, setAside: !!setAside, stashed, back: !!back, rapid: !!rapid, rapidStable, toasts: await toasts() },
+    };
+  });
+
   await step("protocole noteatt : image du workspace servie ; refus (onerror) de .note/…, `..` (encodé ou non), un autre workspace, une extension hors liste (.exe)", async () => {
     fs.writeFileSync(ws1(".note", "x.png"), png(8, 8, [0, 0, 0]));
     fs.writeFileSync(path.join(RUN_DIR, "secret.png"), png(8, 8, [0, 0, 0]));

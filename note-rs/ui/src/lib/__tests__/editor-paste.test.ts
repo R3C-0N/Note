@@ -525,6 +525,18 @@ describe.each<EditorMode>(["rich", "markdown"])("MarkdownEditor, collage (mode %
     expect(ed.lfText).toBe(`abc \n${LINK}\ndef`);
   });
 
+  it("lecture seule avec onPasteRefused : refus signalé seulement s'il y avait à importer", () => {
+    const refused: PastePlan[] = [];
+    const { ed, calls } = make("abc", mode, { readOnly: true, onPasteRefused: (p) => void refused.push(p) });
+    paste(ed, clipboard({ files: [file("image.png", "image/png")] }));
+    paste(ed, clipboard({ text: "XY", html: IMG_HTML }));
+    paste(ed, clipboard({ text: "texte seul" }));
+    paste(ed, clipboard({ text: " A1", html: EXCEL_HTML, files: [file("image.png", "image/png")] }));
+    expect(refused).toHaveLength(2);
+    expect(calls).toEqual([]);
+    expect(ed.lfText).toBe("abc");
+  });
+
   it("lecture seule : rappel non appelé, rien de collé", () => {
     const { ed, calls } = make("abc", mode, { readOnly: true });
     paste(ed, clipboard({ files: [file("image.png", "image/png")] }));
