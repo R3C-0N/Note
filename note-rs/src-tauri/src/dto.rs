@@ -524,6 +524,65 @@ pub struct PasteReport {
     pub undo_token: Option<Uuid>,
 }
 
+/// Motif d'échec du téléchargement d'une image web (`downloadImages`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadFailCode {
+    /// Adresse mal formée, trop longue (8 Kio), schéma autre que
+    /// `http`/`https`, identifiants dans l'adresse.
+    InvalidUrl,
+    /// Nom de domaine introuvable.
+    Unresolved,
+    /// Adresse non publique (bouclage, réseau privé, link-local, CGNAT,
+    /// multicast, non spécifiée…), à l'origine ou après une redirection ;
+    /// redirection de https vers http.
+    Blocked,
+    /// Connexion, TLS ou protocole en échec.
+    Network,
+    /// Délai dépassé (connexion : 10 s ; adresse : 30 s ; commande : 120 s,
+    /// adresses restantes abandonnées).
+    Timeout,
+    /// Réponse HTTP autre que 2xx (le code est dans le message).
+    HttpStatus,
+    /// Plus de 3 redirections.
+    TooManyRedirects,
+    /// Plus de 256 Mo.
+    TooLarge,
+    /// Contenu vide ou qui n'est pas une image reconnue (PNG, JPEG, GIF, WebP, BMP, AVIF).
+    NotImage,
+    /// Abandonnée : bascule ou fermeture du workspace, page supprimée,
+    /// application en fermeture (les adresses restantes aussi, sans réseau).
+    Cancelled,
+    /// Image téléchargée mais pas écrite (disque plein, droits…).
+    Store,
+}
+
+/// Échec du téléchargement d'une image : motif et raison à afficher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadFailure {
+    pub code: DownloadFailCode,
+    pub message: String,
+}
+
+impl DownloadFailure {
+    pub fn new(code: DownloadFailCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+/// Résultat de `downloadImages` pour une adresse, dans l'ordre de la demande :
+/// `pasted` (même réponse que `paste_image` : lien à insérer et jeton
+/// d'annulation) **ou** `failure` (lien à ne pas insérer ; toast récapitulatif).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedImage {
+    /// Adresse telle que demandée.
+    pub url: String,
+    pub pasted: Option<PasteReport>,
+    pub failure: Option<DownloadFailure>,
+}
+
 /// Motif d'un fichier laissé où il est par `undoPaste` / `redoPaste`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]

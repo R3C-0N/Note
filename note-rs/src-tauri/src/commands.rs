@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, ImportMode, ImportReport,
+    AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -377,6 +377,24 @@ pub async fn undo_paste(state: State<'_, AppState>, expected_workspace_id: Uuid,
 #[specta::specta]
 pub async fn redo_paste(state: State<'_, AppState>, expected_workspace_id: Uuid, tokens: Vec<Uuid>) -> AppResult<PasteUndoReport> {
     blocking(&state, move |c| c.redo_paste(expected_workspace_id, &tokens)).await
+}
+
+/// Images web d'un collage (`<img src="https://…">` d'une sélection web),
+/// après confirmation par l'utilisateur : téléchargées par Rust (http/https,
+/// adresses publiques seulement, 3 redirections, 10 s de connexion, 30 s en
+/// tout, 256 Mo au plus, signature d'image vérifiée), puis écrites comme une
+/// image collée sur la page. Un résultat par adresse, dans l'ordre : `pasted`
+/// (lien et jeton d'annulation, comme `paste_image`) ou `failure` (le lien
+/// n'est pas inséré). Au plus 50 adresses.
+#[tauri::command]
+#[specta::specta]
+pub async fn download_images(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    urls: Vec<String>,
+) -> AppResult<Vec<DownloadedImage>> {
+    blocking(&state, move |c| c.download_images(expected_workspace_id, page_id, &urls)).await
 }
 
 /// Jetons dont l'historique a disparu : oubliés ; fichier mis de côté envoyé

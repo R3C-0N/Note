@@ -112,6 +112,16 @@ export const commands = {
 	 *  à la corbeille.
 	 */
 	releasePastes: (expectedWorkspaceId: string, tokens: string[], options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("release_pastes", { expectedWorkspaceId, tokens }, options)),
+	/**
+	 *  Images web d'un collage (`<img src="https://…">` d'une sélection web),
+	 *  après confirmation par l'utilisateur : téléchargées par Rust (http/https,
+	 *  adresses publiques seulement, 3 redirections, 10 s de connexion, 30 s en
+	 *  tout, 256 Mo au plus, signature d'image vérifiée), puis écrites comme une
+	 *  image collée sur la page. Un résultat par adresse, dans l'ordre : `pasted`
+	 *  (lien et jeton d'annulation, comme `paste_image`) ou `failure` (le lien
+	 *  n'est pas inséré). Au plus 50 adresses.
+	 */
+	downloadImages: (expectedWorkspaceId: string, pageId: string, urls: string[], options?: InvokeOptions) => typedError<DownloadedImage[], AppError>(__TAURI_INVOKE("download_images", { expectedWorkspaceId, pageId, urls }, options)),
 	listFavorites: (expectedWorkspaceId: string, options?: InvokeOptions) => typedError<PageMeta[], AppError>(__TAURI_INVOKE("list_favorites", { expectedWorkspaceId }, options)),
 	/**  Bascule l'épingle ; renvoie le nouvel état. */
 	toggleFavorite: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("toggle_favorite", { expectedWorkspaceId, id }, options)),
@@ -271,6 +281,62 @@ export type DeletePreview = {
 	 *  (noms réservés, contenu des dossiers cachés…).
 	 */
 	otherFiles: number,
+};
+
+/**  Motif d'échec du téléchargement d'une image web (`downloadImages`). */
+export type DownloadFailCode = 
+/**
+ *  Adresse mal formée, trop longue (8 Kio), schéma autre que
+ *  `http`/`https`, identifiants dans l'adresse.
+ */
+"invalidUrl" | 
+/**  Nom de domaine introuvable. */
+"unresolved" | 
+/**
+ *  Adresse non publique (bouclage, réseau privé, link-local, CGNAT,
+ *  multicast, non spécifiée…), à l'origine ou après une redirection ;
+ *  redirection de https vers http.
+ */
+"blocked" | 
+/**  Connexion, TLS ou protocole en échec. */
+"network" | 
+/**
+ *  Délai dépassé (connexion : 10 s ; adresse : 30 s ; commande : 120 s,
+ *  adresses restantes abandonnées).
+ */
+"timeout" | 
+/**  Réponse HTTP autre que 2xx (le code est dans le message). */
+"httpStatus" | 
+/**  Plus de 3 redirections. */
+"tooManyRedirects" | 
+/**  Plus de 256 Mo. */
+"tooLarge" | 
+/**  Contenu vide ou qui n'est pas une image reconnue (PNG, JPEG, GIF, WebP, BMP, AVIF). */
+"notImage" | 
+/**
+ *  Abandonnée : bascule ou fermeture du workspace, page supprimée,
+ *  application en fermeture (les adresses restantes aussi, sans réseau).
+ */
+"cancelled" | 
+/**  Image téléchargée mais pas écrite (disque plein, droits…). */
+"store";
+
+/**  Échec du téléchargement d'une image : motif et raison à afficher. */
+export type DownloadFailure = {
+	code: DownloadFailCode,
+	message: string,
+};
+
+/**
+ *  Résultat de `downloadImages` pour une adresse, dans l'ordre de la demande :
+ *  `pasted` (même réponse que `paste_image` : lien à insérer et jeton
+ *  d'annulation) **ou** `failure` (lien à ne pas insérer ; toast récapitulatif).
+ */
+export type DownloadedImage = {
+	/**  Adresse telle que demandée. */
+	url: string,
+	pasted: PasteReport | null,
+	failure: DownloadFailure | null,
 };
 
 /**  Catégorie d'erreur, utilisable par le front pour choisir un affichage. */

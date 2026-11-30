@@ -697,6 +697,78 @@ le front (gestionnaire `paste`, historique CodeMirror) vient ensuite.
     `Win32_System_Com`, `Win32_System_Registry`, `Win32_UI_Shell`.
   - Le watcher ne signale ni la mise de côté ni la remise en place
     (`SelfWriteTracker`) ; `tree-changed` est émis par la commande.
+- **Images web (lot L3b)** : `download_images(W, pageId, urls)` (specta,
+  `src/download.rs`, `AppCore::download_images`). Pour les `<img src="https://…">`
+  d'une sélection web, **après confirmation par le front** (le domaine de
+  chaque image est cité : l'en-tête `SourceURL` n'est pas accessible).
+  Téléchargement par Rust : la CSP de la WebView n'est pas élargie. Un
+  résultat par adresse, dans l'ordre : `pasted` (même `PasteReport` que
+  `paste_image` : lien, jeton d'annulation, nom horodaté via `import_bytes`)
+  ou `failure` (`DownloadFailCode` : `invalidUrl`, `unresolved`, `blocked`,
+  `network`, `timeout`, `httpStatus`, `tooManyRedirects`, `tooLarge`,
+  `notImage`, `cancelled`, `store`) ; le front n'insère pas ce lien et fait
+  un toast récapitulatif. Erreur globale seulement avant tout réseau (plus
+  de 50 adresses, workspace changé, page introuvable).
+  - Client `ureq` 3 (synchrone, rustls/ring, sans gzip, cookies ni JSON ;
+    aucun client HTTP n'était compilé sous Windows : `reqwest` n'est tiré
+    par tauri que pour d'autres cibles). Certificats : magasin du système
+    (`platform-verifier`). Le résolveur personnalisé relève de l'API
+    `ureq::unversioned` (hors semver : à revoir à chaque mise à jour de ureq).
+  - `http`/`https` seulement, aucun identifiant dans l'adresse, 8 Kio au
+    plus (`MAX_URL_LEN`), fragment retiré.
+  - Résolution DNS faite par nous (délai borné) ; **toutes** les adresses
+    doivent être publiques (`is_public_ip`), sinon `blocked` : refus de
+    0/8, 10/8, 100.64/10 (CGNAT), 127/8, 169.254/16, 172.16/12, 192.168/16,
+    192.0.0/24, 192.88.99/24 (relais 6to4), plages de documentation et de
+    banc d'essai, multicast, 240/4 ; en IPv6, toute la plage `::/8`
+    (IPv4 mappées et « compatibles » comprises), `fe80::/10`, `fec0::/10`,
+    `fc00::/7`, `ff00::/8`, `2001:db8::/32`, `3fff::/20`, Teredo
+    `2001::/32`, `2001:2::/48`, `100::/64`, NAT64 local ; NAT64
+    `64:ff9b::/96` et 6to4 jugées sur l'IPv4 qu'elles portent. Connexion
+    vers les adresses vérifiées seulement (`PinnedResolver` : pas de
+    seconde résolution, pas de DNS rebinding).
+  - Aucun proxy (il résoudrait lui-même les noms) ; `User-Agent` générique
+    `Mozilla/5.0 (compatible; NoteApp)`, aucun cookie ni identifiant.
+  - Redirections (301, 302, 303, 307, 308) suivies par nous, 3 au plus,
+    chaque saut contrôlé comme la première adresse (nouvelle résolution
+    comprise) ; https → http refusé (`blocked`).
+  - Délais : 10 s de connexion, 30 s par adresse (redirections et lecture
+    comprises), 120 s par commande (`COMMAND_TIMEOUT` : adresses restantes
+    abandonnées en `timeout`, sans réseau). Lecture plafonnée à 256 Mo
+    (`MAX_PASTE_BYTES`) : `Content-Length` trop grand refusé d'emblée, sinon
+    arrêt dès le dépassement (corps `chunked` compris) ; signature d'image
+    vérifiée dès les 256 premiers octets (`sniff_image`), le type annoncé ne
+    compte pas (SVG refusé).
+  - Au plus 4 téléchargements simultanés dans l'application (sémaphore) ;
+    le jeton couvre aussi l'écriture. Le réseau ne tient ni le verrou du
+    store ni `with_active`.
+  - **Mémoire** : image gardée en mémoire jusqu'à son écriture. Tampon réservé
+    à `min(Content-Length, 256 Mo)` (sans réallocation), sinon doublé à
+    chaque manque, borné au plafond : 256 Mo par téléchargement avec taille
+    annoncée, 384 Mo au pire sans (dernière réallocation 128 → 256 Mo). Pic
+    réel : 1 Go (4 × 256 Mo) avec tailles annoncées, ≈ 1,5 Go dans le pire cas.
+  - **Revérification et annulation** : avant chaque adresse, annulation,
+    échéance, workspace et page revérifiés ; au premier changement
+    (bascule, fermeture, page supprimée : `cancelled`), les adresses
+    restantes sont abandonnées sans réseau. Une écriture refusée pour la même
+    raison donne aussi `cancelled`. La commande est inscrite comme un import :
+    `cancel_imports` (bascule, retrait, fermeture du workspace) l'interrompt,
+    y compris pendant la lecture d'un corps (drapeau lu à chaque bloc) ;
+    résolution, connexion et attente des en-têtes ne sont bornées que par
+    les délais. Aucune commande front ne l'annule (pas de `dropId` exposé).
+  - Crochets de test derrière la feature `test-hooks` (absente du binaire
+    livré ; activée pour les tests d'intégration par la dépendance de dev
+    `note-app = { path = ".", features = ["test-hooks"] }`) :
+    `AppCore::set_download_policy` (`DownloadPolicy::allow_loopback`, qui
+    n'ouvre que le bouclage, et `lookup`, résolution simulée) et
+    `AppCore::set_discard`.
+  - Tests : règles pures dans `src/download.rs` (IPv4, IPv6, adresses,
+    redirections, `PinnedResolver`, nom à adresses mixtes, réserve du
+    tampon) ; serveur HTTP local dans `tests/download.rs` (cas nominal,
+    redirections, rebinding simulé, taille dont `chunked`, type, serveur
+    muet et goutte-à-goutte, bascule et page supprimée pendant le
+    téléchargement, échéance de la commande, IPC ; en-têtes envoyés
+    vérifiés dans le fil du test).
 
 ## E2E (app réelle)
 

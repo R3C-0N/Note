@@ -31,6 +31,10 @@ required-features = ["export-bindings"]
 [features]
 # Outil de développement : active le binaire `export-bindings` (aucun code en plus).
 export-bindings = []
+# Crochets réservés aux tests (bouclage autorisé et résolution simulée pour
+# les téléchargements, mise au rebut simulée) : absents du binaire livré ;
+# activés pour les tests d'intégration par la dépendance de dev ci-dessous.
+test-hooks = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -53,6 +57,15 @@ tauri-plugin-single-instance = "2"
 dunce = "1.0.5"
 # Sémaphore des lectures d'aperçu `noteatt` (runtime déjà fourni par tauri).
 tokio = { version = "1", features = ["sync"] }
+# Téléchargement des images web collées (`src/download.rs`) : client HTTP
+# synchrone, appelé sur un fil bloquant. Aucun client HTTP compilé sous Windows
+# jusque-là (`reqwest` n'est tiré par tauri que pour d'autres cibles). TLS :
+# rustls (ring), certificats vérifiés par le magasin du système
+# (`platform-verifier`) comme le navigateur qui a affiché l'image. Sans gzip,
+# cookies, proxy système ni JSON.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+# Analyse et résolution relative des adresses (redirections). Déjà tiré par tauri.
+url = "2"
 
 # Contrat TypeScript. Versions épinglées (`=`) : specta v2 est encore en RC.
 specta = { version = "=2.0.0-rc.28", features = ["derive", "uuid", "chrono"] }
@@ -78,5 +91,7 @@ windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell"] }
 
 [dev-dependencies]
+# La crate elle-même, avec ses crochets de test (tests d'intégration seulement).
+note-app = { path = ".", features = ["test-hooks"] }
 tempfile.workspace = true
 tauri = { version = "2", features = ["test"] }

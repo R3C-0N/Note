@@ -46,9 +46,11 @@ use uuid::Uuid;
 
 use crate::attachments::{Opener, PathRefusal, Preview, checked_canonical, display_path, parse_preview_path, read_preview};
 use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntry};
+use crate::download::{self, DownloadPolicy, MAX_DOWNLOAD_URLS, download_permit, fetch_with, run_bounded};
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
-    AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, ImportMode, ImportReport,
+    AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
+    DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -250,6 +252,9 @@ pub struct AppCore {
     /// Feuille : mise au rebut des fichiers mis de côté par l'annulation d'un
     /// collage (corbeille Windows ; remplaçable en test).
     discard: Mutex<Discard>,
+    /// Feuille : réglages des téléchargements d'images web (production ;
+    /// remplaçables en test).
+    download_policy: Mutex<DownloadPolicy>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -329,6 +334,31 @@ fn info(entry: &WorkspaceEntry, active: Option<Uuid>) -> WorkspaceInfo {
     }
 }
 
+/// Motif d'arrêt quand l'échéance d'une commande `downloadImages` est passée.
+const COMMAND_TIMEOUT_MESSAGE: &str = "délai de la commande dépassé : image non téléchargée";
+
+/// Échec d'écriture d'une image téléchargée : workspace changé, page
+/// supprimée ou application en fermeture ⇒ `cancelled` (arrête les adresses
+/// restantes) ; sinon `store`.
+fn write_failure(e: AppError) -> DownloadFailure {
+    let code = match e.kind {
+        ErrorKind::WorkspaceChanged | ErrorKind::NoActiveWorkspace | ErrorKind::NotFound | ErrorKind::ShuttingDown => {
+            DownloadFailCode::Cancelled
+        }
+        _ => DownloadFailCode::Store,
+    };
+    DownloadFailure::new(code, e.message)
+}
+
+/// Retire l'inscription d'une commande `downloadImages` (panique comprise).
+struct EndImport<'a>(&'a AppCore, String);
+
+impl Drop for EndImport<'_> {
+    fn drop(&mut self) {
+        self.0.end_import(&self.1);
+    }
+}
+
 impl AppCore {
     pub fn new(config_dir: impl Into<PathBuf>, sink: Arc<dyn EventSink>) -> Self {
         Self::with_watch_options(config_dir, sink, WatchOptions::default())
@@ -353,6 +383,7 @@ impl AppCore {
             imports: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             discard: Mutex::new(default_discard()),
+            download_policy: Mutex::new(DownloadPolicy::default()),
         }
     }
 
@@ -979,9 +1010,10 @@ impl AppCore {
 
     // ------------------------------------------------------------- collages
 
-    /// **Tests uniquement** : remplace la mise au rebut des fichiers mis de
-    /// côté (corbeille Windows par défaut), pour les workspaces ouverts ensuite.
-    #[doc(hidden)]
+    /// **Tests uniquement** (feature `test-hooks`) : remplace la mise au rebut
+    /// des fichiers mis de côté (corbeille Windows par défaut), pour les
+    /// workspaces ouverts ensuite.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_discard(&self, discard: Discard) {
         *lock(&self.discard) = discard;
     }
@@ -1002,6 +1034,88 @@ impl AppCore {
             let undo_token = self.register_paste(a, page, item.id, item.content_hash);
             Ok(PasteReport { id: item.id, name: item.name.clone(), link: link.clone(), undo_token })
         })
+    }
+
+    /// **Tests uniquement** (feature `test-hooks`) : remplace les réglages des
+    /// téléchargements d'images web (serveur local : bouclage autorisé, délais
+    /// courts, résolution simulée).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_download_policy(&self, policy: DownloadPolicy) {
+        *lock(&self.download_policy) = policy;
+    }
+
+    /// Images web d'un collage (`<img src="https://…">`, confirmées par
+    /// l'utilisateur) : téléchargées (voir [`crate::download`]) puis écrites
+    /// chacune comme une image collée sur `page` ([`Self::paste_image`] : nom
+    /// horodaté, jeton d'annulation). Un résultat par adresse, dans l'ordre.
+    ///
+    /// - Réseau hors de tout verrou : le workspace n'est pris que pour les
+    ///   vérifications et pour chaque écriture. Au plus
+    ///   [`crate::download::MAX_CONCURRENT_DOWNLOADS`] téléchargements à la
+    ///   fois dans l'application ; le jeton couvre aussi l'écriture (tampon
+    ///   libéré avant de le rendre).
+    /// - Erreur globale seulement avant tout téléchargement (plus de
+    ///   [`MAX_DOWNLOAD_URLS`] adresses, workspace changé, page introuvable).
+    ///   Ensuite, chaque échec est rendu dans son résultat ; les images déjà
+    ///   écrites gardent leur lien et leur jeton.
+    /// - Avant chaque adresse : workspace, page et état de l'application
+    ///   revérifiés, échéance de la commande ([`crate::download::COMMAND_TIMEOUT`])
+    ///   contrôlée. Au premier changement (bascule, fermeture, page supprimée :
+    ///   `cancelled` ; échéance : `timeout`), les adresses restantes sont
+    ///   abandonnées avec le même motif, sans réseau.
+    /// - Interruption : la commande est inscrite comme un import ; une bascule
+    ///   ou une fermeture du workspace (`cancel_imports`) l'annule, y compris
+    ///   pendant la lecture d'un corps (vérifié à chaque bloc). Les phases
+    ///   résolution, connexion et attente des en-têtes ne sont pas
+    ///   interruptibles : bornées par les délais (10 s, 30 s). Aucune commande
+    ///   front ne l'annule (`cancel_import` vise un `dropId` qu'elle n'expose pas).
+    pub fn download_images(&self, ws: Uuid, page: Uuid, urls: &[String]) -> AppResult<Vec<DownloadedImage>> {
+        if urls.len() > MAX_DOWNLOAD_URLS {
+            return Err(AppError::new(ErrorKind::InvalidInput, format!("trop d'images à télécharger ({}, au plus {MAX_DOWNLOAD_URLS})", urls.len())));
+        }
+        // Workspace et page vérifiés avant d'occuper le réseau.
+        self.breadcrumb(ws, page)?;
+        let policy = lock(&self.download_policy).clone();
+        let until = Instant::now() + policy.command_timeout;
+        let id = format!("download-{}", Uuid::new_v4());
+        let cancel = self.begin_import(ws, &id);
+        let _end = EndImport(self, id);
+        // Premier motif d'arrêt : appliqué tel quel aux adresses restantes.
+        let stop: Mutex<Option<DownloadFailure>> = Mutex::new(None);
+        let halt = |f: &DownloadFailure| {
+            if f.code == DownloadFailCode::Cancelled || f.message == COMMAND_TIMEOUT_MESSAGE {
+                lock(&stop).get_or_insert_with(|| f.clone());
+            }
+        };
+        Ok(run_bounded(urls.len(), |i| {
+            let url = urls[i].clone();
+            let result = (|| {
+                if let Some(f) = lock(&stop).clone() {
+                    return Err(f);
+                }
+                let _permit = download_permit();
+                // Revérifié juste avant le réseau (le jeton a pu se faire attendre).
+                self.download_precheck(ws, page, &cancel, until).inspect_err(halt)?;
+                let data = fetch_with(&url, &policy, &cancel, Some(until)).inspect_err(halt)?;
+                // `data` est lâché avant `_permit` : tampon libéré avant de rendre le jeton.
+                self.paste_image(ws, page, &data, chrono::Local::now().naive_local()).map_err(write_failure).inspect_err(halt)
+            })();
+            match result {
+                Ok(pasted) => DownloadedImage { url, pasted: Some(pasted), failure: None },
+                Err(failure) => DownloadedImage { url, pasted: None, failure: Some(failure) },
+            }
+        }))
+    }
+
+    /// Contrôles avant chaque adresse de [`Self::download_images`].
+    fn download_precheck(&self, ws: Uuid, page: Uuid, cancel: &AtomicBool, until: Instant) -> Result<(), DownloadFailure> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(download::cancelled("téléchargement annulé (bascule ou fermeture du workspace)"));
+        }
+        if Instant::now() >= until {
+            return Err(DownloadFailure::new(DownloadFailCode::Timeout, COMMAND_TIMEOUT_MESSAGE));
+        }
+        self.breadcrumb(ws, page).map(|_| ()).map_err(write_failure)
     }
 
     /// Jeton d'annulation pour la pièce jointe `att` créée sur la page `page`.

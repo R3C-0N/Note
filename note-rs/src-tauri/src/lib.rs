@@ -10,6 +10,7 @@
 pub mod attachments;
 pub mod commands;
 pub mod config;
+pub mod download;
 pub mod drops;
 pub mod dto;
 pub mod error;
@@ -68,6 +69,7 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::undo_paste,
             commands::redo_paste,
             commands::release_pastes,
+            commands::download_images,
             commands::list_favorites,
             commands::toggle_favorite,
             commands::search,
