@@ -14,6 +14,10 @@ const fake = vi.hoisted(() => ({
     expanded: [] as string[],
     expandFolder: (_id: string) => {},
     applyDrop: (_p: unknown) => Promise.resolve(true),
+    dropPreview: null as unknown,
+    rowRoom: () => Infinity,
+    isAttachment: (_id: string): boolean => false,
+    openPageAt: (_id: string, _t: unknown): boolean => true,
   },
 }));
 vi.mock("../app.svelte", () => ({ app: fake.app }));
@@ -56,6 +60,10 @@ beforeEach(() => {
   fake.app.expanded = [];
   fake.app.expandFolder = vi.fn();
   fake.app.applyDrop = vi.fn(() => Promise.resolve(true));
+  fake.app.dropPreview = null;
+  fake.app.rowRoom = () => Infinity;
+  fake.app.isAttachment = () => false;
+  fake.app.openPageAt = vi.fn(() => true);
   rows = { A: row("A", 0), F: row("F", 30), B: row("B", 60) };
   under = null;
   document.elementFromPoint = () => under;
@@ -347,5 +355,229 @@ describe("TreeDrag : fichiers de l'Explorateur (mode « cible seule »)", () => 
     under = rows.B;
     drag.externalOver(de("dragover", 10, 80));
     expect(drag.externalActive).toBe(false);
+  });
+});
+
+describe("TreeDrag : page glissée hors de l'arbre vers les zones (lot 7)", () => {
+  const rect = (left: number, right: number, top: number, bottom: number) =>
+    ({ left, right, top, bottom, width: right - left, height: bottom - top, x: left, y: top, toJSON() {} }) as DOMRect;
+  let zones: Record<string, HTMLElement>;
+  let rowEl: HTMLElement;
+  /** Défilement horizontal simulé de la rangée (décale les zones vers la gauche). */
+  let scrolled = 0;
+
+  /** Zone `id` (x de `left` à `right`, hauteur 600, en-tête de 40 px) avec des onglets de 150 px tous les 160 px. */
+  function zone(parent: HTMLElement, id: string, left: number, right: number, tabs: number): HTMLElement {
+    const z = parent.appendChild(document.createElement("div"));
+    z.className = "zone";
+    z.dataset.group = id;
+    z.getBoundingClientRect = () => rect(left - scrolled, right - scrolled, 0, 600);
+    const head = z.appendChild(document.createElement("header"));
+    head.className = "titlebar";
+    head.getBoundingClientRect = () => rect(left - scrolled, right - scrolled, 0, 40);
+    const bar = head.appendChild(document.createElement("div"));
+    bar.dataset.testid = "tabbar";
+    bar.getBoundingClientRect = () => rect(left - scrolled, right - 100 - scrolled, 0, 40);
+    for (let i = 0; i < tabs; i++) {
+      const t = bar.appendChild(document.createElement("div"));
+      t.className = "tab";
+      t.dataset.key = `${id}-t${i}`;
+      Object.defineProperty(t, "offsetLeft", { value: i * 160 });
+      Object.defineProperty(t, "offsetWidth", { value: 150 });
+    }
+    return z;
+  }
+
+  beforeEach(() => {
+    scrolled = 0;
+    rowEl = document.body.appendChild(document.createElement("div"));
+    rowEl.getBoundingClientRect = () => rect(300, 1300, 0, 600);
+    zones = { g1: zone(rowEl, "g1", 300, 800, 2), g2: zone(rowEl, "g2", 800, 1300, 1) };
+  });
+
+  const refusing = () => document.documentElement.classList.contains("drag-refuse");
+  const esc = () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+
+  it("barre d'une zone : plan open à l'index visé, onglets écartés d'un pas (onglet + écart) ; relâché ⇒ openPageAt, aucun rangement", () => {
+    press("A", 10, 15);
+    under = zones.g1;
+    move(560, 20); // milieux des onglets de g1 : 375 et 535 ⇒ index 2
+    expect(drag.currentPlan).toEqual({ kind: "open", target: { kind: "bar", groupId: "g1", index: 2 }, W: "W" });
+    expect(fake.app.dropPreview).toEqual({ tabId: null, width: 160, target: { kind: "bar", groupId: "g1", index: 2 } });
+    expect(drag.hint).toBeNull();
+    move(400, 20); // entre les deux onglets ⇒ index 1
+    expect(drag.currentPlan).toMatchObject({ kind: "open", target: { kind: "bar", groupId: "g1", index: 1 } });
+    up(400, 20);
+    expect(fake.app.openPageAt).toHaveBeenCalledWith("A", { kind: "bar", groupId: "g1", index: 1 });
+    expect(fake.app.applyDrop).not.toHaveBeenCalled();
+    expect(fake.app.dropPreview).toBeNull();
+    expect(drag.active).toBe(false);
+  });
+
+  it("bord droit d'une zone ⇒ nouvelle colonne ; centre ⇒ ouverte dans la zone", () => {
+    press("A", 10, 15);
+    under = zones.g2;
+    move(1250, 300); // bande de bord : 120 px
+    expect(drag.currentPlan).toMatchObject({ kind: "open", target: { kind: "edge", groupId: "g2", side: "right" } });
+    expect(fake.app.dropPreview).toMatchObject({ tabId: null, target: { kind: "edge", groupId: "g2", side: "right" } });
+    under = zones.g1;
+    move(550, 300);
+    expect(drag.currentPlan).toMatchObject({ kind: "open", target: { kind: "center", groupId: "g1" } });
+    expect(refusing()).toBe(false);
+    up(550, 300);
+    expect(fake.app.openPageAt).toHaveBeenCalledWith("A", { kind: "center", groupId: "g1" });
+    expect(fake.app.applyDrop).not.toHaveBeenCalled();
+  });
+
+  it("bord, place insuffisante ⇒ refus (curseur), aperçu de refus ; relâché ⇒ rien", () => {
+    fake.app.rowRoom = () => 900; // 3 zones de 320 px ne tiennent pas
+    press("A", 10, 15);
+    under = zones.g2;
+    move(1250, 300);
+    expect(drag.currentPlan).toMatchObject({ kind: "refuse-open", reason: "narrow" });
+    expect(refusing()).toBe(true);
+    expect(fake.app.dropPreview).toMatchObject({ target: { kind: "refuse", groupId: "g2" } });
+    up(1250, 300);
+    expect(fake.app.openPageAt).not.toHaveBeenCalled();
+    expect(fake.app.applyDrop).not.toHaveBeenCalled();
+    expect(refusing()).toBe(false);
+  });
+
+  it("pièce jointe hors de l'arbre ⇒ refusée (curseur), sans aperçu ; relâché ⇒ rien", () => {
+    fake.app.isAttachment = (id) => id === "A";
+    press("A", 10, 15);
+    under = zones.g1;
+    move(560, 20);
+    expect(drag.currentPlan).toMatchObject({ kind: "refuse-open", reason: "attachment" });
+    expect(refusing()).toBe(true);
+    expect(fake.app.dropPreview).toBeNull();
+    up(560, 20);
+    expect(fake.app.openPageAt).not.toHaveBeenCalled();
+    expect(fake.app.applyDrop).not.toHaveBeenCalled();
+  });
+
+  it("Échap hors de l'arbre ⇒ annulé, aperçu effacé, rien d'ouvert", () => {
+    press("A", 10, 15);
+    under = zones.g1;
+    move(550, 300);
+    expect(fake.app.dropPreview).not.toBeNull();
+    esc();
+    expect(drag.active).toBe(false);
+    expect(fake.app.dropPreview).toBeNull();
+    up(550, 300);
+    expect(fake.app.openPageAt).not.toHaveBeenCalled();
+    expect(document.documentElement.classList.contains("dragging")).toBe(false);
+  });
+
+  it("retour sur l'arbre ⇒ redevient un rangement (aperçu effacé, indication, applyDrop)", () => {
+    fake.app.rowRoom = () => 900;
+    press("A", 10, 15);
+    under = zones.g2;
+    move(1250, 300); // refus : curseur interdit
+    expect(refusing()).toBe(true);
+    under = rows.B;
+    move(10, 80);
+    expect(drag.currentPlan).toMatchObject({ kind: "reorder" });
+    expect(drag.hintFor("B")).toBe("after");
+    expect(fake.app.dropPreview).toBeNull();
+    expect(refusing()).toBe(false);
+    up(10, 80);
+    expect(fake.app.applyDrop).toHaveBeenCalledWith(expect.objectContaining({ kind: "reorder", W: "W" }));
+    expect(fake.app.openPageAt).not.toHaveBeenCalled();
+  });
+
+  it("au-dessus du panneau latéral hors des lignes, ou hors des zones ⇒ aucune cible, rien au relâché", () => {
+    const side = document.body.appendChild(document.createElement("nav"));
+    side.dataset.testid = "sidebar";
+    const blank = side.appendChild(document.createElement("div"));
+    press("A", 10, 15);
+    under = blank;
+    move(550, 300); // même au-dessus d'une zone en coordonnées, le panneau latéral prime
+    expect(drag.currentPlan.kind).toBe("noop");
+    expect(fake.app.dropPreview).toBeNull();
+    under = null;
+    move(1500, 300); // à droite de la rangée
+    expect(drag.currentPlan.kind).toBe("noop");
+    up(1500, 300);
+    expect(fake.app.openPageAt).not.toHaveBeenCalled();
+    expect(fake.app.applyDrop).not.toHaveBeenCalled();
+  });
+
+  it("rangée défilée (molette) pendant le glisser, pointeur immobile ⇒ cible recalculée ; plus écoutée après le relâché", () => {
+    press("A", 10, 15);
+    under = zones.g1;
+    move(550, 300);
+    expect(drag.currentPlan).toMatchObject({ kind: "open", target: { kind: "center", groupId: "g1" } });
+    scrolled = 400; // g1 : -100..400 (hors vue), g2 : 400..900
+    rowEl.dispatchEvent(new Event("scroll"));
+    expect(drag.currentPlan).toMatchObject({ kind: "open", target: { kind: "center", groupId: "g2" } });
+    expect(fake.app.dropPreview).toMatchObject({ target: { kind: "center", groupId: "g2" } });
+    up(550, 300);
+    expect(fake.app.openPageAt).toHaveBeenCalledWith("A", { kind: "center", groupId: "g2" });
+    fake.app.dropPreview = null;
+    scrolled = 0;
+    rowEl.dispatchEvent(new Event("scroll"));
+    expect(fake.app.dropPreview).toBeNull();
+  });
+
+  /** Panneau latéral (`nav[data-testid=sidebar]`) dans sa couche ; `leave` : en train de se replier (inerte). */
+  function sidebar(leave: boolean, r = rect(0, 280, 0, 600)): HTMLElement {
+    const layer = document.body.appendChild(document.createElement("div"));
+    layer.className = leave ? "navlayer leave" : "navlayer";
+    if (leave) layer.inert = true;
+    const side = layer.appendChild(document.createElement("nav"));
+    side.dataset.testid = "sidebar";
+    side.getBoundingClientRect = () => r;
+    return side;
+  }
+
+  it("panneau latéral en repli (inerte, traversé par elementFromPoint) ⇒ plan noop, même au-dessus d'une zone", () => {
+    sidebar(true);
+    press("A", 10, 15);
+    under = zones.g1; // le panneau inerte est traversé : la zone est « sous » le pointeur
+    move(550, 300);
+    expect(drag.currentPlan.kind).toBe("noop");
+    expect(fake.app.dropPreview).toBeNull();
+    up(550, 300);
+    expect(fake.app.openPageAt).not.toHaveBeenCalled();
+  });
+
+  it("point dans l'emprise du panneau latéral ⇒ plan noop ; hors de son emprise ⇒ ouvrir", () => {
+    sidebar(false, rect(0, 600, 0, 600)); // panneau large qui couvre le début de g1
+    press("A", 10, 15);
+    under = zones.g1;
+    move(550, 300);
+    expect(drag.currentPlan.kind).toBe("noop");
+    move(650, 300);
+    expect(drag.currentPlan).toMatchObject({ kind: "open", target: { kind: "center", groupId: "g1" } });
+  });
+
+  it("panneau replié sous un pointeur immobile (recalcul par minuterie) ⇒ jamais de plan « ouvrir » sans déplacement", () => {
+    const side = sidebar(false);
+    press("A", 10, 15);
+    under = rows.F;
+    move(10, 45); // dedans F : dépliage armé
+    expect(drag.hintFor("F")).toBe("inside");
+    // Le panneau se replie (inerte) ; elementFromPoint vise désormais la zone en dessous.
+    side.parentElement!.classList.add("leave");
+    side.parentElement!.inert = true;
+    under = zones.g1;
+    vi.advanceTimersByTime(800); // dépliage (400 ms) puis remesure à la fin de l'animation
+    expect(drag.currentPlan.kind).toBe("noop");
+    expect(fake.app.dropPreview).toBeNull();
+    // Panneau parti, puis le pointeur bouge au-dessus de la zone : ouvrir.
+    side.parentElement!.remove();
+    move(550, 300);
+    expect(drag.currentPlan).toMatchObject({ kind: "open", target: { kind: "center", groupId: "g1" } });
+  });
+
+  it("un aperçu venu d'ailleurs (glisser d'onglet) n'est pas effacé par un glisser de l'arbre resté dans l'arbre", () => {
+    const other = { tabId: "t", width: 100, target: null };
+    fake.app.dropPreview = other;
+    press("A", 10, 15);
+    under = rows.B;
+    move(10, 80);
+    up(10, 80);
+    expect(fake.app.dropPreview).toBe(other);
   });
 });

@@ -10,6 +10,8 @@
 // `null` : hors des zones, hors de la partie visible de la rangée (elle défile
 // quand les zones ne tiennent pas), ou centre de la zone source (l'onglet revient).
 // Chaque zone est rognée à sa partie visible (bords comptés sur celle-ci).
+// Page glissée depuis l'arbre (lot 7) : `source` -1, rien ne se ferme ; la
+// barre et le centre de toute zone sont des cibles.
 
 import { MAX_GROUPS, zonesNeed } from "./layout";
 
@@ -51,9 +53,9 @@ export interface SplitQuery {
   x: number;
   y: number;
   zones: readonly ZoneGeom[];
-  /** Index de la zone d'où vient l'onglet. */
+  /** Index de la zone d'où vient l'onglet ; -1 : page glissée depuis l'arbre (aucune zone source). */
   source: number;
-  /** Nombre d'onglets de la zone source (onglet tenu compris). */
+  /** Nombre d'onglets de la zone source (onglet tenu compris) ; sans zone source, `Infinity`. */
   sourceCount: number;
   /** Largeur (px) disponible pour la rangée de zones, panneau latéral replié (`layout.rowRoom`). */
   rowWidth: number;

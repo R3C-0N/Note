@@ -27,20 +27,22 @@ import { type PastePlan, confirmDownloadText, confirmLargeText, ignoredLines, ke
 import { pasteImage } from "./pasteTransport";
 import type { PaneView } from "./viewStates";
 
-/** Cible d'un onglet glissé hors de sa barre, par zone (voir `splitTarget.ts`). */
+/** Cible d'un onglet glissé hors de sa barre, ou d'une page glissée depuis l'arbre, par zone (voir `splitTarget.ts`). */
 export type DropTarget =
   | { kind: "bar"; groupId: string; index: number }
   | { kind: "edge"; groupId: string; side: "left" | "right" }
   | { kind: "center"; groupId: string };
 
 /**
- * Aperçu d'un onglet glissé hors de sa barre : lu par EditorGroup (calque
- * fantôme de la colonne à venir, ou de la zone qui le recevra) et TabBar (les
- * onglets de la barre visée s'écartent de `width`). `target` : `null` hors
- * des zones ; `refuse` : dépôt impossible (curseur de refus).
+ * Aperçu d'un onglet glissé hors de sa barre, ou d'une page glissée depuis
+ * l'arbre : lu par EditorGroup (calque fantôme de la colonne à venir, ou de la
+ * zone qui le recevra) et TabBar (les onglets de la barre visée s'écartent de
+ * `width`). `target` : `null` hors des zones ; `refuse` : dépôt impossible
+ * (curseur de refus).
  */
 export interface DropPreview {
-  tabId: string;
+  /** Onglet tenu ; `null` : page glissée depuis l'arbre (un nouvel onglet sera ouvert). */
+  tabId: string | null;
   /** Pas d'écartement dans la barre visée (largeur de l'onglet tenu + écart). */
   width: number;
   target: DropTarget | { kind: "refuse"; groupId: string } | null;
@@ -370,6 +372,33 @@ class AppState {
       this.revealInTree(id);
       this.markOpened(id);
     }
+  }
+
+  /**
+   * Page glissée depuis l'arbre et déposée sur une zone : nouvel onglet dans la
+   * barre de la zone (à `index`), au bout de ses onglets (centre), ou dans une
+   * nouvelle colonne à gauche ou à droite (bord ; refusée avec un message
+   * au-delà de MAX_GROUPS zones ou faute de place, comme `splitWith`). Doublon
+   * voulu si la page est déjà ouverte (décisions du 27/11, § 6). L'onglet ouvert
+   * devient actif et sa zone aussi. `false` si rien n'a été ouvert (page
+   * inconnue, pièce jointe, zone disparue, refus).
+   */
+  openPageAt(id: string, target: DropTarget): boolean {
+    if (!this.index.has(id) || this.isAttachment(id)) return false;
+    const gi = this.groupAt(target.groupId);
+    if (gi < 0) return false;
+    if (target.kind === "edge") {
+      if (!this.splitWith({ pageId: id, panes: [] }, gi, target.side)) return false;
+    } else {
+      const next = L.openIn(this.layout, gi, id, target.kind === "bar" ? target.index : undefined);
+      if (next === this.layout) return false;
+      this.focusTabOnMount = null;
+      this.layout = next;
+      this.scheduleSession();
+    }
+    this.revealInTree(id);
+    this.markOpened(id);
+    return true;
   }
 
   /**

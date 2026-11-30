@@ -22,8 +22,8 @@
   import { tick, untrack } from "svelte";
   import { app, motionReduced } from "../lib/app.svelte";
   import type { Group } from "../lib/layout";
-  import type { DropPreview, DropTarget } from "../lib/app.svelte";
-  import type { Box, SplitTarget, ZoneGeom } from "../lib/splitTarget";
+  import type { Box, ZoneGeom } from "../lib/splitTarget";
+  import { byId, measureZones, samePreview, zoneRow } from "../lib/zoneMeasure";
   import { TabDrag } from "../lib/tabDrag.svelte";
   import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
   import PageIcon from "./PageIcon.svelte";
@@ -124,47 +124,25 @@
 
   // Zones mesurées au dernier déplacement (identifiants, dans l'ordre de la rangée).
   let zoneIds: string[] = [];
-  /** Géométrie des zones pour le mode détaché (positions de mise en page des onglets). */
-  function measureZones(): { zones: ZoneGeom[]; source: number; rowWidth: number; view: Box } | null {
-    const els = [...document.querySelectorAll<HTMLElement>(".zone[data-group]")];
-    if (!els.length) return null;
-    zoneIds = els.map((z) => z.dataset.group ?? "");
-    const zones = els.map((z): ZoneGeom => {
-      const zr = z.getBoundingClientRect();
-      const head = z.querySelector<HTMLElement>(".titlebar");
-      const hr = head?.getBoundingClientRect() ?? zr;
-      const b = z.querySelector<HTMLElement>("[data-testid='tabbar']");
-      const br = b?.getBoundingClientRect();
-      const mids = b && br ? [...b.querySelectorAll<HTMLElement>(":scope > .tab[data-key]")].map((t) => br.left + t.offsetLeft - b.scrollLeft + t.offsetWidth / 2) : [];
-      return { zone: { left: zr.left, right: zr.right, top: zr.top, bottom: zr.bottom }, bar: { left: hr.left, right: hr.right, top: hr.top, bottom: hr.bottom }, mids };
-    });
-    // Partie visible de la rangée (elle défile si les zones ne tiennent pas) ;
-    // largeur disponible comptée panneau latéral replié (app.rowRoom).
-    const vr = (els[0].parentElement ?? els[0]).getBoundingClientRect();
-    return { zones, source: zoneIds.indexOf(group.id), rowWidth: app.rowRoom(), view: { left: vr.left, right: vr.right, top: vr.top, bottom: vr.bottom } };
-  }
-  const samePreview = (a: DropPreview | null, b: DropPreview | null): boolean =>
-    a === b || (!!a && !!b && a.tabId === b.tabId && a.width === b.width && JSON.stringify(a.target) === JSON.stringify(b.target));
-  /** Cible du contrôleur (index de zone) en cible de l'app (identifiant de zone). */
-  function byId(t: SplitTarget): DropTarget | { kind: "refuse"; groupId: string } {
-    const groupId = zoneIds[t.group] ?? "";
-    if (t.kind === "bar") return { kind: "bar", groupId, index: t.index };
-    if (t.kind === "edge") return { kind: "edge", groupId, side: t.side };
-    if (t.kind === "center") return { kind: "center", groupId };
-    return { kind: "refuse", groupId };
+  /** Géométrie des zones pour le mode détaché (`zoneMeasure.ts`) ; largeur disponible comptée panneau latéral replié (app.rowRoom). */
+  function zonesOut(): { zones: ZoneGeom[]; source: number; rowWidth: number; view: Box } | null {
+    const m = measureZones();
+    if (!m) return null;
+    zoneIds = m.ids;
+    return { zones: m.zones, source: m.ids.indexOf(group.id), rowWidth: app.rowRoom(), view: m.view };
   }
 
   const drag = new TabDrag({
     out: {
-      zones: measureZones,
-      row: () => bar?.closest<HTMLElement>(".zone")?.parentElement ?? null,
+      zones: zonesOut,
+      row: zoneRow,
       preview: (t, detached, step) => {
-        const next = detached && drag.dragId ? { tabId: drag.dragId, width: step, target: t ? byId(t) : null } : null;
+        const next = detached && drag.dragId ? { tabId: drag.dragId, width: step, target: t ? byId(t, zoneIds) : null } : null;
         // Réaffecté seulement si la cible change (pas de mise à jour à chaque déplacement du pointeur).
         if (!samePreview(app.dropPreview, next)) app.dropPreview = next;
       },
       drop: (id, t) => {
-        const target = byId(t);
+        const target = byId(t, zoneIds);
         if (target.kind !== "refuse") app.dropTab(id, target);
       },
     },

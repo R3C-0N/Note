@@ -1336,6 +1336,77 @@ async function scenario(child) {
     return { ok: !early && two && !!disk && shown && one && back && !!order, detail: { t0, t1, early, two, disk: !!disk, shown, one, back, order } };
   });
 
+  // ---- vue scindée : glisser une page depuis l'arbre (lot 7). Déposer dans
+  // l'arbre range ; déposer sur une barre d'onglets ou une zone ouvre (doublon permis).
+  /** Glisse la ligne `title` de l'arbre jusqu'au point `to` ; `during` appelé avant le relâché. */
+  async function dragTreeRowTo(title, to, { during } = {}) {
+    const p = await treePoint(title, "middle");
+    if (!p) throw new Error("ligne introuvable : " + title);
+    await mouse("mouseMoved", p.x, p.y, { button: "none" });
+    await mouse("mousePressed", p.x, p.y);
+    for (let k = 1; k <= 12; k++) {
+      await mouse("mouseMoved", p.x + ((to.x - p.x) * k) / 12, p.y + ((to.y - p.y) * k) / 12, { buttons: 1 });
+      await sleep(25);
+    }
+    await sleep(250);
+    const seen = during ? await during() : null;
+    await mouse("mouseReleased", to.x, to.y);
+    await sleep(400);
+    return seen;
+  }
+  /** Ferme l'onglet d'index `i` de la zone `z` (bouton de fermeture). */
+  const closeZoneTab = (z, i) => click(`${zoneSel(z)}?.querySelectorAll('[data-testid="tabbar"] .tab[data-key]')[${i}]?.querySelector('.x')`);
+  const TREE_PAGE = "Note App";
+
+  await step("arbre → bord droit d'une zone : aperçu fantôme pendant le glisser, puis nouvelle colonne avec cette page (onglet actif, zone active), arbre inchangé ; refermée ensuite", async () => {
+    await ensureExpanded("Projets", true); // « Note App » visible dans l'arbre
+    const t0 = await zoneTabs();
+    if (t0.length !== 1) return { ok: false, detail: { raison: "une seule zone attendue", t0 } };
+    const treeBefore = await ev(`[...document.querySelectorAll('.row[data-node]')].map((e) => e.dataset.node).join("|")`);
+    const r = await zoneRect(0);
+    const during = await dragTreeRowTo(TREE_PAGE, { x: r.right - 30, y: (r.top + r.bottom) / 2 }, {
+      during: () => ev(`({ pill: !!document.querySelector('[data-testid="drag-ghost"]'), ghost: document.querySelector('[data-testid="drop-ghost"]')?.dataset.side ?? null })`),
+    });
+    const two = await waitFor(`${ZONES}.length === 2`);
+    const t1 = await zoneTabs();
+    const v = await ev(`({ focused: ${ZONES}.map((z) => z.classList.contains("focused")), active: ${zoneSel(1)}?.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim(),
+      ghost: !!document.querySelector('[data-testid="drop-ghost"]'), dragging: document.documentElement.classList.contains("dragging"),
+      tree: [...document.querySelectorAll('.row[data-node]')].map((e) => e.dataset.node).join("|") })`);
+    await shot("18-arbre-nouvelle-colonne.png", "page glissée depuis l'arbre sur le bord droit : nouvelle colonne");
+    // Remise en état : l'onglet de la nouvelle zone fermé, la zone se referme.
+    await closeZoneTab(1, 0);
+    const one = await waitFor(`${ZONES}.length === 1`);
+    const back = await zoneTabs();
+    return {
+      ok: during?.pill && during.ghost === "right" && two && t1[1]?.join("|") === TREE_PAGE && t1[0].join("|") === t0[0].join("|") && v.focused.join() === "false,true" && v.active === TREE_PAGE && !v.ghost && !v.dragging && v.tree === treeBefore && one && back[0].join("|") === t0[0].join("|"),
+      detail: { t0, t1, during, v, treeBefore, one, back },
+    };
+  });
+
+  await step("arbre → barre d'onglets : nouvel onglet inséré à l'index visé (entre le 1er et le 2e), actif, même si la page est déjà ouverte ; retiré ensuite", async () => {
+    await ensureExpanded("Projets", true);
+    const t0 = await zoneTabs();
+    if (t0.length !== 1 || t0[0].length < 2) return { ok: false, detail: { raison: "une zone d'au moins 2 onglets attendue", t0 } };
+    const activeBefore = await ev(`${zoneSel(0)}?.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim()`);
+    // Frontière entre le 1er et le 2e onglet : index d'insertion 1.
+    const at = await ev(`(() => { const t = ${zoneSel(0)}.querySelectorAll('[data-testid="tabbar"] .tab[data-key]'); const a = t[0].getBoundingClientRect(), b = t[1].getBoundingClientRect();
+      return { x: (a.right + b.left) / 2, y: (a.top + a.bottom) / 2 }; })()`);
+    const during = await dragTreeRowTo(TREE_PAGE, at, {
+      during: () => ev(`[...${zoneSel(0)}.querySelectorAll('[data-testid="tabbar"] .tab[data-key]')].map((t) => !!t.style.transform)`),
+    });
+    const t1 = await waitFor(`(() => { const t = ${ZONES}.map((z) => [...z.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((x) => x.textContent.trim())); return t[0].length === ${t0[0].length + 1} ? t : null; })()`);
+    if (!t1) return { ok: false, detail: { raison: `aucun onglet ajouté à la zone de gauche après le dépôt de « ${TREE_PAGE} » sur sa barre (attendu : ${t0[0].length + 1} onglets)`, t0, during, now: await zoneTabs() } };
+    const active = await ev(`[...${zoneSel(0)}.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].findIndex((t) => t.getAttribute("aria-selected") === "true")`);
+    // Remise en état : l'onglet inséré fermé, l'onglet actif d'origine rétabli.
+    await closeZoneTab(0, 1);
+    const back = await waitFor(`[...${zoneSel(0)}.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((x) => x.textContent.trim()).join("|") === ${J(t0[0].join("|"))}`);
+    if (activeBefore) await click(tabExact(activeBefore));
+    return {
+      ok: t1.length === 1 && t1[0][1] === TREE_PAGE && t1[0].filter((x, k) => k !== 1).join("|") === t0[0].join("|") && active === 1 && during?.[0] === false && during?.[1] === true && back,
+      detail: { t0, t1, during, active, back },
+    };
+  });
+
   // Dernière frappe, fenêtre fermée tout de suite : l'autosave en attente doit partir (onCloseRequested).
   await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
   await key("End", CTRL);

@@ -8,16 +8,45 @@
 // indications, même dépliage au survol et même défilement automatique que le
 // glisser interne ; cible calculée en mode « cible seule » (`planTargetOnly`).
 // `externalDrop` renvoie l'emplacement visé ; l'appel du backend est à l'appelant.
-import { app } from "./app.svelte";
+//
+// Vue scindée (lot 7, décisions du 27/11, § 6) : « déposer dans l'arbre range ;
+// déposer sur une barre d'onglets ou une zone ouvre », sans touche de
+// modification. Quand le pointeur quitte l'arbre (aucune ligne visée, hors du
+// panneau latéral) et survole une zone, la cible est calculée par
+// `splitTarget.ts` (barre à tel index, bord : nouvelle colonne, centre) : plan
+// `open`, aperçu dans `app.dropPreview` (fantôme de EditorGroup, écartement des
+// onglets de TabBar) ; au relâché, `app.openPageAt`. Refus (curseur de refus) :
+// pièce jointe, 8 zones, place insuffisante. Revenir sur l'arbre redevient un
+// rangement.
+// « Hors de l'arbre » n'est décidé que sur un déplacement du pointeur
+// (`outside`) : le panneau latéral qui se replie sous un pointeur immobile
+// (inerte, transparent : `elementFromPoint` le traverse) ne fait jamais
+// apparaître un plan « ouvrir ». Pendant son repli, ou dans son emprise, le
+// plan reste `noop`. Le défilement de la rangée de zones (molette) recalcule la
+// cible ; pas de défilement automatique près de ses bords (contrairement au
+// glisser d'onglet, `tabDrag.svelte.ts`) : jugé inutile pour l'instant.
+import { app, type DropPreview, type DropTarget as OpenTarget } from "./app.svelte";
 import { type DropSlot, type DropTarget, type WsDropPlan, planDrop, planTargetOnly, zoneOf } from "./dnd";
 import { swallowClick } from "./clickTrap";
 import { hasFiles } from "./dropGuard";
+import { splitTarget } from "./splitTarget";
+import { byId, measureZones, samePreview, tabStep, zoneRow } from "./zoneMeasure";
 
 /** Indication affichée sur la ligne visée (`data-drop`) ; `id: null` = zone « fin de racine ». */
 export interface DropHint {
   id: string | null;
   zone: "before" | "after" | "inside" | "refuse";
 }
+
+/**
+ * Plan du glisser : rangement dans l'arbre (`dnd.ts`), ouverture dans une zone
+ * (`open`), ou ouverture refusée hors de l'arbre (`refuse-open` : pièce jointe,
+ * 8 zones, place insuffisante).
+ */
+export type TreePlan =
+  | WsDropPlan
+  | { kind: "open"; target: OpenTarget; W: string }
+  | { kind: "refuse-open"; reason: "attachment" | "self" | "narrow" | "max"; W: string };
 
 /** Emplacement visé par un dépôt de fichiers, lié au workspace du survol. */
 export type ExternalDropTarget = DropSlot & { W: string };
@@ -46,7 +75,13 @@ export class TreeDrag {
   externalActive = $state(false);
 
   private start: { id: string; x: number; y: number; pointerId: number; W: string } | null = null;
-  private plan: WsDropPlan = { kind: "noop", W: "" };
+  private plan: TreePlan = { kind: "noop", W: "" };
+  /** `app.dropPreview` a été réglé par ce glisser (à effacer en fin de glisser). */
+  private previewing = false;
+  /** Au dernier déplacement, le pointeur était hors du panneau latéral (voir `pointerOutside`). */
+  private outside = false;
+  /** Rangée des zones écoutée (`scroll`) pendant un glisser hors de l'arbre. */
+  private rowEl: HTMLElement | null = null;
   private last = { x: 0, y: 0 };
   private expandTimer: ReturnType<typeof setTimeout> | null = null;
   private expandFor: string | null = null;
@@ -60,6 +95,11 @@ export class TreeDrag {
 
   get active(): boolean {
     return this.dragId !== null;
+  }
+
+  /** Plan courant (lecture : tests, diagnostic). */
+  get currentPlan(): TreePlan {
+    return this.plan;
   }
 
   /** Glisser interne ou survol de fichiers en cours : le pointeur pilote indication, dépliage et défilement. */
@@ -107,6 +147,7 @@ export class TreeDrag {
     }
     e.preventDefault();
     if (this.ghost) this.ghost = { ...this.ghost, x: e.clientX, y: e.clientY };
+    this.outside = this.pointerOutside(e.clientX, e.clientY);
     this.track();
     this.autoScroll();
   };
@@ -115,10 +156,13 @@ export class TreeDrag {
     if (this.foreign(e)) return;
     if (!this.active) return this.cleanup();
     const plan = this.plan;
+    const id = this.dragId;
     const stale = !this.start || app.W !== this.start.W;
     swallowClick(false);
     this.cleanup();
-    if (!stale && (plan.kind === "reorder" || plan.kind === "move")) void app.applyDrop(plan);
+    if (stale) return;
+    if (plan.kind === "reorder" || plan.kind === "move") void app.applyDrop(plan);
+    else if (plan.kind === "open" && id) app.openPageAt(id, plan.target);
   };
 
   /** `pointercancel` (pointeur perdu : aucun `click` ne suivra), `blur`, bascule de workspace. */
@@ -223,6 +267,9 @@ export class TreeDrag {
       }
     }
     const W = this.start?.W ?? "";
+    // Hors de l'arbre, au-dessus d'une zone : ouvrir (barre, bord, centre).
+    if (!target && dragId && this.outside && this.trackOpen(dragId, x, y, W)) return;
+    this.setPreview(null);
     if (!target) {
       this.plan = { kind: "noop", W };
       this.extSlot = null;
@@ -248,6 +295,65 @@ export class TreeDrag {
     // Dossier replié survolé « dedans » : déplié après un instant.
     const folder = target.id !== null && target.zone === "inside" && this.plan.kind !== "refuse" && !app.expanded.includes(target.id) ? target.id : null;
     this.armExpand(folder);
+  }
+
+  /**
+   * Page tenue hors de l'arbre : cible dans les zones (`splitTarget`, aucune
+   * zone source), plan `open` ou `refuse-open`, aperçu. `false` si le pointeur
+   * est hors des zones (le glisser reste un rangement sans cible).
+   */
+  private trackOpen(dragId: string, x: number, y: number, W: string): boolean {
+    const m = measureZones();
+    const t = m ? splitTarget({ x, y, zones: m.zones, source: -1, sourceCount: Infinity, rowWidth: app.rowRoom(), view: m.view }) : null;
+    if (!m || !t) return false;
+    this.listenRow();
+    this.hint = null;
+    this.armExpand(null);
+    const target = byId(t, m.ids);
+    if (app.isAttachment(dragId)) {
+      this.plan = { kind: "refuse-open", reason: "attachment", W };
+      this.setPreview(null);
+    } else if (t.kind === "refuse" || target.kind === "refuse") {
+      this.plan = { kind: "refuse-open", reason: t.kind === "refuse" ? t.reason : "max", W };
+      this.setPreview({ tabId: null, width: 0, target });
+    } else {
+      this.plan = { kind: "open", target, W };
+      this.setPreview({ tabId: null, width: target.kind === "bar" ? tabStep(target.groupId) : 0, target });
+    }
+    document.documentElement.classList.toggle("drag-refuse", this.plan.kind === "refuse-open");
+    return true;
+  }
+
+  /**
+   * Le point (x, y) est hors du panneau latéral : ni sur lui, ni dans son
+   * emprise, et le panneau n'est pas en train de se replier (`.navlayer.leave`,
+   * `inert`), où `elementFromPoint` le traverse et vise la zone en dessous.
+   */
+  private pointerOutside(x: number, y: number): boolean {
+    if (document.elementFromPoint(x, y)?.closest("[data-testid='sidebar']")) return false;
+    const side = document.querySelector<HTMLElement>("[data-testid='sidebar']");
+    if (!side) return true;
+    if (side.closest(".navlayer.leave, [inert]")) return false;
+    const r = side.getBoundingClientRect();
+    return !(r.width > 0 && r.height > 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+  }
+
+  /** Rangée des zones défilée (molette) pendant un glisser hors de l'arbre : nouvelle cible. */
+  private onRowScroll = () => {
+    if (this.active) this.track();
+  };
+
+  private listenRow() {
+    if (this.rowEl) return;
+    this.rowEl = zoneRow();
+    this.rowEl?.addEventListener("scroll", this.onRowScroll, { passive: true });
+  }
+
+  /** Règle `app.dropPreview` (seulement s'il change ; jamais effacé s'il ne vient pas de ce glisser). */
+  private setPreview(next: DropPreview | null) {
+    if (!next && !this.previewing) return;
+    this.previewing = next !== null;
+    if (!samePreview(app.dropPreview, next)) app.dropPreview = next;
   }
 
   private armExpand(id: string | null) {
@@ -315,6 +421,10 @@ export class TreeDrag {
     this.raf = 0;
     this.start = null;
     this.plan = { kind: "noop", W: "" };
+    this.setPreview(null);
+    this.outside = false;
+    this.rowEl?.removeEventListener("scroll", this.onRowScroll);
+    this.rowEl = null;
     this.dragId = null;
     this.hint = null;
     this.ghost = null;
