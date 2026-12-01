@@ -93,7 +93,7 @@ async function hover(elExpr) {
 
 const KEYS = {
   Enter: { code: "Enter", vk: 13, text: "\r" }, Escape: { code: "Escape", vk: 27 }, End: { code: "End", vk: 35 },
-  k: { code: "KeyK", vk: 75 }, z: { code: "KeyZ", vk: 90 }, w: { code: "KeyW", vk: 87 }, a: { code: "KeyA", vk: 65 },
+  k: { code: "KeyK", vk: 75 }, z: { code: "KeyZ", vk: 90 }, y: { code: "KeyY", vk: 89 }, w: { code: "KeyW", vk: 87 }, a: { code: "KeyA", vk: 65 },
   PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
   ArrowRight: { code: "ArrowRight", vk: 39 }, 1: { code: "Digit1", vk: 49 }, 2: { code: "Digit2", vk: 50 },
 };
@@ -134,7 +134,9 @@ const treeRow = (title) => `[...document.querySelectorAll('.row[data-node]')].fi
 /** Point d'une ligne de l'arbre : avant (haut), après (bas), dedans (milieu, dossier) ; « end » = sous la dernière ligne. */
 async function treePoint(title, pos) {
   if (title === "end") return center(`document.querySelector("[data-drop-end]")`);
-  return ev(`(() => { const el = ${treeRow(title)}; if (!el) return null; el.scrollIntoView({ block: "nearest" });
+  // Ligne amenée au MILIEU de l'arbre : « nearest » la colle au bord de `.scroll`, dans la bande où
+  // l'arbre défile tout seul pendant un glisser (EDGE, treeDrag.svelte.ts) ; le dépôt tomberait sur une autre ligne.
+  return ev(`(() => { const el = ${treeRow(title)}; if (!el) return null; el.scrollIntoView({ block: "center" });
     const r = el.getBoundingClientRect(); const f = ${J(pos)} === "before" ? 0.12 : ${J(pos)} === "after" ? 0.88 : 0.5;
     return { x: r.left + Math.min(90, r.width / 2), y: r.top + r.height * f }; })()`);
 }
@@ -519,7 +521,8 @@ async function scenario(child) {
     await click($(`${APP} .bigicon`));
     await waitFor(`!!document.querySelector('[data-testid="emoji-picker"]')`);
     await shot("10-selecteur-icone.png", "sélecteur d'icône de la page (suggestions, recherche, Retirer)");
-    await click($('[data-testid="emoji-picker"] [aria-label="🧭"]'));
+    // Bouton d'un emoji : `aria-label` = son nom (« boussole »), l'emoji est dans `data-emoji` (EmojiPicker.svelte).
+    await click($('[data-testid="emoji-picker"] [data-emoji="🧭"]'));
     const ok = await waitDisk(() => body(appFile).fm.includes("🧭"));
     const tab = await waitFor(`[...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes("🧭"))`);
     return { ok: ok && tab, detail: body(appFile).fm };
@@ -852,7 +855,8 @@ async function scenario(child) {
     }
   };
   /** Onglet de la barre dont le texte est EXACTEMENT `title` (pas une inclusion : « Note » ≠ « Note App »). */
-  const tabExact = (title) => `[...document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].find((t) => t.textContent.trim() === ${J(title)})`;
+  // Le texte d'un onglet porte l'icône de la page (« 🎯 Planning T3 ») ; son attribut `title` (TabBar.svelte) le titre seul.
+  const tabExact = (title) => `[...document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].find((t) => t.textContent.trim() === ${J(title)} || t.title === ${J(title)})`;
   /** Centre du libellé de l'onglet d'index `i` (dans la barre). */
   const tabCenter = (i) => center(`document.querySelectorAll('[data-testid="tabbar"] [role="tab"]')[${i}]`);
   /** Glisse l'onglet `i` jusqu'au point `x` (même hauteur), `during` appelé avant le relâché ; `escape` : Échap avant le relâché. */
@@ -1263,6 +1267,8 @@ async function scenario(child) {
   let orderBeforeDrag = [];
   const zoneRect = (z) => ev(`(() => { const r = ${zoneSel(z)}?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom } : null; })()`);
   const zoneTabs = () => ev(`${ZONES}.map((z) => [...z.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((t) => t.textContent.trim()))`);
+  /** Titres seuls des onglets de chaque zone (attribut `title`, sans l'icône affichée devant). */
+  const zoneTabTitles = () => ev(`${ZONES}.map((z) => [...z.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((t) => t.title))`);
 
   await step("vue scindée : glisser un onglet sur le bord droit de la zone ⇒ pilule et aperçu fantôme pendant le glisser, puis deux colonnes, l'onglet glissé actif dans la nouvelle zone (active)", async () => {
     const t0 = await zoneTabs();
@@ -1312,7 +1318,7 @@ async function scenario(child) {
   await step("vue scindée : frappe non enregistrée puis onglet glissé aussitôt dans une nouvelle colonne ⇒ texte sur le disque et dans le panneau de la nouvelle zone (curseur gardé) ; puis ramené, ordre rétabli", async () => {
     const t0 = await zoneTabs();
     if (t0.length !== 1 || t0[0].length < 2) return { ok: false, detail: { raison: "une zone d'au moins 2 onglets attendue", t0 } };
-    const i = t0[0].indexOf("Planning T3");
+    const i = (await zoneTabTitles())[0].indexOf("Planning T3"); // texte de l'onglet = icône + titre
     if (i < 0) return { ok: false, detail: { raison: "onglet « Planning T3 » attendu", t0 } };
     await click(tabExact("Planning T3"));
     await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
@@ -1369,7 +1375,8 @@ async function scenario(child) {
     });
     const two = await waitFor(`${ZONES}.length === 2`);
     const t1 = await zoneTabs();
-    const v = await ev(`({ focused: ${ZONES}.map((z) => z.classList.contains("focused")), active: ${zoneSel(1)}?.querySelector('[role="tab"][aria-selected="true"]')?.textContent.trim(),
+    const n1 = await zoneTabTitles(); // titres seuls : le texte d'un onglet porte l'icône de la page
+    const v = await ev(`({ focused: ${ZONES}.map((z) => z.classList.contains("focused")), active: ${zoneSel(1)}?.querySelector('[role="tab"][aria-selected="true"]')?.title,
       ghost: !!document.querySelector('[data-testid="drop-ghost"]'), dragging: document.documentElement.classList.contains("dragging"),
       tree: [...document.querySelectorAll('.row[data-node]')].map((e) => e.dataset.node).join("|") })`);
     await shot("18-arbre-nouvelle-colonne.png", "page glissée depuis l'arbre sur le bord droit : nouvelle colonne");
@@ -1378,8 +1385,8 @@ async function scenario(child) {
     const one = await waitFor(`${ZONES}.length === 1`);
     const back = await zoneTabs();
     return {
-      ok: during?.pill && during.ghost === "right" && two && t1[1]?.join("|") === TREE_PAGE && t1[0].join("|") === t0[0].join("|") && v.focused.join() === "false,true" && v.active === TREE_PAGE && !v.ghost && !v.dragging && v.tree === treeBefore && one && back[0].join("|") === t0[0].join("|"),
-      detail: { t0, t1, during, v, treeBefore, one, back },
+      ok: during?.pill && during.ghost === "right" && two && n1[1]?.join("|") === TREE_PAGE && t1[0].join("|") === t0[0].join("|") && v.focused.join() === "false,true" && v.active === TREE_PAGE && !v.ghost && !v.dragging && v.tree === treeBefore && one && back[0].join("|") === t0[0].join("|"),
+      detail: { t0, t1, n1, during, v, treeBefore, one, back },
     };
   });
 
@@ -1395,6 +1402,7 @@ async function scenario(child) {
       during: () => ev(`[...${zoneSel(0)}.querySelectorAll('[data-testid="tabbar"] .tab[data-key]')].map((t) => !!t.style.transform)`),
     });
     const t1 = await waitFor(`(() => { const t = ${ZONES}.map((z) => [...z.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((x) => x.textContent.trim())); return t[0].length === ${t0[0].length + 1} ? t : null; })()`);
+    const n1 = t1 && (await zoneTabTitles()); // titres seuls (sans l'icône)
     if (!t1) return { ok: false, detail: { raison: `aucun onglet ajouté à la zone de gauche après le dépôt de « ${TREE_PAGE} » sur sa barre (attendu : ${t0[0].length + 1} onglets)`, t0, during, now: await zoneTabs() } };
     const active = await ev(`[...${zoneSel(0)}.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].findIndex((t) => t.getAttribute("aria-selected") === "true")`);
     // Remise en état : l'onglet inséré fermé, l'onglet actif d'origine rétabli.
@@ -1402,8 +1410,8 @@ async function scenario(child) {
     const back = await waitFor(`[...${zoneSel(0)}.querySelectorAll('[data-testid="tabbar"] [role="tab"]')].map((x) => x.textContent.trim()).join("|") === ${J(t0[0].join("|"))}`);
     if (activeBefore) await click(tabExact(activeBefore));
     return {
-      ok: t1.length === 1 && t1[0][1] === TREE_PAGE && t1[0].filter((x, k) => k !== 1).join("|") === t0[0].join("|") && active === 1 && during?.[0] === false && during?.[1] === true && back,
-      detail: { t0, t1, during, active, back },
+      ok: t1.length === 1 && n1[0][1] === TREE_PAGE && t1[0].filter((x, k) => k !== 1).join("|") === t0[0].join("|") && active === 1 && during?.[0] === false && during?.[1] === true && back,
+      detail: { t0, t1, n1, during, active, back },
     };
   });
 

@@ -344,9 +344,19 @@ struct Env {
     core: Arc<AppCore>,
     ws: Uuid,
     page: Uuid,
+    /// Tenu jusqu'à la fin du test (déclaré en dernier : lâché en dernier).
+    _permits: std::sync::MutexGuard<'static, ()>,
 }
 
+/// Les jetons de téléchargement (`download::PERMITS`, 4 au plus) sont communs
+/// au process : deux tests `download_images` en parallèle se les disputent, et
+/// les décomptes de requêtes de l'un (`change_during_download` : requêtes
+/// « en vol » relevées avant la bascule) dépendraient du rythme de l'autre.
+/// Ces tests passent donc un par un.
+static PERMITS_OWNER: Mutex<()> = Mutex::new(());
+
 fn env() -> Env {
+    let permits = PERMITS_OWNER.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let core = Arc::new(AppCore::new(tmp.path().join("config"), Arc::new(NoopSink)));
     core.set_discard(discard());
@@ -354,12 +364,12 @@ fn env() -> Env {
     let ws = core.create_workspace(&tmp.path().join("WS").to_string_lossy(), "WS").unwrap();
     core.set_active_workspace(ws.id).unwrap();
     let page = core.create_page(ws.id, None, "P").unwrap().meta.id;
-    Env { tmp, core, ws: ws.id, page }
+    Env { tmp, core, ws: ws.id, page, _permits: permits }
 }
 
 #[test]
 fn download_images_writes_pasted_images_with_undo_tokens() {
-    let Env { tmp, core, ws, page } = env();
+    let Env { tmp, core, ws, page, _permits } = env();
     let srv = serve(|p| match p {
         "/a.png" => ok(png(400)),
         "/b.png" => ok(png(500)),
@@ -523,6 +533,8 @@ fn command_deadline_abandons_the_remaining_urls() {
 
 #[test]
 fn download_images_command_is_served_over_ipc() {
+    // Pas d'`env()` ici : jetons de téléchargement réservés à la main (voir `PERMITS_OWNER`).
+    let _permits = PERMITS_OWNER.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().unwrap();
     let app = mock_builder()
         .invoke_handler(note_app_lib::invoke_handler(note_app_lib::specta_builder::<MockRuntime>().invoke_handler()))
