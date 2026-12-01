@@ -1335,3 +1335,20 @@ describe("tâche dont le texte commence par un gras ou un lien", () => {
     expect(rule(".cm-mode-rich .cm-md-task > .cm-task")).toMatch(/margin-right:\s*12px/);
   });
 });
+
+describe("AltGr (Ctrl+Alt sous Windows)", () => {
+  it("AltGr+8 (AZERTY, « \ ») n'est capté par aucun raccourci de l'éditeur : le caractère reste à taper", () => {
+    const { view } = make("abc");
+    const altGr8 = new KeyboardEvent("keydown", { key: "\\", code: "Digit8", keyCode: 56, ctrlKey: true, altKey: true, cancelable: true });
+    expect(runScopeHandlers(view, altGr8, "editor")).toBe(false);
+    expect(altGr8.defaultPrevented).toBe(false);
+  });
+
+  it("Ctrl+Alt+↓ reste capté par l'éditeur (addCursorBelow) : seuls les Ctrl+Alt+caractère sont retirés", () => {
+    const { view } = make("abc\ndef");
+    at(view, 0);
+    const down = new KeyboardEvent("keydown", { key: "ArrowDown", code: "ArrowDown", keyCode: 40, ctrlKey: true, altKey: true, cancelable: true });
+    // Capté = un raccourci a répondu (jsdom n'a pas la géométrie pour poser le 2e curseur).
+    expect(runScopeHandlers(view, down, "editor")).toBe(true);
+  });
+});

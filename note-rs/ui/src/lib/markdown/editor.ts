@@ -173,6 +173,14 @@ export interface EditorSnapshot {
 }
 
 /**
+ * `defaultKeymap` de CodeMirror sans ses raccourcis Ctrl+Alt+caractère
+ * (« Mod-Alt-\\ » : indentSelection). Sous Windows, AltGr arrive comme Ctrl+Alt :
+ * sur un clavier AZERTY, AltGr+8 tape « \ » et serait avalé par ce raccourci
+ * (keydown empêché, rien d'inséré).
+ */
+export const editorDefaultKeymap = defaultKeymap.filter((b) => !/^(?:Mod|Ctrl)-Alt-.$/u.test(b.key ?? ""));
+
+/**
  * Plus petit remplacement qui change `a` en `b` (préfixe et suffixe communs
  * gardés) : une modification externe appliquée ainsi laisse intactes les
  * positions de l'historique situées hors de la zone changée.
@@ -243,7 +251,7 @@ export class MarkdownEditor {
     ];
     const extensions: Extension[] = [
       history(),
-      keymap.of([...fmtKeys, ...defaultKeymap, ...historyKeymap]),
+      keymap.of([...fmtKeys, ...editorDefaultKeymap, ...historyKeymap]),
       markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight] }),
       syntaxHighlighting(mdHighlight),
       EditorView.lineWrapping,
