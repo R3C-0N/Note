@@ -2,7 +2,7 @@
 // Touches des tableaux modifiables en mode riche (lot 5) : Tab, Maj+Tab,
 // Entrée, Maj+Entrée, Alt+↑/↓, dans un vrai EditorView.
 import { moveLineDown, moveLineUp, undo } from "@codemirror/commands";
-import { ensureSyntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
 import { runScopeHandlers } from "@codemirror/view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("../markdown/mermaid/render", async (orig) => {
@@ -11,6 +11,8 @@ vi.mock("../markdown/mermaid/render", async (orig) => {
 });
 
 import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
+import { tableSelection } from "../markdown/table/selection";
+import { treePending } from "../markdown/table/toolbar";
 
 const RangeProto = Range.prototype as Partial<Range>;
 RangeProto.getClientRects ??= () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
@@ -394,6 +396,72 @@ describe("analyse partielle", () => {
     // Analyse terminée dans le budget : la touche agit ; sinon elle est prise sans effet (jamais le focus perdu).
     const got = ed.lfText.slice(sel(ed).from, sel(ed).to);
     if (got !== "2") expect(ed.lfText).toBe(doc);
+  });
+
+  // Cas déterministes de l'analyse partielle (le test ci-dessus dépend de la vitesse de la machine).
+  /** Horloge qui avance d'une seconde à chaque lecture : toute analyse bornée dépasse son budget. */
+  function slowClock<T>(f: () => T): T {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => (now += 1000));
+    try {
+      return f();
+    } finally {
+      clock.mockRestore();
+    }
+  }
+  /** Long document, tableau à la fin, curseur dans `row` ; sélection posée sans laisser l'analyse avancer. */
+  const farTable = (row: string) => {
+    const doc = `${"Paragraphe de remplissage.\n\n".repeat(3000)}${TABLE}\n\nfin`;
+    const parent = document.body.appendChild(document.createElement("div"));
+    const ed = new MarkdownEditor(parent, options(doc));
+    editors.push(ed);
+    const pos = doc.indexOf(row) + 2;
+    slowClock(() => ed.view.dispatch({ selection: { anchor: pos } }));
+    return { ed, doc, pos };
+  };
+
+  it("contexte d'analyse en avance sur l'arbre de l'état : le tableau est trouvé", () => {
+    const { ed, pos } = farTable("| 1 |");
+    // Un autre `ensureSyntaxTree` (barre d'outils…) complète le contexte sans transaction.
+    expect(ensureSyntaxTree(ed.view.state, ed.view.state.doc.length, 60_000)).not.toBeNull();
+    expect(syntaxTree(ed.view.state).length).toBeLessThan(pos); // arbre de l'état en retard
+    expect(runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Tab" }), "editor")).toBe(true);
+    expect(picked(ed)).toBe("2");
+  });
+
+  it("budget épuisé, ligne du curseur déjà analysée mais pas la suivante : touche prise sans effet", () => {
+    const { ed, doc, pos } = farTable("| a |"); // en-tête : la ligne suivante est la délimitation
+    const state = ed.view.state;
+    const line = state.doc.lineAt(pos);
+    expect(ensureSyntaxTree(state, line.to, 60_000)).not.toBeNull();
+    expect(syntaxTreeAvailable(state, line.to)).toBe(true);
+    expect(syntaxTreeAvailable(state, state.doc.lineAt(line.to + 1).to)).toBe(false);
+    expect(slowClock(() => runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Tab" }), "editor"))).toBe(true);
+    expect(ed.lfText).toBe(doc);
+    expect(sel(ed).head).toBe(pos);
+  });
+
+  // Même règle (« arbre complet jusqu'à la ligne qui suit », marge comprise) pour la mise en forme et la barre.
+  it("mise en forme : sélection à cheval sur un `|`, ligne suivante pas encore analysée : prudence (tableau)", () => {
+    const { ed, pos } = farTable("| a |");
+    const state = ed.view.state;
+    const line = state.doc.lineAt(pos);
+    expect(ensureSyntaxTree(state, line.to, 60_000)).not.toBeNull();
+    expect(syntaxTreeAvailable(state, state.doc.lineAt(line.to + 1).to)).toBe(false);
+    const from = p(ed, "a", line.from);
+    const to = p(ed, "b", line.from) + 1; // « a | b » : deux cellules
+    expect(slowClock(() => tableSelection(state, from, to))).toEqual({ kind: "table", table: null });
+  });
+
+  it("barre : ligne du curseur analysée mais pas la suivante : analyse en attente", () => {
+    const { ed, pos } = farTable("| a |");
+    const state = ed.view.state;
+    const line = state.doc.lineAt(pos);
+    expect(ensureSyntaxTree(state, line.to, 60_000)).not.toBeNull();
+    expect(syntaxTreeAvailable(state, line.to)).toBe(true);
+    expect(treePending(state)).toBe(true);
+    expect(ensureSyntaxTree(state, state.doc.length, 60_000)).not.toBeNull();
+    expect(treePending(state)).toBe(false);
   });
 
   it("pas de gel : document de plusieurs Mo avec des `|` hors tableau", () => {

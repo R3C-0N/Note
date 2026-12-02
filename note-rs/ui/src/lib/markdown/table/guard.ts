@@ -37,7 +37,7 @@
 // La transaction d'origine est gardée (effets, annotations : collage suivi par
 // `pasteUndo`) ; la correction lui est ajoutée (`sequential`) : son inverse,
 // puis les changements voulus. Un seul Ctrl+Z annule le tout.
-import { ensureSyntaxTree, syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { isolateHistory } from "@codemirror/commands";
 import { EditorSelection, EditorState, type Text, type Transaction, type TransactionSpec } from "@codemirror/state";
 import { type AtomicBlock, guardEdit, moveTouchesBlock } from "../atomicBlocks";
@@ -51,21 +51,50 @@ export const TABLE_EVENTS = ["input.table", "delete.table"] as const;
 const PARSE_BUDGET = 50;
 
 /**
- * Tableaux modifiables qui touchent `[from, to]` (arbre complété jusque-là si
- * besoin, en `budget` ms au plus).
+ * Lignes examinées autour de `[from, to]` : une ligne de marge de chaque côté
+ * (ligne vide au-dessus et au-dessous du tableau). `hi` : jusqu'où l'arbre
+ * doit être complet pour conclure « aucun tableau » (voir `tablesNearOrBusy`).
  */
-export function tablesNear(state: EditorState, from: number, to: number, budget = PARSE_BUDGET): ParsedTable[] {
+export function nearLines(state: EditorState, from: number, to: number): { lo: number; hi: number } {
   const reach = Math.min(state.doc.length, to + 1);
-  const out: ParsedTable[] = [];
-  // Une ligne de marge de chaque côté : ligne vide au-dessus et au-dessous.
   const a = state.doc.lineAt(Math.max(0, from)).from;
   const lo = a > 0 ? state.doc.lineAt(a - 1).from : 0;
   const b = state.doc.lineAt(reach).to;
   const hi = b < state.doc.length ? state.doc.lineAt(b + 1).to : b;
+  return { lo, hi };
+}
+
+/**
+ * Tableaux modifiables qui touchent `[from, to]` (arbre complété jusqu'à `hi`
+ * de `nearLines`, marge comprise, si besoin, en `budget` ms au plus). Arbre
+ * toujours incomplet au bout du budget : tableaux de l'arbre partiel (au mieux).
+ */
+export function tablesNear(state: EditorState, from: number, to: number, budget = PARSE_BUDGET): ParsedTable[] {
+  return scanTables(state, from, to, budget, true)!;
+}
+
+/**
+ * Comme `tablesNear`, mais `null` si l'arbre n'a pas pu être complété sur ces
+ * lignes (marge comprise) dans le budget : « pas encore analysé », à ne pas
+ * confondre avec « aucun tableau » (touches du tableau, `keys.ts`).
+ */
+export function tablesNearOrBusy(state: EditorState, from: number, to: number, budget = PARSE_BUDGET): ParsedTable[] | null {
+  return scanTables(state, from, to, budget, false);
+}
+
+function scanTables(state: EditorState, from: number, to: number, budget: number, partial: boolean): ParsedTable[] | null {
+  const out: ParsedTable[] = [];
+  const { lo, hi } = nearLines(state, from, to);
   // Aucun `|` dans ces lignes : aucun tableau touché (cas courant, sans analyse).
   if (!state.doc.sliceString(lo, hi).includes("|")) return out;
-  // Arbre incomplet (analyse en cours) : complété jusqu'au changement, dans un temps borné.
-  const tree = syntaxTreeAvailable(state, hi) ? syntaxTree(state) : (ensureSyntaxTree(state, hi, budget) ?? syntaxTree(state));
+  // Arbre complété jusqu'à `hi`, dans un temps borné. L'arbre est celui du
+  // CONTEXTE d'analyse (`ensureSyntaxTree`), jamais `syntaxTree(state)` quand
+  // le contexte dit l'analyse faite : un autre `ensureSyntaxTree` sur le même
+  // état (barre d'outils, poignées…) avance le contexte sur place sans mettre
+  // à jour l'arbre de l'état, qui reste en retard jusqu'à la transaction
+  // suivante — on y chercherait le tableau dans un arbre qui ne le couvre pas.
+  const tree = ensureSyntaxTree(state, hi, budget) ?? (partial ? syntaxTree(state) : null);
+  if (!tree) return null;
   for (const s of tableSpans(state, Math.max(0, lo - 1), hi, tree)) {
     if (s.kind !== "editable") continue;
     const t = parseTable(state.doc.sliceString(s.from, s.to), s.from);

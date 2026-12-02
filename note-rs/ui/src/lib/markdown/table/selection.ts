@@ -13,7 +13,7 @@ import { syntaxTreeAvailable } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
 import type { Line, ParsedTable } from "./edit";
 import { tableField } from "./extension";
-import { tablesNear, zoneAt } from "./guard";
+import { nearLines, tablesNear, zoneAt } from "./guard";
 
 /** Tableaux modifiables du mode riche (extension installée). */
 const richTables = (state: EditorState) => state.field(tableField, false) !== undefined;
@@ -57,7 +57,9 @@ export function tableSelection(state: EditorState, from: number, to: number): Ta
 function unparsedPipe(state: EditorState, from: number, to: number): boolean {
   if (from === to || !richTables(state)) return false;
   const line = state.doc.lineAt(from);
-  if (to > line.to || syntaxTreeAvailable(state, line.to)) return false;
+  // Arbre complet jusqu'à `hi` (marge comprise, comme `tablesNearOrBusy`) :
+  // aucun tableau trouvé veut vraiment dire aucun tableau.
+  if (to > line.to || syntaxTreeAvailable(state, nearLines(state, from, to).hi)) return false;
   const text = state.doc.sliceString(from, to);
   for (let i = 0, esc = false; i < text.length; i++) {
     if (text[i] === "|" && !esc) return true;

@@ -38,11 +38,10 @@
 // transaction (événement `TABLE_EVENTS` : la garde la laisse passer), isolée
 // dans l'historique : un Ctrl+Z l'annule, et rien qu'elle.
 import { isolateHistory } from "@codemirror/commands";
-import { syntaxTreeAvailable } from "@codemirror/language";
 import { EditorSelection, type EditorState, Prec } from "@codemirror/state";
 import { type Command, type EditorView, keymap } from "@codemirror/view";
 import { type CellRef, type ParsedTable, type TableEdit, cellAt, cellBelow, cellInsert, deleteRow, insertRow, moveRow, nextCell, prevCell, rowCount, rowLine } from "./edit";
-import { tablesNear, zoneAt } from "./guard";
+import { tablesNearOrBusy, zoneAt } from "./guard";
 
 /**
  * Temps accordé à l'analyse syntaxique pour reconnaître le tableau sous le
@@ -69,8 +68,12 @@ function here(view: EditorView): Here | "busy" | null {
   const head = state.selection.main.head;
   const line = state.doc.lineAt(head);
   if (!line.text.includes("|")) return null;
-  const t = tablesNear(state, head, head, KEY_PARSE_BUDGET).find((x) => head >= x.from && head <= x.to);
-  if (!t) return syntaxTreeAvailable(state, line.to) ? null : "busy";
+  // Arbre pas complété sur ces lignes dans le budget : « pas encore analysé »
+  // (et non « hors tableau », même si la ligne du curseur l'est déjà).
+  const near = tablesNearOrBusy(state, head, head, KEY_PARSE_BUDGET);
+  if (!near) return "busy";
+  const t = near.find((x) => head >= x.from && head <= x.to);
+  if (!t) return null;
   const c = cellAt(t, head);
   if (c) return { t, c, head };
   return head >= t.delim.from && head <= t.delim.to ? { t, c: null, head } : null;

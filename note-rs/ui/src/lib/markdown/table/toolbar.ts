@@ -40,7 +40,7 @@ import {
   setAlign,
   withinCaps,
 } from "./edit";
-import { tablesNear } from "./guard";
+import { nearLines, tablesNear } from "./guard";
 import { lineEl } from "./handles";
 
 /** Temps accordé à l'analyse syntaxique à chaque transaction (le reste suit l'analyse en tâche de fond). */
@@ -446,8 +446,14 @@ interface ToolbarState {
 const tooltipFor = (target: ToolbarTarget | null): Tooltip | null =>
   target ? { pos: target.t.from, above: true, create: createToolbar } : null;
 
-/** L'arbre syntaxique n'est pas encore analysé jusqu'à la ligne du curseur. */
-const treePending = (state: EditorState) => !syntaxTreeAvailable(state, state.doc.lineAt(state.selection.main.head).to);
+/**
+ * L'arbre syntaxique n'est pas encore complet autour de la sélection, jusqu'à
+ * `hi` (marge comprise : même règle que `tablesNearOrBusy`).
+ */
+export const treePending = (state: EditorState) => {
+  const { from, to } = state.selection.main;
+  return !syntaxTreeAvailable(state, nearLines(state, from, to).hi);
+};
 
 /** Barre au-dessus du tableau sous la sélection (voir l'en-tête du module). */
 export const toolbarField = StateField.define<ToolbarState>({
