@@ -23,8 +23,9 @@
 //   un `|` tapé au début de la ligne vide juste dessous y commence une rangée
 //   (si la ligne suivante n'est pas vide, un saut de ligne est ajouté pour ne
 //   pas l'avaler) ;
-// - Alt+↑/↓ (`move.line`) qui touche un tableau : refusé (les rangées se
-//   déplaceront par `moveRow`, lot 5) ;
+// - Alt+↑/↓ (`move.line`) qui touche un tableau : refusé ; dans une rangée du
+//   corps, Alt+↑/↓ passe par la commande du tableau (`moveRow`, `keys.ts`,
+//   événement `input.table`), seul déplacement de ligne accepté ;
 // - jamais pendant une composition IME (`input.type.compose`), ni pour les
 //   commandes du tableau (`TABLE_EVENTS`).
 // La transaction d'origine est gardée (effets, annotations : collage suivi par
@@ -43,8 +44,11 @@ export const TABLE_EVENTS = ["input.table", "delete.table"] as const;
 /** Temps accordé à l'analyse syntaxique pour reconnaître les tableaux touchés. */
 const PARSE_BUDGET = 50;
 
-/** Tableaux modifiables qui touchent `[from, to]` (arbre complété jusque-là si besoin). */
-function tablesNear(state: EditorState, from: number, to: number): ParsedTable[] {
+/**
+ * Tableaux modifiables qui touchent `[from, to]` (arbre complété jusque-là si
+ * besoin, en `budget` ms au plus).
+ */
+export function tablesNear(state: EditorState, from: number, to: number, budget = PARSE_BUDGET): ParsedTable[] {
   const reach = Math.min(state.doc.length, to + 1);
   const out: ParsedTable[] = [];
   // Une ligne de marge de chaque côté : ligne vide au-dessus et au-dessous.
@@ -55,7 +59,7 @@ function tablesNear(state: EditorState, from: number, to: number): ParsedTable[]
   // Aucun `|` dans ces lignes : aucun tableau touché (cas courant, sans analyse).
   if (!state.doc.sliceString(lo, hi).includes("|")) return out;
   // Arbre incomplet (analyse en cours) : complété jusqu'au changement, dans un temps borné.
-  const tree = syntaxTreeAvailable(state, hi) ? syntaxTree(state) : (ensureSyntaxTree(state, hi, PARSE_BUDGET) ?? syntaxTree(state));
+  const tree = syntaxTreeAvailable(state, hi) ? syntaxTree(state) : (ensureSyntaxTree(state, hi, budget) ?? syntaxTree(state));
   for (const s of tableSpans(state, Math.max(0, lo - 1), hi, tree)) {
     if (s.kind !== "editable") continue;
     const t = parseTable(state.doc.sliceString(s.from, s.to), s.from);
@@ -71,7 +75,7 @@ const reach = (doc: Text, t: ParsedTable) => (t.to < doc.length ? doc.lineAt(t.t
 const rowsOf = (t: ParsedTable): Line[] => [t.header, ...t.rows];
 
 /** Cellule visible dont la zone (entre ses `|`, bornes comprises) contient `[a, b]`. */
-function zoneAt(t: ParsedTable, a: number, b = a): { line: Line; k: number } | null {
+export function zoneAt(t: ParsedTable, a: number, b = a): { line: Line; k: number } | null {
   for (const line of rowsOf(t)) {
     if (a < line.from || b > line.to) continue;
     const n = Math.min(t.cols, line.cells.length);
@@ -319,19 +323,21 @@ export const tableGuard = EditorState.transactionFilter.of((tr): TransactionSpec
     if (!orig) same = false;
     wanted.push(...plan.changes);
   });
-  if (same) return tr;
-  if (!wanted.length) return { effects: tr.effects }; // tout refusé : rien ne change
+  if (!same && !wanted.length) return { effects: tr.effects }; // tout refusé : rien ne change
   wanted.sort((a, b) => a.from - b.from || a.to - b.to);
   let desired;
   try {
-    desired = start.changes(wanted);
+    desired = same ? tr.changes : start.changes(wanted);
   } catch {
     return { effects: tr.effects };
   }
-  const newDoc = desired.apply(start.doc);
-  // Contrôle final : un changement « dans une cellule » qui casserait quand même la structure est refusé.
+  const newDoc = same ? tr.newDoc : desired.apply(start.doc);
+  // Contrôle final, y compris pour un changement gardé tel quel (`same`) : un
+  // changement « dans une cellule » qui casserait quand même la structure (ex. :
+  // la barre oblique d'un `\|` remplacée) est refusé.
   const checked = tables.filter((t) => !covered.includes(t) && !plans.some((p) => p.raw && p.changes.some((c) => c.from <= t.to && c.to >= t.from)));
   if (!checked.every((t) => structureKept(t, newDoc, (p, a) => desired.mapPos(p, a)))) return { effects: tr.effects };
+  if (same) return tr;
 
   const fix = tr.changes.invert(start.doc).compose(desired);
   let selection: EditorSelection | undefined;

@@ -358,7 +358,7 @@ describe("garde des cellules (lot 4)", () => {
     expect(ed.lfText).toBe("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nx");
   });
 
-  it("Alt+↑/↓ qui touche le tableau : refusé (lot 5 : déplacement de rangée)", () => {
+  it("déplacement de ligne (`move.line`) qui touche le tableau : refusé (Alt+↑/↓ : commande du tableau, voir table-keys)", () => {
     const doc = `Avant\n\n${TABLE}\n\nAprès\nFin`;
     const ed = make(doc);
     at(ed, ed.lfText.indexOf("1"));

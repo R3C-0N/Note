@@ -22,6 +22,7 @@ import { atomicBlocks, blockDecorations, renderedBlocks, touchesBlock } from "..
 import { type Cell, type InlineNode, type TableBlock, type TableModel, findTables, tableAt } from "./blocks";
 import { tableGrid } from "./grid";
 import { tableGuard } from "./guard";
+import { tableKeymap } from "./keys";
 
 // ----------------------------------------------------------------- widget
 
@@ -233,9 +234,9 @@ export const tableField = StateField.define<TableState>({
 });
 
 /**
- * Extension du mode riche : tableaux modifiables (grille + garde) et tableaux
- * de repli (widget en lecture seule, bloc atomique).
+ * Extension du mode riche : tableaux modifiables (grille, garde, touches) et
+ * tableaux de repli (widget en lecture seule, bloc atomique).
  */
 export function tableRich(): Extension {
-  return [tableField, atomicBlocks, tableGrid, tableGuard];
+  return [tableField, atomicBlocks, tableGrid, tableGuard, tableKeymap];
 }
