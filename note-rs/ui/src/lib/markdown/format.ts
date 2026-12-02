@@ -245,6 +245,22 @@ function inCode(state: EditorState, pos: number): boolean {
   return false;
 }
 
+/**
+ * La ligne qui contient `pos` (défaut : le curseur) est dans un bloc de code
+ * (délimité ou indenté) ou un bloc HTML : un bloc inséré là (tableau,
+ * diagramme) finirait dans ce code. Lecture de l'arbre tel qu'il est analysé.
+ */
+export function inCodeOrHtml(state: EditorState, pos = state.selection.main.head): boolean {
+  const line = state.doc.lineAt(pos);
+  const at = (p: number) => {
+    for (let n: SyntaxNode | null = syntaxTree(state).resolve(p, 1); n; n = n.parent) {
+      if (n.name === "FencedCode" || n.name === "CodeBlock" || n.name === "HTMLBlock") return true;
+    }
+    return false;
+  };
+  return at(line.from) || at(Math.max(line.from, line.to - 1));
+}
+
 /** Type du bloc de la ligne qui contient `pos` (défaut : le curseur). */
 export function blockAt(state: EditorState, pos = state.selection.main.head): BlockKind {
   if (inTable(state, pos, pos)) return "table";
@@ -772,6 +788,11 @@ export interface CursorState {
   color: string | null;
   /** Sélection vide. */
   empty: boolean;
+  /**
+   * Curseur dans un bloc de code ou HTML (`inCodeOrHtml`) : insertion d'un
+   * tableau ou d'un diagramme refusée. Absent : insertion possible.
+   */
+  insertBlocked?: true;
 }
 
 type Marks = { marks: Record<InlineMark, boolean>; color: string | null };
@@ -809,7 +830,9 @@ function computeMarks(state: EditorState): Marks {
 
 export function cursorState(state: EditorState): CursorState {
   const { marks, color } = activeMarks(state);
-  return { block: selectionBlock(state), list: listAt(state), marks, color, empty: state.selection.main.empty };
+  const out: CursorState = { block: selectionBlock(state), list: listAt(state), marks, color, empty: state.selection.main.empty };
+  if (inCodeOrHtml(state)) out.insertBlocked = true;
+  return out;
 }
 
 /**

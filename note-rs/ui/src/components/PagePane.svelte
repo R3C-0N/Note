@@ -878,6 +878,8 @@
       onLine={(f) => editor?.line(f)}
       onBlock={(k) => editor?.block(k)}
       onDiagram={() => editor?.diagramGallery()}
+      onTable={() => editor?.tablePicker()}
+      readOnly={app.switching}
       onColor={(c) => editor?.color(c)}
       onLink={() => editor?.link()}
       onRule={() => editor?.rule()}
@@ -971,6 +973,9 @@
           onLine={(f) => editor?.line(f)}
           onBlock={(k) => editor?.block(k)}
           onDiagram={() => editor?.diagramGallery()}
+          onTable={() => editor?.tablePicker()}
+          readOnly={app.switching}
+          insertBlocked={!!cursor?.insertBlocked}
           onComment={comment}
         />
       {/if}

@@ -22,7 +22,8 @@
   // focus à la souris (la sélection de l'éditeur reste) ; au clavier, Tab entre
   // dans la barre puis les flèches passent d'un contrôle à l'autre (roving tabindex),
   // Échap rend le focus à l'éditeur.
-  // Image et tableau de la maquette : omis (pas d'API d'insertion).
+  // Image de la maquette : omise (pas d'API d'insertion). Tableau : entrée
+  // « Tableau… » du menu de style (grille de taille, lot 8), pas de bouton.
   //
   // Menu de style : bouton + liste (`listbox`) plutôt qu'un `<select>` natif. Dans
   // WebView2, ↑/↓ sur un `<select>` fermé changent sa valeur et déclenchent `change`
@@ -45,7 +46,7 @@
   import { EditorView } from "@codemirror/view";
   import type { BlockKind, CursorState } from "../lib/markdown/editor";
   import type { InlineFormat, LineFormat } from "../lib/markdown/format";
-  import { BLOCKS, BLOCK_MENU, type MenuEntry, blockEntry } from "../lib/markdown/blocks";
+  import { BLOCKS, type MenuEntry, blockEntry, blockMenu, isInsertEntry } from "../lib/markdown/blocks";
 
   let {
     cursor,
@@ -54,6 +55,8 @@
     onLine,
     onBlock,
     onDiagram,
+    onTable,
+    readOnly = false,
     onColor,
     onLink,
     onRule,
@@ -65,6 +68,10 @@
     onBlock: (k: BlockKind) => void;
     /** Entrée « Diagramme » du menu de style (galerie de modèles) ; absente : pas d'entrée. */
     onDiagram?: () => void;
+    /** Entrée « Tableau… » du menu de style (grille de taille) ; absente : pas d'entrée. */
+    onTable?: () => void;
+    /** Lecture seule : entrées d'insertion (« Diagramme… », « Tableau… ») désactivées. */
+    readOnly?: boolean;
     onColor: (c: string | null) => void;
     onLink: () => void;
     onRule: () => void;
@@ -75,11 +82,14 @@
   const marks = $derived(cursor?.marks);
   const on = (k: keyof NonNullable<CursorState["marks"]>) => !!marks?.[k];
   const block = $derived(cursor?.block ?? "paragraph");
-  /** Types de bloc, puis « Diagramme » s'il est branché (pas un type : jamais sélectionné). */
-  const entries = $derived(onDiagram ? BLOCK_MENU : BLOCKS);
+  /** Types de bloc, puis « Diagramme » et « Tableau » s'ils sont branchés (pas des types : jamais sélectionnés). */
+  const entries = $derived(blockMenu({ diagram: !!onDiagram, table: !!onTable }));
   const blockLabel = $derived(blockEntry(block).label);
   /** Sélection dans un tableau : menu de style et outils de bloc (citation, listes, séparateur) désactivés. */
   const inTable = $derived(block === "table");
+  /** Entrées d'insertion désactivées : lecture seule, ou curseur dans un bloc de code ou HTML. */
+  const insertOff = $derived(readOnly || !!cursor?.insertBlocked);
+  const entryOff = (e: MenuEntry) => isInsertEntry(e) && insertOff;
   const list = $derived(cursor?.list ?? null);
   const color = $derived(cursor?.color ?? null);
   const sameColor = (a: string | null, b: string) => a !== null && a.toLowerCase() === b.toLowerCase();
@@ -343,11 +353,15 @@
     menu = false;
     onBlock(k); // l'éditeur reprend le focus
   }
-  /** Entrée du menu : type de bloc, ou « Diagramme » (galerie de modèles). */
+  /** Entrée du menu : type de bloc, « Diagramme » (galerie de modèles) ou « Tableau » (grille de taille). */
   function pickEntry(e: MenuEntry) {
+    if (entryOff(e)) return; // entrée désactivée : le menu reste ouvert
     if (e.v === "diagram") {
       menu = false;
       onDiagram?.();
+    } else if (e.v === "insert-table") {
+      menu = false;
+      onTable?.();
     } else choose(e.v);
   }
   function menuBtnKey(e: KeyboardEvent) {
@@ -613,12 +627,15 @@
             role="option"
             tabindex="-1"
             aria-selected={b.v === block}
+            aria-disabled={entryOff(b) ? "true" : undefined}
+            class:off={entryOff(b)}
+            title={entryOff(b) ? (readOnly ? "Lecture seule" : "Pas d'insertion dans un bloc de code") : undefined}
             onmousedown={keep}
             onmousemove={() => (active = i)}
             onclick={() => pickEntry(b)}
             onkeydown={() => {}}
             data-entry={b.v}
-          >{b.v === "diagram" ? `${b.label}…` : b.label}</div>
+          >{isInsertEntry(b) ? `${b.label}…` : b.label}</div>
         {/each}
       </div>
     {/if}
@@ -856,6 +873,11 @@
   }
   .opt.act {
     background: var(--hover);
+  }
+  /* Entrée d'insertion désactivée (lecture seule, bloc de code). */
+  .opt.off {
+    cursor: default;
+    color: var(--muted);
   }
   .blocks:focus-visible .opt.act {
     outline: 2px solid var(--accent);

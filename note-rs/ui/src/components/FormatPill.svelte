@@ -12,7 +12,7 @@
   import { cubicIn } from "svelte/easing";
   import { motionReduced } from "../lib/app.svelte";
   import type { BlockKind, InlineFormat, LineFormat } from "../lib/markdown/format";
-  import { BLOCKS, BLOCK_MENU, blockEntry } from "../lib/markdown/blocks";
+  import { blockEntry, blockMenu } from "../lib/markdown/blocks";
   import Svg from "./Svg.svelte";
 
   let {
@@ -27,6 +27,9 @@
     onLine,
     onBlock,
     onDiagram,
+    onTable,
+    readOnly = false,
+    insertBlocked = false,
     onComment,
   }: {
     /** Centre horizontal souhaité (px, fenêtre). */
@@ -49,6 +52,12 @@
     onBlock: (k: BlockKind) => void;
     /** Entrée « Diagramme » (galerie de modèles) ; absente : pas d'entrée. */
     onDiagram?: () => void;
+    /** Entrée « Tableau » (grille de taille) ; absente : pas d'entrée. */
+    onTable?: () => void;
+    /** Lecture seule : entrées d'insertion (diagramme, tableau) désactivées. */
+    readOnly?: boolean;
+    /** Curseur dans un bloc de code ou HTML (`CursorState.insertBlocked`) : entrées d'insertion désactivées. */
+    insertBlocked?: boolean;
     onComment: () => void;
   } = $props();
 
@@ -80,8 +89,8 @@
   const current = $derived(blockEntry(block));
   /** Sélection dans un tableau : type de bloc et listes sans effet, sélecteur désactivé (sans liste). */
   const locked = $derived(block === "table");
-  /** Types de bloc, puis « Diagramme » s'il est branché (pas un type : jamais `on`). */
-  const entries = $derived(onDiagram ? BLOCK_MENU : BLOCKS);
+  /** Types de bloc, puis « Diagramme » et « Tableau » s'ils sont branchés (pas des types : jamais `on`). */
+  const entries = $derived(blockMenu({ diagram: !!onDiagram, table: !!onTable }));
   let blkBtn = $state<HTMLButtonElement | null>(null);
   let card = $state<HTMLElement | null>(null);
   let menuX = $state(0);
@@ -201,14 +210,18 @@
         <span class="menu" class:down={menuDown} style:left="{menuX}px" data-testid="pill-block-menu">
           <span class="card" class:capped={menuMax !== null} bind:this={card} style:--menu-max={menuMax === null ? null : `${menuMax}px`}>
             {#each entries as b, i (b.v)}
-              {#if b.v === "diagram"}
+              {#if b.v === "diagram" || b.v === "insert-table"}
+                {@const diagram = b.v === "diagram"}
                 <button
                   type="button"
                   class="opt"
                   style:--i={i}
                   style:--j={entries.length - 1 - i}
-                  onclick={() => onDiagram?.()}
-                  data-testid="pill-block-diagram"
+                  disabled={readOnly || insertBlocked}
+                  title={insertBlocked && !readOnly ? "Pas d'insertion dans un bloc de code" : undefined}
+                  aria-haspopup="dialog"
+                  onclick={() => (diagram ? onDiagram?.() : onTable?.())}
+                  data-testid={diagram ? "pill-block-diagram" : "pill-block-table"}
                 ><span class="ic" aria-hidden="true">{b.short}</span>{b.label}…</button>
               {:else}
                 {@const k = b.v}
@@ -464,6 +477,14 @@
   .opt.on {
     background: var(--pill-text);
     color: var(--pill);
+  }
+  /* Lecture seule : entrées d'insertion grisées (l'opacité sert déjà à la cascade). */
+  .opt:disabled {
+    cursor: default;
+    color: color-mix(in srgb, var(--pill-text) 40%, transparent);
+  }
+  .opt:disabled:hover {
+    background: none;
   }
   .ic {
     min-width: 22px;

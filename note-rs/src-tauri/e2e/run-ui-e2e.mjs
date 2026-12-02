@@ -96,6 +96,7 @@ const KEYS = {
   k: { code: "KeyK", vk: 75 }, z: { code: "KeyZ", vk: 90 }, y: { code: "KeyY", vk: 89 }, w: { code: "KeyW", vk: 87 }, a: { code: "KeyA", vk: 65 },
   PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
   ArrowRight: { code: "ArrowRight", vk: 39 }, 1: { code: "Digit1", vk: 49 }, 2: { code: "Digit2", vk: 50 },
+  Tab: { code: "Tab", vk: 9 },
 };
 async function key(k, modifiers = 0) {
   const d = KEYS[k];
@@ -1175,6 +1176,36 @@ async function scenario(child) {
     await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
     const ok = rendered && v.th.join("|") === "Tâche|Qui|Jours" && v.align.join("|") === "left|center|right" && v.rows === 2 && v.bold === "Export" && !v.injected && !v.rawVisible && v.overflowX === "auto" && !!wide && wide.overflow && wide.left > 0 && wide.pageNotWider && selected && disk;
     return { ok, detail: { rendered, ...v, wide, selected, disk } };
+  });
+
+  await step("insertion « Tableau… » (lot 8) : menu de style ⇒ grille de taille, Entrée = 3 × 3 ; frappe, Tab, frappe ; sortie du tableau ⇒ Markdown aligné sur le disque (lot 7)", async () => {
+    await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+      await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: "Tableau inséré" }); })()`);
+    await waitFor(`!!document.querySelector('[data-node="Tableau inséré"] .name')`, 8000);
+    await click(`document.querySelector('[data-node="Tableau inséré"] .name')`);
+    const TI = 'section[data-page="Tableau inséré"]';
+    await waitFor(`!!document.querySelector(${J(TI + " .cm-content")})`, 8000);
+    await ev(`document.querySelector(${J(TI + " .cm-content")}).focus()`);
+    await click(`document.querySelector('[data-testid="block-select"]')`);
+    const menu = await waitFor(`!!document.querySelector('[data-testid="block-menu"] [data-entry="insert-table"]')`, 3000);
+    await click(`document.querySelector('[data-testid="block-menu"] [data-entry="insert-table"]')`);
+    const picker = await waitFor(`!!document.querySelector('[data-testid="table-size-picker"]')`, 3000);
+    const label = await ev(`document.querySelector('[data-testid="table-size-label"]')?.textContent ?? null`);
+    // Focus dans la grille (sinon Entrée irait à l'éditeur) : vérifié dans WebView2.
+    const focused = await waitFor(`document.activeElement?.getAttribute("data-testid") === "table-size-grid"`, 2000);
+    await shot("16-tableau-grille.png", "grille de taille de l'entrée « Tableau… »");
+    await key("Enter");
+    const inserted = await waitFor(`!document.querySelector('[data-testid="table-size-picker"]') && !!document.querySelector(${J(TI + " .cm-md-trow")})`, 3000);
+    await type("Nom");
+    await key("Tab");
+    await type("Valeur");
+    await key("End", CTRL); // ligne vide sous le tableau : sortie ⇒ alignement
+    const file = path.join(WS1, "Tableau inséré.md");
+    const ALIGNED = "| Nom | Valeur |     |\n| --- | ------ | --- |\n|     |        |     |\n|     |        |     |";
+    const disk = await waitDisk(() => body(file).body.replace(/\r\n/g, "\n").includes(ALIGNED) || null, 8000);
+    await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+    await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+    return { ok: menu && picker && focused && label === "3 × 3" && inserted && !!disk, detail: { menu, picker, focused, label, inserted, disk: !!disk, body: fs.existsSync(file) ? body(file).body : null } };
   });
 
   // ---- vue scindée : zones côte à côte (lot 5). Sélecteurs ciblant une zone :

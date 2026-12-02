@@ -55,7 +55,7 @@ afterEach(() => {
 });
 
 /** Monte la barre dans une « colonne » (comme la `<section>` de PagePane). */
-function setup(initial: Props, extra: { onDiagram?: () => void } = {}) {
+function setup(initial: Props, extra: { onDiagram?: () => void; onTable?: () => void; readOnly?: boolean } = {}) {
   const pane = document.createElement("section");
   document.body.append(pane);
   // Props réactives depuis un fichier .ts (pas de runes ici) : SvelteMap.
@@ -694,6 +694,91 @@ describe("FormatToolbar : entrée « Diagramme »", () => {
     click(q('[data-testid="block-select"]')!);
     await tickAsync();
     expect(q('[data-testid="block-menu"]')!.querySelectorAll('[role="option"]')).toHaveLength(6);
+  });
+});
+
+describe("FormatToolbar : entrée « Tableau… » (lot 8)", () => {
+  it("après « Diagramme… » : ouvre la grille (onTable), pas un style ; le libellé reste le style courant", async () => {
+    const onDiagram = vi.fn();
+    const onTable = vi.fn();
+    const { q, spies } = setup({ cursor: state({ block: "h2" }) }, { onDiagram, onTable });
+    const btn = q('[data-testid="block-select"]')!;
+    click(btn);
+    await tickAsync();
+    const opts = [...q('[data-testid="block-menu"]')!.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(opts.map((o) => o.textContent)).toEqual(["Paragraphe", "Titre 1", "Titre 2", "Titre 3", "Citation", "Bloc de code", "Diagramme…", "Tableau…"]);
+    expect(opts[7].dataset.entry).toBe("insert-table");
+    expect(opts[7].getAttribute("aria-selected")).toBe("false");
+    click(opts[7]);
+    expect(onTable).toHaveBeenCalledTimes(1);
+    expect(onDiagram).not.toHaveBeenCalled();
+    expect(spies.onBlock).not.toHaveBeenCalled();
+    expect(q('[data-testid="block-menu"]')).toBeNull();
+    expect(btn.textContent).toBe("Titre 2");
+  });
+
+  it("au clavier : Fin puis Entrée ouvre la grille", async () => {
+    const onTable = vi.fn();
+    const { q, spies } = setup({ cursor: state() }, { onTable });
+    const btn = q('[data-testid="block-select"]')!;
+    btn.focus();
+    key(btn, "ArrowDown");
+    await tickAsync();
+    const list = q('[data-testid="block-menu"]')!;
+    key(list, "End");
+    expect(document.getElementById(list.getAttribute("aria-activedescendant")!)!.textContent).toBe("Tableau…");
+    key(list, "Enter");
+    expect(onTable).toHaveBeenCalledTimes(1);
+    expect(spies.onBlock).not.toHaveBeenCalled();
+  });
+
+  it("bloc de code (insertBlocked) ou readOnly : entrées d'insertion désactivées (aria-disabled), menu ouvert, types actifs", async () => {
+    for (const [cursor, extra] of [
+      [state({ block: "code", insertBlocked: true }), {}],
+      [state(), { readOnly: true }],
+    ] as const) {
+      const onDiagram = vi.fn();
+      const onTable = vi.fn();
+      const { q, spies } = setup({ cursor }, { onDiagram, onTable, ...extra });
+      click(q('[data-testid="block-select"]')!);
+      await tickAsync();
+      const menu = q('[data-testid="block-menu"]')!;
+      const tbl = menu.querySelector<HTMLElement>('[data-entry="insert-table"]')!;
+      const diag = menu.querySelector<HTMLElement>('[data-entry="diagram"]')!;
+      expect(tbl.getAttribute("aria-disabled")).toBe("true");
+      expect(diag.getAttribute("aria-disabled")).toBe("true");
+      click(tbl);
+      key(menu, "End");
+      key(menu, "Enter");
+      expect(onTable).not.toHaveBeenCalled();
+      expect(onDiagram).not.toHaveBeenCalled();
+      expect(q('[data-testid="block-menu"]')).not.toBeNull(); // entrée désactivée : le menu reste
+      const para = menu.querySelector<HTMLElement>('[data-entry="paragraph"]')!;
+      expect(para.hasAttribute("aria-disabled")).toBe(false);
+      click(para);
+      expect(spies.onBlock).toHaveBeenCalledWith("paragraph");
+      cleanup.forEach((f) => f());
+      cleanup = [];
+      document.body.innerHTML = "";
+    }
+  });
+
+  it("désactivée en lecture seule (barre grisée) et dans un tableau (menu de style désactivé)", async () => {
+    const onTable = vi.fn();
+    const { q, props } = setup({ cursor: state(), disabled: true }, { onTable });
+    const btn = q<HTMLButtonElement>('[data-testid="block-select"]')!;
+    expect(btn.disabled).toBe(true);
+    click(btn);
+    await tickAsync();
+    expect(q('[data-testid="block-menu"]')).toBeNull();
+    props.disabled = false;
+    props.cursor = state({ block: "table" });
+    flushSync();
+    expect(btn.disabled).toBe(true);
+    click(btn);
+    await tickAsync();
+    expect(q('[data-testid="block-menu"]')).toBeNull();
+    expect(onTable).not.toHaveBeenCalled();
   });
 });
 

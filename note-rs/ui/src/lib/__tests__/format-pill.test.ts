@@ -9,7 +9,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import FormatPill from "../../components/FormatPill.svelte";
-import { BLOCKS, DIAGRAM } from "../markdown/blocks";
+import { BLOCKS, DIAGRAM, TABLE_INSERT } from "../markdown/blocks";
 import type { BlockKind } from "../markdown/format";
 
 // Même contournement que format-toolbar.test.ts : version « browser » de Svelte (mount).
@@ -92,7 +92,7 @@ function setup(pos: Pos) {
 }
 
 /** Monte la pilule avec un type de bloc modifiable (comme `cursor.block` dans PagePane). */
-function setupBlock(block: BlockKind, below = false, area?: { top: number; bottom: number }, onDiagram?: () => void) {
+function setupBlock(block: BlockKind, below = false, area?: { top: number; bottom: number }, onDiagram?: () => void, extra: { onTable?: () => void; readOnly?: boolean; insertBlocked?: boolean } = {}) {
   const store = new SvelteMap<"block", BlockKind>([["block", block]]);
   const onBlock = vi.fn();
   const onLine = vi.fn();
@@ -111,6 +111,7 @@ function setupBlock(block: BlockKind, below = false, area?: { top: number; botto
       onLine,
       onBlock,
       onDiagram,
+      ...extra,
       onComment: vi.fn(),
     },
   });
@@ -284,6 +285,70 @@ describe("FormatPill : entrée « Diagramme »", () => {
     const { q } = setupBlock("paragraph");
     expect(q('[data-testid="pill-block-diagram"]')).toBeNull();
     expect(q('[data-testid="pill-block-menu"]')!.querySelectorAll("button")).toHaveLength(BLOCKS.length);
+  });
+});
+
+describe("FormatPill : entrée « Tableau… » (lot 8)", () => {
+  it("après « Diagramme… » : ouvre la grille (onTable), jamais enfoncée ; focus de l'éditeur gardé", () => {
+    const onDiagram = vi.fn();
+    const onTable = vi.fn();
+    const { q, onBlock } = setupBlock("paragraph", false, undefined, onDiagram, { onTable });
+    const items = [...q('[data-testid="pill-block-menu"]')!.querySelectorAll<HTMLElement>("button")];
+    expect(items.map((i) => i.textContent)).toEqual([...BLOCKS.map((b) => b.short + b.label), DIAGRAM.short + "Diagramme…", TABLE_INSERT.short + "Tableau…"]);
+    const tbl = q<HTMLButtonElement>('[data-testid="pill-block-table"]')!;
+    expect(items[7]).toBe(tbl);
+    expect(tbl.hasAttribute("aria-pressed")).toBe(false);
+    expect(tbl.getAttribute("aria-haspopup")).toBe("dialog");
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    tbl.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    tbl.click();
+    expect(onTable).toHaveBeenCalledTimes(1);
+    expect(onDiagram).not.toHaveBeenCalled();
+    expect(onBlock).not.toHaveBeenCalled();
+  });
+
+  it("lecture seule : entrées d'insertion désactivées", () => {
+    const onDiagram = vi.fn();
+    const onTable = vi.fn();
+    const { q } = setupBlock("paragraph", false, undefined, onDiagram, { onTable, readOnly: true });
+    const tbl = q<HTMLButtonElement>('[data-testid="pill-block-table"]')!;
+    const diag = q<HTMLButtonElement>('[data-testid="pill-block-diagram"]')!;
+    expect(tbl.disabled).toBe(true);
+    expect(diag.disabled).toBe(true);
+    tbl.click();
+    diag.click();
+    expect(onTable).not.toHaveBeenCalled();
+    expect(onDiagram).not.toHaveBeenCalled();
+  });
+
+  it("curseur dans un bloc de code ou HTML (insertBlocked) : « Diagramme… » et « Tableau… » désactivées, types de bloc actifs", () => {
+    const onDiagram = vi.fn();
+    const onTable = vi.fn();
+    const { q, onBlock } = setupBlock("code", false, undefined, onDiagram, { onTable, insertBlocked: true });
+    const tbl = q<HTMLButtonElement>('[data-testid="pill-block-table"]')!;
+    const diag = q<HTMLButtonElement>('[data-testid="pill-block-diagram"]')!;
+    expect(tbl.disabled).toBe(true);
+    expect(diag.disabled).toBe(true);
+    expect(tbl.title).toContain("bloc de code");
+    tbl.click();
+    diag.click();
+    expect(onTable).not.toHaveBeenCalled();
+    expect(onDiagram).not.toHaveBeenCalled();
+    const para = [...q('[data-testid="pill-block-menu"]')!.querySelectorAll<HTMLButtonElement>("button")][0];
+    expect(para.disabled).toBe(false);
+    para.click();
+    expect(onBlock).toHaveBeenCalledWith("paragraph");
+  });
+
+  it("dans un tableau : sélecteur désactivé, pas d'entrée « Tableau… »", () => {
+    const { q } = setupBlock("table", false, undefined, vi.fn(), { onTable: vi.fn() });
+    expect(q('[data-testid="pill-block-table"]')).toBeNull();
+  });
+
+  it("sans onTable : pas d'entrée", () => {
+    const { q } = setupBlock("paragraph", false, undefined, vi.fn());
+    expect(q('[data-testid="pill-block-table"]')).toBeNull();
   });
 });
 

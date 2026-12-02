@@ -14,6 +14,7 @@ import {
   type InlineFormat,
   type LineFormat,
   cursorState,
+  inCodeOrHtml,
   insertRule,
   isWrapped,
   setBlock,
@@ -29,6 +30,8 @@ import { insertBlockSpec } from "./mermaid/blocks";
 import { mermaidRich, openGallery } from "./mermaid/extension";
 import { lineDiff } from "./table/edit";
 import { tableRich } from "./table/extension";
+import { tableSpans } from "./table/blocks";
+import { insertTableSpec } from "./table/insert";
 import { inTable } from "./table/selection";
 import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
 import { type PastePlan, analyzePaste, hasPasteWork, snapshotClipboard } from "../editorPaste";
@@ -583,7 +586,7 @@ export class MarkdownEditor {
    * bloc vide (le mode riche affiche « Diagramme vide », ✎ pour l'écrire).
    */
   insertDiagram(code = ""): boolean {
-    if (this.inTable()) return false;
+    if (this.inTable() || inCodeOrHtml(this.view.state)) return false;
     return this.run(insertBlockSpec(this.view.state, code).spec);
   }
 
@@ -595,8 +598,46 @@ export class MarkdownEditor {
 
   /** Galerie de modèles de diagrammes : le modèle choisi est inséré au curseur. */
   diagramGallery(): boolean {
-    if (this.view.state.readOnly || this.inTable()) return false;
+    if (this.view.state.readOnly || this.inTable() || inCodeOrHtml(this.view.state)) return false;
     openGallery(this.view);
+    return true;
+  }
+
+  /**
+   * Insère un tableau vide de `rows` lignes, EN-TÊTE COMPRIS (3 = un en-tête et
+   * deux rangées), et `cols` colonnes, bornés comme `buildTable` : sur la ligne
+   * courante si elle est vide, sinon dessous, séparé du texte voisin par des
+   * lignes vides (voir `insertTableSpec`). Curseur dans la première cellule de
+   * l'en-tête ; un seul Ctrl+Z. `false` : lecture seule, sélection déjà dans
+   * un tableau (comme le type de bloc, désactivé là), ou curseur dans un bloc
+   * de code ou HTML (le tableau finirait dans ce code).
+   */
+  insertTable(rows: number, cols: number): boolean {
+    if (this.view.state.readOnly || this.selectionInTable() || inCodeOrHtml(this.view.state)) return false;
+    return this.run(insertTableSpec(this.view.state, rows, cols));
+  }
+
+  /**
+   * Sélection dans un tableau modifiable (type de bloc « Tableau »), ou curseur
+   * (`head`) dans un tableau, quel qu'il soit et dans les deux modes :
+   * l'insertion, sous la ligne du curseur, le couperait.
+   */
+  private selectionInTable(): boolean {
+    const { state } = this.view;
+    const head = state.selection.main.head;
+    return this.inTable() || inTable(state) || tableSpans(state, head, head).some((t) => head >= t.from && head <= t.to);
+  }
+
+  /**
+   * Entrée « Tableau… » : grille de taille près du curseur (`TableSizePicker`),
+   * la taille choisie est insérée (`insertTable`). `false` : comme `insertTable`.
+   */
+  tablePicker(): boolean {
+    if (this.view.state.readOnly || this.selectionInTable() || inCodeOrHtml(this.view.state)) return false;
+    const view = this.view;
+    void import("./table/picker").then((m) => {
+      if (view.dom.isConnected) m.openTablePicker(view, (r, c) => void this.insertTable(r, c));
+    });
     return true;
   }
 

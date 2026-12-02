@@ -8,6 +8,7 @@ import MermaidEditor from "../../../components/mermaid/MermaidEditor.svelte";
 import MermaidGallery from "../../../components/mermaid/MermaidGallery.svelte";
 import MermaidViewer from "../../../components/mermaid/MermaidViewer.svelte";
 import { findMermaidBlocks, insertBlockSpec, locateBlock, mermaidBlockAt, replaceBlockCode } from "./blocks";
+import { inCodeOrHtml } from "../format";
 import { registerWindow } from "./registry";
 import type { MermaidTemplate } from "./templates";
 
@@ -95,7 +96,8 @@ export function openMermaidGallery(view: EditorView): void {
   open(view, MermaidGallery, (close) => ({
     onPick: (t: MermaidTemplate) => {
       close();
-      if (!alive(view) || view.state.readOnly) return;
+      // Curseur passé entre-temps dans un bloc de code ou HTML : rien (le diagramme finirait dedans).
+      if (!alive(view) || view.state.readOnly || inCodeOrHtml(view.state)) return;
       view.dispatch(insertBlockSpec(view.state, t.code).spec);
       view.focus();
     },

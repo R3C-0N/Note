@@ -30,10 +30,28 @@ export type DiagramEntry = { v: "diagram"; label: string; short: string };
 
 export const DIAGRAM: DiagramEntry = { v: "diagram", label: "Diagramme", short: "◇" };
 
-export type MenuEntry = BlockEntry | DiagramEntry;
+/**
+ * Entrée « Tableau… » des sélecteurs (lot 8) : ouvre la grille de taille
+ * (`MarkdownEditor.tablePicker`), le tableau choisi est inséré au curseur
+ * (`MarkdownEditor.insertTable`). Pas un `BlockKind` non plus (à ne pas
+ * confondre avec `TABLE_BLOCK`, type rapporté DANS un tableau).
+ */
+export type TableInsertEntry = { v: "insert-table"; label: string; short: string };
 
-/** Entrées des sélecteurs : les types de bloc, puis « Diagramme ». */
-export const BLOCK_MENU: readonly MenuEntry[] = [...BLOCKS, DIAGRAM];
+export const TABLE_INSERT: TableInsertEntry = { v: "insert-table", label: "Tableau", short: "▦" };
+
+/** Entrée d'insertion (libellé suivi de « … » dans les menus). */
+export type InsertEntry = DiagramEntry | TableInsertEntry;
+
+export type MenuEntry = BlockEntry | InsertEntry;
+
+/** L'entrée insère un bloc (ouvre une fenêtre) au lieu de changer le type. */
+export const isInsertEntry = (e: MenuEntry): e is InsertEntry => e.v === "diagram" || e.v === "insert-table";
+
+/** Entrées d'un sélecteur : les types de bloc, puis « Diagramme » et « Tableau » s'ils sont branchés (rappel présent). */
+export function blockMenu(opts: { diagram?: boolean; table?: boolean }): readonly MenuEntry[] {
+  return [...BLOCKS, ...(opts.diagram ? [DIAGRAM] : []), ...(opts.table ? [TABLE_INSERT] : [])];
+}
 
 /**
  * Type « Tableau » : rapporté par `cursorState` quand la sélection est dans un
