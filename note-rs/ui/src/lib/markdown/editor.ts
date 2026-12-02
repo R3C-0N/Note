@@ -34,7 +34,8 @@ import { tableSpans } from "./table/blocks";
 import { insertTableSpec } from "./table/insert";
 import { inTable } from "./table/selection";
 import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
-import { type PastePlan, analyzePaste, hasPasteWork, snapshotClipboard } from "../editorPaste";
+import { type ClipboardSnapshot, type PastePlan, analyzePaste, hasPasteWork, snapshotClipboard } from "../editorPaste";
+import { OVER_CAPS_NOTICE, type PasteTarget, clipboardGrid, pasteTarget, tablePasteSpec } from "./table/pasteGrid";
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
@@ -164,6 +165,13 @@ export interface EditorOptions {
    * l'événement, sans position suivie.
    */
   onPasteRefused?: (plan: PastePlan) => void;
+  /**
+   * Message à montrer après un collage (toast) : tableau collé dans une
+   * cellule mais trop grand pour le tableau (plafonds du rendu modifiable),
+   * collé en texte sous le tableau (`table/pasteGrid.ts`). Appelé après la
+   * transaction. Absent : rien n'est affiché.
+   */
+  onPasteNotice?: (message: string) => void;
 }
 
 /**
@@ -437,6 +445,10 @@ export class MarkdownEditor {
    * Ctrl+V (voir `onPasteFiles`). Instantané pris tout de suite (le
    * presse-papiers n'est lisible que pendant l'événement). Rien à importer,
    * pas de rappel, ou lecture seule : `false`, CodeMirror colle normalement.
+   * Ordre : lecture seule (inchangé) ; puis, curseur dans une cellule d'un
+   * tableau modifiable (mode riche), tableau collé (`pasteGrid`) ; puis
+   * fichiers et images (`onPasteFiles`) ; puis collage de CodeMirror, que la
+   * garde des cellules corrige (`table/guard.ts`).
    */
   private onPaste(e: ClipboardEvent, view: EditorView): boolean {
     const cb = this.opts.onPasteFiles;
@@ -449,9 +461,17 @@ export class MarkdownEditor {
       if (plan && (plan.files.length || plan.dataImages.length || plan.remoteImages.length)) refused(plan);
       return false;
     }
-    if (!cb) return false;
+    // Curseur dans une cellule d'un tableau modifiable (mode riche) : un tableau
+    // collé remplit les cellules (`table/pasteGrid.ts`).
+    const target = pasteTarget(view.state);
+    if (!cb && !target) return false;
     const snap = snapshotClipboard(e.clipboardData);
     if (!snap) return false;
+    if (target) {
+      const done = this.pasteGrid(e, view, snap, target);
+      if (done) return true;
+    }
+    if (!cb) return false;
     const plan = analyzePaste(snap);
     if (!hasPasteWork(plan)) return false;
     const sel = view.state.selection.main;
@@ -466,6 +486,41 @@ export class MarkdownEditor {
       throw err;
     }
     return !plan.letTextThrough;
+  }
+
+  /**
+   * Tableau collé dans une cellule (lot 10, voir `table/pasteGrid.ts`) :
+   * cellules remplies en UNE transaction (`input.table`, laissée passer par la
+   * garde), AVANT l'analyse des fichiers. Le texte du presse-papiers est alors
+   * consommé (`preventDefault`, CodeMirror ne colle rien) ; les fichiers et
+   * images qui l'accompagnent suivent leur chemin habituel (`onPasteFiles`,
+   * `letTextThrough` forcé à `false`), à la fin de la dernière cellule
+   * remplie : leurs liens y sont joints par une espace (garde) ; hors
+   * plafond, à la fin du texte collé sous le tableau (liens sur leur ligne)
+   * et `onPasteNotice` prévient l'utilisateur. L'image de
+   * rendu d'Excel reste écartée par `analyzePaste` (`officeRender`). `false` :
+   * pas une grille (une seule valeur, texte ordinaire) ou remplissage
+   * impossible : le collage continue comme avant.
+   */
+  private pasteGrid(e: ClipboardEvent, view: EditorView, snap: ClipboardSnapshot, target: PasteTarget): boolean {
+    const grid = clipboardGrid(snap);
+    const paste = grid ? tablePasteSpec(view.state, target, grid, snap.text) : null;
+    if (!paste) return false;
+    e.preventDefault();
+    view.dispatch(paste.spec);
+    if (paste.over) this.opts.onPasteNotice?.(OVER_CAPS_NOTICE);
+    const cb = this.opts.onPasteFiles;
+    if (!cb) return true;
+    const plan = analyzePaste(snap);
+    if (!hasPasteWork(plan)) return true;
+    const at = trackPos(view, view.state.selection.main.head);
+    try {
+      cb({ ...plan, letTextThrough: false }, at);
+    } catch (err) {
+      at.release();
+      throw err;
+    }
+    return true;
   }
 
   private lastCursor = "";

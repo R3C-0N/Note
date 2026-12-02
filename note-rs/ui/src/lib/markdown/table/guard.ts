@@ -27,7 +27,13 @@
 //   corps, Alt+↑/↓ passe par la commande du tableau (`moveRow`, `keys.ts`,
 //   événement `input.table`), seul déplacement de ligne accepté ;
 // - jamais pendant une composition IME (`input.type.compose`), ni pour les
-//   commandes du tableau (`TABLE_EVENTS`).
+//   commandes du tableau (`TABLE_EVENTS`) ;
+// - un TABLEAU collé dans une cellule (HTML, TSV, Markdown : plusieurs
+//   valeurs) n'arrive pas ici : le gestionnaire `paste` de l'éditeur remplit
+//   les cellules avant CodeMirror (`pasteGrid.ts`, événement `input.table`).
+//   Seul le texte d'une seule valeur, ou plusieurs lignes accompagnées de HTML
+//   sans tableau (paragraphes), est collé dans la cellule, sauts de ligne en
+//   `<br>`.
 // La transaction d'origine est gardée (effets, annotations : collage suivi par
 // `pasteUndo`) ; la correction lui est ajoutée (`sequential`) : son inverse,
 // puis les changements voulus. Un seul Ctrl+Z annule le tout.
