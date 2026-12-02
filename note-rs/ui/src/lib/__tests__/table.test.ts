@@ -178,6 +178,26 @@ describe("rendu", () => {
     expect(tables(ed)).toHaveLength(1);
     expect(ed.view.dom.querySelector(".cm-mermaid")).not.toBeNull();
   });
+
+  it("style « lignes horizontales seules » (app.css) : trait marqué sous l'en-tête, fins entre rangées, aucun trait de colonne", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    // vitest lancé depuis ui/ ; fins de ligne normalisées (copie de travail en CRLF possible).
+    const css = readFileSync(resolve(process.cwd(), "src/app.css"), "utf8").replace(/\r\n/g, "\n");
+    const rule = (sel: string) => {
+      const at = css.indexOf(`\n${sel} {`);
+      return at < 0 ? "" : css.slice(at, css.indexOf("}", at));
+    };
+    const cellsRule = rule(".cm-mode-rich .cm-md-table th,\n.cm-mode-rich .cm-md-table td");
+    expect(cellsRule).toMatch(/border:\s*0;/);
+    expect(rule(".cm-mode-rich .cm-md-table th")).toMatch(/border-bottom:\s*2px solid var\(--[\w-]+\)/);
+    expect(rule(".cm-mode-rich .cm-md-table tbody tr + tr td")).toMatch(/border-top:\s*1px solid var\(--[\w-]+\)/);
+    // Aucune bordure gauche / droite (traits de colonnes) dans les règles des tableaux.
+    const tableCss = css.slice(css.indexOf("/* Tableaux Markdown"), css.indexOf(".cm-md-table-selected"));
+    expect(tableCss.length).toBeGreaterThan(0);
+    expect(tableCss).not.toMatch(/border-(left|right)\s*:/);
+    expect(tableCss).not.toMatch(/border:\s*1px/);
+  });
 });
 
 describe("bloc atomique", () => {

@@ -490,21 +490,25 @@ html[data-motion="off"] *::after {
   font-size: 0.94em;
   line-height: 1.45;
 }
+/* Style « lignes horizontales seules » : trait marqué sous l'en-tête, fins
+   séparateurs entre rangées (pas sous la dernière), aucun trait de colonne ni
+   fond de cellule. */
 .cm-mode-rich .cm-md-table th,
 .cm-mode-rich .cm-md-table td {
-  border: 1px solid var(--tile-hover);
+  border: 0;
   padding: 6px 12px;
   text-align: left;
   vertical-align: top;
   min-width: 3em;
+  background: transparent;
 }
 .cm-mode-rich .cm-md-table th {
-  background: var(--surface-2);
+  border-bottom: 2px solid var(--muted);
   color: var(--text);
   font-weight: 600;
 }
-.cm-mode-rich .cm-md-table td {
-  background: var(--surface);
+.cm-mode-rich .cm-md-table tbody tr + tr td {
+  border-top: 1px solid var(--tile-hover);
 }
 .cm-mode-rich .cm-md-table-selected {
   outline: 2px solid var(--accent);
