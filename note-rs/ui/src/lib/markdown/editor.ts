@@ -316,7 +316,7 @@ export class MarkdownEditor {
           richPreview,
           // Avant richEditing : son Entrée (fermer un ```mermaid) passe d'abord.
           mermaidRich(),
-          // Tableaux GFM : rendus, non modifiables (on les modifie en mode Markdown).
+          // Tableaux GFM : modifiables (texte habillé en grille, cellules gardées) ; hors plafonds : rendu de repli non modifiable.
           tableRich(),
           richEditing(),
           richTheme,

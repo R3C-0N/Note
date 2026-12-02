@@ -7,7 +7,7 @@
 // ensuite en DOM sans jamais interpréter de HTML (voir `extension.ts`).
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState, Text } from "@codemirror/state";
-import type { SyntaxNode } from "@lezer/common";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import type { AtomicBlock } from "../atomicBlocks";
 import { type InlineEl, type InlineKind, inlineElements } from "../inline";
 
@@ -180,18 +180,41 @@ function rowCells(state: EditorState, from: number, to: number, n: number): Cell
   return cells;
 }
 
-/** Au-delà, le tableau reste en texte (coût du rendu et du DOM borné). */
+/**
+ * Plafonds des tableaux MODIFIABLES en mode riche (texte habillé en grille).
+ * Au-delà, le tableau est rendu en lecture seule (widget de repli), jusqu'aux
+ * plafonds du widget ; au-delà encore, il reste en texte (coût du DOM borné).
+ */
 export const MAX_TABLE_COLUMNS = 100;
 export const MAX_TABLE_CELLS = 2000;
+export const MAX_WIDGET_COLUMNS = 500;
+export const MAX_WIDGET_CELLS = 5000;
 
-function modelOf(state: EditorState, node: SyntaxNode): TableModel | null {
+/** Sorte de tableau selon sa taille : `editable` (grille), `fallback` (widget en lecture seule), `text`. */
+export type TableKind = "editable" | "fallback" | "text";
+
+/** Sorte d'un tableau de `cols` colonnes et `cells` cellules (en-tête compris). */
+export function tableKind(cols: number, cells: number): TableKind {
+  if (cols <= MAX_TABLE_COLUMNS && cells <= MAX_TABLE_CELLS) return "editable";
+  return cols <= MAX_WIDGET_COLUMNS && cells <= MAX_WIDGET_CELLS ? "fallback" : "text";
+}
+
+/** Colonnes (cellules de l'en-tête) et cellules d'un nœud `Table`, ou `null` (incomplet). */
+function sizeOf(doc: Text, node: SyntaxNode): { cols: number; cells: number } | null {
+  const head = node.getChild("TableHeader");
+  if (!head || !node.getChild("TableDelimiter")) return null;
+  const cols = cellSpans(doc.sliceString(head.from, head.to)).length;
+  return { cols, cells: cols * (node.getChildren("TableRow").length + 1) };
+}
+
+function modelOf(state: EditorState, node: SyntaxNode, kind: TableKind): TableModel | null {
   const head = node.getChild("TableHeader");
   const delim = node.getChildren("TableDelimiter")[0];
-  if (!head || !delim) return null;
+  const size = sizeOf(state.doc, node);
+  if (!head || !delim || !size || tableKind(size.cols, size.cells) !== kind) return null;
   const doc = state.doc;
-  const n = cellSpans(doc.sliceString(head.from, head.to)).length;
+  const n = size.cols;
   const rowNodes = node.getChildren("TableRow");
-  if (n > MAX_TABLE_COLUMNS || n * (rowNodes.length + 1) > MAX_TABLE_CELLS) return null;
   const header = rowCells(state, head.from, head.to, n);
   const align = parseAlign(doc.sliceString(delim.from, delim.to));
   const rows = rowNodes.map((r) => rowCells(state, r.from, r.to, n));
@@ -200,11 +223,12 @@ function modelOf(state: EditorState, node: SyntaxNode): TableModel | null {
 }
 
 /**
- * Tableaux du document, dans l'ordre. Ne descend que dans le document (rien
- * sous les paragraphes, listes, citations…). `prev` : tableaux d'un calcul
- * précédent, dont le modèle est repris quand le texte n'a pas changé.
+ * Tableaux du document de la sorte `kind` (par défaut : modifiables), dans
+ * l'ordre, avec leur modèle. Ne descend que dans le document (rien sous les
+ * paragraphes, listes, citations…). `prev` : tableaux d'un calcul précédent,
+ * dont le modèle est repris quand le texte n'a pas changé.
  */
-export function findTables(state: EditorState, prev: readonly TableBlock[] = []): TableBlock[] {
+export function findTables(state: EditorState, prev: readonly TableBlock[] = [], kind: TableKind = "editable"): TableBlock[] {
   const out: TableBlock[] = [];
   const doc = state.doc;
   const known = new Map(prev.map((t) => [t.text, t.model]));
@@ -215,8 +239,40 @@ export function findTables(state: EditorState, prev: readonly TableBlock[] = [])
         const from = doc.lineAt(node.from).from;
         const to = doc.lineAt(node.to).to;
         const text = doc.sliceString(from, to);
-        const model = known.get(text) ?? modelOf(state, node.node);
+        const model = known.get(text) ?? modelOf(state, node.node, kind);
         if (model) out.push({ from, to, gapAfter: true, text, model });
+      }
+      return false;
+    },
+  });
+  return out;
+}
+
+/** Tableau de premier niveau sans modèle : lignes entières, taille. */
+export interface TableSpan {
+  from: number;
+  to: number;
+  cols: number;
+  cells: number;
+  kind: TableKind;
+}
+
+/**
+ * Tableaux de premier niveau qui touchent `[from, to]` (bornes comprises),
+ * sans modèle (rien d'analysé dans les cellules). `tree` : arbre à lire (par
+ * défaut celui de l'état ; un arbre plus complet, voir `ensureSyntaxTree`).
+ */
+export function tableSpans(state: EditorState, from = 0, to = state.doc.length, tree: Tree = syntaxTree(state)): TableSpan[] {
+  const out: TableSpan[] = [];
+  const doc = state.doc;
+  tree.iterate({
+    from: Math.max(0, from),
+    to: Math.min(doc.length, to),
+    enter: (node) => {
+      if (node.name === "Document") return;
+      if (node.name === "Table") {
+        const size = sizeOf(doc, node.node);
+        if (size) out.push({ from: doc.lineAt(node.from).from, to: doc.lineAt(node.to).to, ...size, kind: tableKind(size.cols, size.cells) });
       }
       return false;
     },

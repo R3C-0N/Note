@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
-// Tableaux Markdown (GFM) en mode riche : vrai <table> non modifiable (bloc
-// atomique, comme un diagramme Mermaid) ; mode Markdown inchangé.
+// Tableaux Markdown (GFM) en mode riche, rendu de REPLI : un tableau hors
+// plafonds (plus de MAX_TABLE_COLUMNS colonnes ou de MAX_TABLE_CELLS cellules)
+// reste un vrai <table> non modifiable (bloc atomique, comme un diagramme
+// Mermaid) ; mode Markdown inchangé. Les tableaux dans les plafonds sont
+// modifiables (texte habillé en grille) : voir table-grid.test.ts.
 import { cursorCharLeft, cursorCharRight, moveLineDown, moveLineUp, redo, undo } from "@codemirror/commands";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
@@ -16,19 +19,28 @@ vi.mock("../markdown/mermaid/render", async (orig) => {
 import { guardEdit } from "../markdown/atomicBlocks";
 import { type EditorOptions, MarkdownEditor, insertLinks } from "../markdown/editor";
 import { pasteTokens } from "../markdown/pasteUndo";
-import { MAX_TABLE_COLUMNS, cellSpans, findTables, parseAlign } from "../markdown/table/blocks";
+import { MAX_TABLE_COLUMNS, MAX_WIDGET_COLUMNS, cellSpans, findTables, parseAlign, tableKind } from "../markdown/table/blocks";
 
 const RangeProto = Range.prototype as Partial<Range>;
 RangeProto.getClientRects ??= () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
 RangeProto.getBoundingClientRect ??= () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON: () => ({}) }) as DOMRect;
 
-const TABLE = "| a | b |\n|---|---|\n| 1 | 2 |";
+/** Colonnes vides ajoutées à l'en-tête : le tableau dépasse les plafonds (rendu de repli). */
+const FILL = MAX_TABLE_COLUMNS;
+/** Tableau hors plafonds : `FILL` colonnes vides à droite de l'en-tête et de la délimitation (rangées inchangées). */
+const wide = (md: string) =>
+  md
+    .split("\n")
+    .map((l, i) => (i === 0 ? l + "  |".repeat(FILL) : i === 1 ? l + "---|".repeat(FILL) : l))
+    .join("\n");
+const SMALL = "| a | b |\n|---|---|\n| 1 | 2 |";
+const TABLE = wide(SMALL);
 const DOC = `Avant\n\n${TABLE}\n\nAprès\n`;
 
 function st(doc: string) {
   const s = EditorState.create({ doc, selection: EditorSelection.cursor(0), extensions: [markdown({ base: markdownLanguage })] });
   ensureSyntaxTree(s, s.doc.length, 5000);
-  return s;
+  return s.update({}).state; // arbre complet repris par `syntaxTree(state)`
 }
 
 const editors: MarkdownEditor[] = [];
@@ -60,8 +72,17 @@ function make(doc: string, extra: Partial<EditorOptions> = {}) {
 }
 
 const tables = (ed: MarkdownEditor) => [...ed.view.dom.querySelectorAll<HTMLElement>(".cm-md-table")];
-const cells = (ed: MarkdownEditor, sel: string) => [...ed.view.dom.querySelectorAll<HTMLElement>(`.cm-md-table ${sel}`)].map((c) => c.textContent);
-const block = (ed: MarkdownEditor) => findTables(ed.view.state)[0];
+/**
+ * Textes des cellules du widget (`th`, `td`, `thead th`, `tbody td`), sans les
+ * colonnes vides ajoutées : les `FILL` dernières de chaque rangée rendue.
+ */
+const cells = (ed: MarkdownEditor, sel: string) => {
+  const [part, tag] = sel.includes(" ") ? sel.split(" ") : ["", sel];
+  return [...ed.view.dom.querySelectorAll<HTMLElement>(`.cm-md-table ${part} tr`)].flatMap((tr) =>
+    [...tr.querySelectorAll<HTMLElement>(tag)].slice(0, -FILL).map((c) => c.textContent),
+  );
+};
+const block = (ed: MarkdownEditor) => findTables(ed.view.state, [], "fallback")[0];
 const tree = (ed: MarkdownEditor) => ensureSyntaxTree(ed.view.state, ed.view.state.doc.length, 5000);
 const sel = (ed: MarkdownEditor) => ed.view.state.selection.main;
 
@@ -89,18 +110,23 @@ describe("analyse (fonctions pures)", () => {
     expect(parseAlign(":-: | -")).toEqual(["center", null]);
   });
 
-  it("tableaux de premier niveau seulement, bornés aux lignes", () => {
-    const [t, ...rest] = findTables(st(DOC));
+  it("tableaux de premier niveau seulement, bornés aux lignes ; sorte selon la taille", () => {
+    const [t, ...rest] = findTables(st(DOC), [], "fallback");
     expect(rest).toEqual([]);
     expect(DOC.slice(t.from, t.to)).toBe(TABLE);
-    expect(findTables(st(`> ${TABLE.replace(/\n/g, "\n> ")}\n`))).toEqual([]);
-    expect(findTables(st(`- item\n\n  ${TABLE.replace(/\n/g, "\n  ")}\n`))).toEqual([]);
+    expect(findTables(st(DOC))).toEqual([]); // hors plafonds : pas modifiable
+    expect(findTables(st(SMALL)).map((x) => x.text)).toEqual([SMALL]);
+    expect(findTables(st(SMALL), [], "fallback")).toEqual([]);
+    expect([tableKind(2, 4), tableKind(101, 202), tableKind(MAX_WIDGET_COLUMNS + 1, 600)]).toEqual(["editable", "fallback", "text"]);
+    expect(findTables(st(`> ${TABLE.replace(/\n/g, "\n> ")}\n`), [], "fallback")).toEqual([]);
+    expect(findTables(st(`- item\n\n  ${TABLE.replace(/\n/g, "\n  ")}\n`), [], "fallback")).toEqual([]);
     expect(findTables(st("| a | b |\n|---|\n"))).toEqual([]); // délimitation au mauvais nombre de colonnes
   });
 });
 
 describe("rendu", () => {
-  it("mode riche : un <table> remplace le texte ; mode Markdown : texte brut", () => {
+  it("mode riche : un <table> remplace le texte ; mode Markdown : texte brut ; tableau dans les plafonds : pas de widget", () => {
+    expect(tables(make(SMALL))).toHaveLength(0);
     const ed = make(DOC);
     expect(tables(ed)).toHaveLength(1);
     expect(cells(ed, "thead th")).toEqual(["a", "b"]);
@@ -124,23 +150,26 @@ describe("rendu", () => {
   });
 
   it("en-tête, alignements, cellules vides, rangées irrégulières, `\\|`", () => {
-    const ed = make("| G | C | D | N |\n|:--|:-:|--:|---|\n| 1 |  | 3 | 4 |\n| court |\n| a | b | c | d | en trop |\n| x \\| y | `p\\|q` | | |\n");
+    const ed = make(wide("| G | C | D | N |\n|:--|:-:|--:|---|\n| 1 |  | 3 | 4 |\n| court |\n| a | b | c | d |\n| x \\| y | `p\\|q` | | |\n"));
     expect(cells(ed, "th")).toEqual(["G", "C", "D", "N"]);
-    const th = [...ed.view.dom.querySelectorAll<HTMLElement>(".cm-md-table th")].map((c) => c.style.textAlign);
+    const th = [...ed.view.dom.querySelectorAll<HTMLElement>(".cm-md-table th")].slice(0, 4).map((c) => c.style.textAlign);
     expect(th).toEqual(["left", "center", "right", ""]);
-    const rows = [...ed.view.dom.querySelectorAll(".cm-md-table tbody tr")].map((r) => [...r.querySelectorAll("td")].map((c) => c.textContent));
+    const rows = [...ed.view.dom.querySelectorAll(".cm-md-table tbody tr")].map((r) => [...r.querySelectorAll("td")].slice(0, 4).map((c) => c.textContent));
     expect(rows).toEqual([
       ["1", "", "3", "4"],
       ["court", "", "", ""], // cellules manquantes ajoutées
-      ["a", "b", "c", "d"], // excédent ignoré (GFM)
+      ["a", "b", "c", "d"],
       ["x | y", "p|q", "", ""],
     ]);
+    // Excédent au-delà de l'en-tête : ignoré (GFM).
+    const over = make(wide("| a |\n|---|") + `\n| x |${" y |".repeat(FILL)} en trop |\n`);
+    expect([...over.view.dom.querySelectorAll(".cm-md-table tbody td")]).toHaveLength(1 + FILL);
     const td = ed.view.dom.querySelector<HTMLElement>(".cm-md-table tbody td:nth-child(3)")!;
     expect(td.style.textAlign).toBe("right");
   });
 
   it("mise en forme en ligne dans les cellules", () => {
-    const ed = make("| f |\n|---|\n| **g** *i* ~~b~~ `c` ==h== <u>s</u> |\n| [lien](Page.md) et [[Wiki]] |\n| **gras [[Lié]] dedans** \\*pas\\* |\n");
+    const ed = make(wide("| f |\n|---|\n| **g** *i* ~~b~~ `c` ==h== <u>s</u> |\n| [lien](Page.md) et [[Wiki]] |\n| **gras [[Lié]] dedans** \\*pas\\* |\n"));
     const t = tables(ed)[0];
     expect(t.querySelector("strong.cm-md-strong")?.textContent).toBe("g");
     expect(t.querySelector("em.cm-md-em")?.textContent).toBe("i");
@@ -160,7 +189,7 @@ describe("rendu", () => {
 
   it("aucune injection HTML : balises tapées dans une cellule = texte", () => {
     const evil = '<img src=x onerror="window.__pwn=1"> <b>gras?</b> <script>x()</script>';
-    const ed = make(`| h |\n|---|\n| ${evil} |\n| [x](javascript:alert(1)) |\n`);
+    const ed = make(wide(`| h |\n|---|\n| ${evil} |\n| [x](javascript:alert(1)) |\n`));
     const t = tables(ed)[0];
     expect(t.querySelector("img, b, script")).toBeNull();
     expect(t.querySelector("tbody td")!.textContent).toBe(evil);
@@ -256,7 +285,7 @@ describe("bloc atomique", () => {
     ed.view.dispatch({ selection: { anchor: b.to } });
     type(ed, "xy");
     expect(ed.lfText).toBe(`${TABLE}\n\nxy`);
-    expect(findTables(ed.view.state)[0].to).toBe(b.to); // aucune rangée ajoutée
+    expect(block(ed).to).toBe(b.to); // aucune rangée ajoutée
     const top = make(`Avant\n\n${TABLE}`);
     const t = block(top);
     top.view.dispatch({ selection: { anchor: t.from } });
@@ -270,7 +299,7 @@ describe("bloc atomique", () => {
     ed.view.dispatch({ selection: { anchor: ed.lfText.length } });
     type(ed, "ok");
     expect(ed.lfText).toBe(`${TABLE}\n\nok`);
-    expect(findTables(ed.view.state)[0].text).toBe(TABLE);
+    expect(block(ed).text).toBe(TABLE);
   });
 
   it("tableau sélectionné : une lettre tapée est ignorée ; Entrée sous lui reste possible", () => {
@@ -324,7 +353,7 @@ describe("bloc atomique", () => {
 });
 
 describe("liens dans les cellules", () => {
-  const LINKS = "| l |\n|---|\n| [[Wiki]] [doc](Page.md) [web](https://exemple.org) |\n";
+  const LINKS = wide("| l |\n|---|\n| [[Wiki]] [doc](Page.md) [web](https://exemple.org) |\n");
   const down = (el: Element, init: MouseEventInit = {}) => {
     const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, ...init });
     el.dispatchEvent(ev);
@@ -370,7 +399,7 @@ describe("suivi du document", () => {
 
   it("deux éditeurs montés en même temps : chacun son tableau, sélections indépendantes", () => {
     const a = make(DOC);
-    const b = make(`Autre\n\n| x | y | z |\n|---|---|---|\n`);
+    const b = make(`Autre\n\n${wide("| x | y | z |\n|---|---|---|")}\n`);
     expect(cells(a, "th")).toEqual(["a", "b"]);
     expect(cells(b, "th")).toEqual(["x", "y", "z"]);
     const ta = block(a);
@@ -394,15 +423,22 @@ describe("suivi du document", () => {
 });
 
 describe("tableau tapé en mode riche", () => {
+  /** Frappe d'un bloc de texte en une transaction (un tableau large tapé caractère par caractère serait long). */
+  const typeAll = (ed: MarkdownEditor, text: string) => {
+    const r = sel(ed);
+    ed.view.dispatch({ changes: { from: r.from, to: r.to, insert: text }, selection: { anchor: r.from + text.length }, userEvent: "input.type" });
+    tree(ed);
+  };
+
   it("reste du texte tant que le curseur y est (rangées comprises), rendu dès qu'il en sort", () => {
     const ed = make("");
-    type(ed, "| a | b |\n|---|---|\n| 1 | 2 |");
-    expect(ed.lfText).toBe("| a | b |\n|---|---|\n| 1 | 2 |");
+    typeAll(ed, TABLE);
+    expect(ed.lfText).toBe(TABLE);
     expect(tables(ed)).toHaveLength(0); // en cours de frappe
     type(ed, "\n");
     expect(tables(ed)).toHaveLength(0); // ligne vide juste dessous : toujours en cours
     type(ed, "| 3 | 4 |\n\nFin");
-    expect(ed.lfText).toBe("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nFin");
+    expect(ed.lfText).toBe(`${TABLE}\n| 3 | 4 |\n\nFin`);
     expect(tables(ed)).toHaveLength(1);
     expect(cells(ed, "tbody td")).toEqual(["1", "2", "3", "4"]);
   });
@@ -410,7 +446,7 @@ describe("tableau tapé en mode riche", () => {
   it("curseur déplacé hors du tableau tapé : rendu", () => {
     const ed = make("Intro\n\n");
     ed.view.dispatch({ selection: { anchor: 7 } });
-    type(ed, "| a |\n|---|");
+    typeAll(ed, wide("| a |\n|---|"));
     expect(tables(ed)).toHaveLength(0);
     ed.view.dispatch({ selection: { anchor: 0 } });
     expect(tables(ed)).toHaveLength(1);
@@ -419,7 +455,7 @@ describe("tableau tapé en mode riche", () => {
 
 describe("garde (fonction pure)", () => {
   const doc = st(DOC).doc;
-  const t = findTables(st(DOC))[0];
+  const t = findTables(st(DOC), [], "fallback")[0];
 
   it("ligne vide sous le tableau : texte tapé ⇒ ligne vide ajoutée ; suppression qui y remonterait du texte ⇒ sélection", () => {
     expect(guardEdit([t], t.to + 1, t.to + 1, "x", doc)).toMatchObject({ kind: "insert", newline: "before", insert: "\nx" });
@@ -502,15 +538,17 @@ describe("relecture : déplacement de ligne, composition, coût, curseur, collag
     expect(mm.lfText).toBe("```mermaid\npie\n```\nô");
   });
 
-  it("coût borné : trop de colonnes ⇒ texte ; rangées coupées à la largeur de l'en-tête avant l'analyse", () => {
-    const n = 300;
-    expect(MAX_TABLE_COLUMNS).toBeLessThan(n);
+  it("coût borné : au-delà des plafonds du widget ⇒ texte ; rangées coupées à la largeur de l'en-tête avant l'analyse", () => {
+    const n = MAX_WIDGET_COLUMNS + 100;
     const t0 = performance.now();
-    const wide = make(`|${" c |".repeat(n)}\n|${"---|".repeat(n)}\n|${" **x** |".repeat(n)}\n`);
-    expect(tables(wide)).toHaveLength(0); // reste du texte
-    const long = make(`| a | b |\n|---|---|\n${`|${" **x** |".repeat(5000)}\n`.repeat(3)}`);
-    expect(cells(long, "tbody td")).toEqual(["x", "x", "x", "x", "x", "x"]);
-    expect(performance.now() - t0).toBeLessThan(4000);
+    const huge = make(`|${" c |".repeat(n)}\n|${"---|".repeat(n)}\n|${" **x** |".repeat(n)}\n`);
+    expect(tables(huge)).toHaveLength(0); // reste du texte
+    expect(huge.view.dom.querySelector(".cm-md-trow")).toBeNull(); // ni grille
+    const long = make(`${wide("| a | b |\n|---|---|")}\n${`|${" **x** |".repeat(5000)}\n`.repeat(3)}`);
+    const tds = [...long.view.dom.querySelectorAll(".cm-md-table tbody td")];
+    expect(tds).toHaveLength(3 * (2 + FILL)); // coupées à la largeur de l'en-tête
+    expect(tds[0].querySelector("strong")?.textContent).toBe("x");
+    expect(performance.now() - t0).toBeLessThan(6000);
   });
 
   it("passage du mode Markdown au mode riche, curseur dans le tableau : ramené au bord ; la frappe n'est pas refusée", () => {

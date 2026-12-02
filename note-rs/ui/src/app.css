@@ -514,6 +514,54 @@ html[data-motion="off"] *::after {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* Tableaux MODIFIABLES (texte habillé en grille, voir table/grid.ts) : même
+   style « lignes horizontales seules ». Chaque ligne de rangée est une grille ;
+   ses éléments sont les cellules (`.cm-md-tcell`, une marque par cellule qui
+   contient aussi ses `|` cachés). Tout autre enfant direct (tampon de widget
+   `img.cm-widgetBuffer`, nœud ajouté par CodeMirror) est sorti du flux de la
+   grille, sinon il prendrait une colonne. */
+.cm-mode-rich .cm-line.cm-md-trow {
+  display: grid;
+  align-items: start;
+  padding: 0 !important;
+  font-size: 0.94em;
+  line-height: 1.45;
+}
+.cm-mode-rich .cm-md-trow > :not(.cm-md-tcell) {
+  position: absolute;
+}
+.cm-mode-rich .cm-md-tcell {
+  display: block;
+  min-width: 0;
+  min-height: 1.45em;
+  padding: 6px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cm-mode-rich .cm-md-thead {
+  color: var(--text);
+  font-weight: 600;
+}
+.cm-mode-rich .cm-line.cm-md-tdelim {
+  height: 0;
+  padding: 0 !important;
+  overflow: hidden;
+  font-size: 0;
+  line-height: 0;
+  border-top: 2px solid var(--muted);
+}
+.cm-mode-rich .cm-md-tbody:not(.cm-md-tfirst) {
+  border-top: 1px solid var(--tile-hover);
+}
+.cm-mode-rich .cm-md-tcell-center {
+  text-align: center;
+}
+.cm-mode-rich .cm-md-tcell-right {
+  text-align: right;
+}
+.cm-mode-rich .cm-md-br {
+  display: inline;
+}
 .cm-mode-markdown .cm-wl,
 .cm-mode-markdown .cm-link {
   color: var(--accent);

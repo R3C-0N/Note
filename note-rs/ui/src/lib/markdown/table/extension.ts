@@ -1,5 +1,9 @@
-// Tableaux Markdown en mode « Richtext » : chaque tableau GFM de premier niveau
-// est remplacé par un vrai `<table>` NON MODIFIABLE (widget de bloc, donc
+// Tableaux Markdown en mode « Richtext ».
+// - Tableaux de premier niveau dans les plafonds (`tableKind` = `editable`) :
+//   MODIFIABLES, texte habillé en grille (`grid.ts`), cellules gardées
+//   (`guard.ts`). Ni widget, ni bloc atomique, ni `renderedBlocks`.
+// - Au-delà des plafonds (`fallback`) : ce module. Le tableau est remplacé
+//   par un vrai `<table>` NON MODIFIABLE (widget de bloc, donc
 // fourni par un StateField : un ViewPlugin ne peut pas remplacer des sauts de
 // ligne). Bloc atomique, comme une image ou un diagramme Mermaid : un clic le
 // sélectionne, Retour arrière / Suppr le sélectionnent puis le suppriment, une
@@ -16,6 +20,8 @@ import { StateField } from "@codemirror/state";
 import { type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
 import { atomicBlocks, blockDecorations, renderedBlocks, touchesBlock } from "../atomicBlocks";
 import { type Cell, type InlineNode, type TableBlock, type TableModel, findTables, tableAt } from "./blocks";
+import { tableGrid } from "./grid";
+import { tableGuard } from "./guard";
 
 // ----------------------------------------------------------------- widget
 
@@ -204,10 +210,10 @@ function typingAfter(tr: Transaction, all: readonly TableBlock[], prev: number |
 }
 
 export const tableField = StateField.define<TableState>({
-  create: (state) => build(state, findTables(state), null),
+  create: (state) => build(state, findTables(state, [], "fallback"), null),
   update(value, tr) {
     const reparse = tr.docChanged || syntaxTree(tr.startState) !== syntaxTree(tr.state);
-    const all = reparse ? findTables(tr.state, value.all) : value.all;
+    const all = reparse ? findTables(tr.state, value.all, "fallback") : value.all;
     const typing = tr.docChanged || tr.selection || value.typing !== null ? typingAfter(tr, all, value.typing) : null;
     if (reparse || typing !== value.typing) return build(tr.state, all, typing);
     if (tr.selection) {
@@ -226,7 +232,10 @@ export const tableField = StateField.define<TableState>({
   ],
 });
 
-/** Extension du mode riche : tableaux affichés, non modifiables. */
+/**
+ * Extension du mode riche : tableaux modifiables (grille + garde) et tableaux
+ * de repli (widget en lecture seule, bloc atomique).
+ */
 export function tableRich(): Extension {
-  return [tableField, atomicBlocks];
+  return [tableField, atomicBlocks, tableGrid, tableGuard];
 }

@@ -4,14 +4,14 @@
 //   extension (livePreview n'y pose ni style, ni marques cachées, ni préfixes) ;
 // - `guardEdit` / `atomicBlockGuard` : une modification de l'utilisateur ne
 //   casse jamais un bloc affiché (ses lignes sont invisibles), y compris un
-//   déplacement de ligne (Alt+↑/↓) ;
+//   déplacement de ligne (Alt+↑/↓) ou de texte à la souris (`move.drop`) ;
 // - `snapOutOfBlocks` : jamais de curseur À L'INTÉRIEUR d'un bloc affiché ;
 // - `ComposeGap` : une composition IME / touche morte contre un bloc ne s'y
 //   colle pas ;
 // - `blockDecorations` / `touchesBlock` : décorations et règle de recalcul.
 // `atomicBlocks` réunit garde, curseur et composition (une seule instance,
 // dédoublonnée par CodeMirror, quelle que soit l'extension qui l'ajoute).
-import { type ChangeDesc, type ChangeSpec, EditorSelection, EditorState, type Extension, Facet, type SelectionRange, type StateEffect, type Text, type TransactionSpec } from "@codemirror/state";
+import { type ChangeDesc, type ChangeSet, type ChangeSpec, EditorSelection, EditorState, type Extension, Facet, type SelectionRange, type StateEffect, type Text, type TransactionSpec } from "@codemirror/state";
 import { Decoration, type DecorationSet, type EditorView, ViewPlugin, type ViewUpdate, type WidgetType } from "@codemirror/view";
 
 export interface AtomicBlock {
@@ -167,6 +167,22 @@ function guardMove(state: EditorState, changes: ChangeDesc, effects: readonly St
 }
 
 /**
+ * Texte déplacé à la souris (`move.drop` : suppression à la source, insertion à
+ * la cible) : refusé en entier si l'un de ses changements toucherait un bloc
+ * affiché (`guardEdit` autre que `ok`) ; corriger une moitié seulement
+ * dupliquerait ou perdrait du texte. `null` : accepté.
+ */
+function guardDrop(state: EditorState, changes: ChangeSet, effects: readonly StateEffect<unknown>[]): TransactionSpec | null {
+  const blocks = state.facet(renderedBlocks);
+  if (!blocks.length) return null;
+  let hit = false;
+  changes.iterChanges((fromA, toA, _fB, _tB, ins) => {
+    if (!hit && guardEdit(blocks, fromA, toA, ins.toString(), state.doc).kind !== "ok") hit = true;
+  });
+  return hit ? { effects } : null;
+}
+
+/**
  * Garde commune des blocs affichés (`renderedBlocks`), quel que soit le nombre
  * de changements (multi-curseurs, « Remplacer tout ») : chaque changement est
  * contrôlé (`guardEdit`). La transaction d'origine est gardée telle quelle
@@ -178,6 +194,7 @@ function guardMove(state: EditorState, changes: ChangeDesc, effects: readonly St
  */
 export const atomicBlockGuard = EditorState.transactionFilter.of((tr): TransactionSpec | readonly TransactionSpec[] => {
   if (tr.docChanged && tr.isUserEvent("move.line")) return guardMove(tr.startState, tr.changes, tr.effects) ?? tr;
+  if (tr.docChanged && tr.isUserEvent("move.drop")) return guardDrop(tr.startState, tr.changes, tr.effects) ?? tr;
   if (!tr.docChanged || !(tr.isUserEvent("input") || tr.isUserEvent("delete"))) return tr;
   if (tr.isUserEvent("input.mermaid") || tr.isUserEvent("input.type.compose")) return tr;
   const blocks = tr.startState.facet(renderedBlocks);
