@@ -59,9 +59,25 @@ export const Highlight: MarkdownConfig = {
   ],
 };
 
-/** Cible d'un lien wiki brut : `[[Titre#ancre|alias]]` → { target: "Titre", label: "alias" }. */
+/**
+ * Séparateur d'alias d'un lien wiki brut (`[[Cible|alias]]`) : position du
+ * premier `|` (-1 : aucun) et fin de la cible. Dans une cellule de tableau, le
+ * `|` est échappé (`[[Cible\|alias]]`, sinon il couperait la cellule) : la
+ * barre oblique qui l'échappe ne fait pas partie de la cible.
+ */
+export function wikiBar(raw: string): { bar: number; targetEnd: number } {
+  const bar = raw.indexOf("|");
+  let n = 0;
+  for (let i = bar - 1; i >= 0 && raw[i] === "\\"; i--) n++;
+  return { bar, targetEnd: bar >= 0 && n % 2 === 1 ? bar - 1 : bar };
+}
+
+/** Lien wiki brut sans l'échappement de son `|` (forme écrite dans une cellule) : `[[Cible\|alias]]` → `[[Cible|alias]]`. */
+export const unescapeWiki = (raw: string) => raw.replace(/\\\|/g, "|");
+
+/** Cible d'un lien wiki brut : `[[Titre#ancre|alias]]` → { target: "Titre", label: "alias" } (`\|` de cellule compris). */
 export function parseWiki(raw: string): { target: string; label: string } {
-  const inner = raw.replace(/^\[\[/, "").replace(/\]\]$/, "");
+  const inner = unescapeWiki(raw).replace(/^\[\[/, "").replace(/\]\]$/, "");
   const bar = inner.indexOf("|");
   const target = (bar >= 0 ? inner.slice(0, bar) : inner).trim();
   const label = bar >= 0 ? inner.slice(bar + 1).trim() : target.replace(/#.*$/, "");

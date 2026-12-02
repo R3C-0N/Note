@@ -78,6 +78,8 @@
   // bouton déclencheur sert seulement de point d'entrée (son nom commence par le texte
   // visible, WCAG 2.5.3).
   const current = $derived(blockEntry(block));
+  /** Sélection dans un tableau : type de bloc et listes sans effet, sélecteur désactivé (sans liste). */
+  const locked = $derived(block === "table");
   /** Types de bloc, puis « Diagramme » s'il est branché (pas un type : jamais `on`). */
   const entries = $derived(onDiagram ? BLOCK_MENU : BLOCKS);
   let blkBtn = $state<HTMLButtonElement | null>(null);
@@ -185,14 +187,17 @@
   <span class="morewrap">
     <span class="more" bind:this={more}>
       <span class="sep" aria-hidden="true"></span>
-      <span class="blk" role="group" aria-label="Type de bloc" onpointerenter={placeMenu} onfocusin={placeMenu} data-testid="pill-block">
+      <span class="blk" class:locked role="group" aria-label="Type de bloc" onpointerenter={placeMenu} onfocusin={placeMenu} data-testid="pill-block">
         <button
           type="button"
           class="pb bt"
           aria-label="{current.short} — Type de bloc : {current.label}"
+          disabled={locked}
+          title={locked ? "Le type de bloc ne change pas dans un tableau" : undefined}
           bind:this={blkBtn}
           data-testid="pill-block-button"
         >{current.short}<span class="caret" aria-hidden="true">▾</span></button>
+        {#if !locked}
         <span class="menu" class:down={menuDown} style:left="{menuX}px" data-testid="pill-block-menu">
           <span class="card" class:capped={menuMax !== null} bind:this={card} style:--menu-max={menuMax === null ? null : `${menuMax}px`}>
             {#each entries as b, i (b.v)}
@@ -220,9 +225,10 @@
             {/each}
           </span>
         </span>
+        {/if}
       </span>
-      <button type="button" class="pb" aria-label="Liste à puces" onclick={() => onLine("bullet")}><Svg name="bullets" size={16} color="var(--pill-text)" /></button>
-      <button type="button" class="pb" aria-label="Liste de tâches" onclick={() => onLine("task")}><Svg name="checklist" size={16} color="var(--pill-text)" /></button>
+      <button type="button" class="pb" aria-label="Liste à puces" disabled={locked} onclick={() => onLine("bullet")}><Svg name="bullets" size={16} color="var(--pill-text)" /></button>
+      <button type="button" class="pb" aria-label="Liste de tâches" disabled={locked} onclick={() => onLine("task")}><Svg name="checklist" size={16} color="var(--pill-text)" /></button>
       <button type="button" class="pb" class:on={active.code} aria-label="Code" style="font-family: var(--mono); font-size: 12px" onclick={() => onInline("code")}>&lt;/&gt;</button>
       <button type="button" class="pb" aria-label="Commenter" onclick={onComment} data-testid="pill-comment"><Svg name="comment" size={15} color="var(--pill-text)" /></button>
       <span class="sep" aria-hidden="true"></span>
@@ -304,6 +310,16 @@
   .pb.on {
     background: var(--pill-text);
     color: var(--pill);
+  }
+  /* Dans un tableau : type de bloc et listes désactivés. */
+  .pb:disabled {
+    cursor: default;
+    opacity: 0.4;
+  }
+  .pb:disabled:hover,
+  .blk.locked:hover .bt,
+  .blk.locked:focus-within .bt {
+    background: none;
   }
   .sw {
     width: 14px;

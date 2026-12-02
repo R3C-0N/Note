@@ -696,3 +696,33 @@ describe("FormatToolbar : entrée « Diagramme »", () => {
     expect(q('[data-testid="block-menu"]')!.querySelectorAll('[role="option"]')).toHaveLength(6);
   });
 });
+
+describe("FormatToolbar : sélection dans un tableau (lot 6)", () => {
+  it("menu de style désactivé (libellé « Tableau »), outils de bloc désactivés, mise en forme en ligne active", async () => {
+    const { q, props, spies } = setup({ cursor: state({ block: "table" }) });
+    const sel = q<HTMLButtonElement>('[data-testid="block-select"]')!;
+    expect(sel.textContent).toBe("Tableau");
+    expect(sel.disabled).toBe(true);
+    click(sel);
+    await tickAsync();
+    expect(q('[data-testid="block-menu"]')).toBeNull();
+    for (const id of ["quote", "bullet", "ordered", "task", "rule"]) expect(q<HTMLButtonElement>(`[data-tool="${id}"]`)?.disabled, id).toBe(true);
+    for (const id of ["bold", "italic", "underline", "strike", "link", "highlight", "code"]) expect(q<HTMLButtonElement>(`[data-tool="${id}"]`)?.disabled, id).toBe(false);
+    click(q('[data-tool="bold"]')!);
+    expect(spies.onFormat).toHaveBeenCalledWith("bold");
+    // Un seul contrôle actif porte le tabindex 0 (la barre reste atteignable au Tab).
+    await tickAsync();
+    const tabbable = [...document.querySelectorAll<HTMLButtonElement>("[data-tb]")].filter((b) => b.tabIndex === 0);
+    expect(tabbable.length).toBe(1);
+    expect(tabbable[0].disabled).toBe(false);
+    // Sortie du tableau : tout redevient actif.
+    props.cursor = state({ block: "paragraph" });
+    flushSync();
+    await tickAsync();
+    expect(sel.disabled).toBe(false);
+    expect(sel.textContent).toBe("Paragraphe");
+    expect(q<HTMLButtonElement>('[data-tool="quote"]')!.disabled).toBe(false);
+    // Le tabindex 0 revient au menu de style (point d'entrée habituel de la barre).
+    expect([...document.querySelectorAll<HTMLButtonElement>("[data-tb]")].filter((b) => b.tabIndex === 0)).toEqual([sel]);
+  });
+});

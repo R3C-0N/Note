@@ -45,7 +45,7 @@
   import { EditorView } from "@codemirror/view";
   import type { BlockKind, CursorState } from "../lib/markdown/editor";
   import type { InlineFormat, LineFormat } from "../lib/markdown/format";
-  import { BLOCKS, BLOCK_MENU, type MenuEntry } from "../lib/markdown/blocks";
+  import { BLOCKS, BLOCK_MENU, type MenuEntry, blockEntry } from "../lib/markdown/blocks";
 
   let {
     cursor,
@@ -77,7 +77,9 @@
   const block = $derived(cursor?.block ?? "paragraph");
   /** Types de bloc, puis « Diagramme » s'il est branché (pas un type : jamais sélectionné). */
   const entries = $derived(onDiagram ? BLOCK_MENU : BLOCKS);
-  const blockLabel = $derived(BLOCKS.find((b) => b.v === block)?.label ?? BLOCKS[0].label);
+  const blockLabel = $derived(blockEntry(block).label);
+  /** Sélection dans un tableau : menu de style et outils de bloc (citation, listes, séparateur) désactivés. */
+  const inTable = $derived(block === "table");
   const list = $derived(cursor?.list ?? null);
   const color = $derived(cursor?.color ?? null);
   const sameColor = (a: string | null, b: string) => a !== null && a.toLowerCase() === b.toLowerCase();
@@ -91,6 +93,8 @@
     style?: string;
     pressed?: () => boolean;
     run: () => void;
+    /** Outil de type de bloc : désactivé dans un tableau. */
+    block?: boolean;
   };
   const TOOLS: Tool[] = [
     { id: "bold", group: 0, label: "Gras (Ctrl+B)", style: "font-weight: 700", pressed: () => on("bold"), run: () => onFormat("bold") },
@@ -100,12 +104,12 @@
     { id: "link", group: 1, label: "Lien", pressed: () => on("link") || on("wikilink"), run: () => onLink() },
     { id: "highlight", group: 1, label: "Surligner", pressed: () => on("highlight"), run: () => onFormat("highlight") },
     { id: "color", group: 1, label: "Couleur du texte", run: () => {} }, // ouvre la palette (cas à part)
-    { id: "bullet", group: 2, label: "Liste à puces", pressed: () => list === "bullet", run: () => onLine("bullet") },
-    { id: "ordered", group: 2, label: "Liste numérotée", pressed: () => list === "ordered", run: () => onLine("ordered") },
-    { id: "task", group: 2, label: "Liste de tâches", pressed: () => list === "task", run: () => onLine("task") },
-    { id: "quote", group: 3, label: "Citation", style: "font-size: 18px; font-weight: 700", pressed: () => block === "quote", run: () => onBlock(block === "quote" ? "paragraph" : "quote") },
+    { id: "bullet", block: true, group: 2, label: "Liste à puces", pressed: () => list === "bullet", run: () => onLine("bullet") },
+    { id: "ordered", block: true, group: 2, label: "Liste numérotée", pressed: () => list === "ordered", run: () => onLine("ordered") },
+    { id: "task", block: true, group: 2, label: "Liste de tâches", pressed: () => list === "task", run: () => onLine("task") },
+    { id: "quote", block: true, group: 3, label: "Citation", style: "font-size: 18px; font-weight: 700", pressed: () => block === "quote", run: () => onBlock(block === "quote" ? "paragraph" : "quote") },
     { id: "code", group: 3, label: "Code", style: "font-family: var(--mono); font-size: 12px", pressed: () => on("code"), run: () => onFormat("code") },
-    { id: "rule", group: 3, label: "Séparateur", run: () => onRule() },
+    { id: "rule", block: true, group: 3, label: "Séparateur", run: () => onRule() },
   ];
   /** Un séparateur précède l'outil `i` (premier outil, ou changement de groupe). */
   const sepBefore = (i: number) => i === 0 || TOOLS[i - 1].group !== TOOLS[i].group;
@@ -203,6 +207,21 @@
       if (inBar && !root?.contains(document.activeElement)) focusEditor();
     });
   }
+  // Entrée dans un tableau (menu de style et outils de bloc désactivés) ou sortie :
+  // un seul contrôle ACTIF porte le tabindex 0 (roving), la barre reste atteignable.
+  // En sortie, le tabindex revient au menu de style (point d'entrée habituel), sauf
+  // si le focus est déjà dans la barre (il reste sur le contrôle courant).
+  $effect(() => {
+    const locked = inTable;
+    void tick().then(() => {
+      if (!root) return;
+      const all = [...root.querySelectorAll<HTMLElement>("[data-tb]")];
+      const enabled = items();
+      const back = !locked && menuBtn && enabled.includes(menuBtn) && !root.contains(document.activeElement) ? menuBtn : null;
+      const cur = back ?? enabled.find((el) => el.tabIndex === 0) ?? enabled[0];
+      if (cur) for (const el of all) el.tabIndex = el === cur ? 0 : -1;
+    });
+  });
   $effect(() => {
     if (!root || !menuWrap || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => fit());
@@ -280,7 +299,7 @@
 
   /** Roving tabindex : un seul contrôle de la barre dans l'ordre de tabulation. */
   function items(): HTMLElement[] {
-    return root ? [...root.querySelectorAll<HTMLElement>("[data-tb]")] : [];
+    return root ? [...root.querySelectorAll<HTMLElement>("[data-tb]:not(:disabled)")] : [];
   }
   function onKey(e: KeyboardEvent) {
     if (e.key === "Escape") {
@@ -308,7 +327,7 @@
 
   // --- Menu de style ---
   async function openMenu() {
-    if (off) return;
+    if (off || inTable) return;
     palette = false;
     more = false;
     active = Math.max(0, BLOCKS.findIndex((b) => b.v === block));
@@ -414,7 +433,7 @@
 
   // --- Menu « … » (outils repliés) ---
   function moreItems(): HTMLElement[] {
-    return moreEl ? [...moreEl.querySelectorAll<HTMLElement>('[role^="menuitem"]')] : [];
+    return moreEl ? [...moreEl.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)')] : [];
   }
   async function toggleMore(e: MouseEvent) {
     if (more) {
@@ -561,7 +580,8 @@
       class="tbsel"
       data-tb
       tabindex="0"
-      disabled={off}
+      disabled={off || inTable}
+      title={inTable && !off ? "Le style ne change pas dans un tableau" : undefined}
       bind:this={menuBtn}
       aria-haspopup="listbox"
       aria-expanded={menu}
@@ -628,7 +648,7 @@
         </span>
       {:else}
         {@const p = t.pressed?.()}
-        <button type="button" class="tb" data-tb data-tool={t.id} tabindex="-1" disabled={off} class:on={p} aria-pressed={p} aria-label={t.label} title={t.label} style={t.style} onmousedown={keep} onclick={t.run}>{@render glyph(t.id)}</button>
+        <button type="button" class="tb" data-tb data-tool={t.id} tabindex="-1" disabled={off || (inTable && t.block)} class:on={p} aria-pressed={p} aria-label={t.label} title={t.label} style={t.style} onmousedown={keep} onclick={t.run}>{@render glyph(t.id)}</button>
       {/if}
     {/if}
   {/each}
@@ -664,11 +684,11 @@
                   <span class="mico" aria-hidden="true">{@render glyph(t.id)}</span>{t.label}
                 </button>
               {:else if t.pressed}
-                <button type="button" class="mi" role="menuitemcheckbox" tabindex="-1" aria-checked={t.pressed()} onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
+                <button type="button" class="mi" role="menuitemcheckbox" tabindex="-1" aria-checked={t.pressed()} disabled={inTable && t.block} onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
                   <span class="mico" aria-hidden="true" style={t.style}>{@render glyph(t.id)}</span>{plain(t.label)}
                 </button>
               {:else}
-                <button type="button" class="mi" role="menuitem" tabindex="-1" onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
+                <button type="button" class="mi" role="menuitem" tabindex="-1" disabled={inTable && t.block} onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
                   <span class="mico" aria-hidden="true" style={t.style}>{@render glyph(t.id)}</span>{plain(t.label)}
                 </button>
               {/if}
@@ -757,6 +777,11 @@
   .mi:hover,
   .mi:focus-visible {
     background: var(--hover);
+  }
+  .mi:disabled {
+    cursor: default;
+    opacity: 0.4;
+    background: none;
   }
   .mi:focus-visible {
     outline: 2px solid var(--accent);

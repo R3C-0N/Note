@@ -5,6 +5,7 @@
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState, Line } from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
+import { wikiBar } from "./syntax";
 
 export type InlineFormat = "bold" | "italic" | "strike" | "highlight" | "code" | "wikilink" | "underline";
 /** Type d'un élément en ligne reconnu : format, lien Markdown ou couleur (`<span style="color:…">`). */
@@ -175,7 +176,7 @@ function scanInline(state: EditorState, a: number, b: number, extra: Tag[]): Inl
       }
       if (name === "WikiLink") {
         const raw = doc.sliceString(node.from, node.to);
-        const bar = raw.indexOf("|");
+        const { bar, targetEnd } = wikiBar(raw); // `\|` dans une cellule : le `\` est dans la marque cachée
         const openTo = bar > 2 && bar < raw.length - 3 ? node.from + bar + 1 : node.from + 2;
         out.push({
           kind: "wikilink",
@@ -183,7 +184,7 @@ function scanInline(state: EditorState, a: number, b: number, extra: Tag[]): Inl
           to: node.to,
           open: [node.from, openTo],
           close: [node.to - 2, node.to],
-          href: raw.slice(2, bar > 2 ? bar : raw.length - 2),
+          href: raw.slice(2, bar > 2 ? targetEnd : raw.length - 2),
         });
         return false;
       }

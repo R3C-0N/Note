@@ -6,6 +6,7 @@ import { type ChangeSet, EditorSelection, type EditorState, Facet, type Selectio
 import type { SyntaxNode } from "@lezer/common";
 import { COLOR_CLOSE, COLOR_RE, type InlineEl, type InlineFormat, WRAP, colorOpen, elementAround, fencedCodeAt, inlineElements, linePrefix } from "./inline";
 import { pendingAt, pendingField, setPending, toggleAtCursor } from "./richEdit";
+import { inTable, tableLines, tableSelection, trimInCell } from "./table/selection";
 
 export type { InlineFormat } from "./inline";
 export type LineFormat = "h1" | "h2" | "h3" | "bullet" | "task" | "quote" | "ordered";
@@ -41,8 +42,15 @@ export function toggleInline(state: EditorState, fmt: InlineFormat): Transaction
   if (state.selection.ranges.length === 1 && state.selection.main.empty && state.field(pendingField, false) !== undefined) {
     return toggleAtCursor(state, fmt, open, close);
   }
-  return state.changeByRange((r) => {
-    if (spansBlocks(state, r.from, r.to)) {
+  return state.changeByRange((sel) => {
+    // Tableau modifiable (mode riche) : dans une seule cellule, sans ses espaces
+    // de bord ; sur plusieurs cellules du même tableau : rien ; tableau et texte
+    // (plusieurs lignes) : lignes du tableau exclues (`contentSegments`).
+    const ts = sel.empty ? null : tableSelection(state, sel.from, sel.to);
+    const cell = ts?.kind === "cell" ? trimInCell(state, sel.from, sel.to) : null;
+    if (ts && (ts.kind === "table" || (ts.kind === "cell" && !cell))) return { range: sel };
+    const r = cell ? EditorSelection.range(cell[0], cell[1]) : sel;
+    if (!cell && spansBlocks(state, r.from, r.to)) {
       // Plusieurs lignes ou préfixe de bloc sélectionné : une paire de marques par ligne, après le préfixe.
       const segs = contentSegments(state, r.from, r.to);
       // Marques autour du segment ou en bord du segment (sélection qui les englobe,
@@ -185,7 +193,11 @@ function isTextLine(state: EditorState, n: number, pos: number): boolean {
 
 /** Applique (ou retire s'il est déjà là) un préfixe de ligne à toutes les lignes sélectionnées. */
 export function toggleLine(state: EditorState, fmt: LineFormat): TransactionSpec {
-  const nums = selectedLines(state);
+  // Lignes d'un tableau modifiable : jamais de préfixe de liste (structure gardée).
+  const lines = selectedLines(state);
+  const inTables = tableLines(state, state.doc.line(lines[0]).from, state.doc.line(lines[lines.length - 1]).to);
+  const nums = lines.filter((n) => !inTables.has(n));
+  if (!nums.length) return {};
   const all = nums.every((n) => LINE_MATCH[fmt].test(state.doc.line(n).text));
   const changes = nums.map((n, i) => {
     const line = state.doc.line(n);
@@ -205,8 +217,12 @@ function matchPrefix(text: string): string | null {
 
 // ------------------------------------------------- API de la barre d'outils
 
-/** Type du bloc courant (liste déroulante « Paragraphe / Titre 1… »). Titres 4 à 6 : rapportés `h3`. */
-export type BlockKind = "paragraph" | "h1" | "h2" | "h3" | "quote" | "code";
+/**
+ * Type du bloc courant (liste déroulante « Paragraphe / Titre 1… »). Titres 4 à
+ * 6 : rapportés `h3`. `table` : dans un tableau modifiable (mode riche), où le
+ * type de bloc ne change pas (sélecteurs désactivés, `setBlock` sans effet).
+ */
+export type BlockKind = "paragraph" | "h1" | "h2" | "h3" | "quote" | "code" | "table";
 export type ListKind = "bullet" | "ordered" | "task";
 /** Formats en ligne signalés actifs au curseur (`link` : lien Markdown `[…](…)`). */
 export type InlineMark = InlineFormat | "link";
@@ -231,6 +247,7 @@ function inCode(state: EditorState, pos: number): boolean {
 
 /** Type du bloc de la ligne qui contient `pos` (défaut : le curseur). */
 export function blockAt(state: EditorState, pos = state.selection.main.head): BlockKind {
+  if (inTable(state, pos, pos)) return "table";
   const line = state.doc.lineAt(pos);
   if (inCode(state, line.from) || inCode(state, Math.max(line.from, line.to - 1))) return "code";
   const setext = setextAt(state, linePrefix(state, line).end);
@@ -248,7 +265,7 @@ export function listAt(state: EditorState, pos = state.selection.main.head): Lis
   return segs.length ? (segs[segs.length - 1].kind as ListKind) : null;
 }
 
-const BLOCK_PREFIX: Record<Exclude<BlockKind, "code">, string> = { paragraph: "", h1: "# ", h2: "## ", h3: "### ", quote: "> " };
+const BLOCK_PREFIX: Record<Exclude<BlockKind, "code" | "table">, string> = { paragraph: "", h1: "# ", h2: "## ", h3: "### ", quote: "> " };
 
 /**
  * Donne le type `kind` aux blocs des lignes sélectionnées : remplace leur
@@ -258,7 +275,14 @@ const BLOCK_PREFIX: Record<Exclude<BlockKind, "code">, string> = { paragraph: ""
  */
 export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
   const doc = state.doc;
-  let nums = selectedLines(state);
+  // Tableau modifiable : sélection dedans ⇒ rien ; sélection plus large ⇒ ses
+  // lignes gardées telles quelles (un bloc de code l'engloberait : rien non plus).
+  if (kind === "table" || inTable(state)) return {};
+  const all = selectedLines(state);
+  const inTables = tableLines(state, doc.line(all[0]).from, doc.line(all[all.length - 1]).to);
+  if (inTables.size && kind === "code") return {};
+  let nums = all.filter((n) => !inTables.has(n));
+  if (!nums.length) return {};
   if (nums.length > 1) {
     const filled = nums.filter((n) => doc.line(n).text.trim() !== "");
     if (filled.length) nums = filled;
@@ -349,6 +373,9 @@ export function setBlock(state: EditorState, kind: BlockKind): TransactionSpec {
  */
 export function insertRule(state: EditorState): TransactionSpec {
   const doc = state.doc;
+  // Dans un tableau modifiable : sans effet (le séparateur couperait le tableau).
+  const end = state.selection.main.to;
+  if (inTable(state, end, end)) return {};
   const br = state.lineBreak;
   let line = doc.lineAt(state.selection.main.to);
   let close = "";
@@ -412,14 +439,31 @@ export function setColor(state: EditorState, color: string | null): TransactionS
     }
     return { effects: setPending.of({ pos: r.head, fmts: [...rest, { kind: "color", open: colorOpen(color), close: COLOR_CLOSE }] }) };
   }
-  // Plusieurs lignes ou préfixe sélectionné : une balise par ligne, après le préfixe.
-  const segs: Seg[] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
+  const segs = colorSegments(state, r);
+  if (!segs) return {};
   const res = htmlMark(state, r, "color", segs, color);
   if (!res || res.changes.empty) return {};
   return { changes: res.changes, selection: res.range };
 }
 
 type Seg = [number, number];
+
+/**
+ * Segments d'un format HTML (couleur, souligné) sur la sélection `r` non vide :
+ * dans une cellule de tableau, son contenu sélectionné sans espaces de bord ;
+ * plusieurs lignes ou préfixe sélectionné : une balise par ligne, après le
+ * préfixe (lignes de tableau exclues) ; sinon la sélection. `null` : rien à
+ * mettre en forme (plusieurs cellules d'un même tableau, espaces seuls).
+ */
+function colorSegments(state: EditorState, r: SelectionRange): Seg[] | null {
+  const ts = tableSelection(state, r.from, r.to);
+  if (ts.kind === "table") return null;
+  if (ts.kind === "cell") {
+    const c = trimInCell(state, r.from, r.to);
+    return c ? [c] : null;
+  }
+  return spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
+}
 /** Valeur d'un format HTML sur un caractère : clé (couleur normalisée, `u`), balises à écrire, couleur affichée. */
 type Val = { key: string; open: string; close: string; color?: string } | null;
 /**
@@ -605,8 +649,8 @@ function report(state: EditorState, steps: number) {
 
 /** Valeur commune à tout le texte de la sélection (`null` sinon) : même prédicat que `htmlMark`, pour la barre d'outils. */
 function htmlCovered(state: EditorState, r: SelectionRange, kind: "underline" | "color"): Val {
-  const segs: Seg[] = spansBlocks(state, r.from, r.to) ? contentSegments(state, r.from, r.to) : [[r.from, r.to]];
-  const z = htmlZone(state, r, kind, segs);
+  const segs = colorSegments(state, r);
+  const z = segs && htmlZone(state, r, kind, segs);
   if (z) report(state, z.steps);
   const text = z ? z.atoms.filter((x) => x.t === "x" && x.sel) : [];
   if (!text.length || !text.every((x) => x.cur && x.cur.key === text[0].cur!.key)) return null;
@@ -765,7 +809,26 @@ function computeMarks(state: EditorState): Marks {
 
 export function cursorState(state: EditorState): CursorState {
   const { marks, color } = activeMarks(state);
-  return { block: blockAt(state), list: listAt(state), marks, color, empty: state.selection.main.empty };
+  return { block: selectionBlock(state), list: listAt(state), marks, color, empty: state.selection.main.empty };
+}
+
+/**
+ * Type de bloc de la sélection : `table` si elle est entièrement dans un
+ * tableau modifiable ; à cheval sur un tableau et du texte : type du bloc de
+ * l'extrémité hors du tableau (le sélecteur reste actif, `setBlock` ignore les
+ * lignes du tableau).
+ */
+function selectionBlock(state: EditorState): BlockKind {
+  const r = state.selection.main;
+  if (r.empty) return blockAt(state);
+  const k = tableSelection(state, r.from, r.to).kind;
+  if (k === "cell" || k === "table") return "table";
+  if (k === "none") return blockAt(state);
+  for (const p of [r.head, r.anchor]) {
+    const b = blockAt(state, p);
+    if (b !== "table") return b;
+  }
+  return "paragraph";
 }
 
 /** Bascule la case `[ ]` ↔ `[x]` de la ligne de tâche qui contient `pos`. */

@@ -3,9 +3,11 @@
 // modifier l'adresse (ou la cible), d'ouvrir le lien ou de le retirer — la
 // syntaxe du lien restant cachée dans le texte.
 import { syntaxTree } from "@codemirror/language";
-import { type EditorState, Facet, StateEffect, StateField, type TransactionSpec } from "@codemirror/state";
+import { EditorSelection, type EditorState, Facet, StateEffect, StateField, type TransactionSpec } from "@codemirror/state";
 import { EditorView, type Tooltip, ViewPlugin, showTooltip } from "@codemirror/view";
 import { type InlineEl, inlineElements } from "./inline";
+import { unescapeWiki, wikiBar } from "./syntax";
+import { tableSelection, trimInCell } from "./table/selection";
 
 export interface LinkAt {
   kind: "link" | "wikilink";
@@ -44,9 +46,10 @@ function linkOf(state: EditorState, el: InlineEl): LinkAt | null {
   const label = doc.sliceString(el.open[1], el.close[0]);
   if (el.kind === "wikilink") {
     const raw = doc.sliceString(el.from, el.to);
-    const bar = raw.indexOf("|");
+    // Dans une cellule de tableau, le `|` est échappé (`[[Cible\|alias]]`) : la cible s'arrête avant le `\`.
+    const { bar, targetEnd } = wikiBar(raw);
     const alias = bar > 2 && bar < raw.length - 3;
-    const target = raw.slice(2, alias ? bar : raw.length - 2);
+    const target = raw.slice(2, alias ? targetEnd : raw.length - 2);
     return { kind: "wikilink", from: el.from, to: el.to, target, tFrom: el.from + 2, tTo: el.from + 2 + target.length, angle: false, label, alias };
   }
   let node = syntaxTree(state).resolve(el.from, 1);
@@ -78,9 +81,12 @@ export function setLinkTarget(state: EditorState, value: string, at?: number): T
   const v = value.trim();
   let insert: string;
   if (l.kind === "wikilink") {
-    const t = v.replace(/[[\]|\n]/g, "");
+    // Barres obliques finales retirées : elles échapperaient le `|` ou les `]]` qui suivent.
+    const t = v.replace(/[[\]|\n]/g, "").replace(/\\+$/, "");
     if (!t) return null;
-    insert = l.alias || t === l.target ? t : `${t}|${l.label}`;
+    // Alias ajouté dans une cellule de tableau : `|` échappé (sinon il couperait la cellule).
+    const bar = tableSelection(state, l.from, l.to).kind === "cell" ? "\\|" : "|";
+    insert = l.alias || t === l.target ? t : `${t}${bar}${l.label}`;
   } else {
     const clean = v.replace(/[<>\n]/g, "");
     insert = l.angle || /[\s()]/.test(clean) ? `<${clean}>` : clean;
@@ -106,7 +112,15 @@ export function unlink(state: EditorState): TransactionSpec | null {
  * sélectionné) ; la bulle s'ouvre, champ d'adresse prêt à la saisie.
  */
 export function insertLink(state: EditorState): TransactionSpec {
-  const r = state.selection.main;
+  let r = state.selection.main;
+  if (!r.empty) {
+    // Tableau modifiable : dans une cellule, sans ses espaces de bord ; sur
+    // plusieurs cellules, ou tableau et texte : rien (marques dans deux blocs).
+    const ts = tableSelection(state, r.from, r.to);
+    const cell = ts.kind === "cell" ? trimInCell(state, r.from, r.to) : null;
+    if (ts.kind === "table" || ts.kind === "mixed" || (ts.kind === "cell" && !cell)) return {};
+    if (cell) r = EditorSelection.range(cell[0], cell[1]);
+  }
   const text = r.empty ? "lien" : state.sliceDoc(r.from, r.to);
   if (r.empty) {
     return { changes: { from: r.from, insert: `[${text}]()` }, selection: { anchor: r.from + 1, head: r.from + 1 + text.length }, userEvent: "input.link" };
@@ -185,7 +199,7 @@ function bubble(l: LinkAt, focus: boolean): Tooltip {
         const cur = linkStartingAt(view.state, l.from);
         const opener = view.state.facet(linkOpener);
         if (!cur || !opener) return;
-        opener(cur.kind === "wikilink" ? view.state.sliceDoc(cur.from, cur.to) : view.state.sliceDoc(cur.tFrom, cur.tTo), cur.kind === "wikilink" ? "wiki" : "markdown");
+        opener(cur.kind === "wikilink" ? unescapeWiki(view.state.sliceDoc(cur.from, cur.to)) : view.state.sliceDoc(cur.tFrom, cur.tTo), cur.kind === "wikilink" ? "wiki" : "markdown");
       });
       remove.addEventListener("click", () => {
         const spec = unlink(view.state);

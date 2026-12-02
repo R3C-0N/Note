@@ -11,6 +11,7 @@ import { type EditorState, Facet, Prec, type Range, StateEffect, StateField, Ran
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
 import { fencedCodeAt, inlineElements, linePrefix } from "./inline";
 import { renderedBlocks } from "./atomicBlocks";
+import { unescapeWiki } from "./syntax";
 
 // ---------------------------------------------------------------- widgets
 const SVG = "http://www.w3.org/2000/svg";
@@ -328,7 +329,8 @@ export function buildRich(view: EditorView): RichBuild {
       if (el.kind === "link") {
         if (el.close[0] > el.from) out.push(mk("cm-link", { "data-href": el.href ?? "" }).range(el.from, el.close[0]));
       } else if (el.kind === "wikilink") {
-        const raw = doc.sliceString(el.from, el.to);
+        // `[[Cible\|alias]]` (cellule de tableau) : ouvert et affiché sans l'échappement.
+        const raw = unescapeWiki(doc.sliceString(el.from, el.to));
         out.push(mk("cm-wl", { "data-wiki": raw, title: raw.slice(2, -2) }).range(el.from, el.to));
       } else if (INLINE_CLASS[el.kind]) {
         out.push(mk(INLINE_CLASS[el.kind]).range(el.from, el.to));

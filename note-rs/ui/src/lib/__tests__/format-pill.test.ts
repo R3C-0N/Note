@@ -286,3 +286,24 @@ describe("FormatPill : entrée « Diagramme »", () => {
     expect(q('[data-testid="pill-block-menu"]')!.querySelectorAll("button")).toHaveLength(BLOCKS.length);
   });
 });
+
+describe("FormatPill : sélection dans un tableau (lot 6)", () => {
+  it("sélecteur de type de bloc désactivé, sans liste ; listes désactivées ; formats en ligne actifs", () => {
+    const { store, q, onLine } = setupBlock("table", false, undefined, vi.fn());
+    const btn = q<HTMLButtonElement>('[data-testid="pill-block-button"]')!;
+    expect(btn.disabled).toBe(true);
+    expect(btn.getAttribute("aria-label")).toContain("Tableau");
+    expect(q('[data-testid="pill-block-menu"]')).toBeNull();
+    expect(q('[data-testid="pill-block-diagram"]')).toBeNull();
+    const bullets = q<HTMLButtonElement>('[aria-label="Liste à puces"]')!;
+    expect(bullets.disabled).toBe(true);
+    bullets.click();
+    expect(onLine).not.toHaveBeenCalled();
+    expect(q<HTMLButtonElement>('[aria-label="Gras"]')!.disabled).toBe(false);
+    store.set("block", "paragraph");
+    flushSync();
+    expect(btn.disabled).toBe(false);
+    expect(q('[data-testid="pill-block-menu"]')).not.toBeNull();
+    expect(bullets.disabled).toBe(false);
+  });
+});

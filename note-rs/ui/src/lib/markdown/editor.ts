@@ -28,6 +28,7 @@ import { renderedBlocks, snapOutOfBlocks } from "./atomicBlocks";
 import { insertBlockSpec } from "./mermaid/blocks";
 import { mermaidRich, openGallery } from "./mermaid/extension";
 import { tableRich } from "./table/extension";
+import { inTable } from "./table/selection";
 import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
 import { type PastePlan, analyzePaste, hasPasteWork, snapshotClipboard } from "../editorPaste";
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
@@ -510,7 +511,9 @@ export class MarkdownEditor {
     if (this.view.state.readOnly) return false;
     // Focus d'abord : la bulle qui s'ouvre prend ensuite le focus (champ d'adresse).
     this.view.focus();
-    this.view.dispatch(insertLink(this.view.state));
+    const spec = insertLink(this.view.state);
+    if (!spec.changes) return true; // sélection sur plusieurs cellules d'un tableau : rien
+    this.view.dispatch(spec);
     this.view.dispatch({ effects: openLinkBubble.of(null) });
     return true;
   }
@@ -536,12 +539,19 @@ export class MarkdownEditor {
    * bloc vide (le mode riche affiche « Diagramme vide », ✎ pour l'écrire).
    */
   insertDiagram(code = ""): boolean {
+    if (this.inTable()) return false;
     return this.run(insertBlockSpec(this.view.state, code).spec);
+  }
+
+  /** Curseur dans un tableau modifiable : pas d'insertion de bloc (diagramme), voir `table/selection.ts`. */
+  private inTable(): boolean {
+    const head = this.view.state.selection.main.head;
+    return inTable(this.view.state, head, head);
   }
 
   /** Galerie de modèles de diagrammes : le modèle choisi est inséré au curseur. */
   diagramGallery(): boolean {
-    if (this.view.state.readOnly) return false;
+    if (this.view.state.readOnly || this.inTable()) return false;
     openGallery(this.view);
     return true;
   }

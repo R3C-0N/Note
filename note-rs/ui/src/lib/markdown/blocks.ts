@@ -35,7 +35,15 @@ export type MenuEntry = BlockEntry | DiagramEntry;
 /** Entrées des sélecteurs : les types de bloc, puis « Diagramme ». */
 export const BLOCK_MENU: readonly MenuEntry[] = [...BLOCKS, DIAGRAM];
 
+/**
+ * Type « Tableau » : rapporté par `cursorState` quand la sélection est dans un
+ * tableau modifiable. Pas une entrée des menus (le type d'un tableau ne change
+ * pas) : seulement le libellé des sélecteurs, alors désactivés.
+ */
+export const TABLE_BLOCK: BlockEntry = { v: "table", label: "Tableau", short: "▦" };
+
 /** Entrée du type `kind` (défaut : Paragraphe). */
 export function blockEntry(kind: BlockKind | null | undefined): BlockEntry {
+  if (kind === "table") return TABLE_BLOCK;
   return BLOCKS.find((b) => b.v === kind) ?? BLOCKS[0];
 }

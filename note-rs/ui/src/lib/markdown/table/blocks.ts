@@ -10,6 +10,7 @@ import type { EditorState, Text } from "@codemirror/state";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import type { AtomicBlock } from "../atomicBlocks";
 import { type InlineEl, type InlineKind, inlineElements } from "../inline";
+import { unescapeWiki } from "../syntax";
 
 export type Align = "left" | "center" | "right" | null;
 
@@ -152,7 +153,7 @@ function inlineNodes(doc: Text, a: number, b: number, trees: readonly ElTree[], 
     text(pos, e.from);
     const node: InlineElNode = { kind: e.kind, children: inlineNodes(doc, e.open[1], e.close[0], kids, escapes, code || e.kind === "code") };
     if (e.kind === "link") node.href = e.href ?? "";
-    else if (e.kind === "wikilink") node.wiki = doc.sliceString(e.from, e.to);
+    else if (e.kind === "wikilink") node.wiki = unescapeWiki(doc.sliceString(e.from, e.to)); // `\|` de cellule retiré
     else if (e.kind === "color") node.color = e.color;
     out.push(node);
     pos = e.to;
