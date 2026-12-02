@@ -1,0 +1,533 @@
+// @vitest-environment jsdom
+// Tableaux Markdown (GFM) en mode riche : vrai <table> non modifiable (bloc
+// atomique, comme un diagramme Mermaid) ; mode Markdown inchangé.
+import { cursorCharLeft, cursorCharRight, moveLineDown, moveLineUp, redo, undo } from "@codemirror/commands";
+import { ensureSyntaxTree } from "@codemirror/language";
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { EditorSelection, EditorState } from "@codemirror/state";
+import { runScopeHandlers } from "@codemirror/view";
+import { afterEach, describe, expect, it, vi } from "vitest";
+// Diagrammes Mermaid de ces tests : rendu factice (la vraie bibliothèque est lourde à charger).
+vi.mock("../markdown/mermaid/render", async (orig) => {
+  const real = await orig<typeof import("../markdown/mermaid/render")>();
+  return { ...real, renderMermaid: vi.fn(async () => ({ ok: true, svg: "<svg></svg>" }) as const) };
+});
+
+import { guardEdit } from "../markdown/atomicBlocks";
+import { type EditorOptions, MarkdownEditor, insertLinks } from "../markdown/editor";
+import { pasteTokens } from "../markdown/pasteUndo";
+import { MAX_TABLE_COLUMNS, cellSpans, findTables, parseAlign } from "../markdown/table/blocks";
+
+const RangeProto = Range.prototype as Partial<Range>;
+RangeProto.getClientRects ??= () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
+RangeProto.getBoundingClientRect ??= () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON: () => ({}) }) as DOMRect;
+
+const TABLE = "| a | b |\n|---|---|\n| 1 | 2 |";
+const DOC = `Avant\n\n${TABLE}\n\nAprès\n`;
+
+function st(doc: string) {
+  const s = EditorState.create({ doc, selection: EditorSelection.cursor(0), extensions: [markdown({ base: markdownLanguage })] });
+  ensureSyntaxTree(s, s.doc.length, 5000);
+  return s;
+}
+
+const editors: MarkdownEditor[] = [];
+afterEach(() => {
+  editors.splice(0).forEach((e) => e.destroy());
+  document.body.innerHTML = "";
+});
+
+const options = (doc: string, extra: Partial<EditorOptions> = {}): EditorOptions => ({
+  doc,
+  mode: "rich",
+  spellcheck: true,
+  lang: "fr-FR",
+  defaultEol: "\n",
+  onChange: () => {},
+  onOpenLink: () => {},
+  onSelection: () => {},
+  onCommentClick: () => {},
+  ...extra,
+});
+
+function make(doc: string, extra: Partial<EditorOptions> = {}) {
+  const parent = document.body.appendChild(document.createElement("div"));
+  const ed = new MarkdownEditor(parent, options(doc, extra));
+  ensureSyntaxTree(ed.view.state, ed.view.state.doc.length, 5000);
+  ed.view.dispatch({}); // arbre complet ⇒ décorations recalculées
+  editors.push(ed);
+  return ed;
+}
+
+const tables = (ed: MarkdownEditor) => [...ed.view.dom.querySelectorAll<HTMLElement>(".cm-md-table")];
+const cells = (ed: MarkdownEditor, sel: string) => [...ed.view.dom.querySelectorAll<HTMLElement>(`.cm-md-table ${sel}`)].map((c) => c.textContent);
+const block = (ed: MarkdownEditor) => findTables(ed.view.state)[0];
+const tree = (ed: MarkdownEditor) => ensureSyntaxTree(ed.view.state, ed.view.state.doc.length, 5000);
+const sel = (ed: MarkdownEditor) => ed.view.state.selection.main;
+
+/** Frappe au clavier, caractère par caractère (comme l'entrée de CodeMirror). */
+function type(ed: MarkdownEditor, text: string) {
+  for (const ch of text) {
+    const r = sel(ed);
+    ed.view.dispatch({ changes: { from: r.from, to: r.to, insert: ch }, selection: { anchor: r.from + 1 }, userEvent: ch === "\n" ? "input" : "input.type" });
+    tree(ed);
+  }
+}
+
+describe("analyse (fonctions pures)", () => {
+  it("cellules comme le parseur GFM : bords facultatifs, cellules vides, `\\|`", () => {
+    const spans = (t: string) => cellSpans(t).map(([a, b]) => t.slice(a, b));
+    expect(spans("| a | b |")).toEqual(["a", "b"]);
+    expect(spans("a | b")).toEqual(["a", "b"]);
+    expect(spans("| a |  | c |")).toEqual(["a", "", "c"]);
+    expect(spans("| a \\| b | c |")).toEqual(["a \\| b", "c"]);
+    expect(spans("|")).toEqual([]);
+  });
+
+  it("alignements de la ligne de délimitation", () => {
+    expect(parseAlign("|:---|:---:|---:|---|")).toEqual(["left", "center", "right", null]);
+    expect(parseAlign(":-: | -")).toEqual(["center", null]);
+  });
+
+  it("tableaux de premier niveau seulement, bornés aux lignes", () => {
+    const [t, ...rest] = findTables(st(DOC));
+    expect(rest).toEqual([]);
+    expect(DOC.slice(t.from, t.to)).toBe(TABLE);
+    expect(findTables(st(`> ${TABLE.replace(/\n/g, "\n> ")}\n`))).toEqual([]);
+    expect(findTables(st(`- item\n\n  ${TABLE.replace(/\n/g, "\n  ")}\n`))).toEqual([]);
+    expect(findTables(st("| a | b |\n|---|\n"))).toEqual([]); // délimitation au mauvais nombre de colonnes
+  });
+});
+
+describe("rendu", () => {
+  it("mode riche : un <table> remplace le texte ; mode Markdown : texte brut", () => {
+    const ed = make(DOC);
+    expect(tables(ed)).toHaveLength(1);
+    expect(cells(ed, "thead th")).toEqual(["a", "b"]);
+    expect(cells(ed, "tbody td")).toEqual(["1", "2"]);
+    expect(ed.view.dom.querySelector(".cm-content")!.textContent).not.toContain("|---|");
+    const md = make(DOC, { mode: "markdown" });
+    expect(tables(md)).toHaveLength(0);
+    expect(md.view.dom.textContent).toContain("| a | b |");
+  });
+
+  it("bascule de mode : rendu puis texte, document inchangé à l'octet", () => {
+    const opts = options(DOC);
+    const ed = make(DOC);
+    ed.setOptions({ ...opts, mode: "markdown" });
+    expect(tables(ed)).toHaveLength(0);
+    ed.setOptions({ ...opts, mode: "rich" });
+    tree(ed);
+    ed.view.dispatch({});
+    expect(tables(ed)).toHaveLength(1);
+    expect(ed.lfText).toBe(DOC);
+  });
+
+  it("en-tête, alignements, cellules vides, rangées irrégulières, `\\|`", () => {
+    const ed = make("| G | C | D | N |\n|:--|:-:|--:|---|\n| 1 |  | 3 | 4 |\n| court |\n| a | b | c | d | en trop |\n| x \\| y | `p\\|q` | | |\n");
+    expect(cells(ed, "th")).toEqual(["G", "C", "D", "N"]);
+    const th = [...ed.view.dom.querySelectorAll<HTMLElement>(".cm-md-table th")].map((c) => c.style.textAlign);
+    expect(th).toEqual(["left", "center", "right", ""]);
+    const rows = [...ed.view.dom.querySelectorAll(".cm-md-table tbody tr")].map((r) => [...r.querySelectorAll("td")].map((c) => c.textContent));
+    expect(rows).toEqual([
+      ["1", "", "3", "4"],
+      ["court", "", "", ""], // cellules manquantes ajoutées
+      ["a", "b", "c", "d"], // excédent ignoré (GFM)
+      ["x | y", "p|q", "", ""],
+    ]);
+    const td = ed.view.dom.querySelector<HTMLElement>(".cm-md-table tbody td:nth-child(3)")!;
+    expect(td.style.textAlign).toBe("right");
+  });
+
+  it("mise en forme en ligne dans les cellules", () => {
+    const ed = make("| f |\n|---|\n| **g** *i* ~~b~~ `c` ==h== <u>s</u> |\n| [lien](Page.md) et [[Wiki]] |\n| **gras [[Lié]] dedans** \\*pas\\* |\n");
+    const t = tables(ed)[0];
+    expect(t.querySelector("strong.cm-md-strong")?.textContent).toBe("g");
+    expect(t.querySelector("em.cm-md-em")?.textContent).toBe("i");
+    expect(t.querySelector("s.cm-md-strike")?.textContent).toBe("b");
+    expect(t.querySelector("code.cm-md-code")?.textContent).toBe("c");
+    expect(t.querySelector("mark.cm-md-hl")?.textContent).toBe("h");
+    expect(t.querySelector("u.cm-md-u")?.textContent).toBe("s");
+    const link = t.querySelector<HTMLElement>(".cm-link")!;
+    expect([link.textContent, link.dataset.href]).toEqual(["lien", "Page.md"]);
+    expect(t.querySelector<HTMLElement>(".cm-wl")?.textContent).toBe("Wiki");
+    const nested = t.querySelector("tbody tr:nth-child(3) strong")!;
+    expect(nested.querySelector<HTMLElement>(".cm-wl")?.dataset.wiki).toBe("[[Lié]]");
+    expect(nested.textContent).toBe("gras Lié dedans");
+    expect(t.querySelector("tbody tr:nth-child(3) td")!.textContent).toBe("gras Lié dedans *pas*");
+    expect(t.querySelector("a")).toBeNull(); // jamais de <a href> (la WebView suivrait le lien)
+  });
+
+  it("aucune injection HTML : balises tapées dans une cellule = texte", () => {
+    const evil = '<img src=x onerror="window.__pwn=1"> <b>gras?</b> <script>x()</script>';
+    const ed = make(`| h |\n|---|\n| ${evil} |\n| [x](javascript:alert(1)) |\n`);
+    const t = tables(ed)[0];
+    expect(t.querySelector("img, b, script")).toBeNull();
+    expect(t.querySelector("tbody td")!.textContent).toBe(evil);
+    expect((window as unknown as { __pwn?: number }).__pwn).toBeUndefined();
+  });
+
+  it("un tableau dans une citation ou une liste reste du texte", () => {
+    const ed = make(`> ${TABLE.replace(/\n/g, "\n> ")}\n`);
+    expect(tables(ed)).toHaveLength(0);
+    expect(ed.view.dom.textContent).toContain("| a | b |");
+  });
+
+  it("diagramme Mermaid et tableau dans la même note : rendus tous les deux", () => {
+    const ed = make(`${TABLE}\n\n\`\`\`mermaid\npie\n\`\`\`\n`);
+    expect(tables(ed)).toHaveLength(1);
+    expect(ed.view.dom.querySelector(".cm-mermaid")).not.toBeNull();
+  });
+});
+
+describe("bloc atomique", () => {
+  it("flèches : le curseur saute le tableau", () => {
+    const ed = make(DOC);
+    const b = block(ed);
+    ed.view.dispatch({ selection: { anchor: b.from } });
+    cursorCharRight(ed.view);
+    expect(sel(ed).head).toBe(b.to);
+    cursorCharLeft(ed.view);
+    expect(sel(ed).head).toBe(b.from);
+  });
+
+  it("clic : le bloc entier est sélectionné ; puis Suppr le retire", () => {
+    const ed = make(DOC);
+    const b = block(ed);
+    const td = ed.view.dom.querySelector(".cm-md-table td")!;
+    const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 });
+    td.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    expect([sel(ed).from, sel(ed).to]).toEqual([b.from, b.to]);
+    expect(tables(ed)[0].classList.contains("cm-md-table-selected")).toBe(true);
+    expect(runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Delete" }), "editor")).toBe(true);
+    expect(ed.lfText).toBe("Avant\n\n\n\nAprès\n");
+  });
+
+  it("Retour arrière sous le tableau : le sélectionne, un second appui le supprime", () => {
+    const ed = make(DOC);
+    const b = block(ed);
+    ed.view.dispatch({ selection: { anchor: b.to + 1 } }); // ligne vide sous le tableau
+    ed.view.focus();
+    expect(runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Backspace" }), "editor")).toBe(true);
+    expect(ed.lfText).toBe(DOC);
+    expect([sel(ed).from, sel(ed).to]).toEqual([b.from, b.to]);
+    expect(runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Backspace" }), "editor")).toBe(true);
+    expect(ed.lfText).toBe("Avant\n\n\n\nAprès\n");
+  });
+
+  it("Suppr au bout de la ligne au-dessus : le sélectionne, un second appui le supprime", () => {
+    const doc = `Avant\n${TABLE}\n\nAprès`;
+    const ed = make(doc);
+    const b = block(ed);
+    expect(b.from).toBe(6);
+    ed.view.dispatch({ selection: { anchor: 5 } });
+    ed.view.focus();
+    expect(runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Delete" }), "editor")).toBe(true);
+    expect(ed.lfText).toBe(doc);
+    expect([sel(ed).from, sel(ed).to]).toEqual([b.from, b.to]);
+    expect(runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Delete" }), "editor")).toBe(true);
+    expect(ed.lfText).toBe("Avant\n\n\nAprès");
+  });
+
+  it("frappe contre le tableau : sur une nouvelle ligne, séparée par une ligne vide (sinon elle deviendrait une rangée)", () => {
+    const ed = make(`${TABLE}`);
+    const b = block(ed);
+    ed.view.dispatch({ selection: { anchor: b.to } });
+    type(ed, "xy");
+    expect(ed.lfText).toBe(`${TABLE}\n\nxy`);
+    expect(findTables(ed.view.state)[0].to).toBe(b.to); // aucune rangée ajoutée
+    const top = make(`Avant\n\n${TABLE}`);
+    const t = block(top);
+    top.view.dispatch({ selection: { anchor: t.from } });
+    type(top, "z");
+    expect(top.lfText).toBe(`Avant\n\nz\n${TABLE}`);
+    expect(tables(top)).toHaveLength(1);
+  });
+
+  it("frappe sur la ligne vide collée sous le tableau : une ligne vide est ajoutée avant", () => {
+    const ed = make(`${TABLE}\n`);
+    ed.view.dispatch({ selection: { anchor: ed.lfText.length } });
+    type(ed, "ok");
+    expect(ed.lfText).toBe(`${TABLE}\n\nok`);
+    expect(findTables(ed.view.state)[0].text).toBe(TABLE);
+  });
+
+  it("tableau sélectionné : une lettre tapée est ignorée ; Entrée sous lui reste possible", () => {
+    const ed = make(DOC);
+    const b = block(ed);
+    ed.view.dispatch({ selection: { anchor: b.from, head: b.to } });
+    ed.view.dispatch({ changes: { from: b.from, to: b.to, insert: "a" }, userEvent: "input.type" });
+    expect(ed.lfText).toBe(DOC);
+    ed.view.dispatch({ selection: { anchor: b.to } });
+    ed.view.dispatch({ changes: { from: b.to, insert: "\n" }, selection: { anchor: b.to + 1 }, userEvent: "input" });
+    expect(ed.lfText).toBe(`Avant\n\n${TABLE}\n\n\nAprès\n`);
+  });
+
+  it("frappe à l'intérieur (curseur placé par programme) : refusée, le tableau est sélectionné", () => {
+    const ed = make(DOC);
+    const b = block(ed);
+    ed.view.dispatch({ changes: { from: b.from + 3, insert: "x" }, userEvent: "input.type" });
+    expect(ed.lfText).toBe(DOC);
+    expect([sel(ed).from, sel(ed).to]).toEqual([b.from, b.to]);
+  });
+
+  it("copier le tableau sélectionné : le Markdown d'origine", () => {
+    const ed = make(DOC);
+    const b = block(ed);
+    ed.view.focus();
+    ed.view.dispatch({ selection: { anchor: b.from, head: b.to } });
+    // Sélection du DOM dans l'éditeur (CodeMirror ne gère la copie que dans ce cas).
+    document.getSelection()!.selectAllChildren(ed.view.contentDOM);
+    (ed.view as unknown as { observer: { readSelectionRange(): void } }).observer.readSelectionRange();
+    const data = new Map<string, string>();
+    const ev = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "clipboardData", { value: { clearData: () => data.clear(), setData: (k: string, v: string) => data.set(k, v), getData: (k: string) => data.get(k) ?? "" } });
+    ed.view.contentDOM.dispatchEvent(ev);
+    expect(data.get("text/plain")).toBe(TABLE);
+  });
+
+  it("annuler / refaire : intacts", () => {
+    const ed = make(DOC);
+    const b = block(ed);
+    ed.view.dispatch({ selection: { anchor: b.from, head: b.to } });
+    ed.view.dispatch({ changes: { from: b.from, to: b.to }, userEvent: "delete.selection" });
+    expect(tables(ed)).toHaveLength(0);
+    expect(undo(ed.view)).toBe(true);
+    tree(ed);
+    ed.view.dispatch({});
+    expect(ed.lfText).toBe(DOC);
+    expect(tables(ed)).toHaveLength(1);
+    expect(redo(ed.view)).toBe(true);
+    expect(ed.lfText).toBe("Avant\n\n\n\nAprès\n");
+  });
+});
+
+describe("liens dans les cellules", () => {
+  const LINKS = "| l |\n|---|\n| [[Wiki]] [doc](Page.md) [web](https://exemple.org) |\n";
+  const down = (el: Element, init: MouseEventInit = {}) => {
+    const ev = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, ...init });
+    el.dispatchEvent(ev);
+    return ev;
+  };
+
+  it("wikilink et lien interne : suivis comme ailleurs (onOpenLink), le tableau n'est pas sélectionné", () => {
+    const onOpenLink = vi.fn();
+    const ed = make(LINKS, { onOpenLink });
+    const t = tables(ed)[0];
+    down(t.querySelector(".cm-wl")!);
+    down(t.querySelector(".cm-link[data-href='Page.md']")!, { ctrlKey: true });
+    expect(onOpenLink.mock.calls).toEqual([
+      ["[[Wiki]]", "wiki", false],
+      ["Page.md", "markdown", true],
+    ]);
+    expect(sel(ed).empty).toBe(true);
+  });
+
+  it("lien externe : pas suivi au clic (comme dans le texte), le tableau est sélectionné", () => {
+    const onOpenLink = vi.fn();
+    const ed = make(LINKS, { onOpenLink });
+    const b = block(ed);
+    down(tables(ed)[0].querySelector(".cm-link[data-href^='https']")!);
+    expect(onOpenLink).not.toHaveBeenCalled();
+    expect([sel(ed).from, sel(ed).to]).toEqual([b.from, b.to]);
+  });
+});
+
+describe("suivi du document", () => {
+  it("setText qui modifie le tableau : le rendu suit", () => {
+    const ed = make(DOC);
+    ed.setText(DOC.replace("| 1 | 2 |", "| 1 | 2 |\n| **3** | 4 |"));
+    tree(ed);
+    ed.view.dispatch({});
+    expect(cells(ed, "tbody td")).toEqual(["1", "2", "3", "4"]);
+    expect(tables(ed)[0].querySelector("strong")?.textContent).toBe("3");
+    ed.setText(DOC.replace("|---|---|", "|---|---:|"));
+    tree(ed);
+    ed.view.dispatch({});
+    expect(tables(ed)[0].querySelector<HTMLElement>("th:nth-child(2)")!.style.textAlign).toBe("right");
+  });
+
+  it("deux éditeurs montés en même temps : chacun son tableau, sélections indépendantes", () => {
+    const a = make(DOC);
+    const b = make(`Autre\n\n| x | y | z |\n|---|---|---|\n`);
+    expect(cells(a, "th")).toEqual(["a", "b"]);
+    expect(cells(b, "th")).toEqual(["x", "y", "z"]);
+    const ta = block(a);
+    a.view.dispatch({ selection: { anchor: ta.from, head: ta.to } });
+    expect(tables(a)[0].classList.contains("cm-md-table-selected")).toBe(true);
+    expect(tables(b)[0].classList.contains("cm-md-table-selected")).toBe(false);
+  });
+
+  it("onglet restauré (snapshot / restore) : tableau rendu, sélection reprise", () => {
+    const a = make(DOC);
+    const t = block(a);
+    a.view.dispatch({ selection: { anchor: t.from, head: t.to } });
+    const snap = a.snapshot();
+    a.destroy();
+    editors.splice(editors.indexOf(a), 1);
+    const b = make(DOC, { restore: snap });
+    expect(tables(b)).toHaveLength(1);
+    expect([sel(b).from, sel(b).to]).toEqual([t.from, t.to]);
+    expect(tables(b)[0].classList.contains("cm-md-table-selected")).toBe(true);
+  });
+});
+
+describe("tableau tapé en mode riche", () => {
+  it("reste du texte tant que le curseur y est (rangées comprises), rendu dès qu'il en sort", () => {
+    const ed = make("");
+    type(ed, "| a | b |\n|---|---|\n| 1 | 2 |");
+    expect(ed.lfText).toBe("| a | b |\n|---|---|\n| 1 | 2 |");
+    expect(tables(ed)).toHaveLength(0); // en cours de frappe
+    type(ed, "\n");
+    expect(tables(ed)).toHaveLength(0); // ligne vide juste dessous : toujours en cours
+    type(ed, "| 3 | 4 |\n\nFin");
+    expect(ed.lfText).toBe("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nFin");
+    expect(tables(ed)).toHaveLength(1);
+    expect(cells(ed, "tbody td")).toEqual(["1", "2", "3", "4"]);
+  });
+
+  it("curseur déplacé hors du tableau tapé : rendu", () => {
+    const ed = make("Intro\n\n");
+    ed.view.dispatch({ selection: { anchor: 7 } });
+    type(ed, "| a |\n|---|");
+    expect(tables(ed)).toHaveLength(0);
+    ed.view.dispatch({ selection: { anchor: 0 } });
+    expect(tables(ed)).toHaveLength(1);
+  });
+});
+
+describe("garde (fonction pure)", () => {
+  const doc = st(DOC).doc;
+  const t = findTables(st(DOC))[0];
+
+  it("ligne vide sous le tableau : texte tapé ⇒ ligne vide ajoutée ; suppression qui y remonterait du texte ⇒ sélection", () => {
+    expect(guardEdit([t], t.to + 1, t.to + 1, "x", doc)).toMatchObject({ kind: "insert", newline: "before", insert: "\nx" });
+    expect(guardEdit([t], t.to, t.to, "x", doc)).toMatchObject({ kind: "insert", newline: "before", pad: "\n\n" });
+    expect(guardEdit([t], t.to + 1, t.to + 2, "", doc)).toEqual({ kind: "select", block: t }); // Suppr sur la ligne vide
+    expect(guardEdit([t], t.to, t.to + 1, "", doc)).toEqual({ kind: "select", block: t }); // Retour arrière
+    expect(guardEdit([t], t.to + 1, t.to + 1, "\n", doc)).toEqual({ kind: "ok" }); // Entrée
+    expect(guardEdit([t], 0, 5, "Début", doc)).toEqual({ kind: "ok" });
+  });
+});
+
+describe("relecture : déplacement de ligne, composition, coût, curseur, collage", () => {
+  const lineStart = (ed: MarkdownEditor, text: string) => ed.lfText.indexOf(text);
+  const at = (ed: MarkdownEditor, pos: number) => ed.view.dispatch({ selection: { anchor: pos } });
+
+  it("Alt+↑/↓ : une ligne ne passe ni sous le tableau ni à travers ; ailleurs, inchangé", () => {
+    const doc = `Avant\n\n${TABLE}\n\nAprès\nFin`;
+    const ed = make(doc);
+    at(ed, lineStart(ed, "Après"));
+    moveLineUp(ed.view);
+    expect(ed.lfText).toBe(doc); // échange avec la ligne vide de séparation refusé
+    at(ed, block(ed).to + 1);
+    moveLineDown(ed.view);
+    moveLineUp(ed.view);
+    expect(ed.lfText).toBe(doc); // la ligne de séparation ne bouge pas
+    at(ed, lineStart(ed, "Fin"));
+    moveLineUp(ed.view);
+    expect(ed.lfText).toBe(`Avant\n\n${TABLE}\n\nFin\nAprès`); // loin du tableau : déplacée
+    const top = make(`Avant\n${TABLE}\n`);
+    at(top, 0);
+    moveLineDown(top.view);
+    expect(top.lfText).toBe(`Avant\n${TABLE}\n`); // échange avec l'en-tête refusé
+    expect(tables(top)).toHaveLength(1);
+  });
+
+  it("Alt+↑/↓ contre un diagramme Mermaid : refusé aussi", () => {
+    const doc = "Avant\n```mermaid\npie\n```\nAprès\n";
+    const ed = make(doc);
+    at(ed, lineStart(ed, "Après"));
+    moveLineUp(ed.view);
+    expect(ed.lfText).toBe(doc);
+    at(ed, 0);
+    moveLineDown(ed.view);
+    expect(ed.lfText).toBe(doc);
+  });
+
+  const compose = async (ed: MarkdownEditor, text: string) => {
+    ed.view.contentDOM.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    const r = sel(ed);
+    ed.view.dispatch({ changes: { from: r.from, insert: text }, selection: { anchor: r.from + text.length }, userEvent: "input.type.compose" });
+    tree(ed);
+    ed.view.contentDOM.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    await new Promise((res) => setTimeout(res, 10));
+    tree(ed);
+    ed.view.dispatch({});
+  };
+
+  it("composition (IME, touche morte) sur la ligne vide sous le tableau : ligne vide de séparation ajoutée à la fin", async () => {
+    const ed = make(`${TABLE}\n`);
+    at(ed, ed.lfText.length);
+    await compose(ed, "à");
+    expect(ed.lfText).toBe(`${TABLE}\n\nà`);
+    expect(cells(ed, "tbody td")).toEqual(["1", "2"]);
+    expect(sel(ed).head).toBe(ed.lfText.length);
+  });
+
+  it("composition au bout ou en tête du tableau, et au bout d'un diagramme : séparée à la fin", async () => {
+    const end = make(TABLE);
+    at(end, end.lfText.length);
+    await compose(end, "ü");
+    expect(end.lfText).toBe(`${TABLE}\n\nü`);
+    const start = make(`${TABLE}\n`);
+    at(start, 0);
+    await compose(start, "é");
+    expect(start.lfText).toBe(`é\n${TABLE}\n`);
+    expect(tables(start)).toHaveLength(1);
+    const mm = make("```mermaid\npie\n```");
+    at(mm, mm.lfText.length);
+    await compose(mm, "ô");
+    expect(mm.lfText).toBe("```mermaid\npie\n```\nô");
+  });
+
+  it("coût borné : trop de colonnes ⇒ texte ; rangées coupées à la largeur de l'en-tête avant l'analyse", () => {
+    const n = 300;
+    expect(MAX_TABLE_COLUMNS).toBeLessThan(n);
+    const t0 = performance.now();
+    const wide = make(`|${" c |".repeat(n)}\n|${"---|".repeat(n)}\n|${" **x** |".repeat(n)}\n`);
+    expect(tables(wide)).toHaveLength(0); // reste du texte
+    const long = make(`| a | b |\n|---|---|\n${`|${" **x** |".repeat(5000)}\n`.repeat(3)}`);
+    expect(cells(long, "tbody td")).toEqual(["x", "x", "x", "x", "x", "x"]);
+    expect(performance.now() - t0).toBeLessThan(4000);
+  });
+
+  it("passage du mode Markdown au mode riche, curseur dans le tableau : ramené au bord ; la frappe n'est pas refusée", () => {
+    const opts = options(DOC, { mode: "markdown" });
+    const ed = make(DOC, { mode: "markdown" });
+    const b = block(ed);
+    at(ed, b.to - 3);
+    ed.setOptions({ ...opts, mode: "rich" });
+    expect(sel(ed).head).toBe(b.to);
+    type(ed, "x");
+    expect(ed.lfText).toBe(`Avant\n\n${TABLE}\n\nx\n\nAprès\n`);
+    // Instantané pris en mode Markdown, repris en mode riche : bord le plus proche.
+    const md = make(DOC, { mode: "markdown" });
+    at(md, b.from + 2);
+    const rich = make(DOC, { restore: md.snapshot() });
+    expect(sel(rich).head).toBe(b.from);
+  });
+
+  it("setText qui place le curseur dans un tableau rendu : ramené au bord", () => {
+    const ed = make("Avant\n\nx");
+    at(ed, 8);
+    ed.setText(`Avant\n\n${TABLE}`);
+    tree(ed);
+    ed.view.dispatch({});
+    const b = block(ed);
+    expect([b.from, b.to]).toEqual([7, 7 + TABLE.length]);
+    expect([b.from, b.to]).toContain(sel(ed).head);
+  });
+
+  it("liens d'un collage / dépôt dont la position tombe dans un tableau rendu : insérés sous lui, suivis par l'annulation", () => {
+    const ed = make(DOC);
+    const b = block(ed);
+    expect(insertLinks(ed.view, b.from + 3, ["![](a.png)"], ["tok1"])).toBe(true);
+    expect(ed.lfText).toBe(`Avant\n\n${TABLE}\n\n![](a.png)\n\nAprès\n`);
+    expect(cells(ed, "tbody td")).toEqual(["1", "2"]);
+    expect(pasteTokens(ed.view.state)).toEqual(["tok1"]);
+    expect(undo(ed.view)).toBe(true);
+    expect(ed.lfText).toBe(DOC);
+  });
+});

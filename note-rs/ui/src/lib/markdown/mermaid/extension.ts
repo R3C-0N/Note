@@ -4,10 +4,11 @@
 // bloc est atomique ; on édite son code dans la fenêtre ✎ (code | aperçu).
 // Mode « Markdown » : extension absente, le code reste du texte.
 import { syntaxTree } from "@codemirror/language";
-import { type ChangeSpec, EditorState, type Extension, Prec, StateField, type TransactionSpec } from "@codemirror/state";
-import { Decoration, type DecorationSet, EditorView, WidgetType, keymap } from "@codemirror/view";
+import { type EditorState, type Extension, Prec, StateField } from "@codemirror/state";
+import { type DecorationSet, EditorView, WidgetType, keymap } from "@codemirror/view";
+import { atomicBlocks, blockDecorations, renderedBlocks, selectedBlockIn, touchesBlock } from "../atomicBlocks";
 import { swallowLinkClick } from "./dom";
-import { type MermaidBlock, enterOnFence, findMermaidBlocks, guardEdit, isRendered, mermaidBlockAt } from "./blocks";
+import { type MermaidBlock, enterOnFence, findMermaidBlocks, isRendered, mermaidBlockAt } from "./blocks";
 import { cachedFrameHeight, cachedRender, copyDiagram, currentTheme, exportDiagram, type RenderResult, rememberFrameHeight, renderMermaid, watchTheme } from "./render";
 
 /** Fenêtres (Svelte) chargées à la demande : hors du bundle principal. */
@@ -298,20 +299,8 @@ interface MermaidState {
 function build(state: EditorState): MermaidState {
   const all = findMermaidBlocks(state);
   const blocks = all.filter((b) => isRendered(state, b));
-  const sel = state.selection.main;
-  const deco = Decoration.set(
-    blocks.map((b) =>
-      Decoration.replace({
-        widget: new MermaidWidget(b.code, !sel.empty && sel.from <= b.from && sel.to >= b.to),
-        block: true,
-      }).range(b.from, b.to),
-    ),
-  );
-  return { all, blocks, deco };
+  return { all, blocks, deco: blockDecorations(state, blocks, (b, selected) => new MermaidWidget(b.code, selected)) };
 }
-
-/** La sélection principale touche un bloc (bornes comprises). */
-const touchesBlock = (blocks: readonly MermaidBlock[], from: number, to: number) => blocks.some((b) => from <= b.to && to >= b.from);
 
 export const mermaidField = StateField.define<MermaidState>({
   create: build,
@@ -325,57 +314,17 @@ export const mermaidField = StateField.define<MermaidState>({
     }
     return value;
   },
-  provide: (f) => [EditorView.decorations.from(f, (v) => v.deco), EditorView.atomicRanges.of((view) => view.state.field(f).deco)],
-});
-
-/**
- * Les lignes de clôture d'un diagramme affiché ne sont jamais cassées (voir
- * `guardEdit`), quel que soit le nombre de changements (multi-curseurs,
- * « Remplacer tout ») : chaque changement est contrôlé. La transaction
- * d'origine est gardée telle quelle (effets, annotations) ; la correction lui
- * est ajoutée (`sequential`) : saut de ligne en plus, ou changement fautif
- * annulé (son inverse). Rien pendant une composition IME.
- */
-const guard = EditorState.transactionFilter.of((tr): TransactionSpec | readonly TransactionSpec[] => {
-  if (!tr.docChanged || !(tr.isUserEvent("input") || tr.isUserEvent("delete"))) return tr;
-  if (tr.isUserEvent("input.mermaid") || tr.isUserEvent("input.type.compose")) return tr;
-  const blocks = tr.startState.field(mermaidField, false)?.blocks;
-  if (!blocks?.length) return tr;
-  const typed = tr.isUserEvent("input.type");
-  const start = tr.startState.doc;
-  const fixes: ChangeSpec[] = [];
-  let select: MermaidBlock | null = null;
-  let count = 0;
-  let dropped = 0;
-  tr.changes.iterChanges((fromA, toA, fromB, toB, ins) => {
-    count++;
-    const r = guardEdit(blocks, fromA, toA, ins.toString(), start, typed);
-    if (r.kind === "ok") return;
-    if (r.kind === "insert") {
-      // Positions dans le document APRÈS la transaction (texte inséré en [fromB, toB]).
-      fixes.push({ from: r.newline === "before" ? fromB : toB, insert: "\n" });
-      return;
-    }
-    // Changement refusé : son inverse (texte d'origine rétabli).
-    fixes.push({ from: fromB, to: toB, insert: start.sliceString(fromA, toA) });
-    dropped++;
-    if (r.kind === "select") select ??= r.block;
-  });
-  if (!fixes.length) return tr;
-  if (count === 1 && dropped === 1) {
-    // Seul changement refusé : rien ne change dans le document (pas d'autosave,
-    // pas d'entrée d'historique) ; le bloc est sélectionné s'il y a lieu.
-    const b = select as MermaidBlock | null;
-    return b ? { selection: { anchor: b.from, head: b.to }, effects: tr.effects, scrollIntoView: true, userEvent: "select" } : { effects: tr.effects };
-  }
-  return [tr, { changes: fixes, sequential: true }];
+  provide: (f) => [
+    EditorView.decorations.from(f, (v) => v.deco),
+    EditorView.atomicRanges.of((view) => view.state.field(f).deco),
+    // Lignes des diagrammes : gardées par `atomicBlockGuard`, ignorées par livePreview.
+    renderedBlocks.from(f, (v) => v.blocks),
+  ],
 });
 
 /** Le bloc rendu exactement sélectionné (clic sur le diagramme), ou `null`. */
 function selectedBlock(state: EditorState): MermaidBlock | null {
-  const sel = state.selection.main;
-  if (sel.empty) return null;
-  return state.field(mermaidField, false)?.blocks.find((b) => b.from === sel.from && b.to === sel.to) ?? null;
+  return selectedBlockIn(state, state.field(mermaidField, false)?.blocks);
 }
 
 /**
@@ -412,6 +361,6 @@ function mermaidEnter(view: EditorView): boolean {
 
 /** Extension du mode riche (à placer avant `richEditing()` : son Entrée passe d'abord). */
 export function mermaidRich(): Extension {
-  return [mermaidField, guard, Prec.highest(keymap.of([{ key: "Enter", run: mermaidEnter }]))];
+  return [mermaidField, atomicBlocks, Prec.highest(keymap.of([{ key: "Enter", run: mermaidEnter }]))];
 }
 

@@ -24,8 +24,10 @@ import {
 } from "./format";
 import { type CommentRange, type ImageUrlResolver, commentField, imageUrlFacet, richPreview, richTheme, setCommentRanges } from "./livePreview";
 import { insertLink, linkBubble, linkBubbleFocus, linkBubbleTheme, linkOpener, openLinkBubble } from "./linkBubble";
+import { renderedBlocks, snapOutOfBlocks } from "./atomicBlocks";
 import { insertBlockSpec } from "./mermaid/blocks";
 import { mermaidRich, openGallery } from "./mermaid/extension";
+import { tableRich } from "./table/extension";
 import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
 import { type PastePlan, analyzePaste, hasPasteWork, snapshotClipboard } from "../editorPaste";
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
@@ -293,7 +295,19 @@ export class MarkdownEditor {
       this.view.dispatch(tr);
       if (opts.restore) this.restoredChanges = tr.changes.desc;
     }
+    this.snapOutOfBlocks();
     this.emitCursor();
+  }
+
+  /**
+   * Curseur ramené hors des blocs affichés (tableau, diagramme) : état repris
+   * ou mode changé alors qu'il était dans le texte d'un bloc. Après une
+   * reconfiguration, le filtre de transaction du mode riche n'a pas encore
+   * vu la transaction (il est lu sur l'état de départ) : fait ici.
+   */
+  private snapOutOfBlocks() {
+    const selection = snapOutOfBlocks(this.view.state);
+    if (selection) this.view.dispatch({ selection });
   }
 
   private modeExt(mode: EditorMode): Extension {
@@ -302,6 +316,8 @@ export class MarkdownEditor {
           richPreview,
           // Avant richEditing : son Entrée (fermer un ```mermaid) passe d'abord.
           mermaidRich(),
+          // Tableaux GFM : rendus, non modifiables (on les modifie en mode Markdown).
+          tableRich(),
           richEditing(),
           richTheme,
           linkBubble,
@@ -441,6 +457,7 @@ export class MarkdownEditor {
     if (!!prev.readOnly !== !!opts.readOnly) effects.push(this.roC.reconfigure(this.roExt(!!opts.readOnly)));
     if ((prev.imageUrl ?? null) !== (opts.imageUrl ?? null)) effects.push(this.imgC.reconfigure(imageUrlFacet.of(opts.imageUrl ?? null)));
     if (effects.length) this.view.dispatch({ effects });
+    if (prev.mode !== opts.mode) this.snapOutOfBlocks();
     if (prev.onCursor !== opts.onCursor) {
       this.lastCursor = "";
       this.emitCursor();
@@ -809,7 +826,12 @@ export function insertLinks(view: EditorView, at: number | TrackedPos, links: re
   const list = links.filter((l) => l.length > 0);
   if (!list.length || view.state.readOnly) return false;
   const doc = view.state.doc;
-  const where = Math.max(0, Math.min(pos, doc.length));
+  let where = Math.max(0, Math.min(pos, doc.length));
+  // Position suivie tombée DANS un bloc affiché (tableau, diagramme ; ex. dépôt
+  // fini après que le tableau tapé a été rendu) : la garde refuserait
+  // l'insertion et `pasteCreated` décrirait des liens absents. Sous le bloc.
+  const inside = view.state.facet(renderedBlocks).find((b) => where > b.from && where < b.to);
+  if (inside) where = inside.to;
   const line = doc.lineAt(where);
   const before = where > line.from ? "\n" : "";
   const after = where < line.to ? "\n" : "";

@@ -7,8 +7,12 @@
 // un diagramme masquerait toute la suite de la page.
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState, Line, Text, TransactionSpec } from "@codemirror/state";
+import type { AtomicBlock } from "../atomicBlocks";
 
-export interface MermaidBlock {
+// Garde des blocs affichés : commune aux diagrammes et aux tableaux.
+export { type GuardResult, guardEdit } from "../atomicBlocks";
+
+export interface MermaidBlock extends AtomicBlock {
   /** Début de la ligne d'ouverture. */
   from: number;
   /** Fin de la ligne de clôture. */
@@ -80,11 +84,6 @@ export function mermaidBlockAt(state: EditorState, pos: number): MermaidBlock | 
 export function isRendered(state: EditorState, b: MermaidBlock): boolean {
   const head = state.selection.main.head;
   return !(head > b.from && head < b.to);
-}
-
-/** Blocs affichés comme diagrammes (voir `isRendered`). */
-export function renderedMermaidBlocks(state: EditorState): MermaidBlock[] {
-  return findMermaidBlocks(state).filter((b) => isRendered(state, b));
 }
 
 /** Plus longue suite de `ch` en tête d'une ligne de `code` (après ≤ 3 espaces). */
@@ -175,60 +174,6 @@ export function insertBlockSpec(state: EditorState, code: string): { spec: Trans
     },
     blockFrom,
   };
-}
-
-/**
- * Résultat de `guardEdit` : modification acceptée ; acceptée avec un saut de
- * ligne en plus (`newline` : avant ou après le texte inséré) ; refusée avec le
- * bloc sélectionné (`select`) ; refusée sans rien d'autre (`reject`).
- */
-export type GuardResult =
-  | { kind: "ok" }
-  | { kind: "insert"; from: number; to: number; insert: string; cursor: number; newline: "before" | "after" }
-  | { kind: "select"; block: MermaidBlock }
-  | { kind: "reject"; block: MermaidBlock };
-
-/**
- * Une modification de l'utilisateur ne doit pas casser un bloc affiché comme
- * diagramme (ses lignes de clôture sont invisibles) :
- * - texte tapé juste avant (`from`) ou juste après (`to`) le bloc : il irait
- *   sur la ligne d'ouverture ou de clôture ⇒ saut de ligne ajouté ;
- * - modification qui entame le bloc, ou qui colle du texte contre ses lignes
- *   de clôture (Retour arrière en tête de la ligne suivante, Suppr en fin de la
- *   ligne précédente) ⇒ le bloc entier est sélectionné (une seconde frappe le
- *   supprime, comme une image). Supprimer une ligne ENTIÈRE voisine (triple-clic
- *   puis Suppr, « supprimer la ligne ») ne colle rien : acceptée ;
- * - remplacement qui couvre tout le bloc : accepté, sauf une frappe (`typed`) :
- *   un caractère tapé sur le diagramme sélectionné ne le détruit pas (`reject`).
- */
-export function guardEdit(blocks: readonly MermaidBlock[], fromA: number, toA: number, insert: string, doc: Text, typed = false): GuardResult {
-  const len = doc.length;
-  for (const b of blocks) {
-    if (fromA <= b.from && toA >= b.to && toA > fromA) {
-      if (typed && insert) return { kind: "reject", block: b };
-      continue;
-    }
-    if (fromA === toA) {
-      const pos = fromA;
-      if (pos === b.from && insert && !insert.endsWith("\n")) {
-        return { kind: "insert", from: pos, to: pos, insert: insert + "\n", cursor: pos + insert.length, newline: "after" };
-      }
-      if (pos === b.to && insert && !insert.startsWith("\n")) {
-        return { kind: "insert", from: pos, to: pos, insert: "\n" + insert, cursor: pos + 1 + insert.length, newline: "before" };
-      }
-      if (pos > b.from && pos < b.to) return { kind: "select", block: b };
-      continue;
-    }
-    // Plage non vide qui ne couvre pas tout le bloc.
-    const overlaps = fromA < b.to && toA > b.from;
-    // Caractère qui précédera / suivra le bloc après la modification.
-    const before = toA === b.from && b.from > 0 && (insert ? insert.slice(-1) : fromA > 0 ? doc.sliceString(fromA - 1, fromA) : "\n");
-    const after = fromA === b.to && b.to < len && (insert ? insert[0] : toA < len ? doc.sliceString(toA, toA + 1) : "\n");
-    const gluesBefore = before !== false && before !== "\n";
-    const gluesAfter = after !== false && after !== "\n";
-    if (overlaps || gluesBefore || gluesAfter) return { kind: "select", block: b };
-  }
-  return { kind: "ok" };
 }
 
 /**

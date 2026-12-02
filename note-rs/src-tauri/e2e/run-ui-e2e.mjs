@@ -1142,6 +1142,41 @@ async function scenario(child) {
     return { ok: ok && offOk, detail: { checks, motionOffTransition: off, colors: v.map((t) => t.color), outside: v.map((t) => t.strikeOutside), strike: v.map((t) => [t.display, t.bgSize, t.visualLines]) } };
   });
 
+  await step("tableau Markdown : vrai <table> en mode Riche (en-tête <th>, alignements, gras, aucun texte « |---| » visible) ; tableau très large : défile dans son cadre (scrollLeft), page pas élargie ; clic ⇒ tableau sélectionné, .md inchangé", async () => {
+    const TABLE = "| Tâche | Qui | Jours |\n|:---|:---:|---:|\n| **Export** PDF | Camille | 3 |\n| Recherche <b>floue</b> | Léo | 12 |\n";
+    // Tableau très large (30 colonnes) : défile dans son cadre, la page ne s'élargit pas.
+    const WIDE = `|${Array.from({ length: 30 }, (_, i) => ` Colonne_${i + 1} `).join("|")}|\n|${"---|".repeat(30)}\n|${" valeur_longue |".repeat(30)}\n`;
+    const content = `Avant le tableau.\n\n${TABLE}\nAprès le tableau.\n\n${WIDE}`;
+    await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+      const p = await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: "Tableau" });
+      await inv("update_content", { expectedWorkspaceId: ${J(ids.W)}, id: p.id, content: ${J(content)} }); })()`);
+    await waitFor(`!!document.querySelector('[data-node="Tableau"] .name')`, 8000);
+    await click(`document.querySelector('[data-node="Tableau"] .name')`);
+    const TB = 'section[data-page="Tableau"]';
+    const rendered = await waitFor(`!!document.querySelector(${J(TB + " .cm-md-table table")})`, 8000);
+    const v = await ev(`(() => { const t = document.querySelector(${J(TB + " .cm-md-table")});
+      const th = [...t.querySelectorAll("thead th")];
+      return { th: th.map((c) => c.textContent), align: th.map((c) => c.style.textAlign), rows: t.querySelectorAll("tbody tr").length,
+        bold: t.querySelector("tbody strong")?.textContent ?? null, injected: !!t.querySelector("tbody b"),
+        rawVisible: document.querySelector(${J(TB + " .cm-content")}).textContent.includes("|---"),
+        overflowX: getComputedStyle(t.querySelector(".cm-md-table-scroll")).overflowX }; })()`);
+    const wide = await ev(`(() => { const w = document.querySelectorAll(${J(TB + " .cm-md-table-scroll")})[1];
+      if (!w) return null;
+      const overflow = w.scrollWidth > w.clientWidth;
+      w.scrollLeft = 200; const left = w.scrollLeft; w.scrollLeft = 0;
+      const sec = document.querySelector(${J(TB)});
+      return { overflow, left, pageNotWider: document.documentElement.scrollWidth <= window.innerWidth && sec.scrollWidth <= sec.clientWidth + 1 }; })()`);
+    await shot("16-tableau-mode-riche.png", "tableau Markdown rendu en mode Riche");
+    await click(`document.querySelector(${J(TB + " .cm-md-table tbody td")})`);
+    const selected = await waitFor(`document.querySelector(${J(TB + " .cm-md-table")})?.classList.contains("cm-md-table-selected")`, 3000);
+    const file = path.join(WS1, "Tableau.md");
+    const disk = body(file).body.includes(TABLE);
+    await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+    await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+    const ok = rendered && v.th.join("|") === "Tâche|Qui|Jours" && v.align.join("|") === "left|center|right" && v.rows === 2 && v.bold === "Export" && !v.injected && !v.rawVisible && v.overflowX === "auto" && !!wide && wide.overflow && wide.left > 0 && wide.pageNotWider && selected && disk;
+    return { ok, detail: { rendered, ...v, wide, selected, disk } };
+  });
+
   // ---- vue scindée : zones côte à côte (lot 5). Sélecteurs ciblant une zone :
   // [data-testid="zone"] (de gauche à droite), chacune avec sa barre d'onglets.
   const ZONES = `[...document.querySelectorAll('[data-testid="zone"]')]`;
