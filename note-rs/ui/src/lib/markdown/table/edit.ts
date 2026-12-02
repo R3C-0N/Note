@@ -516,7 +516,7 @@ function pad(s: string, w: number, align: Align): string {
  * cellule quand les deux ont les mêmes `|` (préfixe / suffixe communs de
  * chaque zone), sinon un seul changement entre préfixe et suffixe communs.
  */
-function lineDiff(from: number, old: string, next: string): Change[] {
+export function lineDiff(from: number, old: string, next: string): Change[] {
   if (old === next) return [];
   const pipesOf = (s: string) => {
     const out: number[] = [];
@@ -718,7 +718,10 @@ function cellAfter(t: ParsedTable, changes: readonly Change[], row: number, col:
 
 /**
  * Texte d'un tableau vide de `rows` rangées (EN-TÊTE COMPRIS : 3 × 2 = un
- * en-tête et deux rangées) et `cols` colonnes, pour l'insertion « Tableau… ».
+ * en-tête et deux rangées) et `cols` colonnes, pour l'insertion « Tableau… »
+ * (même convention que la grille de taille, `TableSizePicker` : « 3 × 2 » =
+ * 3 lignes dont l'en-tête, 2 colonnes ; voir `insertTableSpec`). Texte déjà
+ * aligné (cellules de 3 espaces de contenu, délimitation `---`).
  * Bornes : au moins 1 × 1, au plus les plafonds de rendu (`MAX_TABLE_*`).
  * `cursor` : décalage, dans `text`, de la première cellule de l'en-tête.
  */

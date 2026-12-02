@@ -6,14 +6,14 @@ import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, type EditorState, Facet, StateEffect, StateField, type TransactionSpec } from "@codemirror/state";
 import { EditorView, type Tooltip, ViewPlugin, showTooltip } from "@codemirror/view";
 import { type InlineEl, inlineElements } from "./inline";
-import { unescapeWiki, wikiBar } from "./syntax";
+import { decodeHrefPipes, encodeHrefPipes, inTableCell, unescapeWiki, wikiBar } from "./syntax";
 import { tableSelection, trimInCell } from "./table/selection";
 
 export interface LinkAt {
   kind: "link" | "wikilink";
   from: number;
   to: number;
-  /** Adresse (sans `<…>`) ou cible wiki (avec `#ancre`). */
+  /** Adresse réelle (sans `<…>`, barres obliques devant `|` décodées : `decodeHrefPipes`) ou cible wiki (avec `#ancre`). */
   target: string;
   /** Plage de l'adresse / de la cible dans le document (vide : `[texte]()`). */
   tFrom: number;
@@ -24,6 +24,8 @@ export interface LinkAt {
   label: string;
   /** Lien wiki avec alias (`[[Cible|alias]]`). */
   alias: boolean;
+  /** Lien Markdown dans une cellule de tableau GFM (règle d'échappement des `|`). */
+  inCell?: boolean;
 }
 
 /** Lien (Markdown ou wiki) dont le texte contient la sélection principale, ou `null`. */
@@ -60,11 +62,14 @@ function linkOf(state: EditorState, el: InlineEl): LinkAt | null {
   if (url) {
     const raw = doc.sliceString(url.from, url.to);
     const angle = raw.startsWith("<") && raw.endsWith(">");
-    return { kind: "link", from: el.from, to: el.to, target: angle ? raw.slice(1, -1) : raw, tFrom: url.from, tTo: url.to, angle, label, alias: false };
+    // `[x](a\|b)` dans une cellule : adresse `a|b` (affichée, ouverte) ; `tFrom`/`tTo` : texte brut.
+    const inCell = inTableCell(node);
+    const target = decodeHrefPipes(angle ? raw.slice(1, -1) : raw, inCell);
+    return { kind: "link", from: el.from, to: el.to, target, tFrom: url.from, tTo: url.to, angle, label, alias: false, inCell };
   }
   // `[texte]()` : marques `[`, `]`, `(`, `)`.
   if (marks.length >= 4 && doc.sliceString(marks[2].from, marks[2].to) === "(") {
-    return { kind: "link", from: el.from, to: el.to, target: "", tFrom: marks[2].to, tTo: marks[2].to, angle: false, label, alias: false };
+    return { kind: "link", from: el.from, to: el.to, target: "", tFrom: marks[2].to, tTo: marks[2].to, angle: false, label, alias: false, inCell: inTableCell(node) };
   }
   return null;
 }
@@ -88,7 +93,8 @@ export function setLinkTarget(state: EditorState, value: string, at?: number): T
     const bar = tableSelection(state, l.from, l.to).kind === "cell" ? "\\|" : "|";
     insert = l.alias || t === l.target ? t : `${t}${bar}${l.label}`;
   } else {
-    const clean = v.replace(/[<>\n]/g, "");
+    // `v` est l'adresse réelle : barres obliques devant un `|` encodées (`encodeHrefPipes`), `|` échappé dans une cellule.
+    const clean = encodeHrefPipes(v.replace(/[<>\n]/g, ""), !!l.inCell);
     insert = l.angle || /[\s()]/.test(clean) ? `<${clean}>` : clean;
   }
   const changes = state.changes({ from: l.tFrom, to: l.tTo, insert });
@@ -199,7 +205,7 @@ function bubble(l: LinkAt, focus: boolean): Tooltip {
         const cur = linkStartingAt(view.state, l.from);
         const opener = view.state.facet(linkOpener);
         if (!cur || !opener) return;
-        opener(cur.kind === "wikilink" ? unescapeWiki(view.state.sliceDoc(cur.from, cur.to)) : view.state.sliceDoc(cur.tFrom, cur.tTo), cur.kind === "wikilink" ? "wiki" : "markdown");
+        opener(cur.kind === "wikilink" ? unescapeWiki(view.state.sliceDoc(cur.from, cur.to)) : decodeHrefPipes(view.state.sliceDoc(cur.tFrom, cur.tTo), !!cur.inCell), cur.kind === "wikilink" ? "wiki" : "markdown");
       });
       remove.addEventListener("click", () => {
         const spec = unlink(view.state);

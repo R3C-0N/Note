@@ -27,6 +27,7 @@ import { insertLink, linkBubble, linkBubbleFocus, linkBubbleTheme, linkOpener, o
 import { renderedBlocks, snapOutOfBlocks } from "./atomicBlocks";
 import { insertBlockSpec } from "./mermaid/blocks";
 import { mermaidRich, openGallery } from "./mermaid/extension";
+import { lineDiff } from "./table/edit";
 import { tableRich } from "./table/extension";
 import { inTable } from "./table/selection";
 import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
@@ -197,6 +198,47 @@ export function minimalChange(a: string, b: string): { from: number; to: number;
   let endB = b.length;
   while (endA > start && endB > start && a.charCodeAt(endA - 1) === b.charCodeAt(endB - 1)) endA--, endB--;
   return { from: start, to: endA, insert: b.slice(start, endB) };
+}
+
+/** Au-delà de ce nombre de lignes modifiées, `textChanges` se replie sur un seul remplacement. */
+const MAX_DIFF_LINES = 2000;
+
+/**
+ * Changements qui changent `a` en `b`, en plusieurs plages quand c'est
+ * possible : dans la zone qui diffère (`minimalChange`), si `a` et `b` y ont le
+ * même nombre de lignes, ligne par ligne, et dans chaque ligne modifiée zone
+ * par zone entre ses `|` (`lineDiff` : un tableau réaligné ne touche que les
+ * espaces de ses cellules). Une position hors des plages touchées (curseur dans
+ * une cellule, entrée d'historique, lien collé) est ainsi conservée. Sinon
+ * (lignes ajoutées ou retirées, plus de `MAX_DIFF_LINES` lignes modifiées) :
+ * le remplacement unique de `minimalChange`. `[]` : textes identiques.
+ */
+export function textChanges(a: string, b: string): { from: number; to: number; insert: string }[] {
+  const whole = minimalChange(a, b);
+  if (!whole) return [];
+  // Lignes entières autour de la zone (préfixe et suffixe communs : mêmes bornes des deux côtés).
+  const start = whole.from === 0 ? 0 : a.lastIndexOf("\n", whole.from - 1) + 1;
+  const tail = (s: string, p: number) => {
+    const i = s.indexOf("\n", p);
+    return i < 0 ? s.length : i;
+  };
+  const endA = tail(a, whole.to);
+  // Suffixe commun : la fin de ligne est à la même distance après la zone dans `b`.
+  const endB = whole.from + whole.insert.length + (endA - whole.to);
+  const la = a.slice(start, endA).split("\n");
+  const lb = b.slice(start, endB).split("\n");
+  if (la.length !== lb.length) return [whole];
+  const out: { from: number; to: number; insert: string }[] = [];
+  let pos = start;
+  let changed = 0;
+  for (let i = 0; i < la.length; i++) {
+    if (la[i] !== lb[i]) {
+      if (++changed > MAX_DIFF_LINES) return [whole];
+      out.push(...lineDiff(pos, la[i], lb[i]));
+    }
+    pos += la[i].length + 1;
+  }
+  return out;
 }
 
 const External = Annotation.define<boolean>();
@@ -480,15 +522,17 @@ export class MarkdownEditor {
    * Remplace le texte (rechargement depuis le disque, texte enregistré par une
    * autre colonne) sans déclencher d'autosave ni entrer dans l'historique
    * (Ctrl+Z n'annule pas une modification externe). Seul l'écart est appliqué
-   * (`minimalChange`) : curseur, commentaires et historique d'annulation sont
+   * (`textChanges` : plusieurs plages, repli sur `minimalChange`) : curseur, commentaires et historique d'annulation sont
    * recalés sur la partie changée au lieu d'être écrasés. Les positions suivies
    * d'un dépôt de fichiers deviennent périmées comme avant (marque `External`).
    */
   setText(text: string) {
     this.eol = detectEol(text, this.opts.defaultEol);
-    const change = minimalChange(this.lfText, toLf(text));
-    if (!change) return;
-    this.view.dispatch({ changes: change, annotations: [External.of(true), Transaction.addToHistory.of(false)] });
+    // Plusieurs plages (`textChanges`) : un tableau réaligné dans l'autre zone ne
+    // déplace ni le curseur ni l'historique d'ici hors des espaces ajoutés.
+    const changes = textChanges(this.lfText, toLf(text));
+    if (!changes.length) return;
+    this.view.dispatch({ changes, annotations: [External.of(true), Transaction.addToHistory.of(false)] });
   }
 
   /**

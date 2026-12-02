@@ -17,7 +17,7 @@ import { blockAt } from "../markdown/format";
 import { inlineElements } from "../markdown/inline";
 import { linkStartingAt, setLinkTarget } from "../markdown/linkBubble";
 import { insertPending } from "../markdown/richEdit";
-import { parseWiki } from "../markdown/syntax";
+import { decodeHrefPipes, encodeHrefPipes, parseWiki } from "../markdown/syntax";
 import { parseTable } from "../markdown/table/edit";
 
 const RangeProto = Range.prototype as Partial<Range>;
@@ -351,4 +351,80 @@ describe("relecture : bords de sélection et échappements (C2)", () => {
     ed.link();
     expect(ed.lfText).toBe(big);
   }, 60_000);
+});
+
+describe("lien Markdown dont l'adresse contient `\|`, dans une cellule", () => {
+  const BS = String.fromCharCode(92); // barre oblique inverse
+  const esc = `${BS}|`;
+  const LT = (href: string) => `| [x](${href}) | b |\n|---|---|\n| 1 | 2 |\n\nfin`;
+  const linkFrom = (ed: MarkdownEditor) => ed.lfText.indexOf("[x]");
+
+  it("adresse lue, affichée et ouverte sans la barre oblique ; structure intacte", () => {
+    const opened: string[] = [];
+    const ed = make(LT(`a${esc}b`), { onOpenLink: (raw) => opened.push(raw) });
+    expect(parseTable(ed.lfText.slice(0, ed.lfText.indexOf("\n\nfin")))?.header.cells.length).toBe(2);
+    // Bulle : champ d'adresse.
+    expect(linkStartingAt(ed.view.state, linkFrom(ed))!.target).toBe("a|b");
+    // Élément en ligne et décoration (clic : `onMouseDown` lit `data-href`).
+    const el = inlineElements(ed.view.state, 0, ed.lfText.length).find((e) => e.kind === "link")!;
+    expect(el.href).toBe("a|b");
+    const ln = ed.view.dom.querySelector<HTMLElement>(".cm-link")!;
+    expect(ln.dataset.href).toBe("a|b");
+    ln.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, detail: 1 }));
+    expect(opened).toEqual(["a|b"]);
+    // Bouton « Ouvrir » de la bulle (curseur dans le texte du lien, éditeur focalisé).
+    ed.view.focus();
+    at(ed, linkFrom(ed) + 1);
+    const open = document.querySelector<HTMLButtonElement>('[data-testid="link-bubble"] button');
+    expect(open).not.toBeNull();
+    open!.click();
+    expect(opened[opened.length - 1]).toBe("a|b");
+  });
+
+  it("adresse inchangée dans la bulle : rien n'est réécrit ; nouvelle adresse avec `|` : échappée dans la cellule, brute hors tableau", () => {
+    const ed = make(LT(`a${esc}b`));
+    const same = setLinkTarget(ed.view.state, "a|b", linkFrom(ed))!;
+    ed.view.dispatch(same);
+    expect(ed.lfText).toBe(LT(`a${esc}b`));
+    const spec = setLinkTarget(ed.view.state, "c|d", linkFrom(ed))!;
+    ed.view.dispatch(spec);
+    tree(ed);
+    expect(ed.lfText).toBe(LT(`c${esc}d`));
+    expect(parseTable(ed.lfText.slice(0, ed.lfText.indexOf("\n\nfin")))?.header.cells.length).toBe(2);
+    const p = make("Voir [x](a) ici");
+    p.view.dispatch(setLinkTarget(p.view.state, "c|d", 5)!);
+    expect(p.lfText).toBe("Voir [x](c|d) ici");
+  });
+
+  it("barres obliques devant `|` décodées par parité (GFM puis CommonMark) ; aller-retour par la bulle", () => {
+    const B2 = BS + BS;
+    const B3 = B2 + BS;
+    // Dans une cellule (deux barres obliques devant `|` n'y existent pas : ce `|` couperait la cellule).
+    expect(decodeHrefPipes(`a${BS}|b`, true)).toBe("a|b");
+    expect(decodeHrefPipes(`a${B3}|b`, true)).toBe(`a${BS}|b`);
+    // Hors cellule : CommonMark seul.
+    expect(decodeHrefPipes(`a${BS}|b`, false)).toBe("a|b");
+    expect(decodeHrefPipes(`a${B2}|b`, false)).toBe(`a${BS}|b`);
+    expect(decodeHrefPipes(`a${B3}|b`, false)).toBe(`a${BS}|b`);
+    // Autres barres obliques intactes (chemins).
+    expect(decodeHrefPipes(`C:${BS}dossier${BS}f.md`, false)).toBe(`C:${BS}dossier${BS}f.md`);
+    for (const inCell of [true, false]) {
+      for (const real of ["a|b", `a${BS}|b`, `a${B2}|b`, "x"]) expect(decodeHrefPipes(encodeHrefPipes(real, inCell), inCell), `${inCell} ${real}`).toBe(real);
+    }
+    expect(encodeHrefPipes(`c${BS}|d`, true)).toBe(`c${B3}|d`);
+    // Lien de cellule écrit par `setLinkTarget` puis relu : même adresse, tableau intact.
+    for (const real of ["c|d", `c${BS}|d`, `c${B2}|d`]) {
+      const ed = make(LT("a"));
+      ed.view.dispatch(setLinkTarget(ed.view.state, real, linkFrom(ed))!);
+      tree(ed);
+      expect(linkStartingAt(ed.view.state, linkFrom(ed))!.target, real).toBe(real);
+      expect(inlineElements(ed.view.state, 0, ed.lfText.length).find((e) => e.kind === "link")!.href, real).toBe(real);
+      expect(parseTable(ed.lfText.slice(0, ed.lfText.indexOf("\n\nfin")))?.header.cells.length, real).toBe(2);
+    }
+    // Hors tableau, même aller-retour.
+    const p = make("Voir [x](a) ici");
+    p.view.dispatch(setLinkTarget(p.view.state, `c${BS}|d`, 5)!);
+    expect(p.lfText).toBe(`Voir [x](c${B2}|d) ici`);
+    expect(linkStartingAt(p.view.state, 5)!.target).toBe(`c${BS}|d`);
+  });
 });

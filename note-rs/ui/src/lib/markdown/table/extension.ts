@@ -20,6 +20,7 @@ import { StateField } from "@codemirror/state";
 import { type DecorationSet, EditorView, WidgetType } from "@codemirror/view";
 import { atomicBlocks, blockDecorations, renderedBlocks, touchesBlock } from "../atomicBlocks";
 import { type Cell, type InlineNode, type TableBlock, type TableModel, findTables, tableAt } from "./blocks";
+import { tableAutoAlign } from "./align";
 import { tableGrid } from "./grid";
 import { tableGuard } from "./guard";
 import { tableKeymap } from "./keys";
@@ -234,9 +235,10 @@ export const tableField = StateField.define<TableState>({
 });
 
 /**
- * Extension du mode riche : tableaux modifiables (grille, garde, touches) et
+ * Extension du mode riche : tableaux modifiables (grille, garde, touches,
+ * alignement du Markdown en quittant le tableau) et
  * tableaux de repli (widget en lecture seule, bloc atomique).
  */
 export function tableRich(): Extension {
-  return [tableField, atomicBlocks, tableGrid, tableGuard, tableKeymap];
+  return [tableField, atomicBlocks, tableGrid, tableGuard, tableKeymap, tableAutoAlign];
 }

@@ -5,7 +5,7 @@
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState, Line } from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
-import { wikiBar } from "./syntax";
+import { decodeHrefPipes, inTableCell, wikiBar } from "./syntax";
 
 export type InlineFormat = "bold" | "italic" | "strike" | "highlight" | "code" | "wikilink" | "underline";
 /** Type d'un élément en ligne reconnu : format, lien Markdown ou couleur (`<span style="color:…">`). */
@@ -169,7 +169,8 @@ function scanInline(state: EditorState, a: number, b: number, extra: Tag[]): Inl
             to: node.to,
             open: [marks[0].from, marks[0].to],
             close: [marks[1].from, node.to],
-            href: url ? doc.sliceString(url.from, url.to) : "",
+            // `[x](a\|b)` dans une cellule : adresse `a|b` (ouverte et affichée sans le `\`).
+            href: url ? decodeHrefPipes(doc.sliceString(url.from, url.to), inTableCell(node.node)) : "",
           });
         }
         return;

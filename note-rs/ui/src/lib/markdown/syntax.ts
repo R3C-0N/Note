@@ -2,6 +2,7 @@
 // et surlignage `==texte==` (syntaxe utilisée par les notes existantes).
 import type { MarkdownConfig, InlineContext } from "@lezer/markdown";
 import { tags } from "@lezer/highlight";
+import type { SyntaxNode } from "@lezer/common";
 
 const WIKI_RE = /^\[\[([^[\]\n]+?)\]\]/;
 
@@ -74,6 +75,31 @@ export function wikiBar(raw: string): { bar: number; targetEnd: number } {
 
 /** Lien wiki brut sans l'échappement de son `|` (forme écrite dans une cellule) : `[[Cible\|alias]]` → `[[Cible|alias]]`. */
 export const unescapeWiki = (raw: string) => raw.replace(/\\\|/g, "|");
+
+/** Le nœud est dans une cellule d'un tableau GFM (`TableCell`, en-tête ou rangée). */
+export function inTableCell(node: SyntaxNode | null): boolean {
+  for (let n = node; n; n = n.parent) if (n.name === "TableCell" || n.name === "TableHeader" || n.name === "TableRow") return true;
+  return false;
+}
+
+/**
+ * Adresse réelle d'un lien Markdown d'après sa destination brute, pour les
+ * barres obliques qui précèdent un `|` (décodées par parité). Dans une
+ * cellule, GFM retire d'abord la barre oblique qui échappe le `|`, puis
+ * CommonMark décode le reste (deux barres obliques donnent une barre oblique,
+ * une barre oblique devant `|` disparaît). Exemples : `a\|b` → `a|b` ;
+ * hors cellule, `a\\|b` → `a\|b` ; dans une cellule, `a\\\|b` → `a\|b`. Les
+ * autres barres obliques restent telles quelles (chemins Windows des liens
+ * existants).
+ */
+export function decodeHrefPipes(raw: string, inCell: boolean): string {
+  return raw.replace(/(\\*)\|/g, (_m, bs: string) => "\\".repeat((inCell && bs.length ? bs.length - 1 : bs.length) >> 1) + "|");
+}
+
+/** Inverse de `decodeHrefPipes` : destination brute qui se relit en `href` (écrite par `setLinkTarget`). */
+export function encodeHrefPipes(href: string, inCell: boolean): string {
+  return href.replace(/(\\*)\|/g, (_m, bs: string) => "\\".repeat(2 * bs.length + (inCell ? 1 : 0)) + "|");
+}
 
 /** Cible d'un lien wiki brut : `[[Titre#ancre|alias]]` → { target: "Titre", label: "alias" } (`\|` de cellule compris). */
 export function parseWiki(raw: string): { target: string; label: string } {
