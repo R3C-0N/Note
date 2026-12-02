@@ -1143,39 +1143,75 @@ async function scenario(child) {
     return { ok: ok && offOk, detail: { checks, motionOffTransition: off, colors: v.map((t) => t.color), outside: v.map((t) => t.strikeOutside), strike: v.map((t) => [t.display, t.bgSize, t.visualLines]) } };
   });
 
-  await step("tableau Markdown : vrai <table> en mode Riche (en-tête <th>, alignements, gras, aucun texte « |---| » visible) ; tableau très large : défile dans son cadre (scrollLeft), page pas élargie ; clic ⇒ tableau sélectionné, .md inchangé", async () => {
+  // Tableaux en mode Riche (lot 3, fc40502) : dans les plafonds (MAX_TABLE_COLUMNS = 100,
+  // table/blocks.ts), le tableau reste du TEXTE habillé en grille, modifiable (lignes
+  // .cm-md-trow, cellules .cm-md-tcell) ; au-delà, vrai <table> en lecture seule
+  // (widget .cm-md-table, table/extension.ts), qui défile dans son cadre et se
+  // sélectionne d'un clic.
+  await step("tableaux en mode Riche : petit tableau en grille modifiable (en-têtes, alignements, gras, aucun « |---| » visible, HTML non interprété) ; 30 colonnes : grille resserrée, page pas élargie ; 101 colonnes (au-delà du plafond) : vrai <table> qui défile dans son cadre, clic ⇒ sélectionné, .md inchangé ; clic dans une cellule de la grille ⇒ curseur dedans", async () => {
     const TABLE = "| Tâche | Qui | Jours |\n|:---|:---:|---:|\n| **Export** PDF | Camille | 3 |\n| Recherche <b>floue</b> | Léo | 12 |\n";
-    // Tableau très large (30 colonnes) : défile dans son cadre, la page ne s'élargit pas.
+    // 30 colonnes (dans les plafonds) : grille dont les colonnes se resserrent.
     const WIDE = `|${Array.from({ length: 30 }, (_, i) => ` Colonne_${i + 1} `).join("|")}|\n|${"---|".repeat(30)}\n|${" valeur_longue |".repeat(30)}\n`;
-    const content = `Avant le tableau.\n\n${TABLE}\nAprès le tableau.\n\n${WIDE}`;
+    // 101 colonnes (au-delà de MAX_TABLE_COLUMNS) : widget <table> non modifiable.
+    const HUGE = `|${Array.from({ length: 101 }, (_, i) => ` H${i + 1} `).join("|")}|\n|${"---|".repeat(101)}\n|${" cellule |".repeat(101)}\n`;
+    const content = `Avant le tableau.\n\n${TABLE}\nAprès le tableau.\n\n${WIDE}\nEntre deux.\n\n${HUGE}`;
     await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
       const p = await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: "Tableau" });
       await inv("update_content", { expectedWorkspaceId: ${J(ids.W)}, id: p.id, content: ${J(content)} }); })()`);
     await waitFor(`!!document.querySelector('[data-node="Tableau"] .name')`, 8000);
     await click(`document.querySelector('[data-node="Tableau"] .name')`);
     const TB = 'section[data-page="Tableau"]';
-    const rendered = await waitFor(`!!document.querySelector(${J(TB + " .cm-md-table table")})`, 8000);
-    const v = await ev(`(() => { const t = document.querySelector(${J(TB + " .cm-md-table")});
-      const th = [...t.querySelectorAll("thead th")];
-      return { th: th.map((c) => c.textContent), align: th.map((c) => c.style.textAlign), rows: t.querySelectorAll("tbody tr").length,
-        bold: t.querySelector("tbody strong")?.textContent ?? null, injected: !!t.querySelector("tbody b"),
-        rawVisible: document.querySelector(${J(TB + " .cm-content")}).textContent.includes("|---"),
-        overflowX: getComputedStyle(t.querySelector(".cm-md-table-scroll")).overflowX }; })()`);
-    const wide = await ev(`(() => { const w = document.querySelectorAll(${J(TB + " .cm-md-table-scroll")})[1];
-      if (!w) return null;
-      const overflow = w.scrollWidth > w.clientWidth;
+    const rendered = await waitFor(`document.querySelectorAll(${J(TB + " .cm-line.cm-md-thead")}).length === 2`, 8000);
+    // Petit tableau : 1re ligne d'en-tête de la grille, puis ses rangées jusqu'à la première ligne hors tableau.
+    const v = await ev(`(() => { const c = document.querySelector(${J(TB + " .cm-content")});
+      const h0 = c.querySelector(".cm-line.cm-md-thead"); if (!h0) return null;
+      const cells = [...h0.querySelectorAll(":scope > .cm-md-tcell")];
+      let rows = 0;
+      for (let l = h0.nextElementSibling; l; l = l.nextElementSibling) { if (l.classList.contains("cm-md-tdelim")) continue; if (!l.classList.contains("cm-md-tbody")) break; rows++; }
+      const delim = c.querySelector(".cm-line.cm-md-tdelim");
+      return { grid: getComputedStyle(h0).display, th: cells.map((e) => e.textContent.trim()),
+        alignClass: cells.map((e) => [...e.classList].find((k) => k.startsWith("cm-md-tcell-")) ?? null),
+        align: cells.map((e) => getComputedStyle(e).textAlign), rows,
+        bold: c.querySelector(".cm-md-tbody .cm-md-strong")?.textContent ?? null, injected: !!c.querySelector("b"),
+        delimHeight: delim ? Math.round(delim.getBoundingClientRect().height) : null, editable: c.getAttribute("contenteditable") }; })()`);
+    // 30 colonnes : grille resserrée, aucune rangée qui déborde, page pas élargie.
+    const wide = await ev(`(() => { const h = document.querySelectorAll(${J(TB + " .cm-line.cm-md-thead")})[1]; if (!h) return null;
+      const sec = document.querySelector(${J(TB)});
+      return { cells: h.querySelectorAll(":scope > .cm-md-tcell").length, rowNotOverflowing: h.scrollWidth <= h.clientWidth + 1,
+        pageNotWider: document.documentElement.scrollWidth <= window.innerWidth && sec.scrollWidth <= sec.clientWidth + 1 }; })()`);
+    await shot("16-tableau-mode-riche.png", "tableaux en mode Riche : grille modifiable, grille resserrée (30 colonnes)");
+    // 101 colonnes : vrai <table> qui défile dans son cadre. En bas de la page, hors de la
+    // zone rendue par CodeMirror tant qu'on n'y défile pas : page défilée jusqu'en bas.
+    await ev(`(() => { const sc = document.querySelector(${J(TB + " .scroll")}); sc.scrollTop = sc.scrollHeight; })()`);
+    const hugeShown = await waitFor(`!!document.querySelector(${J(TB + " .cm-md-table table")})`, 5000);
+    const huge = await ev(`(() => { const t = document.querySelector(${J(TB + " .cm-md-table")}); if (!t) return null;
+      const w = t.querySelector(".cm-md-table-scroll"); const overflow = w.scrollWidth > w.clientWidth;
       w.scrollLeft = 200; const left = w.scrollLeft; w.scrollLeft = 0;
       const sec = document.querySelector(${J(TB)});
-      return { overflow, left, pageNotWider: document.documentElement.scrollWidth <= window.innerWidth && sec.scrollWidth <= sec.clientWidth + 1 }; })()`);
-    await shot("16-tableau-mode-riche.png", "tableau Markdown rendu en mode Riche");
+      // L'éditeur ne s'élargit pas non plus : sinon les grilles des autres tableaux s'étirent hors de la vue.
+      const sc = sec.querySelector(".cm-scroller"), cc = sec.querySelector(".cm-content");
+      return { th: t.querySelectorAll("thead th").length, rows: t.querySelectorAll("tbody tr").length, overflowX: getComputedStyle(w).overflowX, overflow, left,
+        pageNotWider: document.documentElement.scrollWidth <= window.innerWidth && sec.scrollWidth <= sec.clientWidth + 1,
+        editor: { scrollerScroll: sc.scrollWidth, scrollerClient: sc.clientWidth, content: Math.round(cc.getBoundingClientRect().width), frame: w.clientWidth },
+        editorNotWider: sc.scrollWidth <= sc.clientWidth + 1 && cc.getBoundingClientRect().width <= sc.clientWidth + 1 }; })()`);
+    await shot("16-tableau-repli.png", "tableau au-delà du plafond (101 colonnes) : vrai <table> en lecture seule, défilant dans son cadre");
+    const file = path.join(WS1, "Tableau.md");
     await click(`document.querySelector(${J(TB + " .cm-md-table tbody td")})`);
     const selected = await waitFor(`document.querySelector(${J(TB + " .cm-md-table")})?.classList.contains("cm-md-table-selected")`, 3000);
-    const file = path.join(WS1, "Tableau.md");
-    const disk = body(file).body.includes(TABLE);
+    await sleep(900); // plus que le délai de l'autosave : rien ne doit être écrit
+    const disk = [TABLE, WIDE, HUGE].every((t) => lf(body(file).body).includes(t));
+    // Clic dans la cellule « Camille » de la grille : curseur dans cette cellule, plus de bloc sélectionné.
+    await click(`[...document.querySelectorAll(${J(TB + " .cm-md-tcell")})].find((e) => e.textContent.trim() === "Camille")`);
+    const caret = await waitFor(`(() => { const n = getSelection().anchorNode; const el = n && (n.nodeType === 1 ? n : n.parentElement); const cell = el?.closest(".cm-md-tcell");
+      return cell && cell.textContent.trim() === "Camille" && !document.querySelector(${J(TB + " .cm-md-table-selected")}) ? true : null; })()`, 3000);
     await click(`document.querySelector('[data-node="Planning T3"] .name')`);
     await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
-    const ok = rendered && v.th.join("|") === "Tâche|Qui|Jours" && v.align.join("|") === "left|center|right" && v.rows === 2 && v.bold === "Export" && !v.injected && !v.rawVisible && v.overflowX === "auto" && !!wide && wide.overflow && wide.left > 0 && wide.pageNotWider && selected && disk;
-    return { ok, detail: { rendered, ...v, wide, selected, disk } };
+    const ok = !!rendered && !!v && v.grid === "grid" && v.th.join("|") === "Tâche|Qui|Jours" && v.alignClass.join("|") === "cm-md-tcell-left|cm-md-tcell-center|cm-md-tcell-right"
+      && v.align[1] === "center" && v.align[2] === "right" && v.rows === 2 && v.bold === "Export" && !v.injected && v.delimHeight !== null && v.delimHeight <= 2 && v.editable === "true"
+      && !!wide && wide.cells === 30 && wide.rowNotOverflowing && wide.pageNotWider
+      && !!hugeShown && !!huge && huge.th === 101 && huge.rows === 1 && huge.overflowX === "auto" && huge.overflow && huge.left > 0 && huge.pageNotWider && huge.editorNotWider
+      && !!selected && disk && !!caret;
+    return { ok, detail: { rendered, ...v, wide, hugeShown, huge, selected, disk, caret } };
   });
 
   await step("insertion « Tableau… » (lot 8) : menu de style ⇒ grille de taille, Entrée = 3 × 3 ; frappe, Tab, frappe ; sortie du tableau ⇒ Markdown aligné sur le disque (lot 7)", async () => {
