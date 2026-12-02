@@ -1208,6 +1208,99 @@ async function scenario(child) {
     return { ok: menu && picker && focused && label === "3 × 3" && inserted && !!disk, detail: { menu, picker, focused, label, inserted, disk: !!disk, body: fs.existsSync(file) ? body(file).body : null } };
   });
 
+  // ---- tableaux, lot 10 : collage d'un tableau dans une cellule (début du bloc)
+  await step("collage d'un tableau (lot 10) : TSV 2 × 2 (ClipboardEvent) dans la cellule « a1 » ⇒ cellules remplies à partir d'elle, rangée ajoutée ; Markdown du tableau sur le disque", async () => {
+    const content = "Avant.\n\n| A | B |\n|---|---|\n| a1 | b1 |\n\nAprès.\n";
+    await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+      const p = await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: "Tableau collé" });
+      await inv("update_content", { expectedWorkspaceId: ${J(ids.W)}, id: p.id, content: ${J(content)} }); })()`);
+    await waitFor(`!!document.querySelector('[data-node="Tableau collé"] .name')`, 8000);
+    await click(`document.querySelector('[data-node="Tableau collé"] .name')`);
+    const TC = 'section[data-page="Tableau collé"]';
+    const grid = await waitFor(`!!document.querySelector(${J(TC + " .cm-md-trow")})`, 8000);
+    // Curseur dans « a1 » (sélection DOM, lue par CodeMirror), puis collage simulé.
+    const placed = await ev(`(() => {
+      const root = document.querySelector(${J(TC + " .cm-content")}); root.focus();
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); let n;
+      while ((n = w.nextNode())) { const i = n.data.indexOf("a1"); if (i < 0) continue;
+        const r = document.createRange(); r.setStart(n, i + 2); r.collapse(true);
+        const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); return true; }
+      return false; })()`);
+    await sleep(200);
+    await ev(`(() => { const dt = new DataTransfer(); dt.setData("text/plain", "x1\\ty1\\r\\nx2\\ty2\\r\\n");
+      document.querySelector(${J(TC + " .cm-content")}).dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })); })()`);
+    const file = path.join(WS1, "Tableau collé.md");
+    // Cellules du tableau sur le disque (alignement du lot 7 toléré : espaces et tirets ignorés).
+    const cells = () => body(file).body.replace(/\r\n/g, "\n").split("\n").filter((l) => l.startsWith("|"))
+      .map((l) => l.replace(/^\||\|$/g, "").split("|").map((c) => c.trim().replace(/^-+$/, "---")).join(","));
+    const WANT = ["A,B", "---,---", "x1,y1", "x2,y2"].join("\n");
+    const disk = await waitDisk(() => cells().join("\n") === WANT || null, 8000);
+    const rest = fs.existsSync(file) && body(file).body.includes("Avant.") && body(file).body.includes("Après.");
+    await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+    await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+    return { ok: grid && placed && !!disk && rest, detail: { grid, placed, disk: !!disk, rest, body: fs.existsSync(file) ? body(file).body : null } };
+  });
+  // ---- tableaux, lot 10 (fin du bloc)
+
+  // ---- tableaux, lot 9 : barre d'outils du tableau (début du bloc)
+  await step("barre d'outils du tableau (lot 9) : clic dans « a1 » ⇒ barre ; « + colonne à droite », Ctrl+Z, de nouveau, frappe (focus gardé) ; « Supprimer la rangée » ; poignée « + » au survol du bas du tableau ⇒ rangée ajoutée ; Markdown sur le disque", async () => {
+    const content = "Avant.\n\n| A | B |\n|---|---|\n| a1 | b1 |\n\nAprès.\n";
+    await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+      const p = await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: "Tableau barre" });
+      await inv("update_content", { expectedWorkspaceId: ${J(ids.W)}, id: p.id, content: ${J(content)} }); })()`);
+    await waitFor(`!!document.querySelector('[data-node="Tableau barre"] .name')`, 8000);
+    await click(`document.querySelector('[data-node="Tableau barre"] .name')`);
+    const TB9 = 'section[data-page="Tableau barre"]';
+    const grid = await waitFor(`!!document.querySelector(${J(TB9 + " .cm-md-trow")})`, 8000);
+    const cellA1 = `[...document.querySelectorAll(${J(TB9 + " .cm-md-tcell")})].find((e) => e.textContent.trim() === "a1")`;
+    await click(cellA1);
+    const BAR = TB9 + ' [data-testid="table-toolbar"]';
+    const bar = await waitFor(`!!document.querySelector(${J(BAR)})`, 3000);
+    const btn = (act) => `document.querySelector(${J(`${BAR} [data-act="${act}"]`)})`;
+    const exists = await ev(`!!${btn("col-right")} && !!${btn("delete-row")} && !!${btn("delete-table")}`);
+    await shot("16-tableau-barre.png", "barre d'outils au-dessus du tableau actif (lot 9)");
+    const headCells = `document.querySelectorAll(${J(TB9 + " .cm-md-thead .cm-md-tcell")}).length`;
+    await click(btn("col-right"));
+    const added = await waitFor(`${headCells} === 3`, 3000);
+    // Ctrl+Z : l'action entière annulée d'un coup (focus resté dans l'éditeur).
+    await key("z", CTRL);
+    const undone = await waitFor(`${headCells} === 2`, 3000);
+    await click(btn("col-right"));
+    const again = await waitFor(`${headCells} === 3`, 3000);
+    // Frappe juste après le clic : le curseur est dans la nouvelle cellule de la rangée « a1 ».
+    await type("N");
+    const typed = await waitFor(`[...document.querySelectorAll(${J(TB9 + " .cm-md-tbody .cm-md-tcell")})].some((e) => e.textContent.trim() === "N")`, 3000);
+    const enabled = await ev(`!${btn("delete-row")}?.disabled`);
+    await click(btn("delete-row"));
+    const removed = await waitFor(`!document.querySelector(${J(TB9 + " .cm-md-tbody")})`, 3000);
+    // Poignée « + » : survol du bas du tableau (rangée d'en-tête seule), puis clic.
+    const edge = await ev(`(() => { const l = document.querySelector(${J(TB9 + " .cm-md-thead")}); if (!l) return null;
+      const r = l.getBoundingClientRect(); return { x: r.left + 30, y: r.bottom - 1, left: r.left, bottom: r.bottom }; })()`);
+    if (edge) {
+      await mouse("mouseMoved", edge.x - 10, edge.y - 12, { button: "none" });
+      await mouse("mouseMoved", edge.x, edge.y, { button: "none" });
+    }
+    const HANDLE = TB9 + " .cm-table-handles.cm-table-handles-on .cm-table-handle";
+    const handleOn = await waitFor(`!!document.querySelector(${J(HANDLE)})`, 3000);
+    const hpos = await ev(`(() => { const b = document.querySelector(${J(HANDLE)}); if (!b) return null; const r = b.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, kind: b.dataset.kind }; })()`);
+    // Centre du « + » : dans la marge gauche (12 px avant le tableau), sur le bord bas (2 px de tolérance).
+    const placedOk = !!(edge && hpos && hpos.kind === "row" && Math.abs(hpos.x - (edge.left - 12)) <= 2 && Math.abs(hpos.y - edge.bottom) <= 2);
+    if (hpos) await clickAt(hpos);
+    const file = path.join(WS1, "Tableau barre.md");
+    // Cellules du tableau sur le disque (alignement du lot 7 toléré : espaces et tirets ignorés).
+    const cells = () => body(file).body.replace(/\r\n/g, "\n").split("\n").filter((l) => l.startsWith("|"))
+      .map((l) => l.replace(/^\||\|$/g, "").split("|").map((c) => c.trim().replace(/^-+$/, "---")).join(","));
+    const WANT = ["A,,B", "---,---,---", ",,"].join("\n");
+    const disk = await waitDisk(() => cells().join("\n") === WANT || null, 8000);
+    const rest = fs.existsSync(file) && body(file).body.includes("Avant.") && body(file).body.includes("Après.") && !body(file).body.includes("a1");
+    await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+    await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+    const checks = { grid, bar, exists, added, undone, again, typed, enabled, removed, handleOn, placedOk, disk: !!disk, rest };
+    return { ok: Object.values(checks).every(Boolean), detail: { ...checks, edge, hpos, body: fs.existsSync(file) ? body(file).body : null } };
+  });
+  // ---- tableaux, lot 9 (fin du bloc)
+
   // ---- vue scindée : zones côte à côte (lot 5). Sélecteurs ciblant une zone :
   // [data-testid="zone"] (de gauche à droite), chacune avec sa barre d'onglets.
   const ZONES = `[...document.querySelectorAll('[data-testid="zone"]')]`;

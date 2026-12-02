@@ -308,7 +308,7 @@ export function cellBelow(src: EditorState | ParsedTable | string, pos: number):
 // --------------------------------------------------------------- structure
 
 /** Garde des plafonds : au-delà, le tableau ne serait plus rendu (voir `blocks.ts`). */
-const withinCaps = (cols: number, rows: number) => cols <= MAX_TABLE_COLUMNS && cols * rows <= MAX_TABLE_CELLS;
+export const withinCaps = (cols: number, rows: number) => cols <= MAX_TABLE_COLUMNS && cols * rows <= MAX_TABLE_CELLS;
 
 /**
  * Insère une rangée vide au-dessus ou en dessous de la rangée `row`. Au-dessus
@@ -345,10 +345,11 @@ export function deleteRow(t: ParsedTable, row: number, col = 0): TableEdit | nul
 /**
  * Insère une colonne vide à gauche ou à droite de la colonne `col` (alignement
  * « aucun »). Les rangées trop courtes pour l'atteindre restent telles quelles
- * (complétées à l'affichage). Curseur dans la nouvelle cellule de l'en-tête.
- * `null` au-delà des plafonds.
+ * (complétées à l'affichage). Curseur dans la nouvelle cellule de la rangée
+ * `row` (par défaut l'en-tête ; rangée trop courte, sans cette cellule dans le
+ * texte : l'en-tête). `null` au-delà des plafonds.
  */
-export function insertColumn(t: ParsedTable, col: number, side: "left" | "right"): TableEdit | null {
+export function insertColumn(t: ParsedTable, col: number, side: "left" | "right", row = 0): TableEdit | null {
   if (col < 0 || col >= t.cols) return null;
   if (!withinCaps(t.cols + 1, rowCount(t))) return null;
   const k = side === "left" ? col : col + 1;
@@ -359,7 +360,8 @@ export function insertColumn(t: ParsedTable, col: number, side: "left" | "right"
     if (i >= 2 && k >= line.cells.length) return;
     changes.push(insertCell(line, k, i === 1 ? "---" : "").change);
   });
-  return { changes, selection: cursor(cellAfter(t, changes, 0, k, "from")) };
+  const target = row >= 1 && row < rowCount(t) && k < rowLine(t, row)!.cells.length ? row : 0;
+  return { changes, selection: cursor(cellAfter(t, changes, target, k, "from")) };
 }
 
 /**

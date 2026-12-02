@@ -27,8 +27,10 @@
 // - Une commande qui garde le curseur dans le tableau (Tab qui ajoute une
 //   rangée, Entrée, Alt+↑/↓) n'aligne rien : seule la sortie compte.
 // - Perte du focus : pas quand le focus reste dans l'éditeur (bulle de lien,
-//   dont l'adresse vise des positions du document) ; curseur gardé dans sa
-//   cellule (`formatTable(t, head)`).
+//   dont l'adresse vise des positions du document, barre d'outils du
+//   tableau) ; curseur gardé dans sa cellule (`formatTable(t, head)`). Le
+//   focus qui sort ensuite de la barre vers l'extérieur compte comme une perte
+//   (`focusout` sur `view.dom`).
 // - Différé d'une micro-tâche : CodeMirror interdit de répartir une
 //   transaction pendant la mise à jour d'une vue. Tout est revérifié à ce
 //   moment (vue détruite, mode changé, curseur revenu dans le tableau).
@@ -119,8 +121,23 @@ class AutoAlign {
   private scheduled = false;
   private destroyed = false;
 
+  /**
+   * Focus qui quitte l'éditeur depuis un élément de `view.dom` hors du texte
+   * (barre d'outils du tableau, lot 9) : CodeMirror ne signale pas cette perte
+   * (`focusChanged` l'a déjà été en passant du texte à la barre), elle est donc
+   * suivie ici. Un focus qui reste dans l'éditeur ne compte pas.
+   */
+  private readonly onFocusOut = (e: FocusEvent) => {
+    const next = e.relatedTarget;
+    if (next instanceof Node && this.view.dom.contains(next)) return;
+    if (!this.view.state.field(alignField, false)?.visit?.dirty) return;
+    this.blurred = true;
+    if (!this.composing()) this.schedule();
+  };
+
   constructor(readonly view: EditorView) {
     this.seen = view.state.field(alignField).seq;
+    view.dom.addEventListener("focusout", this.onFocusOut);
   }
 
   update(u: ViewUpdate) {
@@ -192,6 +209,7 @@ class AutoAlign {
 
   destroy() {
     this.destroyed = true;
+    this.view.dom.removeEventListener("focusout", this.onFocusOut);
   }
 }
 

@@ -23,7 +23,9 @@ import { type Cell, type InlineNode, type TableBlock, type TableModel, findTable
 import { tableAutoAlign } from "./align";
 import { tableGrid } from "./grid";
 import { tableGuard } from "./guard";
+import { tableHandles } from "./handles";
 import { tableKeymap } from "./keys";
+import { tableToolbar } from "./toolbar";
 
 // ----------------------------------------------------------------- widget
 
@@ -236,9 +238,9 @@ export const tableField = StateField.define<TableState>({
 
 /**
  * Extension du mode riche : tableaux modifiables (grille, garde, touches,
- * alignement du Markdown en quittant le tableau) et
- * tableaux de repli (widget en lecture seule, bloc atomique).
+ * alignement du Markdown en quittant le tableau, barre d'outils et poignées
+ * « + ») et tableaux de repli (widget en lecture seule, bloc atomique).
  */
 export function tableRich(): Extension {
-  return [tableField, atomicBlocks, tableGrid, tableGuard, tableKeymap, tableAutoAlign];
+  return [tableField, atomicBlocks, tableGrid, tableGuard, tableKeymap, tableAutoAlign, tableToolbar, tableHandles];
 }
