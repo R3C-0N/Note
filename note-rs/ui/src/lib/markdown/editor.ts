@@ -760,6 +760,30 @@ export class MarkdownEditor {
     this.view.focus();
   }
 
+  /** `target` est un élément de l'éditeur sans texte (voir `isEditorChrome`). */
+  isChrome(target: EventTarget | null): boolean {
+    return isEditorChrome(this.view, target);
+  }
+
+  /**
+   * Clic dans le blanc de la page (sous le texte, dans les marges) : curseur
+   * posé (voir `blankClickPos`), éditeur focalisé ; la frappe suivante va dans
+   * le document. Lecture seule : rien (`false`).
+   *
+   * Pas de `scrollIntoView` : le clic a eu lieu dans le blanc visible, la page
+   * ne doit pas sauter. Si le curseur tombe hors champ (fin du document
+   * au-dessus du bord haut, page longue défilée jusqu'aux encadrés), la frappe
+   * suivante le ramène à l'écran (CodeMirror fait défiler à chaque saisie), et
+   * `view.focus()` focalise sans défiler.
+   */
+  focusAt(e: { clientX: number; clientY: number }): boolean {
+    if (this.view.state.readOnly) return false;
+    const pos = blankClickPos(this.view, e);
+    this.view.dispatch({ selection: { anchor: pos }, userEvent: "select.pointer" });
+    this.view.focus();
+    return true;
+  }
+
   /** État à restituer au prochain éditeur de cette colonne (option `restore`). */
   snapshot(): EditorSnapshot {
     this.handedOff = this.view.state;
@@ -834,6 +858,38 @@ export function dropPos(view: EditorView, e: { clientX: number; clientY: number 
     pos = null;
   }
   return pos ?? view.state.selection.main.head;
+}
+
+// ------------------------------------------- clic dans le blanc de la page
+
+/**
+ * Éléments de l'éditeur lui-même qui ne portent pas de texte (`.cm-editor`,
+ * `.cm-scroller`) : un `mousedown` qui les vise n'atteint pas `contentDOM`, où
+ * CodeMirror écoute la souris, et le clic serait perdu.
+ */
+export function isEditorChrome(view: EditorView, target: EventTarget | null): boolean {
+  return target === view.dom || target === view.scrollDOM;
+}
+
+/**
+ * Position du curseur pour un clic dans le blanc de la page, hors du texte
+ * (sous la dernière ligne, dans les marges) : fin du document sous la dernière
+ * ligne (ou sans mise en page, ex. jsdom) ; sinon la position la plus proche à
+ * cette hauteur, abscisse ramenée dans la colonne du texte (clic dans la marge
+ * de droite d'une ligne ⇒ fin de cette ligne, comme CodeMirror à droite du texte).
+ */
+export function blankClickPos(view: EditorView, e: { clientX: number; clientY: number }): number {
+  const end = view.state.doc.length;
+  const r = view.contentDOM.getBoundingClientRect();
+  const last = view.coordsAtPos(end, -1);
+  if (!r.height || !last || e.clientY >= last.bottom) return end;
+  const x = Math.min(Math.max(e.clientX, r.left + 1), r.right - 1);
+  const y = Math.max(e.clientY, r.top + 1);
+  try {
+    return view.posAtCoords({ x, y }, false);
+  } catch {
+    return end;
+  }
 }
 
 /** Position suivie dans le document, remappée à chaque modification. */

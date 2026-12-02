@@ -626,6 +626,41 @@
   // (taille et couleur du titre, 380 ms), titre masqué pendant le vol. Seulement si
   // un nouveau panneau s'est ouvert à droite de cette colonne, dans le même onglet.
   let linkSrc: { el: HTMLElement; at: number } | null = null;
+  // Clic dans le blanc de la page, hors du texte : sous le texte, entre le texte
+  // et les encadrés (écart de l'article), sous les encadrés (marge basse de
+  // l'article, fond de `.scroll`), dans les marges. CodeMirror n'écoute la
+  // souris que sur `.cm-content`, qui n'a que la hauteur du texte (pas
+  // d'étirement : les encadrés restent juste sous le texte) ; sans ce relais le
+  // clic n'atteindrait pas l'éditeur et la frappe suivante partirait dans le
+  // vide. Curseur posé et éditeur focalisé ; `preventDefault` : sinon le
+  // navigateur retire aussitôt le focus (élément visé non focalisable). Ni les
+  // boutons, ni le titre, ni les encadrés, ni les poignées de tableau ou les
+  // bulles de CodeMirror (cibles exactes seulement), ni ce qui est au-dessus de
+  // l'éditeur, ni la barre de défilement de `.scroll` (même cible : `scroller`).
+  // Rien en lecture seule (bascule de workspace), ni avec Maj / Ctrl / Alt /
+  // Méta (extension de sélection, clics spéciaux : laissés au navigateur).
+  // Limite connue : un glisser commencé dans le blanc (marges, sous le texte)
+  // place le curseur mais ne sélectionne pas (la sélection à la souris de
+  // CodeMirror ne démarre que sur `.cm-content`) ; un glisser commencé dans le
+  // texte se prolonge normalement dans le blanc.
+  let article = $state<HTMLElement | null>(null);
+  /** Clic sur une barre de défilement de `.scroll` (verticale ou horizontale). */
+  function onScrollbar(el: HTMLElement, e: MouseEvent): boolean {
+    if (!el.clientWidth && !el.clientHeight) return false; // sans mise en page (jsdom)
+    const r = el.getBoundingClientRect();
+    return e.clientX >= r.left + el.clientLeft + el.clientWidth || e.clientY >= r.top + el.clientTop + el.clientHeight;
+  }
+  function blankDown(e: MouseEvent) {
+    if (!editor || !host || e.button !== 0 || e.defaultPrevented) return;
+    if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (editorReadOnly(editor)) return;
+    const t = e.target;
+    if (t !== scroller && t !== article && t !== host && !editor.isChrome(t)) return;
+    if (scroller && t === scroller && onScrollbar(scroller, e)) return;
+    if (e.clientY < host.getBoundingClientRect().top) return;
+    e.preventDefault();
+    editor.focusAt(e);
+  }
   function noteLink(e: Event) {
     const el = (e.target as Element | null)?.closest?.<HTMLElement>(".cm-wl, .cm-link");
     if (el) linkSrc = { el, at: performance.now() };
@@ -885,7 +920,7 @@
       onRule={() => editor?.rule()}
     />
   {/if}
-  <div class="scroll" bind:this={scroller} onscroll={onScroll} onmousedowncapture={noteLink} onclickcapture={noteLink} onkeydowncapture={() => (linkSrc = null)}>
+  <div class="scroll" role="presentation" bind:this={scroller} onscroll={onScroll} onmousedowncapture={noteLink} onmousedown={blankDown} onclickcapture={noteLink} onkeydowncapture={() => (linkSrc = null)}>
     {#if missing}
       <div class="missing">
         <p>{missing}</p>
@@ -903,7 +938,7 @@
           {/if}
         </div>
       {/if}
-      <article class={enterCls}>
+      <article class={enterCls} bind:this={article}>
         <div class="edited">
           {page ? editedLabel(page.updatedAt) : ""}
         </div>
