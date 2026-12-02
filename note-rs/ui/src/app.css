@@ -484,6 +484,10 @@ html[data-motion="off"] *::after {
 .cm-mode-rich .cm-md-table-scroll {
   max-width: 100%;
   overflow-x: auto;
+  /* Largeur du cadre indépendante du tableau : sans cela, la largeur minimale du
+     tableau remonte jusqu'à `.cm-content` (élément flex, `min-width: auto`), qui
+     s'élargit au lieu de laisser le cadre défiler. */
+  contain: inline-size;
 }
 .cm-mode-rich .cm-md-table table {
   border-collapse: collapse;

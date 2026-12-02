@@ -227,6 +227,17 @@ describe("rendu", () => {
     expect(tableCss).not.toMatch(/border-(left|right)\s*:/);
     expect(tableCss).not.toMatch(/border:\s*1px/);
   });
+
+  it("tableau trop large (app.css) : il défile dans son cadre, dont la largeur ne dépend pas du tableau (l'éditeur ne s'élargit pas)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const css = readFileSync(resolve(process.cwd(), "src/app.css"), "utf8").replace(/\r\n/g, "\n");
+    const at = css.indexOf("\n.cm-mode-rich .cm-md-table-scroll {");
+    const scroll = at < 0 ? "" : css.slice(at, css.indexOf("}", at));
+    expect(scroll).toMatch(/overflow-x:\s*auto;/);
+    // Mesuré dans WebView2 (E2E) sans cette règle : `.cm-content` large de 7157 px pour une vue de 902 px.
+    expect(scroll).toMatch(/contain:\s*inline-size;/);
+  });
 });
 
 describe("bloc atomique", () => {
