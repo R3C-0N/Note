@@ -19,6 +19,7 @@ pub mod indexer;
 pub mod paste;
 pub mod paths;
 pub mod recycle;
+pub mod run;
 pub mod state;
 #[cfg(windows)]
 mod webview_drop;

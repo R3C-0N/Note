@@ -1,0 +1,1323 @@
+//! Exécution d'un bloc de code dans un terminal externe (décisions du
+//! 27/11/2026, section 10, `note-rs/docs/decisions-2026-11-27.md`).
+//!
+//! Plan d'exécution **pur** (testé sans rien lancer) : tout appel système
+//! passe par deux traits injectés, [`Toolchain`] (détection des
+//! interpréteurs) et [`Launcher`] (lancement du terminal).
+//!
+//! Règles :
+//! - liste fermée de langages ([`RunLanguage`]) ; interpréteurs, options et
+//!   terminal fixés ici, jamais par la page ;
+//! - code refusé s'il dépasse [`MAX_CODE_BYTES`], contient `\0` ou un
+//!   caractère de contrôle de direction ([`contains_bidi`]) ;
+//! - le code doit figurer dans un bloc de ce langage de la note **enregistrée**
+//!   ([`code_in_note`], vérifié par `AppCore::run_code_block`) ;
+//! - **aucune donnée de l'utilisateur sur une ligne de commande** : le code
+//!   est écrit dans `snippet.<ext>`, le dossier de la note, l'interpréteur et
+//!   ses arguments dans `job.json`, tous deux dans un dossier temporaire
+//!   unique (`%TEMP%\NoteApp-run\<uuid>`) ; le terminal lance un gabarit
+//!   constant ([`RUN_PS1`]) qui les lit ;
+//! - terminal : nouvel onglet de la dernière fenêtre Windows Terminal
+//!   (`wt.exe -w 0 new-tab`), sinon une nouvelle console ; hôte toujours
+//!   Windows PowerShell 5.1 lancé `-NoProfile` ;
+//! - dossiers temporaires de plus de 24 h purgés à chaque exécution et au
+//!   démarrage ([`purge_old`]) ;
+//! - journal local `run-log.jsonl` ([`append_log`]) : une ligne par tentative,
+//!   taille et empreinte du code, **jamais le code** ; 1 Mio au plus (puis
+//!   `run-log.1.jsonl`).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult, ErrorKind};
+
+/// Taille maximale du code exécuté (octets UTF-8).
+pub const MAX_CODE_BYTES: usize = 1024 * 1024;
+
+/// Taille maximale du journal avant rotation.
+pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+/// Âge au-delà duquel un dossier temporaire d'exécution est supprimé.
+pub const PURGE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Nom du dossier des exécutions sous le dossier temporaire du système.
+pub const TEMP_DIR_NAME: &str = "NoteApp-run";
+
+/// Nom du journal (dans le dossier de données local de l'application).
+pub const LOG_FILE: &str = "run-log.jsonl";
+
+/// Nom du journal précédent (rotation).
+pub const LOG_FILE_OLD: &str = "run-log.1.jsonl";
+
+/// Gabarit constant lancé par le terminal (ASCII, aucune donnée de
+/// l'utilisateur) : lit `job.json` à côté de lui.
+pub const RUN_PS1: &str = include_str!("run/run.ps1");
+
+/// Langage exécutable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum RunLanguage {
+    Powershell,
+    Python,
+    Javascript,
+    Typescript,
+    Bash,
+    Csharp,
+}
+
+impl RunLanguage {
+    pub const ALL: [RunLanguage; 6] = [Self::Powershell, Self::Python, Self::Javascript, Self::Typescript, Self::Bash, Self::Csharp];
+
+    /// Forme longue (= sérialisation, = id du registre des langages du front).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Powershell => "powershell",
+            Self::Python => "python",
+            Self::Javascript => "javascript",
+            Self::Typescript => "typescript",
+            Self::Bash => "bash",
+            Self::Csharp => "csharp",
+        }
+    }
+
+    /// Nom affiché (titre de l'onglet).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Powershell => "PowerShell",
+            Self::Python => "Python",
+            Self::Javascript => "JavaScript",
+            Self::Typescript => "TypeScript",
+            Self::Bash => "Bash",
+            Self::Csharp => "C#",
+        }
+    }
+
+    /// Mots acceptés dans l'info de clôture (minuscules, forme longue
+    /// comprise). Parité avec `ui/src/lib/markdown/code/run-aliases.json`.
+    pub fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Powershell => &["powershell", "ps1", "pwsh", "ps", "psm1"],
+            Self::Python => &["python", "py", "python3"],
+            Self::Javascript => &["javascript", "js", "jsx", "mjs", "cjs", "node"],
+            Self::Typescript => &["typescript", "ts", "tsx", "mts"],
+            Self::Bash => &["bash", "sh", "shell", "zsh"],
+            Self::Csharp => &["csharp", "cs", "c#"],
+        }
+    }
+
+    /// Extension du fichier du code.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Powershell => "ps1",
+            Self::Python => "py",
+            Self::Javascript => "js",
+            Self::Typescript => "ts",
+            Self::Bash => "sh",
+            Self::Csharp => "cs",
+        }
+    }
+
+    /// Langage désigné par le premier mot d'une info de clôture (sans casse).
+    pub fn from_info_word(word: &str) -> Option<Self> {
+        let w = word.to_lowercase();
+        Self::ALL.into_iter().find(|l| l.aliases().contains(&w.as_str()))
+    }
+
+    /// Titre de l'onglet / de la console : constante (aucun `;`).
+    pub fn title(self) -> String {
+        format!("NoteApp \u{b7} {}", self.label())
+    }
+}
+
+/// Terminal utilisé.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum RunTerminal {
+    WindowsTerminal,
+    Console,
+}
+
+/// Réponse de `run_code_block`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RunReport {
+    pub terminal: RunTerminal,
+    /// Pour l'affichage : « Python 3.13.1 (py.exe) », « Git Bash », « WSL »…
+    pub interpreter: String,
+}
+
+fn unavailable(message: impl Into<String>) -> AppError {
+    AppError::new(ErrorKind::Unavailable, message)
+}
+
+fn invalid(message: impl Into<String>) -> AppError {
+    AppError::new(ErrorKind::InvalidInput, message)
+}
+
+// ------------------------------------------------------------------ contrôles
+
+/// Caractère de contrôle de direction (U+202A–U+202E, U+2066–U+2069) : peut
+/// faire lire un code autrement qu'il ne s'exécute.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+pub fn contains_bidi(s: &str) -> bool {
+    s.chars().any(is_bidi_control)
+}
+
+/// Contrôles du code reçu, avant tout accès au workspace.
+pub fn check_code(code: &str) -> AppResult<()> {
+    if code.len() > MAX_CODE_BYTES {
+        return Err(invalid(format!("Bloc trop long pour être exécuté (au plus {} Mo).", MAX_CODE_BYTES / (1024 * 1024))));
+    }
+    if code.contains('\0') {
+        return Err(invalid("Ce bloc contient un caractère nul : exécution refusée."));
+    }
+    if contains_bidi(code) {
+        return Err(invalid("Ce bloc contient des caractères de contrôle de direction invisibles : exécution refusée."));
+    }
+    Ok(())
+}
+
+/// Texte en fins de ligne LF (`\r\n` et `\r` isolé).
+pub fn to_lf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Clôture d'ouverture : `(colonne, caractère, longueur, info)`. Indentation
+/// quelconque tolérée (bloc dans une liste) ; marqueurs de liste (`-`, `*`,
+/// `+`, `1.`, `1)`) avant la clôture acceptés.
+fn fence_open(line: &str) -> Option<(usize, char, usize, &str)> {
+    let mut rest = line.trim_start_matches(' ');
+    loop {
+        let before = rest;
+        if let Some(r) = rest.strip_prefix(['-', '*', '+'])
+            && r.starts_with(' ')
+        {
+            rest = r.trim_start_matches(' ');
+        } else {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            if (1..=9).contains(&digits)
+                && let Some(r) = rest[digits..].strip_prefix(['.', ')'])
+                && r.starts_with(' ')
+            {
+                rest = r.trim_start_matches(' ');
+            }
+        }
+        if rest.len() == before.len() {
+            break;
+        }
+    }
+    let col = line[..line.len() - rest.len()].chars().count();
+    let ch = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = rest.chars().take_while(|c| *c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &rest[len..];
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    Some((col, ch, len, info.trim()))
+}
+
+/// Clôture de fermeture d'un bloc ouvert en colonne `indent`.
+fn is_fence_close(line: &str, indent: usize, ch: char, len: usize) -> bool {
+    let rest = line.trim_start_matches(' ');
+    if line.len() - rest.len() > indent + 3 {
+        return false;
+    }
+    let n = rest.chars().take_while(|c| *c == ch).count();
+    n >= len && rest[n * ch.len_utf8()..].trim().is_empty()
+}
+
+/// Retire au plus `indent` espaces en tête de `line`.
+fn strip_indent(line: &str, indent: usize) -> &str {
+    let n = line.bytes().take(indent).take_while(|b| *b == b' ').count();
+    &line[n..]
+}
+
+/// Vrai si `note` contient un bloc clôturé de langage `language` dont le
+/// contenu est exactement `code` (fins de ligne normalisées en LF).
+///
+/// Contenu d'un bloc = lignes entre les clôtures, indentation de la clôture
+/// d'ouverture retirée (au plus autant d'espaces par ligne, comme `fenceCode`
+/// côté front), jointes par `\n`. Bloc non fermé : jusqu'à la fin de la note
+/// (le saut de ligne final éventuel est toléré). Un bloc dans une citation
+/// (`> `) n'est pas reconnu : pas d'exécution depuis une citation.
+pub fn code_in_note(note: &str, language: RunLanguage, code: &str) -> bool {
+    let note = to_lf(note);
+    let code = to_lf(code);
+    let lines: Vec<&str> = note.split('\n').collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let Some((indent, ch, len, info)) = fence_open(lines[i]) else {
+            i += 1;
+            continue;
+        };
+        let lang = info.split_whitespace().next().and_then(RunLanguage::from_info_word);
+        let start = i + 1;
+        let mut end = start;
+        while end < lines.len() && !is_fence_close(lines[end], indent, ch, len) {
+            end += 1;
+        }
+        let closed = end < lines.len();
+        if lang == Some(language) {
+            let body = lines[start.min(lines.len())..end].iter().map(|l| strip_indent(l, indent)).collect::<Vec<_>>().join("\n");
+            if body == code || (!closed && body.strip_suffix('\n') == Some(code.as_str())) {
+                return true;
+            }
+        }
+        i = end + 1;
+    }
+    false
+}
+
+// ------------------------------------------------------------- interpréteurs
+
+/// Détection des interpréteurs (système en production, réponses programmées
+/// en test).
+pub trait Toolchain: Send + Sync {
+    /// Premier fichier `name` (nom complet, `.exe` compris) dans le `PATH`.
+    fn which(&self, name: &str) -> Option<PathBuf>;
+    /// Lance `exe args` sans fenêtre, 3 s au plus ; sortie standard et
+    /// d'erreur (UTF-16 décodé) si le code de sortie est 0.
+    fn probe(&self, exe: &Path, args: &[&str]) -> Option<String>;
+    /// `InstallPath` de `HKLM\SOFTWARE\GitForWindows`.
+    fn git_for_windows(&self) -> Option<PathBuf>;
+    fn exists(&self, p: &Path) -> bool;
+    /// `%SystemRoot%` (`C:\Windows`).
+    fn system_root(&self) -> PathBuf;
+}
+
+/// Interpréteur retenu pour un langage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interp {
+    pub exe: PathBuf,
+    /// Arguments placés **avant** le chemin du fichier du code (toujours le dernier).
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    /// Lancé par `wsl.exe` : `run.ps1` convertit le chemin du fichier (`wslpath`).
+    pub wsl: bool,
+    /// Chemin du fichier du code écrit avec des `/` (Git Bash).
+    pub forward_slashes: bool,
+    /// Pour l'affichage (`RunReport::interpreter`).
+    pub display: String,
+}
+
+impl Interp {
+    fn new(exe: PathBuf, args: &[&str], display: impl Into<String>) -> Self {
+        Self {
+            exe,
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: BTreeMap::new(),
+            wsl: false,
+            forward_slashes: false,
+            display: display.into(),
+        }
+    }
+}
+
+/// `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
+pub fn windows_powershell(tc: &dyn Toolchain) -> PathBuf {
+    tc.system_root().join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe")
+}
+
+/// Version `(majeur, mineur, correctif)` de `v22.18.0` / `22.18`.
+pub fn parse_node_version(s: &str) -> Option<(u32, u32, u32)> {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let mut it = s.split('.').map(|p| p.trim().parse::<u32>().ok());
+    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+/// Arguments de Node pour exécuter du TypeScript : natif dès 22.18 (et 23.6),
+/// `--experimental-strip-types` de 22.6 à 22.17 (et 23.0 à 23.5), sinon `None`.
+fn typescript_flags(v: (u32, u32, u32)) -> Option<&'static [&'static str]> {
+    match (v.0, v.1) {
+        (22, m) if m >= 18 => Some(&[]),
+        (22, m) if m >= 6 => Some(&["--experimental-strip-types"]),
+        (23, m) if m >= 6 => Some(&[]),
+        (23, _) => Some(&["--experimental-strip-types"]),
+        (major, _) if major >= 24 => Some(&[]),
+        _ => None,
+    }
+}
+
+/// Bash de Git for Windows (`<InstallPath>\bin\bash.exe`), jamais
+/// `System32\bash.exe` (lanceur WSL).
+fn git_bash(tc: &dyn Toolchain) -> Option<PathBuf> {
+    let system32 = tc.system_root().join("System32");
+    let candidates = [
+        tc.git_for_windows().map(|root| root.join("bin").join("bash.exe")),
+        tc.which("git.exe").and_then(|git| git.parent()?.parent().map(|root| root.join("bin").join("bash.exe"))),
+    ];
+    candidates.into_iter().flatten().find(|p| !p.starts_with(&system32) && tc.exists(p))
+}
+
+/// Interpréteur de `lang`, détecté à chaque exécution. Absent : `Unavailable`
+/// avec un message à afficher tel quel.
+pub fn resolve_interpreter(lang: RunLanguage, tc: &dyn Toolchain) -> AppResult<Interp> {
+    match lang {
+        RunLanguage::Powershell => {
+            let args = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
+            if let Some(pwsh) = tc.which("pwsh.exe") {
+                return Ok(Interp::new(pwsh, &args, "PowerShell (pwsh.exe)"));
+            }
+            let ps = windows_powershell(tc);
+            if tc.exists(&ps) {
+                Ok(Interp::new(ps, &args, "Windows PowerShell (powershell.exe)"))
+            } else {
+                Err(unavailable("PowerShell est introuvable."))
+            }
+        }
+        RunLanguage::Python => {
+            let mut interp = None;
+            if let Some(py) = tc.which("py.exe")
+                && let Some(v) = tc.probe(&py, &["-3", "--version"])
+            {
+                interp = Some(Interp::new(py, &["-3", "-X", "utf8"], format!("{} (py.exe)", v.trim())));
+            }
+            if interp.is_none()
+                && let Some(python) = tc.which("python.exe")
+                && let Some(v) = tc.probe(&python, &["--version"])
+            {
+                interp = Some(Interp::new(python, &["-X", "utf8"], format!("{} (python.exe)", v.trim())));
+            }
+            let mut interp = interp.ok_or_else(|| {
+                unavailable(
+                    "Python est introuvable. Installez-le depuis python.org (ou `winget install Python.Python.3.13`), puis relancez NoteApp.",
+                )
+            })?;
+            interp.env.insert("PYTHONUTF8".into(), "1".into());
+            interp.env.insert("PYTHONIOENCODING".into(), "utf-8".into());
+            Ok(interp)
+        }
+        RunLanguage::Javascript => {
+            let node = tc
+                .which("node.exe")
+                .ok_or_else(|| unavailable("Node.js est introuvable. Installez-le depuis nodejs.org (ou `winget install OpenJS.NodeJS.LTS`)."))?;
+            Ok(Interp::new(node, &[], "Node.js (node.exe)"))
+        }
+        RunLanguage::Typescript => {
+            let node = tc.which("node.exe").ok_or_else(|| {
+                unavailable("TypeScript demande Node.js 22.18 ou plus récent : Node.js est introuvable. Installez-le depuis nodejs.org.")
+            })?;
+            let raw = tc.probe(&node, &["--version"]).unwrap_or_default();
+            let found = raw.trim();
+            let flags = parse_node_version(found).and_then(typescript_flags).ok_or_else(|| {
+                let shown = if found.is_empty() { "inconnue" } else { found };
+                unavailable(format!("TypeScript demande Node.js 22.18 ou plus récent (version trouvée : {shown})."))
+            })?;
+            Ok(Interp::new(node, flags, format!("Node.js {found} (node.exe)")))
+        }
+        RunLanguage::Bash => {
+            if let Some(bash) = git_bash(tc) {
+                let mut interp = Interp::new(bash, &[], "Git Bash");
+                interp.forward_slashes = true;
+                return Ok(interp);
+            }
+            let wsl = tc.system_root().join("System32").join("wsl.exe");
+            if tc.exists(&wsl)
+                && tc.probe(&wsl, &["-l", "-q"]).is_some_and(|out| out.chars().any(|c| !c.is_whitespace() && c != '\0'))
+            {
+                let mut interp = Interp::new(wsl, &["-e", "bash"], "WSL");
+                interp.wsl = true;
+                return Ok(interp);
+            }
+            Err(unavailable("Bash est introuvable : installez Git for Windows ou WSL."))
+        }
+        RunLanguage::Csharp => {
+            let missing = || unavailable("Le SDK .NET 10 est requis (`dotnet run fichier.cs`). Installez-le depuis dot.net.");
+            let dotnet = tc.which("dotnet.exe").ok_or_else(missing)?;
+            let sdks = tc.probe(&dotnet, &["--list-sdks"]).unwrap_or_default();
+            if !sdks.lines().any(|l| l.trim_start().starts_with("10.")) {
+                return Err(missing());
+            }
+            Ok(Interp::new(dotnet, &["run"], ".NET 10 (dotnet run)"))
+        }
+    }
+}
+
+// --------------------------------------------------------- fichiers temporaires
+
+/// `%TEMP%\NoteApp-run`.
+pub fn default_temp_root() -> PathBuf {
+    std::env::temp_dir().join(TEMP_DIR_NAME)
+}
+
+/// Contenu de `job.json` (lu par [`RUN_PS1`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub cwd: String,
+    pub exe: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub title: String,
+    pub wsl: bool,
+}
+
+/// Octets de `snippet.<ext>` : UTF-8 en LF ; BOM pour PowerShell (5.1 lit
+/// sinon le fichier dans la page de code ANSI).
+pub fn snippet_bytes(lang: RunLanguage, code: &str) -> Vec<u8> {
+    let code = to_lf(code);
+    let mut out = Vec::with_capacity(code.len() + 3);
+    if lang == RunLanguage::Powershell {
+        out.extend_from_slice(b"\xEF\xBB\xBF");
+    }
+    out.extend_from_slice(code.as_bytes());
+    out
+}
+
+/// Écrit `snippet.<ext>`, `job.json` et `run.ps1` dans `dir` (créé) ; renvoie
+/// le chemin de `run.ps1`.
+pub fn write_job(dir: &Path, lang: RunLanguage, interp: &Interp, code: &str, cwd: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let snippet = dir.join(format!("snippet.{}", lang.extension()));
+    fs::write(&snippet, snippet_bytes(lang, code))?;
+    let mut snippet_arg = snippet.to_string_lossy().into_owned();
+    if interp.forward_slashes {
+        snippet_arg = snippet_arg.replace('\\', "/");
+    }
+    let mut args = interp.args.clone();
+    args.push(snippet_arg);
+    let job = Job {
+        cwd: cwd.to_string_lossy().into_owned(),
+        exe: interp.exe.to_string_lossy().into_owned(),
+        args,
+        env: interp.env.clone(),
+        title: lang.title(),
+        wsl: interp.wsl,
+    };
+    let json = serde_json::to_vec_pretty(&job).map_err(std::io::Error::other)?;
+    fs::write(dir.join("job.json"), json)?;
+    let run = dir.join("run.ps1");
+    fs::write(&run, RUN_PS1)?;
+    Ok(run)
+}
+
+/// Supprime les sous-dossiers de `root` modifiés il y a plus de 24 h (par
+/// rapport à `now`). Au mieux : toute erreur est ignorée (terminal encore
+/// ouvert, dossier verrouillé…).
+pub fn purge_old(root: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > PURGE_AFTER);
+        if old {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+// ------------------------------------------------------------------ terminal
+
+/// Processus à lancer (sans l'attendre).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    /// Nouvelle console (`CREATE_NEW_CONSOLE`) : repli sans Windows Terminal.
+    pub new_console: bool,
+}
+
+impl LaunchSpec {
+    pub fn terminal(&self) -> RunTerminal {
+        if self.new_console { RunTerminal::Console } else { RunTerminal::WindowsTerminal }
+    }
+}
+
+/// Lancement du terminal (système en production, enregistreur en test).
+pub trait Launcher: Send + Sync {
+    fn spawn(&self, spec: &LaunchSpec) -> Result<(), String>;
+}
+
+/// Chemin de `run.ps1` utilisable sur la ligne de commande de `wt.exe` :
+/// sans `;` (séparateur de sous-commandes de `wt`), sans `"` ni caractère de
+/// contrôle.
+pub fn validate_wt_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    !s.chars().any(|c| c == ';' || c == '"' || c.is_control())
+}
+
+/// Chemin utilisable pour la console : sans `"` ni caractère de contrôle.
+fn validate_console_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    !s.chars().any(|c| c == '"' || c.is_control())
+}
+
+/// Commande du terminal : `host` (Windows PowerShell) lance `run_ps1`, dans
+/// un nouvel onglet de Windows Terminal si `wt` est donné et que le chemin
+/// s'y prête, sinon dans une nouvelle console. Aucune donnée de
+/// l'utilisateur : le titre est une constante, le chemin est celui du dossier
+/// temporaire.
+pub fn build_launch(lang: RunLanguage, host: &Path, run_ps1: &Path, wt: Option<&Path>) -> AppResult<LaunchSpec> {
+    let cwd = run_ps1.parent().map(Path::to_path_buf).unwrap_or_default();
+    let host_args = |out: &mut Vec<String>| {
+        out.push(host.to_string_lossy().into_owned());
+        for a in ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-File"] {
+            out.push(a.to_string());
+        }
+        out.push(run_ps1.to_string_lossy().into_owned());
+    };
+    if let Some(wt) = wt
+        && validate_wt_path(run_ps1)
+        && validate_wt_path(host)
+    {
+        let mut args: Vec<String> = ["-w", "0", "new-tab", "--title"].iter().map(|s| s.to_string()).collect();
+        args.push(lang.title());
+        host_args(&mut args);
+        return Ok(LaunchSpec { program: wt.to_path_buf(), args, cwd, new_console: false });
+    }
+    if !validate_console_path(run_ps1) || !validate_console_path(host) {
+        return Err(unavailable("Chemin du dossier temporaire inutilisable : exécution impossible."));
+    }
+    let mut all = Vec::new();
+    host_args(&mut all);
+    let program = PathBuf::from(all.remove(0));
+    Ok(LaunchSpec { program, args: all, cwd, new_console: true })
+}
+
+// -------------------------------------------------------------------- journal
+
+/// Ligne du journal : jamais le code, seulement sa taille et son empreinte.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    /// Date locale ISO 8601.
+    pub at: String,
+    pub workspace_id: Uuid,
+    pub page_id: Uuid,
+    pub language: RunLanguage,
+    /// Chemin de l'interpréteur (`None` : absent).
+    pub interpreter: Option<String>,
+    pub terminal: Option<RunTerminal>,
+    pub code_bytes: usize,
+    /// Empreinte 64 bits (hex) du code (`note_core::paste::hash_bytes`).
+    pub code_hash: String,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// Empreinte du code pour le journal.
+pub fn code_hash(code: &str) -> String {
+    format!("{:016x}", note_core::paste::hash_bytes(code.as_bytes()))
+}
+
+/// Ajoute une ligne à `path` ; au-delà de `max_bytes`, le journal devient
+/// `run-log.1.jsonl` (l'ancien est écrasé) avant l'ajout.
+pub fn append_log_with_limit(path: &Path, entry: &LogEntry, max_bytes: u64) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
+        let old = path.with_file_name(LOG_FILE_OLD);
+        let _ = fs::remove_file(&old);
+        fs::rename(path, &old)?;
+    }
+    let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
+    line.push('\n');
+    fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
+}
+
+/// [`append_log_with_limit`] plafonné à [`MAX_LOG_BYTES`].
+pub fn append_log(path: &Path, entry: &LogEntry) -> std::io::Result<()> {
+    append_log_with_limit(path, entry, MAX_LOG_BYTES)
+}
+
+// ---------------------------------------------------------------- exécution
+
+/// Exécution validée (contrôles faits par l'appelant : code vérifié, présent
+/// dans la note enregistrée ; `cwd` calculé par Rust).
+#[derive(Clone, Copy, Debug)]
+pub struct RunRequest<'a> {
+    pub workspace_id: Uuid,
+    pub page_id: Uuid,
+    pub language: RunLanguage,
+    pub code: &'a str,
+    pub cwd: &'a Path,
+}
+
+/// Détection, fichiers temporaires, lancement et journal.
+#[derive(Clone)]
+pub struct Runner {
+    pub toolchain: Arc<dyn Toolchain>,
+    pub launcher: Arc<dyn Launcher>,
+    /// Dossier des exécutions (`%TEMP%\NoteApp-run`).
+    pub temp_root: PathBuf,
+    /// `run-log.jsonl`.
+    pub log_path: PathBuf,
+}
+
+impl Runner {
+    pub fn new(toolchain: Arc<dyn Toolchain>, launcher: Arc<dyn Launcher>, temp_root: PathBuf, log_path: PathBuf) -> Self {
+        Self { toolchain, launcher, temp_root, log_path }
+    }
+
+    /// Lance l'exécution (sans l'attendre) et l'inscrit au journal.
+    pub fn execute(&self, req: &RunRequest<'_>) -> AppResult<RunReport> {
+        purge_old(&self.temp_root, SystemTime::now());
+        let mut entry = LogEntry {
+            at: chrono::Local::now().to_rfc3339(),
+            workspace_id: req.workspace_id,
+            page_id: req.page_id,
+            language: req.language,
+            interpreter: None,
+            terminal: None,
+            code_bytes: req.code.len(),
+            code_hash: code_hash(req.code),
+            ok: false,
+            error: None,
+        };
+        let result = self.launch(req, &mut entry);
+        entry.ok = result.is_ok();
+        entry.error = result.as_ref().err().map(|e| e.message.clone());
+        if let Err(e) = append_log(&self.log_path, &entry) {
+            eprintln!("note-app: journal des exécutions inaccessible ({}) : {e}", self.log_path.display());
+        }
+        result
+    }
+
+    fn launch(&self, req: &RunRequest<'_>, entry: &mut LogEntry) -> AppResult<RunReport> {
+        let tc = self.toolchain.as_ref();
+        let interp = resolve_interpreter(req.language, tc)?;
+        entry.interpreter = Some(interp.exe.to_string_lossy().into_owned());
+        let host = windows_powershell(tc);
+        if !tc.exists(&host) {
+            return Err(unavailable("Windows PowerShell (powershell.exe) est introuvable : exécution impossible."));
+        }
+        let dir = self.temp_root.join(Uuid::new_v4().to_string());
+        let run_ps1 = write_job(&dir, req.language, &interp, req.code, req.cwd)
+            .map_err(|e| AppError::new(ErrorKind::Io, format!("écriture des fichiers d'exécution impossible : {e}")))?;
+        let wt = tc.which("wt.exe");
+        let spec = build_launch(req.language, &host, &run_ps1, wt.as_deref())?;
+        entry.terminal = Some(spec.terminal());
+        let launched = match self.launcher.spawn(&spec) {
+            // Windows Terminal en échec : repli sur une console.
+            Err(_) if !spec.new_console => {
+                let console = build_launch(req.language, &host, &run_ps1, None)?;
+                entry.terminal = Some(console.terminal());
+                self.launcher.spawn(&console).map(|()| console)
+            }
+            r => r.map(|()| spec),
+        };
+        let spec = launched.map_err(|e| unavailable(format!("Lancement du terminal impossible : {e}")))?;
+        Ok(RunReport { terminal: spec.terminal(), interpreter: interp.display })
+    }
+}
+
+// ------------------------------------------------------------ doublures de test
+
+/// Doublures (**tests uniquement**, feature `test-hooks`) : interpréteurs
+/// programmés et lanceur qui enregistre au lieu de lancer.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod testing {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use super::{LaunchSpec, Launcher, Toolchain};
+
+    /// [`Toolchain`] aux réponses programmées.
+    #[derive(Debug, Clone)]
+    pub struct FakeToolchain {
+        pub path: BTreeMap<String, PathBuf>,
+        /// `(exe, arguments joints par une espace)` → sortie.
+        pub probes: BTreeMap<(PathBuf, String), String>,
+        pub git: Option<PathBuf>,
+        pub files: BTreeSet<PathBuf>,
+        pub root: PathBuf,
+    }
+
+    impl Default for FakeToolchain {
+        fn default() -> Self {
+            Self {
+                path: BTreeMap::new(),
+                probes: BTreeMap::new(),
+                git: None,
+                files: BTreeSet::new(),
+                root: PathBuf::from(r"C:\Windows"),
+            }
+        }
+    }
+
+    impl FakeToolchain {
+        /// Windows PowerShell présent (hôte du terminal), rien d'autre.
+        pub fn windows() -> Self {
+            let mut tc = Self::default();
+            tc.files.insert(super::windows_powershell(&tc));
+            tc
+        }
+
+        /// Tout est présent (chemins fictifs) : pwsh, py 3.13, node 22.18,
+        /// Git Bash, SDK .NET 10, Windows Terminal.
+        pub fn everything() -> Self {
+            let mut tc = Self::windows();
+            tc.on_path("pwsh.exe", r"C:\Program Files\PowerShell\7\pwsh.exe");
+            tc.on_path("py.exe", r"C:\Windows\py.exe").answer(r"C:\Windows\py.exe", "-3 --version", "Python 3.13.1");
+            tc.on_path("node.exe", r"C:\Program Files\nodejs\node.exe").answer(r"C:\Program Files\nodejs\node.exe", "--version", "v22.18.0");
+            tc.git = Some(PathBuf::from(r"C:\Program Files\Git"));
+            tc.files.insert(PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"));
+            tc.on_path("dotnet.exe", r"C:\Program Files\dotnet\dotnet.exe").answer(
+                r"C:\Program Files\dotnet\dotnet.exe",
+                "--list-sdks",
+                "10.0.100 [C:\\Program Files\\dotnet\\sdk]",
+            );
+            tc.on_path("wt.exe", r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\wt.exe");
+            tc
+        }
+
+        pub fn on_path(&mut self, name: &str, path: &str) -> &mut Self {
+            self.path.insert(name.to_string(), PathBuf::from(path));
+            self
+        }
+
+        pub fn answer(&mut self, exe: &str, args: &str, out: &str) -> &mut Self {
+            self.probes.insert((PathBuf::from(exe), args.to_string()), out.to_string());
+            self
+        }
+    }
+
+    impl Toolchain for FakeToolchain {
+        fn which(&self, name: &str) -> Option<PathBuf> {
+            self.path.get(name).cloned()
+        }
+        fn probe(&self, exe: &Path, args: &[&str]) -> Option<String> {
+            self.probes.get(&(exe.to_path_buf(), args.join(" "))).cloned()
+        }
+        fn git_for_windows(&self) -> Option<PathBuf> {
+            self.git.clone()
+        }
+        fn exists(&self, p: &Path) -> bool {
+            self.files.contains(p)
+        }
+        fn system_root(&self) -> PathBuf {
+            self.root.clone()
+        }
+    }
+
+    /// [`Launcher`] qui enregistre les lancements ; `fail_wt` : refuse
+    /// Windows Terminal (repli console).
+    #[derive(Debug, Default)]
+    pub struct RecordingLauncher {
+        pub calls: Mutex<Vec<LaunchSpec>>,
+        pub fail_wt: bool,
+        pub fail_all: bool,
+    }
+
+    impl RecordingLauncher {
+        pub fn calls(&self) -> Vec<LaunchSpec> {
+            self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    impl Launcher for RecordingLauncher {
+        fn spawn(&self, spec: &LaunchSpec) -> Result<(), String> {
+            if self.fail_all || (self.fail_wt && !spec.new_console) {
+                return Err("refusé (test)".into());
+            }
+            self.calls.lock().unwrap_or_else(|e| e.into_inner()).push(spec.clone());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{FakeToolchain, RecordingLauncher};
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    fn argv(i: &Interp) -> (PathBuf, Vec<String>) {
+        (i.exe.clone(), i.args.clone())
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    const PY_ERR: &str = "Python est introuvable";
+
+    // -------------------------------------------------------------- langages
+
+    #[test]
+    fn language_serializes_as_long_lowercase_id() {
+        for l in RunLanguage::ALL {
+            assert_eq!(serde_json::to_value(l).unwrap(), serde_json::json!(l.id()));
+            assert_eq!(RunLanguage::from_info_word(l.id()), Some(l));
+            assert!(l.aliases().contains(&l.id()));
+            assert!(!l.title().contains(';'));
+        }
+        assert_eq!(serde_json::to_value(RunTerminal::WindowsTerminal).unwrap(), serde_json::json!("windowsTerminal"));
+        assert_eq!(RunLanguage::from_info_word("PS1"), Some(RunLanguage::Powershell));
+        assert_eq!(RunLanguage::from_info_word("C#"), Some(RunLanguage::Csharp));
+        assert_eq!(RunLanguage::from_info_word("sql"), None);
+    }
+
+    /// Parité avec le registre du front (`run-aliases.json`, lot 1). Lu à
+    /// l'exécution : tant que le fichier n'existe pas, rien n'est comparé.
+    #[test]
+    fn aliases_match_front_registry() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/src/lib/markdown/code/run-aliases.json");
+        let Ok(text) = fs::read_to_string(&path) else {
+            eprintln!("{} absent : parité non vérifiée", path.display());
+            return;
+        };
+        let front: BTreeMap<String, Vec<String>> = serde_json::from_str(&text).unwrap();
+        let rust: BTreeMap<String, Vec<String>> = RunLanguage::ALL
+            .into_iter()
+            .map(|l| {
+                let mut a = strs(l.aliases());
+                a.sort();
+                (l.id().to_string(), a)
+            })
+            .collect();
+        let front: BTreeMap<String, Vec<String>> = front
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.sort();
+                (k, v)
+            })
+            .collect();
+        assert_eq!(front, rust);
+    }
+
+    // ------------------------------------------------------------- contrôles
+
+    #[test]
+    fn bidi_controls_are_all_detected() {
+        for c in ('\u{202A}'..='\u{202E}').chain('\u{2066}'..='\u{2069}') {
+            let code = format!("echo 1{c}2");
+            assert!(contains_bidi(&code), "{:04X}", c as u32);
+            let e = check_code(&code).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::InvalidInput);
+            assert!(e.message.contains("direction"));
+        }
+        assert!(!contains_bidi("é ‘’ — \u{200B} \u{2065} \u{206A} \u{2029}"));
+    }
+
+    #[test]
+    fn check_code_limits() {
+        assert!(check_code("print(1)").is_ok());
+        assert_eq!(check_code("a\0b").unwrap_err().kind, ErrorKind::InvalidInput);
+        assert!(check_code(&"x".repeat(MAX_CODE_BYTES)).is_ok());
+        assert_eq!(check_code(&"x".repeat(MAX_CODE_BYTES + 1)).unwrap_err().kind, ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn code_in_note_cases() {
+        use RunLanguage::*;
+        let note = "# Titre\n\n```python\nprint('a')\nprint('b')\n```\n\nTexte\n";
+        assert!(code_in_note(note, Python, "print('a')\nprint('b')"));
+        assert!(!code_in_note(note, Python, "print('a')\nprint('c')"), "un caractère");
+        assert!(!code_in_note(note, Python, "print('a')\nprint('b')\n"), "saut final");
+        assert!(!code_in_note(note, Python, "print('a')"), "partiel");
+        assert!(!code_in_note(note, Bash, "print('a')\nprint('b')"), "mauvais langage");
+        for (alias, lang) in [("ps1", Powershell), ("py", Python), ("cs", Csharp), ("sh", Bash), ("ts", Typescript), ("PY", Python)] {
+            let n = format!("```{alias} titre\nx = 1\n```");
+            assert!(code_in_note(&n, lang, "x = 1"), "{alias}");
+        }
+        assert!(code_in_note("~~~bash\nls\n~~~\n", Bash, "ls"));
+        assert!(!code_in_note("~~~bash\nls\n```\n", Bash, "ls"), "clôture d'un autre caractère : non fermé, saut final toléré seulement");
+        // Clôture de 4 : une ligne de 3 ne la ferme pas.
+        let four = "````js\nconst s = `\n```\n`;\n````\n";
+        assert!(code_in_note(four, Javascript, "const s = `\n```\n`;"));
+        // Bloc dans une liste : indentation de la clôture retirée.
+        let list = "- étape\n\n  ```powershell\n  Get-Date\n    indenté\n  ```\n";
+        assert!(code_in_note(list, Powershell, "Get-Date\n  indenté"));
+        let marker = "1. ```py\n   print(1)\n   ```\n";
+        assert!(code_in_note(marker, Python, "print(1)"));
+        // CRLF de part et d'autre.
+        assert!(code_in_note("```py\r\na\r\nb\r\n```\r\n", Python, "a\nb"));
+        assert!(code_in_note("```py\na\nb\n```", Python, "a\r\nb"));
+        // Bloc non fermé : jusqu'à la fin.
+        assert!(code_in_note("```py\na\nb", Python, "a\nb"));
+        assert!(code_in_note("```py\na\nb\n", Python, "a\nb"));
+        // Deux blocs identiques.
+        assert!(code_in_note("```py\nx\n```\n\n```py\nx\n```\n", Python, "x"));
+        // Second bloc seulement.
+        assert!(code_in_note("```js\nx\n```\n\n```py\ny\n```\n", Python, "y"));
+        // Bloc vide.
+        assert!(code_in_note("```py\n```", Python, ""));
+        // Citation : non reconnue.
+        assert!(!code_in_note("> ```py\n> x\n> ```\n", Python, "x"));
+        // Info avec accent grave : pas une clôture.
+        assert!(!code_in_note("```py `x`\nx\n```", Python, "x"));
+        // Texte hors bloc.
+        assert!(!code_in_note("print(1)\n", Python, "print(1)"));
+        // Clôture trop indentée (4 espaces de plus) : contenu.
+        assert!(code_in_note("```py\na\n    ```\n```", Python, "a\n    ```"));
+    }
+
+    // ---------------------------------------------------------- interpréteurs
+
+    #[test]
+    fn powershell_prefers_pwsh() {
+        let mut tc = FakeToolchain::windows();
+        let i = resolve_interpreter(RunLanguage::Powershell, &tc).unwrap();
+        assert_eq!(
+            argv(&i),
+            (p(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"), strs(&["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]))
+        );
+        tc.on_path("pwsh.exe", r"C:\PS7\pwsh.exe");
+        let i = resolve_interpreter(RunLanguage::Powershell, &tc).unwrap();
+        assert_eq!(argv(&i), (p(r"C:\PS7\pwsh.exe"), strs(&["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])));
+        let e = resolve_interpreter(RunLanguage::Powershell, &FakeToolchain::default()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn python_detection() {
+        let mut tc = FakeToolchain::windows();
+        // Rien.
+        let e = resolve_interpreter(RunLanguage::Python, &tc).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unavailable);
+        assert!(e.message.starts_with(PY_ERR));
+        // Faux Python du Store : présent dans le PATH, `--version` échoue.
+        tc.on_path("python.exe", r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python.exe");
+        assert!(resolve_interpreter(RunLanguage::Python, &tc).unwrap_err().message.starts_with(PY_ERR));
+        // python.exe réel.
+        tc.on_path("python.exe", r"C:\Python312\python.exe").answer(r"C:\Python312\python.exe", "--version", "Python 3.12.4\n");
+        let i = resolve_interpreter(RunLanguage::Python, &tc).unwrap();
+        assert_eq!(argv(&i), (p(r"C:\Python312\python.exe"), strs(&["-X", "utf8"])));
+        assert_eq!(i.display, "Python 3.12.4 (python.exe)");
+        assert_eq!(i.env.get("PYTHONUTF8").map(String::as_str), Some("1"));
+        assert_eq!(i.env.get("PYTHONIOENCODING").map(String::as_str), Some("utf-8"));
+        // py.exe dont `-3 --version` échoue : python.exe.
+        tc.on_path("py.exe", r"C:\Windows\py.exe");
+        assert_eq!(resolve_interpreter(RunLanguage::Python, &tc).unwrap().exe, p(r"C:\Python312\python.exe"));
+        // py.exe valide : prioritaire.
+        tc.answer(r"C:\Windows\py.exe", "-3 --version", "Python 3.13.1");
+        let i = resolve_interpreter(RunLanguage::Python, &tc).unwrap();
+        assert_eq!(argv(&i), (p(r"C:\Windows\py.exe"), strs(&["-3", "-X", "utf8"])));
+        assert_eq!(i.display, "Python 3.13.1 (py.exe)");
+    }
+
+    #[test]
+    fn javascript_and_typescript_detection() {
+        let node = r"C:\node\node.exe";
+        let mut tc = FakeToolchain::windows();
+        assert!(resolve_interpreter(RunLanguage::Javascript, &tc).unwrap_err().message.starts_with("Node.js est introuvable"));
+        assert_eq!(resolve_interpreter(RunLanguage::Typescript, &tc).unwrap_err().kind, ErrorKind::Unavailable);
+        tc.on_path("node.exe", node);
+        assert_eq!(argv(&resolve_interpreter(RunLanguage::Javascript, &tc).unwrap()), (p(node), vec![]));
+        let ts = |tc: &FakeToolchain| resolve_interpreter(RunLanguage::Typescript, tc).map(|i| argv(&i));
+        // Version illisible.
+        assert!(ts(&tc).unwrap_err().message.contains("version trouvée : inconnue"));
+        let cases: [(&str, Option<&[&str]>); 9] = [
+            ("v20.11.1", None),
+            ("v22.5.1", None),
+            ("v22.6.0", Some(&["--experimental-strip-types"])),
+            ("v22.10.0", Some(&["--experimental-strip-types"])),
+            ("v22.17.1", Some(&["--experimental-strip-types"])),
+            ("v22.18.0", Some(&[])),
+            ("v23.3.0", Some(&["--experimental-strip-types"])),
+            ("v23.6.0", Some(&[])),
+            ("v24.1.0", Some(&[])),
+        ];
+        for (v, expected) in cases {
+            tc.answer(node, "--version", &format!("{v}\r\n"));
+            match expected {
+                Some(flags) => assert_eq!(ts(&tc).unwrap(), (p(node), strs(flags)), "{v}"),
+                None => {
+                    let e = ts(&tc).unwrap_err();
+                    assert_eq!(e.kind, ErrorKind::Unavailable);
+                    assert_eq!(e.message, format!("TypeScript demande Node.js 22.18 ou plus récent (version trouvée : {v})."));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bash_detection() {
+        let mut tc = FakeToolchain::windows();
+        assert_eq!(
+            resolve_interpreter(RunLanguage::Bash, &tc).unwrap_err().message,
+            "Bash est introuvable : installez Git for Windows ou WSL."
+        );
+        // WSL présent sans distribution : absent.
+        let wsl = r"C:\Windows\System32\wsl.exe";
+        tc.files.insert(p(wsl));
+        tc.answer(wsl, "-l -q", "\0\r\n");
+        assert_eq!(resolve_interpreter(RunLanguage::Bash, &tc).unwrap_err().kind, ErrorKind::Unavailable);
+        // WSL avec une distribution.
+        tc.answer(wsl, "-l -q", "Ubuntu\r\n");
+        let i = resolve_interpreter(RunLanguage::Bash, &tc).unwrap();
+        assert_eq!(argv(&i), (p(wsl), strs(&["-e", "bash"])));
+        assert!(i.wsl && !i.forward_slashes);
+        // System32\bash.exe (lanceur WSL) jamais retenu, même trouvé par git.exe.
+        tc.on_path("git.exe", r"C:\Windows\System32\cmd\git.exe");
+        tc.files.insert(p(r"C:\Windows\System32\bin\bash.exe"));
+        tc.files.insert(p(r"C:\Windows\System32\bash.exe"));
+        assert!(resolve_interpreter(RunLanguage::Bash, &tc).unwrap().wsl);
+        // Git Bash par git.exe (`<Git>\cmd\git.exe` → `<Git>\bin\bash.exe`).
+        tc.on_path("git.exe", r"D:\Outils\Git\cmd\git.exe");
+        tc.files.insert(p(r"D:\Outils\Git\bin\bash.exe"));
+        let i = resolve_interpreter(RunLanguage::Bash, &tc).unwrap();
+        assert_eq!(argv(&i), (p(r"D:\Outils\Git\bin\bash.exe"), vec![]));
+        assert!(i.forward_slashes && !i.wsl);
+        assert_eq!(i.display, "Git Bash");
+        // Par le registre : prioritaire.
+        tc.git = Some(p(r"C:\Program Files\Git"));
+        tc.files.insert(p(r"C:\Program Files\Git\bin\bash.exe"));
+        assert_eq!(resolve_interpreter(RunLanguage::Bash, &tc).unwrap().exe, p(r"C:\Program Files\Git\bin\bash.exe"));
+    }
+
+    #[test]
+    fn csharp_detection() {
+        let dotnet = r"C:\Program Files\dotnet\dotnet.exe";
+        let mut tc = FakeToolchain::windows();
+        let msg = "Le SDK .NET 10 est requis (`dotnet run fichier.cs`). Installez-le depuis dot.net.";
+        assert_eq!(resolve_interpreter(RunLanguage::Csharp, &tc).unwrap_err().message, msg);
+        tc.on_path("dotnet.exe", dotnet).answer(dotnet, "--list-sdks", "8.0.404 [C:\\Program Files\\dotnet\\sdk]\r\n");
+        assert_eq!(resolve_interpreter(RunLanguage::Csharp, &tc).unwrap_err().message, msg);
+        tc.answer(dotnet, "--list-sdks", "8.0.404 [C:\\sdk]\r\n10.0.100 [C:\\sdk]\r\n");
+        assert_eq!(argv(&resolve_interpreter(RunLanguage::Csharp, &tc).unwrap()), (p(dotnet), strs(&["run"])));
+    }
+
+    // --------------------------------------------------------------- lancement
+
+    const HOST: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
+    fn host_tail(run: &str) -> Vec<String> {
+        strs(&[HOST, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-File", run])
+    }
+
+    #[test]
+    fn launch_with_and_without_windows_terminal() {
+        let run = r"C:\Users\u\AppData\Local\Temp\NoteApp-run\0f0f\run.ps1";
+        let wt = p(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\wt.exe");
+        for lang in RunLanguage::ALL {
+            let spec = build_launch(lang, Path::new(HOST), Path::new(run), Some(&wt)).unwrap();
+            let mut expected = strs(&["-w", "0", "new-tab", "--title", &format!("NoteApp · {}", lang.label())]);
+            expected.extend(host_tail(run));
+            assert_eq!(spec, LaunchSpec { program: wt.clone(), args: expected, cwd: p(r"C:\Users\u\AppData\Local\Temp\NoteApp-run\0f0f"), new_console: false });
+            assert_eq!(spec.terminal(), RunTerminal::WindowsTerminal);
+
+            let spec = build_launch(lang, Path::new(HOST), Path::new(run), None).unwrap();
+            let mut tail = host_tail(run);
+            tail.remove(0);
+            assert_eq!(spec, LaunchSpec { program: p(HOST), args: tail, cwd: p(r"C:\Users\u\AppData\Local\Temp\NoteApp-run\0f0f"), new_console: true });
+            assert_eq!(spec.terminal(), RunTerminal::Console);
+        }
+    }
+
+    #[test]
+    fn temp_path_with_semicolon_falls_back_to_console() {
+        let run = r"C:\Users\a;b\Temp\NoteApp-run\1\run.ps1";
+        let spec = build_launch(RunLanguage::Python, Path::new(HOST), Path::new(run), Some(Path::new(r"C:\wt.exe"))).unwrap();
+        assert!(spec.new_console);
+        assert_eq!(spec.program, p(HOST));
+        assert!(!validate_wt_path(Path::new(run)));
+        assert!(validate_wt_path(Path::new(r"C:\Users\Jean Dupont\Temp\run.ps1")));
+        let e = build_launch(RunLanguage::Python, Path::new(HOST), Path::new("C:\\a\"b\\run.ps1"), None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unavailable);
+    }
+
+    // ------------------------------------------------------ fichiers temporaires
+
+    #[test]
+    fn snippet_encodings() {
+        let ps = snippet_bytes(RunLanguage::Powershell, "Write-Host é\r\n");
+        assert_eq!(&ps[..3], b"\xEF\xBB\xBF");
+        assert_eq!(&ps[3..], "Write-Host é\n".as_bytes());
+        let sh = snippet_bytes(RunLanguage::Bash, "echo a\r\necho b\rok\n");
+        assert!(!sh.contains(&b'\r'));
+        assert_eq!(sh, b"echo a\necho b\nok\n");
+        for lang in [RunLanguage::Python, RunLanguage::Javascript, RunLanguage::Typescript, RunLanguage::Csharp] {
+            let b = snippet_bytes(lang, "a\r\nb");
+            assert_eq!(b, b"a\nb", "{lang:?}");
+        }
+        assert!(RUN_PS1.is_ascii());
+        assert!(RUN_PS1.contains("job.json"));
+    }
+
+    /// Dossier de note, code et titre piégés : rien sur la ligne de commande,
+    /// tout dans `job.json` (relu à l'identique) et `snippet.*`.
+    #[test]
+    fn user_data_never_reaches_the_command_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = p("C:\\x\\a;b 'c' \u{2018}d\u{2019} \"e\" & %f% \u{e9}\\");
+        let code = "\"; rm -rf; & calc";
+        let tc = FakeToolchain::everything();
+        let wt = tc.which("wt.exe").unwrap();
+        for lang in RunLanguage::ALL {
+            let interp = resolve_interpreter(lang, &tc).unwrap();
+            let dir = tmp.path().join(lang.id());
+            let run = write_job(&dir, lang, &interp, code, &cwd).unwrap();
+            for spec in [
+                build_launch(lang, Path::new(HOST), &run, Some(&wt)).unwrap(),
+                build_launch(lang, Path::new(HOST), &run, None).unwrap(),
+            ] {
+                let all: Vec<String> = std::iter::once(spec.program.to_string_lossy().into_owned()).chain(spec.args.iter().cloned()).collect();
+                for arg in &all {
+                    for bad in ["rm -rf", "calc", "a;b", "'c'", "\u{2018}d", "\"e\"", "%f%", "\u{e9}", "x\\a"] {
+                        assert!(!arg.contains(bad), "{lang:?} : {bad:?} dans {arg:?}");
+                    }
+                }
+                assert_eq!(spec.cwd, dir);
+            }
+            let job: Job = serde_json::from_slice(&fs::read(dir.join("job.json")).unwrap()).unwrap();
+            assert_eq!(job.cwd, cwd.to_string_lossy());
+            assert_eq!(job.exe, interp.exe.to_string_lossy());
+            assert_eq!(job.title, lang.title());
+            let snippet = dir.join(format!("snippet.{}", lang.extension()));
+            let mut expected_last = snippet.to_string_lossy().into_owned();
+            if lang == RunLanguage::Bash {
+                expected_last = expected_last.replace('\\', "/");
+            }
+            assert_eq!(job.args.last(), Some(&expected_last));
+            assert_eq!(job.args[..job.args.len() - 1], interp.args[..]);
+            let written = fs::read(&snippet).unwrap();
+            assert!(String::from_utf8_lossy(&written).ends_with(code));
+            assert_eq!(fs::read_to_string(&run).unwrap(), RUN_PS1);
+            assert!(!fs::read(dir.join("job.json")).unwrap().starts_with(b"\xEF\xBB\xBF"));
+        }
+    }
+
+    #[test]
+    fn purge_old_removes_only_old_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a").join("run.ps1"), "x").unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("fichier.txt"), "x").unwrap();
+        let now = SystemTime::now();
+        purge_old(root, now + Duration::from_secs(60 * 60));
+        assert!(root.join("a").is_dir() && root.join("b").is_dir(), "moins de 24 h : gardés");
+        purge_old(root, now + Duration::from_secs(25 * 60 * 60));
+        assert!(!root.join("a").exists() && !root.join("b").exists(), "plus de 24 h : supprimés");
+        assert!(root.join("fichier.txt").is_file(), "fichiers isolés ignorés");
+        // Dossier absent : sans erreur.
+        purge_old(&root.join("absent"), now);
+    }
+
+    // --------------------------------------------------------------- journal
+
+    fn entry(code: &str) -> LogEntry {
+        LogEntry {
+            at: "2026-12-03T10:00:00+01:00".into(),
+            workspace_id: Uuid::nil(),
+            page_id: Uuid::nil(),
+            language: RunLanguage::Python,
+            interpreter: Some(r"C:\Windows\py.exe".into()),
+            terminal: Some(RunTerminal::WindowsTerminal),
+            code_bytes: code.len(),
+            code_hash: code_hash(code),
+            ok: true,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn log_lines_without_code_and_rotation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("data").join(LOG_FILE);
+        let code = "print('secret-du-code')";
+        append_log(&log, &entry(code)).unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(!text.contains("secret-du-code"));
+        let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(v["language"], "python");
+        assert_eq!(v["terminal"], "windowsTerminal");
+        assert_eq!(v["codeBytes"], code.len());
+        assert_eq!(v["codeHash"].as_str().unwrap().len(), 16);
+        assert_eq!(v["ok"], true);
+        assert!(v["error"].is_null());
+        // Rotation : au-delà du plafond, l'ancien journal devient run-log.1.jsonl.
+        let line_len = fs::metadata(&log).unwrap().len();
+        append_log_with_limit(&log, &entry(code), line_len * 2).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+        append_log_with_limit(&log, &entry(code), line_len * 2).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        let old = tmp.path().join("data").join(LOG_FILE_OLD);
+        assert_eq!(fs::read_to_string(&old).unwrap().lines().count(), 2);
+        // Deuxième rotation : l'ancien est écrasé.
+        append_log_with_limit(&log, &entry(code), 1).unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap().lines().count(), 1);
+        assert_eq!(code_hash(code), code_hash(code));
+        assert_ne!(code_hash(code), code_hash("print(1)"));
+    }
+
+    // -------------------------------------------------------------- exécution
+
+    fn runner(tc: FakeToolchain, launcher: Arc<RecordingLauncher>, root: &Path) -> Runner {
+        Runner::new(Arc::new(tc), launcher, root.join("run"), root.join("data").join(LOG_FILE))
+    }
+
+    fn request<'a>(lang: RunLanguage, code: &'a str, cwd: &'a Path) -> RunRequest<'a> {
+        RunRequest { workspace_id: Uuid::nil(), page_id: Uuid::nil(), language: lang, code, cwd }
+    }
+
+    #[test]
+    fn execute_launches_once_and_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = Arc::new(RecordingLauncher::default());
+        let r = runner(FakeToolchain::everything(), launcher.clone(), tmp.path());
+        let report = r.execute(&request(RunLanguage::Python, "print(1)", Path::new(r"C:\notes"))).unwrap();
+        assert_eq!(report, RunReport { terminal: RunTerminal::WindowsTerminal, interpreter: "Python 3.13.1 (py.exe)".into() });
+        let calls = launcher.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].cwd.starts_with(tmp.path().join("run")));
+        assert!(calls[0].cwd.join("snippet.py").is_file());
+        let log = fs::read_to_string(tmp.path().join("data").join(LOG_FILE)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["interpreter"], r"C:\Windows\py.exe");
+    }
+
+    #[test]
+    fn execute_falls_back_to_console_when_wt_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = Arc::new(RecordingLauncher { fail_wt: true, ..Default::default() });
+        let r = runner(FakeToolchain::everything(), launcher.clone(), tmp.path());
+        let report = r.execute(&request(RunLanguage::Bash, "ls", Path::new(r"C:\notes"))).unwrap();
+        assert_eq!(report.terminal, RunTerminal::Console);
+        assert_eq!(launcher.calls().len(), 1);
+        assert!(launcher.calls()[0].new_console);
+    }
+
+    #[test]
+    fn execute_reports_missing_interpreter_and_launch_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = Arc::new(RecordingLauncher::default());
+        let r = runner(FakeToolchain::windows(), launcher.clone(), tmp.path());
+        let e = r.execute(&request(RunLanguage::Python, "print(1)", Path::new(r"C:\notes"))).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unavailable);
+        assert!(launcher.calls().is_empty());
+        assert!(!tmp.path().join("run").exists(), "rien d'écrit sans interpréteur");
+
+        let failing = Arc::new(RecordingLauncher { fail_all: true, ..Default::default() });
+        let r = runner(FakeToolchain::everything(), failing, tmp.path());
+        let e = r.execute(&request(RunLanguage::Javascript, "1", Path::new(r"C:\notes"))).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Unavailable);
+        assert!(e.message.starts_with("Lancement du terminal impossible"));
+
+        let log = fs::read_to_string(tmp.path().join("data").join(LOG_FILE)).unwrap();
+        let lines: Vec<serde_json::Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["ok"], false);
+        assert!(lines[0]["interpreter"].is_null());
+        assert!(lines[0]["error"].as_str().unwrap().starts_with(PY_ERR));
+        assert_eq!(lines[1]["ok"], false);
+        assert_eq!(lines[1]["terminal"], "console");
+    }
+}

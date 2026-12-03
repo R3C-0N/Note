@@ -390,6 +390,12 @@ export type ErrorKind =
  *  par fichier, dans `failed` du rapport d'import.
  */
 "invalidImport" | 
+/**
+ *  Fonction indisponible sur ce poste : interpréteur ou terminal absent,
+ *  système non pris en charge (exécution des blocs de code). Le message
+ *  est destiné à l'utilisateur, tel quel.
+ */
+"unavailable" | 
 /**  Erreur interne (tâche annulée, panique, ...). */
 "internal";
 

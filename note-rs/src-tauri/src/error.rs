@@ -49,6 +49,10 @@ pub enum ErrorKind {
     /// contient ou déjà dedans, lien symbolique ou jonction, nom réservé…) :
     /// par fichier, dans `failed` du rapport d'import.
     InvalidImport,
+    /// Fonction indisponible sur ce poste : interpréteur ou terminal absent,
+    /// système non pris en charge (exécution des blocs de code). Le message
+    /// est destiné à l'utilisateur, tel quel.
+    Unavailable,
     /// Erreur interne (tâche annulée, panique, ...).
     Internal,
 }
