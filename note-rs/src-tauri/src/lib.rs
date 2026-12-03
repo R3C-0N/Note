@@ -64,6 +64,7 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::delete_attachment,
             commands::open_attachment,
             commands::reveal_attachment,
+            commands::run_code_block,
             commands::import_files,
             commands::attach_files,
             commands::cancel_import,
@@ -138,6 +139,26 @@ pub fn default_bindings_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("bindings").join("bindings.ts")
 }
 
+/// Exécuteur des blocs de code de production. **Tests de bout en bout
+/// seulement** (feature `test-hooks`, absente du binaire livré) :
+/// `NOTEAPP_FAKE_LAUNCH=<fichier>` remplace le lancement du terminal par une
+/// ligne JSON ajoutée à ce fichier ; `NOTEAPP_FAKE_TOOLCHAIN=1` simule tous
+/// les interpréteurs (chemins fictifs).
+fn code_runner(log_dir: &Path) -> run::Runner {
+    #[allow(unused_mut)]
+    let mut runner = run::Runner::system(log_dir);
+    #[cfg(feature = "test-hooks")]
+    {
+        if let Some(path) = std::env::var_os("NOTEAPP_FAKE_LAUNCH") {
+            runner.launcher = Arc::new(run::testing::FileLauncher::new(path.into()));
+        }
+        if std::env::var_os("NOTEAPP_FAKE_TOOLCHAIN").is_some_and(|v| v == "1") {
+            runner.toolchain = Arc::new(run::testing::FakeToolchain::everything());
+        }
+    }
+    runner
+}
+
 /// Point d'entrée de l'application.
 pub fn run() {
     let builder = specta_builder::<tauri::Wry>();
@@ -182,7 +203,13 @@ pub fn run() {
             });
             // Ouverture / révélation des pièces jointes : `tauri-plugin-opener`
             // appelé côté Rust seulement (plugin non enregistré, aucune permission front).
-            app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(attachments::SystemOpener)));
+            // Exécution des blocs de code : interpréteurs et terminal du système ;
+            // journal `run-log.jsonl` dans le dossier de données local.
+            let runner = Arc::new(code_runner(&app.path().app_local_data_dir()?));
+            let temp_root = runner.temp_root.clone();
+            app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(attachments::SystemOpener), runner));
+            // Dossiers temporaires d'exécution de plus de 24 h : purgés au démarrage (au mieux).
+            std::thread::spawn(move || run::purge_old(&temp_root, std::time::SystemTime::now()));
             // Fichiers déposés depuis l'Explorateur : chemins rangés sous un `dropId`.
             #[cfg(windows)]
             webview_drop::install(app, Arc::clone(&core));

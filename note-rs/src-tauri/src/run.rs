@@ -719,6 +719,295 @@ impl Runner {
     }
 }
 
+// ------------------------------------------------------------------ système
+
+/// Exécution prise en charge sur ce système (Windows seulement en 1.3.0).
+pub fn platform_supported() -> bool {
+    cfg!(windows)
+}
+
+impl Runner {
+    /// Interpréteurs et terminal du système ; journal dans `log_dir`.
+    pub fn system(log_dir: &Path) -> Self {
+        Self::new(Arc::new(SystemToolchain), Arc::new(SystemLauncher), default_temp_root(), log_dir.join(LOG_FILE))
+    }
+}
+
+/// Délai d'une sonde de version (`py -3 --version`…).
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `CREATE_NO_WINDOW` : sonde sans fenêtre de console.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// [`Toolchain`] du système : `PATH`, registre, sondes cachées.
+pub struct SystemToolchain;
+
+/// Fichier présent, alias d'exécution d'application compris (`wt.exe`,
+/// faux `python.exe` du Store : points d'analyse que `metadata` ne suit pas).
+fn present_file(p: &Path) -> bool {
+    p.is_file() || fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir())
+}
+
+/// Sortie d'une sonde : UTF-16LE (sortie de `wsl.exe`) si elle en a l'allure,
+/// sinon UTF-8 (avec remplacement).
+pub fn decode_output(bytes: &[u8]) -> String {
+    let utf16 = bytes.len() >= 2 && bytes.len().is_multiple_of(2) && {
+        let zeros = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+        zeros * 2 >= bytes.len() / 2
+    };
+    if utf16 {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units).trim_start_matches('\u{feff}').to_string()
+    } else {
+        String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string()
+    }
+}
+
+/// Lance `exe args` sans fenêtre et sans entrée ; sortie standard puis
+/// d'erreur si le code de sortie est 0 avant `timeout` (sinon le processus est
+/// tué). Les lectures se font sur des fils séparés, attendus au plus
+/// `timeout` (un petit-enfant qui garde le tube ouvert ne bloque pas).
+fn probe_process(exe: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let (tx, rx) = mpsc::channel::<(usize, Vec<u8>)>();
+    let pipes: [Option<Box<dyn std::io::Read + Send>>; 2] = [
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+    ];
+    for (i, pipe) in pipes.into_iter().enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            let _ = tx.send((i, buf));
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    if !status?.success() {
+        return None;
+    }
+    let mut parts = [Vec::new(), Vec::new()];
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
+        let (i, buf) = rx.recv_timeout(left).ok()?;
+        parts[i] = buf;
+    }
+    Some(format!("{}{}", decode_output(&parts[0]), decode_output(&parts[1])))
+}
+
+impl Toolchain for SystemToolchain {
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        // Dossiers relatifs du PATH ignorés (résolus contre le dossier courant).
+        std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| present_file(p))
+    }
+
+    fn probe(&self, exe: &Path, args: &[&str]) -> Option<String> {
+        probe_process(exe, args, PROBE_TIMEOUT)
+    }
+
+    fn git_for_windows(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            win::reg_string(r"SOFTWARE\GitForWindows", "InstallPath").map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        present_file(p)
+    }
+
+    fn system_root(&self) -> PathBuf {
+        std::env::var_os("SystemRoot").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    }
+}
+
+/// Argument cité selon les règles de `CommandLineToArgvW` / du CRT MSVC
+/// (celles de `std::process::Command`).
+pub fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Ligne de commande complète : programme entre guillemets (il n'en contient
+/// pas : [`build_launch`] le vérifie), puis les arguments cités.
+pub fn command_line(program: &Path, args: &[String]) -> String {
+    let mut line = format!("\"{}\"", program.to_string_lossy());
+    for a in args {
+        line.push(' ');
+        line.push_str(&quote_arg(a));
+    }
+    line
+}
+
+/// [`Launcher`] du système. Windows Terminal : `std::process::Command`, sans
+/// attendre. Console : `CreateProcessW` direct avec `CREATE_NEW_CONSOLE` et
+/// **sans** `STARTF_USESTDHANDLES` (que `Command` pose toujours : l'application
+/// n'ayant pas de console, la sortie de l'interpréteur serait perdue).
+pub struct SystemLauncher;
+
+impl Launcher for SystemLauncher {
+    fn spawn(&self, spec: &LaunchSpec) -> Result<(), String> {
+        if spec.new_console {
+            return spawn_console(spec);
+        }
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args).current_dir(&spec.cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        // Non attendu : le terminal vit sa vie.
+        cmd.spawn().map(drop).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(windows)]
+fn spawn_console(spec: &LaunchSpec) -> Result<(), String> {
+    win::spawn_new_console(spec)
+}
+
+#[cfg(not(windows))]
+fn spawn_console(_spec: &LaunchSpec) -> Result<(), String> {
+    Err("console non prise en charge sur ce système".into())
+}
+
+#[cfg(windows)]
+mod win {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    use super::{LaunchSpec, command_line};
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    /// Valeur `REG_SZ` de `HKLM\<key>`, ou `None`.
+    pub(super) fn reg_string(key: &str, value: &str) -> Option<String> {
+        let (key, value) = (wide(key.as_ref()), wide(value.as_ref()));
+        let mut size = 0u32;
+        // SAFETY : chaînes terminées par zéro ; premier appel sans tampon pour
+        // obtenir la taille (octets).
+        let rc = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size)
+        };
+        if rc != 0 || size == 0 || size > 64 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let mut size = (buf.len() * 2) as u32;
+        // SAFETY : tampon de `size` octets ; `RegGetValueW` termine la chaîne par zéro.
+        let rc = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+        };
+        if rc != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16(&buf[..len]).ok()?;
+        (!s.trim().is_empty()).then_some(s)
+    }
+
+    /// `CreateProcessW` dans une nouvelle console, sans redirection des
+    /// entrées/sorties standard ; le processus n'est pas attendu.
+    pub(super) fn spawn_new_console(spec: &LaunchSpec) -> Result<(), String> {
+        let app = wide(spec.program.as_os_str());
+        let mut line: Vec<u16> = command_line(&spec.program, &spec.args).encode_utf16().chain(std::iter::once(0)).collect();
+        let cwd = wide(spec.cwd.as_os_str());
+        // SAFETY : structures initialisées à zéro (valeur valide pour ces POD) ;
+        // `cb` renseigné.
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY : chaînes terminées par zéro ; `line` modifiable (exigé par
+        // CreateProcessW) ; environnement hérité ; poignées refermées ci-dessous.
+        let ok = unsafe {
+            CreateProcessW(
+                app.as_ptr(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+                std::ptr::null(),
+                cwd.as_ptr(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // SAFETY : poignées valides renvoyées par CreateProcessW, fermées une fois.
+        unsafe {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        Ok(())
+    }
+}
+
 // ------------------------------------------------------------ doublures de test
 
 /// Doublures (**tests uniquement**, feature `test-hooks`) : interpréteurs
@@ -809,6 +1098,51 @@ pub mod testing {
         }
     }
 
+    /// Exécuteur de test : tous les interpréteurs simulés
+    /// ([`FakeToolchain::everything`]), lancements enregistrés ; dossiers
+    /// temporaires sous `root/run`, journal `root/run-log.jsonl`.
+    pub fn recording_runner(root: &Path) -> (super::Runner, std::sync::Arc<RecordingLauncher>) {
+        let launcher = std::sync::Arc::new(RecordingLauncher::default());
+        let runner = super::Runner::new(
+            std::sync::Arc::new(FakeToolchain::everything()),
+            launcher.clone(),
+            root.join("run"),
+            root.join(super::LOG_FILE),
+        );
+        (runner, launcher)
+    }
+
+    /// [`Launcher`] des tests de bout en bout (variable `NOTEAPP_FAKE_LAUNCH`) :
+    /// ajoute à `path` une ligne JSON `{ "spec": …, "snippet": "<code>" }`
+    /// au lieu de lancer quoi que ce soit.
+    #[derive(Debug)]
+    pub struct FileLauncher {
+        pub path: PathBuf,
+        lock: Mutex<()>,
+    }
+
+    impl FileLauncher {
+        pub fn new(path: PathBuf) -> Self {
+            Self { path, lock: Mutex::new(()) }
+        }
+    }
+
+    impl Launcher for FileLauncher {
+        fn spawn(&self, spec: &LaunchSpec) -> Result<(), String> {
+            use std::io::Write as _;
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let snippet = std::fs::read_dir(&spec.cwd)
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with("snippet."))
+                .and_then(|e| std::fs::read(e.path()).ok())
+                .map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').to_string());
+            let line = serde_json::json!({ "spec": spec, "snippet": snippet });
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).map_err(|e| e.to_string())?;
+            writeln!(f, "{line}").map_err(|e| e.to_string())
+        }
+    }
+
     /// [`Launcher`] qui enregistre les lancements ; `fail_wt` : refuse
     /// Windows Terminal (repli console).
     #[derive(Debug, Default)]
@@ -870,16 +1204,11 @@ mod tests {
         assert_eq!(RunLanguage::from_info_word("sql"), None);
     }
 
-    /// Parité avec le registre du front (`run-aliases.json`, lot 1). Lu à
-    /// l'exécution : tant que le fichier n'existe pas, rien n'est comparé.
+    /// Parité avec le registre des langages du front.
     #[test]
     fn aliases_match_front_registry() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/src/lib/markdown/code/run-aliases.json");
-        let Ok(text) = fs::read_to_string(&path) else {
-            eprintln!("{} absent : parité non vérifiée", path.display());
-            return;
-        };
-        let front: BTreeMap<String, Vec<String>> = serde_json::from_str(&text).unwrap();
+        let text = include_str!("../../ui/src/lib/markdown/code/run-aliases.json");
+        let front: BTreeMap<String, Vec<String>> = serde_json::from_str(text).unwrap();
         let rust: BTreeMap<String, Vec<String>> = RunLanguage::ALL
             .into_iter()
             .map(|l| {
@@ -1207,6 +1536,47 @@ mod tests {
         assert!(root.join("fichier.txt").is_file(), "fichiers isolés ignorés");
         // Dossier absent : sans erreur.
         purge_old(&root.join("absent"), now);
+    }
+
+    #[test]
+    fn quoting_follows_msvc_rules() {
+        assert_eq!(quote_arg("-NoLogo"), "-NoLogo");
+        assert_eq!(quote_arg(""), r#""""#);
+        assert_eq!(quote_arg(r"C:\Users\Jean Dupont\run.ps1"), r#""C:\Users\Jean Dupont\run.ps1""#);
+        assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_arg(r"a b\"), r#""a b\\""#);
+        assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(quote_arg(r"C:\a\b"), r"C:\a\b");
+        assert_eq!(
+            command_line(Path::new(HOST), &strs(&["-File", r"C:\T\Jean D\run.ps1"])),
+            format!(r#""{HOST}" -File "C:\T\Jean D\run.ps1""#)
+        );
+    }
+
+    #[test]
+    fn probe_output_decoding() {
+        assert_eq!(decode_output(b"Python 3.13.1\r\n"), "Python 3.13.1\r\n");
+        let utf16: Vec<u8> = "\u{feff}Ubuntu\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_output(&utf16), "Ubuntu\r\n");
+        assert_eq!(decode_output(b""), "");
+    }
+
+    #[test]
+    fn file_launcher_records_spec_and_snippet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tc = FakeToolchain::everything();
+        let interp = resolve_interpreter(RunLanguage::Powershell, &tc).unwrap();
+        let run = write_job(&tmp.path().join("job"), RunLanguage::Powershell, &interp, "Get-Date", Path::new(r"C:\n")).unwrap();
+        let spec = build_launch(RunLanguage::Powershell, Path::new(HOST), &run, None).unwrap();
+        let out = tmp.path().join("launch.jsonl");
+        let l = super::testing::FileLauncher::new(out.clone());
+        l.spawn(&spec).unwrap();
+        l.spawn(&spec).unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(v["snippet"], "Get-Date");
+        assert_eq!(v["spec"]["newConsole"], true);
     }
 
     // --------------------------------------------------------------- journal

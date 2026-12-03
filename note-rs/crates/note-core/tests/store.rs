@@ -342,3 +342,25 @@ fn external_edit_refresh_and_reload() {
     store.invalidate();
     assert!(store.id_for_path("Nouveau.md").unwrap().is_some());
 }
+
+#[test]
+fn page_dir_is_the_folder_of_the_page() {
+    let (dir, store) = setup();
+    let root_page = store.create_page(None, "Racine", false).unwrap();
+    let folder = store.create_page(None, "Projet", true).unwrap();
+    let child = store.create_page(Some(folder.meta.id), "Script", false).unwrap();
+    let sub = store.create_page(Some(folder.meta.id), "Sous dossier", true).unwrap();
+    assert_eq!(store.page_dir(root_page.meta.id).unwrap(), dir.path());
+    assert_eq!(store.page_dir(folder.meta.id).unwrap(), dir.path().join("Projet"));
+    assert_eq!(store.page_dir(child.meta.id).unwrap(), dir.path().join("Projet"));
+    assert_eq!(store.page_dir(sub.meta.id).unwrap(), dir.path().join("Projet").join("Sous dossier"));
+    assert!(dir.path().join("Projet").join("Sous dossier").is_dir());
+
+    // Pièce jointe et id inconnu : pas une page.
+    fs::write(dir.path().join("Projet").join("doc.pdf"), b"%PDF").unwrap();
+    store.reload().unwrap();
+    let att = note_core::attachment_id("Projet/doc.pdf");
+    assert!(store.get_attachment(att).is_ok());
+    assert!(matches!(store.page_dir(att), Err(CoreError::NotFound(_))));
+    assert!(matches!(store.page_dir(Uuid::new_v4()), Err(CoreError::NotFound(_))));
+}

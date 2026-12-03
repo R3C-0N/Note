@@ -20,6 +20,7 @@ use note_app_lib::dto::{DownloadFailCode, DownloadedImage};
 use note_app_lib::error::ErrorKind;
 use note_app_lib::events::NoopSink;
 use note_app_lib::paste::Discard;
+use note_app_lib::run::testing::recording_runner;
 use note_app_lib::state::AppCore;
 use serde_json::{Value, json};
 use tauri::Manager;
@@ -544,7 +545,7 @@ fn download_images_command_is_served_over_ipc() {
     core.set_discard(discard());
     core.set_download_policy(test_policy());
     let picker: FolderPicker = Arc::new(|| None);
-    app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(NoOpener)));
+    app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(NoOpener), Arc::new(recording_runner(&tmp.path().join("exec")).0)));
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
     let ws = core.create_workspace(&tmp.path().join("WS").to_string_lossy(), "WS").unwrap();
     core.set_active_workspace(ws.id).unwrap();

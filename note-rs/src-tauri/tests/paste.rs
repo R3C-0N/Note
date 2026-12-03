@@ -13,6 +13,7 @@ use note_app_lib::dto::{ImportMode, PasteKeptCode};
 use note_app_lib::error::ErrorKind;
 use note_app_lib::events::{AppEvent, CollectingSink, NoopSink, TreeChanged};
 use note_app_lib::paste::{Discard, HEADER_CONFIRMED, HEADER_PAGE, HEADER_WORKSPACE};
+use note_app_lib::run::testing::recording_runner;
 use note_app_lib::state::AppCore;
 use note_core::paste::{CONFIRM_PASTE_BYTES, paste_stash_dir};
 use serde_json::{Value, json};
@@ -127,7 +128,7 @@ fn paste_image_through_the_combined_handler() {
     let (discard, _) = recording_discard();
     core.set_discard(discard);
     let picker: FolderPicker = Arc::new(|| None);
-    app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(NoOpener)));
+    app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(NoOpener), Arc::new(recording_runner(&tmp.path().join("exec")).0)));
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
     let ws = core.create_workspace(&ws_dir.to_string_lossy(), "WS").unwrap();

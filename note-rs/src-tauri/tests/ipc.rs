@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use note_app_lib::attachments::Opener;
 use note_app_lib::commands::{AppState, FolderPicker};
 use note_app_lib::events::{AppEvent, EventSink, NoopSink, TauriSink, TreeChanged};
+use note_app_lib::run::testing::recording_runner;
 use note_app_lib::state::AppCore;
 use serde_json::{Value, json};
 use tauri::{Listener, Manager};
@@ -61,7 +62,8 @@ fn commands_end_to_end_through_mock_ipc() {
     // `setup` ne s'exécute qu'au `run` avec le runtime simulé : état géré directement.
     let core = Arc::new(AppCore::new(cfg, Arc::new(NoopSink)));
     let opener = Arc::new(RecordingOpener::default());
-    app.manage(AppState::new(Arc::clone(&core), picker, opener.clone()));
+    let (runner, launcher) = recording_runner(&tmp.path().join("exec"));
+    app.manage(AppState::new(Arc::clone(&core), picker, opener.clone(), Arc::new(runner)));
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
 
     assert_eq!(invoke(&webview, "list_workspaces", json!({})).unwrap(), json!([]));
@@ -180,6 +182,24 @@ fn commands_end_to_end_through_mock_ipc() {
     let err = invoke(&webview, "reveal_attachment", json!({ "expectedWorkspaceId": nobody, "id": att })).unwrap_err();
     assert_eq!(err["kind"], "workspaceChanged", "{err}");
     assert_eq!(opener.0.lock().unwrap().len(), 2);
+
+    // Exécution d'un bloc (1.3.0) : langage en forme longue minuscule, rapport
+    // camelCase ; code absent de la note enregistrée ou langage inconnu : refus.
+    invoke(&webview, "update_content", json!({ "expectedWorkspaceId": id, "id": pid, "content": "```py
+print(1)
+```
+" })).unwrap();
+    let args = |language: &str, code: &str| json!({ "expectedWorkspaceId": id, "pageId": pid, "language": language, "code": code });
+    let report = invoke(&webview, "run_code_block", args("python", "print(1)")).unwrap();
+    if cfg!(windows) {
+        assert_eq!(report, json!({ "terminal": "windowsTerminal", "interpreter": "Python 3.13.1 (py.exe)" }));
+        assert_eq!(launcher.calls().len(), 1);
+    }
+    let err = invoke(&webview, "run_code_block", args("python", "print(2)")).unwrap_err();
+    assert_eq!(err["kind"], if cfg!(windows) { "invalidInput" } else { "unavailable" }, "{err}");
+    assert!(invoke(&webview, "run_code_block", args("sql", "print(1)")).is_err());
+    assert!(invoke(&webview, "run_code_block", args("Python", "print(1)")).is_err());
+    assert!(launcher.calls().len() <= 1);
     core.shutdown();
 }
 
@@ -238,6 +258,11 @@ fn bindings_are_up_to_date() {
         "export type ImportMode",
         "expectedWorkspaceId: string",
         "export type AppError",
+        "runCodeBlock",
+        "export type RunLanguage = \"powershell\" | \"python\" | \"javascript\" | \"typescript\" | \"bash\" | \"csharp\"",
+        "export type RunReport",
+        "export type RunTerminal = \"windowsTerminal\" | \"console\"",
+        "\"unavailable\"",
     ] {
         assert!(fresh.contains(needle), "{needle} absent des bindings générés");
     }

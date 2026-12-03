@@ -73,6 +73,19 @@ export const commands = {
 	 */
 	revealAttachment: (expectedWorkspaceId: string, id: string, options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("reveal_attachment", { expectedWorkspaceId, id }, options)),
 	/**
+	 *  Exécute le bloc de code `code` (langage `language`) de la page `pageId`
+	 *  dans un terminal externe (nouvel onglet de Windows Terminal, sinon une
+	 *  console), dans le dossier de la page ; ne l'attend pas. Le front doit avoir
+	 *  **enregistré** la page : `code` doit figurer dans un bloc de ce langage du
+	 *  contenu enregistré, sinon `invalidInput` (rien n'est lancé). Refus
+	 *  `invalidInput` aussi pour une pièce jointe, un code de plus de 1 Mo ou
+	 *  contenant des caractères de contrôle de direction ; `unavailable` si
+	 *  l'interpréteur ou le terminal manque, ou hors de Windows (message à
+	 *  afficher tel quel). Chaque tentative est notée dans le journal local
+	 *  (`run-log.jsonl`, sans le code).
+	 */
+	runCodeBlock: (expectedWorkspaceId: string, pageId: string, language: RunLanguage, code: string, options?: InvokeOptions) => typedError<RunReport, AppError>(__TAURI_INVOKE("run_code_block", { expectedWorkspaceId, pageId, language, code }, options)),
+	/**
 	 *  Importe un dépôt de fichiers dans l'arbre (`dropId` rangé par le handler
 	 *  WebView2 ; jamais de chemin venant de la page) : `.md` ⇒ pages, autres
 	 *  fichiers ⇒ pièces jointes, dossiers ⇒ import récursif, sous `parentId` à la
@@ -623,6 +636,19 @@ export type PasteUndoReport = {
 export type RecentPage = {
 	openedAt: string | null,
 } & PageMeta;
+
+/**  Langage exécutable. */
+export type RunLanguage = "powershell" | "python" | "javascript" | "typescript" | "bash" | "csharp";
+
+/**  Réponse de `run_code_block`. */
+export type RunReport = {
+	terminal: RunTerminal,
+	/**  Pour l'affichage : « Python 3.13.1 (py.exe) », « Git Bash », « WSL »… */
+	interpreter: string,
+};
+
+/**  Terminal utilisé. */
+export type RunTerminal = "windowsTerminal" | "console";
 
 /**  Résultat de recherche. */
 export type SearchHit = {

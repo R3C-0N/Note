@@ -54,6 +54,7 @@ use crate::dto::{
     Page, PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::run::{self, RunLanguage, RunReport, RunRequest, Runner};
 use crate::events::{
     AppEvent, EventSink, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TreeChanged, WorkspaceChanged,
     WorkspaceUpdated,
@@ -1429,6 +1430,39 @@ impl AppCore {
     pub fn reveal_attachment(&self, ws: Uuid, id: Uuid, opener: &dyn Opener) -> AppResult<()> {
         let path = self.attachment_path(ws, id, false)?;
         opener.reveal(&path).map_err(|e| AppError::new(ErrorKind::Io, format!("affichage dans l'Explorateur impossible : {e}")))
+    }
+
+    /// Exécute `code` (bloc `language` de la page `page`) dans un terminal
+    /// externe (décisions du 27/11/2026, section 10). Contrôles, dans l'ordre :
+    /// système pris en charge (Windows) ; code ([`run::check_code`] : taille,
+    /// `\0`, caractères bidi) ; sous le verrou du workspace `ws` (sinon
+    /// `workspaceChanged`) : page connue, pas une pièce jointe, `code` présent
+    /// dans un bloc de ce langage du contenu **enregistré**
+    /// ([`run::code_in_note`]), dossier de travail = dossier de la page
+    /// (calculé ici, jamais reçu). Détection, fichiers temporaires, lancement
+    /// et journal hors du verrou ([`Runner::execute`]).
+    pub fn run_code_block(&self, ws: Uuid, page: Uuid, language: RunLanguage, code: &str, runner: &Runner) -> AppResult<RunReport> {
+        if !run::platform_supported() {
+            return Err(AppError::new(
+                ErrorKind::Unavailable,
+                "L'exécution du code n'est prise en charge que sous Windows dans cette version.",
+            ));
+        }
+        run::check_code(code)?;
+        let cwd = self.with_active(ws, |active| {
+            if active.store.get_attachment(page).is_ok() {
+                return Err(AppError::new(ErrorKind::InvalidInput, "Une pièce jointe ne s'exécute pas."));
+            }
+            let saved = active.store.get_page(page)?;
+            if !run::code_in_note(&saved.content, language, code) {
+                return Err(AppError::new(
+                    ErrorKind::InvalidInput,
+                    "Le code à exécuter ne correspond à aucun bloc enregistré de cette page. Réessayez après l'enregistrement.",
+                ));
+            }
+            Ok(active.store.page_dir(page)?)
+        })?;
+        runner.execute(&RunRequest { workspace_id: ws, page_id: page, language, code, cwd: &cwd })
     }
 
     /// Protocole `noteatt` : image désignée par le chemin d'URL `uri_path`

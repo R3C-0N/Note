@@ -20,6 +20,7 @@ use crate::dto::{
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::paste::{HEADER_PAGE, HEADER_WORKSPACE, check_paste_size, header_confirmed, header_uuid};
+use crate::run::{RunLanguage, RunReport, Runner};
 use crate::state::AppCore;
 
 /// Boîte de dialogue de choix de dossier (injectée : plugin dialog en production,
@@ -34,11 +35,14 @@ pub struct AppState {
     /// Ouverture avec l'application système / révélation dans l'Explorateur
     /// (injectée : `tauri-plugin-opener` en production, enregistreur en test).
     pub opener: Arc<dyn Opener>,
+    /// Exécution des blocs de code (injectée : interpréteurs et terminal du
+    /// système en production, doublures en test).
+    pub runner: Arc<Runner>,
 }
 
 impl AppState {
-    pub fn new(core: Arc<AppCore>, folder_picker: FolderPicker, opener: Arc<dyn Opener>) -> Self {
-        Self { core, folder_picker, opener }
+    pub fn new(core: Arc<AppCore>, folder_picker: FolderPicker, opener: Arc<dyn Opener>, runner: Arc<Runner>) -> Self {
+        Self { core, folder_picker, opener, runner }
     }
 }
 
@@ -287,6 +291,29 @@ pub async fn open_attachment(state: State<'_, AppState>, expected_workspace_id: 
 pub async fn reveal_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
     let opener = Arc::clone(&state.opener);
     blocking(&state, move |c| c.reveal_attachment(expected_workspace_id, id, opener.as_ref())).await
+}
+
+/// Exécute le bloc de code `code` (langage `language`) de la page `pageId`
+/// dans un terminal externe (nouvel onglet de Windows Terminal, sinon une
+/// console), dans le dossier de la page ; ne l'attend pas. Le front doit avoir
+/// **enregistré** la page : `code` doit figurer dans un bloc de ce langage du
+/// contenu enregistré, sinon `invalidInput` (rien n'est lancé). Refus
+/// `invalidInput` aussi pour une pièce jointe, un code de plus de 1 Mo ou
+/// contenant des caractères de contrôle de direction ; `unavailable` si
+/// l'interpréteur ou le terminal manque, ou hors de Windows (message à
+/// afficher tel quel). Chaque tentative est notée dans le journal local
+/// (`run-log.jsonl`, sans le code).
+#[tauri::command]
+#[specta::specta]
+pub async fn run_code_block(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    language: RunLanguage,
+    code: String,
+) -> AppResult<RunReport> {
+    let runner = Arc::clone(&state.runner);
+    blocking(&state, move |c| c.run_code_block(expected_workspace_id, page_id, language, &code, &runner)).await
 }
 
 /// Importe un dépôt de fichiers dans l'arbre (`dropId` rangé par le handler

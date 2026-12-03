@@ -88,7 +88,10 @@ windows-core = "0.62"
 # `IFileOperation` (COM) : fichiers mis de côté par l'annulation d'un collage
 # envoyés à la corbeille, jamais supprimés définitivement (`src/recycle.rs`) ;
 # registre : réglages de la corbeille du volume, lus avant tout envoi.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell"] }
+# `CreateProcessW` : console de repli de l'exécution des blocs de code, sans
+# redirection des sorties standard ; registre : dossier de Git for Windows
+# (`src/run.rs`).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 # La crate elle-même, avec ses crochets de test (tests d'intégration seulement).

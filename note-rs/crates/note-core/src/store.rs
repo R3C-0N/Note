@@ -440,6 +440,20 @@ impl FsPageStore {
         std::mem::take(&mut *self.warnings.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Dossier absolu « de la page » (dossier de travail d'un bloc de code
+    /// exécuté) : page-dossier → son propre dossier ; page simple → le dossier
+    /// de son `.md` (racine du workspace pour une page racine). Même règle que
+    /// le dossier d'accueil d'une image collée ([`Self::import_bytes`]).
+    /// `NotFound` pour un id inconnu ou une pièce jointe (pas une page).
+    pub fn page_dir(&self, page: Uuid) -> Result<PathBuf> {
+        let mut inner = self.lock();
+        self.ensure_loaded(&mut inner)?;
+        let e = Self::entry(&inner, page)?;
+        let rel = &e.meta.relative_path;
+        let dir = if e.meta.is_folder && !last_component(rel).eq_ignore_ascii_case(INDEX_FILE) { rel.as_str() } else { parent_rel(rel) };
+        Ok(self.abs(dir))
+    }
+
     fn warn(&self, msg: impl Into<String>) {
         self.warnings.lock().unwrap_or_else(|e| e.into_inner()).push(msg.into());
     }
