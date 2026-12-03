@@ -40,6 +40,7 @@ import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
 import { genericHighlightPlugin } from "./code/genericHighlight";
+import { codeToolbar } from "./code/toolbar";
 import { codeHighlight } from "./code/highlight";
 import { codeEnter } from "./code/enter";
 import { codeLanguages } from "./code/languages";
@@ -176,6 +177,11 @@ export interface EditorOptions {
    * transaction. Absent : rien n'est affiché.
    */
   onPasteNotice?: (message: string) => void;
+  /**
+   * Message court de la barre du bloc de code (copie impossible…). Absent :
+   * `console.warn`. Lu au moment de l'action (options courantes).
+   */
+  onToast?: (message: string) => void;
 }
 
 /**
@@ -394,6 +400,8 @@ export class MarkdownEditor {
           richTheme,
           // Coloration légère des blocs sans langage et du code en ligne (code/genericHighlight.ts).
           genericHighlightPlugin,
+          // Barre du bloc ``` actif : langage, copier (code/toolbar.ts).
+          codeToolbar(() => this.opts),
           linkBubble,
           linkBubbleFocus,
           linkBubbleTheme,

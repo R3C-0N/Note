@@ -706,6 +706,119 @@ html[data-motion="off"] *::after {
 .cm-table-toolbar-btn:disabled:hover {
   background: none;
 }
+/* Barre du bloc de code (code/toolbar.ts) : même pilule que la barre du
+   tableau, même rang (sous la pilule de mise en forme). Le panneau du
+   sélecteur de langage s'ouvre sous la barre. */
+.cm-editor .cm-tooltip.cm-code-toolbar {
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: var(--pill-pad);
+  border: none;
+  border-radius: 999px;
+  background: var(--pill);
+  box-shadow: var(--pill-shadow);
+  font-family: var(--font);
+  white-space: nowrap;
+}
+.cm-code-toolbar-btn {
+  all: unset;
+  box-sizing: border-box;
+  min-width: var(--pill-btn);
+  height: var(--pill-btn);
+  padding: 0 8px;
+  display: grid;
+  place-content: center;
+  border-radius: 999px;
+  color: var(--pill-text);
+  font-size: 13px;
+  font-family: var(--font);
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.cm-code-toolbar-btn[hidden] {
+  display: none;
+}
+.cm-code-toolbar-btn:hover,
+.cm-code-toolbar-btn:focus-visible {
+  background: var(--pill-hover);
+}
+.cm-code-toolbar-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.cm-code-toolbar-btn:disabled:hover {
+  background: none;
+}
+.cm-code-toolbar-lang {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px 0 12px;
+}
+.cm-code-toolbar-langname {
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cm-code-toolbar-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.cm-code-picker {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 220px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--pill);
+  box-shadow: var(--pill-shadow);
+  color: var(--pill-text);
+  font-family: var(--font);
+  font-size: 13px;
+}
+.cm-code-picker[hidden] {
+  display: none;
+}
+.cm-code-picker-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--pill-sep);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+.cm-code-picker-input:focus-visible {
+  border-color: var(--pill-text);
+}
+.cm-code-picker-list {
+  max-height: 240px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.cm-code-picker-opt {
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.cm-code-picker-opt[aria-selected="true"],
+.cm-code-picker-opt:hover {
+  background: var(--pill-hover);
+}
+.cm-code-picker-current {
+  font-weight: 600;
+}
 /* Poignées « + » (table/handles.ts) : calque dans le défileur de l'éditeur,
    transparent à la souris sauf le bouton. Trait d'insertion le long du bord. */
 .cm-table-handles {
