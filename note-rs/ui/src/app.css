@@ -40,6 +40,19 @@
   --font: "Onest", system-ui, "Segoe UI", sans-serif;
   --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
   --icon-font: "Segoe UI Emoji", "Segoe Fluent Icons", "Segoe MDL2 Assets", sans-serif;
+  /* Coloration du code (code/highlight.ts) : contraste >= 4.5:1 sur --soft et --surface-2. */
+  --code-kw: #7a3e9d;
+  --code-str: #2f6f1f;
+  --code-num: #a04a00;
+  --code-com: #636b74;
+  --code-type: #0b6a6e;
+  --code-fn: #1f5fa8;
+  --code-prop: #40618f;
+  --code-tag: #a12d4b;
+  --code-meta: #6e5f00;
+  --code-op: #59616a;
+  --code-esc: #a04a00;
+  --code-var: #1d4f91;
   color-scheme: light;
 }
 
@@ -72,6 +85,18 @@
   --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --shadow-tab: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-pane: -8px 0 24px rgba(0, 0, 0, 0.25);
+  --code-kw: #c79bf0;
+  --code-str: #9ccf7d;
+  --code-num: #e9a86b;
+  --code-com: #949ca5;
+  --code-type: #6fd0d3;
+  --code-fn: #82b4ef;
+  --code-prop: #a9c1e6;
+  --code-tag: #f08aa0;
+  --code-meta: #d6c06b;
+  --code-op: #a3abb4;
+  --code-esc: #e9a86b;
+  --code-var: #9cc4f5;
   color-scheme: dark;
 }
 

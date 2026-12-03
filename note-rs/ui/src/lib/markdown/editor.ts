@@ -5,7 +5,7 @@ import { defaultKeymap, history, historyKeymap, isolateHistory } from "@codemirr
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { Annotation, type ChangeDesc, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction, type TransactionSpec } from "@codemirror/state";
-import { EditorView, keymap, placeholder } from "@codemirror/view";
+import { EditorView, highlightSpecialChars, keymap, placeholder } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { tags as t } from "@lezer/highlight";
 import {
@@ -39,6 +39,8 @@ import { OVER_CAPS_NOTICE, type PasteTarget, clipboardGrid, pasteTarget, tablePa
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
+import { codeHighlight } from "./code/highlight";
+import { codeLanguages } from "./code/languages";
 
 export type EditorMode = "rich" | "markdown";
 export type { BlockKind, CursorState, InlineMark, ListKind } from "./format";
@@ -254,6 +256,8 @@ export function textChanges(a: string, b: string): { from: number; to: number; i
 
 const External = Annotation.define<boolean>();
 
+// Portée Markdown : ces styles (`meta`, `link`, `monospace`…) ne débordent
+// pas dans le code des blocs avec langage (coloré par `codeHighlight`).
 const mdHighlight = HighlightStyle.define([
   { tag: t.heading1, fontWeight: "700" },
   { tag: t.heading2, fontWeight: "700" },
@@ -267,7 +271,14 @@ const mdHighlight = HighlightStyle.define([
   { tag: t.monospace, fontFamily: "var(--mono)" },
   { tag: [t.processingInstruction, t.meta, t.contentSeparator], color: "var(--muted)" },
   { tag: t.quote, color: "var(--text-2)" },
-]);
+], { scope: markdownLanguage });
+
+/**
+ * Caractères invisibles rendus visibles (D10) : ceux de CodeMirror par
+ * défaut, plus tous les contrôles bidirectionnels (U+202A–U+202E,
+ * U+2066–U+2069), dont une partie seulement est dans la liste par défaut.
+ */
+export const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/;
 
 const FORMATS: InlineFormat[] = ["bold", "italic", "strike", "highlight", "code", "wikilink", "underline"];
 
@@ -308,8 +319,11 @@ export class MarkdownEditor {
     const extensions: Extension[] = [
       history(),
       keymap.of([...fmtKeys, ...editorDefaultKeymap, ...historyKeymap]),
-      markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight] }),
+      // Blocs avec langage : arbre du langage monté dans le bloc, chargé à la demande (code/languages.ts).
+      markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight], codeLanguages }),
       syntaxHighlighting(mdHighlight),
+      codeHighlight,
+      highlightSpecialChars({ addSpecialChars: BIDI_CONTROLS }),
       EditorView.lineWrapping,
       placeholder("Commencez à écrire…"),
       commentField,
