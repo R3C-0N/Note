@@ -1347,6 +1347,191 @@ async function scenario(child) {
   });
   // ---- tableaux, lot 9 (fin du bloc)
 
+  // ---- blocs de code (1.3.0, lot 8) : coloration, numéros de ligne, barre du
+  // bloc, exécution simulée (lanceur factice `NOTEAPP_FAKE_LAUNCH` de la
+  // feature `test-hooks`, lib.rs : aucun terminal n'est lancé).
+  await step("blocs de code (1.3.0) : coloration Python complète, générique (bloc sans langage, code en ligne), aucune dans le Mermaid ni le tableau ; numéros de ligne ; barre : « ps1 » ⇒ ```powershell, Ctrl+Z ⇒ ```python ; Copier ⇒ presse-papiers = code ; Exécuter (clic réel) ⇒ lancement simulé Python, dossier de la note, snippet = code, journal sans le code ; SQL sans Exécuter ; captures clair/sombre", async () => {
+    const PY = ["# calcul du carré", "def carre(x):", "    return x * 2", 'print("ok", carre(21))'].join("\n");
+    const content = [
+      "Démonstration des blocs de code : `let n = 42;` en ligne.", "",
+      "```python", PY, "```", "",
+      "```sql", "SELECT id, 'nom' FROM t WHERE n = 3;", "```", "",
+      "```", 'if (x == 1) { return "oui"; } // fin', "```", "",
+      "```mermaid", "graph TD", '  A["Début 42"] --> B["Fin"]', "```", "",
+      "| Code | Valeur |", "|---|---|", '| return 1 | "x" 42 |', "",
+      "Fin de la démonstration.", "",
+    ].join("\n");
+    const file = path.join(WS1, "Blocs de code.md");
+    const pageId = await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+      const p = await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: "Blocs de code" });
+      await inv("update_content", { expectedWorkspaceId: ${J(ids.W)}, id: p.id, content: ${J(content)} }); return p.id; })()`);
+    await waitFor(`!!document.querySelector('[data-node="Blocs de code"] .name')`, 8000);
+    await click(`document.querySelector('[data-node="Blocs de code"] .name')`);
+    const SEC = 'section[data-page="Blocs de code"]';
+    const CM = SEC + " .cm-content";
+    try {
+      /** Milieu (coordonnées CSS) de `needle` dans l'éditeur de la page (texte coupé en jetons colorés : plage sur plusieurs nœuds). */
+      const textPoint = async (needle) => {
+        const p = await ev(`(() => {
+          const root = document.querySelector(${J(CM)}); if (!root) return null;
+          const line = [...root.querySelectorAll(".cm-line")].find((l) => l.textContent.includes(${J(needle)})); if (!line) return null;
+          const start = line.textContent.indexOf(${J(needle)}), end = start + ${needle.length};
+          const r = document.createRange();
+          const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+          for (let n, at = 0; (n = w.nextNode()); at += n.data.length) {
+            if (start >= at && start < at + n.data.length) r.setStart(n, start - at);
+            if (end > at && end <= at + n.data.length) { r.setEnd(n, end - at); break; }
+          }
+          const b = r.getBoundingClientRect(); return b.width ? { x: b.left + b.width / 2, y: (b.top + b.bottom) / 2 } : null; })()`);
+        if (!p) throw new Error("texte introuvable dans l'éditeur : " + needle);
+        return p;
+      };
+      // Jetons colorés de l'éditeur : générique = marque cm-gtok-* (autour du texte) ; sinon coloration
+      // complète = classe générée du HighlightStyle (préfixe « ͼ »), catégorie retrouvée par la couleur
+      // calculée (variables --code-*).
+      const tokens = () => ev(`(() => {
+        const root = document.querySelector(${J(CM)}); if (!root) return null;
+        const probe = document.createElement("span"); document.body.appendChild(probe);
+        const cats = {};
+        for (const c of ["kw", "str", "num", "com", "type", "fn", "prop", "tag", "meta", "op", "esc", "var"]) { probe.style.color = "var(--code-" + c + ")"; cats[getComputedStyle(probe).color] ??= c; }
+        probe.remove();
+        const out = [];
+        for (const s of root.querySelectorAll(".cm-line span")) {
+          if (s.children.length) continue;
+          const gm = s.closest('[class*="cm-gtok-"]');
+          const g = gm ? [...gm.classList].find((x) => x.startsWith("cm-gtok-")) : null;
+          const full = !g && [...s.classList].some((x) => x.startsWith("ͼ")) ? (cats[getComputedStyle(s).color] ?? null) : null;
+          if (!g && !full) continue;
+          out.push({ t: s.textContent, g, full, line: s.closest(".cm-line").textContent, table: !!s.closest(".cm-md-trow, .cm-md-tcell, table") });
+        }
+        return out; })()`);
+      const loaded = await waitFor(`document.querySelector(${J(CM)})?.textContent.includes("def carre")`, 8000);
+      // Grammaire Python chargée à la demande : attendre ses jetons.
+      let tk = [];
+      for (let i = 0; i < 50; i++) {
+        tk = (await tokens()) ?? [];
+        if (tk.some((x) => x.full === "kw" && x.line.includes("def carre"))) break;
+        await sleep(150);
+      }
+      const inPy = (x) => ["calcul du carr", "def carre", "return x", 'print("ok"'].some((n) => x.line.includes(n));
+      const pyTok = tk.filter((x) => x.full && inPy(x));
+      const pyCats = [...new Set(pyTok.map((x) => x.full))];
+      const pyFull = ["kw", "str", "num", "com"].every((c) => pyCats.includes(c)) && pyTok.some((x) => x.t === "def" && x.full === "kw");
+      const gen = tk.filter((x) => x.g);
+      const genLine = (cls) => gen.some((x) => x.line.includes("if (x == 1)") && x.g === cls);
+      const genBlock = genLine("cm-gtok-kw") && genLine("cm-gtok-str") && genLine("cm-gtok-com");
+      const genInline = gen.some((x) => x.line.includes("Démonstration") && x.t === "42" && x.g === "cm-gtok-num");
+      const genOnlyThere = gen.every((x) => x.line.includes("if (x == 1)") || x.line.includes("Démonstration"));
+      const noMermaid = !tk.some((x) => x.line.includes("-->") || x.t.includes("Début"));
+      // Le tableau (après le diagramme) peut être hors de la partie rendue : défilement jusqu'à la fin de la page.
+      const lastLine = (where) => ev(`(() => { const l = [...document.querySelectorAll(${J(CM + " .cm-line")})]; l.${where}?.scrollIntoView({ block: "end" }); })()`);
+      let tableShown = false;
+      for (let i = 0; i < 20 && !tableShown; i++) {
+        await lastLine("at(-1)");
+        await sleep(150);
+        tableShown = await ev(`[...document.querySelectorAll(${J(SEC + " .cm-md-tcell")})].some((c) => c.textContent.includes("return 1")) && document.querySelector(${J(CM)}).textContent.includes("Fin de la démonstration")`);
+      }
+      const tkEnd = (await tokens()) ?? [];
+      const noTable = tableShown && !tkEnd.some((x) => x.table || x.line.includes("return 1")) && !tkEnd.some((x) => x.line.includes("-->"));
+      await lastLine("at(0)");
+      await sleep(300);
+      // Numéros de ligne (data-ln) du bloc Python : 1 à 4.
+      const lns = await ev(`(() => { const root = document.querySelector(${J(CM)});
+        const ln = (needle) => [...root.querySelectorAll(".cm-line")].find((l) => l.textContent.includes(needle))?.dataset.ln ?? null;
+        return [ln("calcul du carr"), ln("def carre"), ln("return x"), ln('print("ok"')]; })()`);
+      const lnOk = lns.join(",") === "1,2,3,4";
+
+      // Barre : clic (souris) dans le bloc Python.
+      await clickAt(await textPoint("carre(x)"));
+      const BAR = SEC + ' [data-testid="code-toolbar"]';
+      const btn = (act) => `document.querySelector(${J(`${BAR} [data-act="${act}"]`)})`;
+      const bar = await waitFor(`!!${btn("lang")} && ${btn("lang")}.textContent.includes("Python")`, 4000);
+      const runShown = await ev(`!!${btn("run")} && !${btn("run")}.hidden`);
+      await shot("19-bloc-code-clair.png", "blocs de code : Python coloré, numéros de ligne, barre du bloc (thème clair)");
+      // Sélecteur : « ps1 » ⇒ PowerShell seul proposé ; choix à la souris (focus rendu à l'éditeur).
+      await click(btn("lang"));
+      const pickerOpen = await waitFor(`document.activeElement?.classList.contains("cm-code-picker-input")`, 3000);
+      await type("ps1");
+      const optsExpr = `[...document.querySelectorAll(${J(BAR + " .cm-code-picker-opt")})].map((e) => e.textContent.trim())`;
+      await waitFor(`${optsExpr}.length === 1`, 3000);
+      const opts = await ev(optsExpr);
+      await click(`document.querySelector(${J(BAR + ' .cm-code-picker-opt[data-lang="powershell"]')})`);
+      const fenceOf = () => lf(body(file).body).split("\n").find((l) => /^```(python|powershell)/.test(l)) ?? null;
+      const toPs = await waitDisk(() => fenceOf() === "```powershell", 8000);
+      const barPs = await waitFor(`${btn("lang")}?.textContent.includes("PowerShell")`, 3000);
+      await key("z", CTRL);
+      const backPy = await waitDisk(() => fenceOf() === "```python", 8000);
+      const barPy = await waitFor(`${btn("lang")}?.textContent.includes("Python")`, 3000);
+
+      // Copier ⇒ presse-papiers, relu par la page (permission accordée par CDP si besoin).
+      try { await cdp.send("Browser.grantPermissions", { permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch { /* déjà permis */ }
+      await click(btn("copy"));
+      const copied = await waitFor(`${btn("copy")}?.classList.contains("cm-code-toolbar-done")`, 3000);
+      const clip = await ev(`navigator.clipboard.readText().catch((e) => "ERREUR " + e)`);
+      const clipOk = lf(clip ?? "") === PY;
+
+      // Exécuter : vrai clic (isTrusted), après la fin d'une garde éventuelle.
+      const fake = process.env.NOTEAPP_FAKE_LAUNCH;
+      const fakeLines = () => (fs.existsSync(fake) ? lf(rd(fake)).split("\n").filter(Boolean) : []);
+      const before = fakeLines().length;
+      const runReady = await waitFor(`!!${btn("run")} && !${btn("run")}.hidden && !${btn("run")}.hasAttribute("aria-disabled")`, 5000);
+      await click(btn("run"));
+      const launched = await waitDisk(() => { const l = fakeLines(); return l.length > before ? JSON.parse(l[l.length - 1]) : null; }, 10000);
+      const norm = (p) => path.resolve(String(p).replace(/^\\\\\?\\/, "")).toLowerCase();
+      let job = null;
+      try { job = launched && JSON.parse(rd(path.join(launched.spec.cwd, "job.json"))); } catch (e) { job = { erreur: String(e) }; }
+      const runOk = !!launched && fakeLines().length === before + 1 && lf(launched.snippet ?? "").replace(/\n$/, "") === PY
+        && /snippet\.py$/.test(job?.args?.at(-1) ?? "") && /py\.exe$/i.test(job?.exe ?? "") && norm(job?.cwd ?? "") === norm(WS1);
+      const toast = await waitFor(`[...document.querySelectorAll('[role="status"]')].map((t) => t.textContent.trim()).find((t) => t.includes("Lancé dans")) ?? null`, 5000);
+      // Journal local (D7) : une ligne pour ce lancement, sans le code.
+      const logFile = CONFIG_DIRS.map((d) => path.join(d, "run-log.jsonl")).find((p) => fs.existsSync(p)) ?? null;
+      const runLog = logFile ? lf(rd(logFile)).split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+      const logOk = runLog.some((e) => e.ok && e.language === "python" && e.pageId === pageId) && !rd(logFile).includes("carre(21)");
+      // Fichiers du lancement simulé (%TEMP%\NoteApp-run\<id>) : retirés.
+      if (launched?.spec?.cwd && /NoteApp-run/i.test(launched.spec.cwd)) await rmRetry(launched.spec.cwd);
+
+      // SQL : barre sans Exécuter (langage non exécutable, D14).
+      await clickAt(await textPoint("FROM t"));
+      const sqlBar = await waitFor(`${btn("lang")}?.textContent.includes("SQL")`, 3000);
+      const sqlNoRun = await ev(`!${btn("run")} || ${btn("run")}.hidden`);
+
+      // Capture en thème sombre (barre sur le bloc Python), puis thème clair rétabli.
+      await click($('[data-testid="settings-button"]'));
+      await click($('[data-theme-choice="dark"]'));
+      const dark = await waitFor(`document.documentElement.dataset.theme === "dark"`);
+      await key("Escape");
+      // Notifications fermées AVANT le clic dans le bloc (fermer un toast prend le focus : la barre disparaîtrait).
+      for (let i = 0; i < 6; i++) {
+        const p = await center(`document.querySelector('[aria-label="Fermer la notification"]')`);
+        if (!p) break;
+        await clickAt(p, { wait: 150 });
+      }
+      await clickAt(await textPoint("carre(x)"));
+      const darkBar = await waitFor(`${btn("lang")}?.textContent.includes("Python")`, 3000);
+      await shot("20-bloc-code-sombre.png", "blocs de code : Python coloré, numéros de ligne, barre du bloc (thème sombre)", { keepToasts: true });
+      const darkBarShot = await ev(`!!${btn("lang")}`);
+      await click($('[data-testid="settings-button"]'));
+      await click($('[data-theme-choice="light"]'));
+      const light = await waitFor(`document.documentElement.dataset.theme === "light"`);
+      await key("Escape");
+
+      const disk = lf(body(file).body) === content;
+      const checks = { loaded, pyFull, genBlock, genInline, genOnlyThere, noMermaid, tableShown, noTable, lnOk, bar, runShown, pickerOpen, opts: J(opts) === J(["PowerShell"]), toPs: !!toPs, barPs, backPy: !!backPy, barPy, copied, clipOk, runReady, runOk, toast: !!toast, logOk, sqlBar, sqlNoRun, dark, darkBar, darkBarShot, light, disk };
+      return { ok: Object.values(checks).every(Boolean), detail: { ...checks, pyCats, lns, opts, clip, launched, job, toast, runLog, tokens: tk, tokensEnd: tkEnd } };
+    } finally {
+      // Remise en état pour la suite (même en cas d'échec) : thème clair, « Planning T3 » au premier plan.
+      if ((await ev(`document.documentElement.dataset.theme`)) !== "light") {
+        await key("Escape");
+        await click($('[data-testid="settings-button"]'));
+        await click($('[data-theme-choice="light"]'));
+        await waitFor(`document.documentElement.dataset.theme === "light"`);
+        await key("Escape");
+      }
+      await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+      await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+    }
+  });
+
   // ---- vue scindée : zones côte à côte (lot 5). Sélecteurs ciblant une zone :
   // [data-testid="zone"] (de gauche à droite), chacune avec sa barre d'onglets.
   const ZONES = `[...document.querySelectorAll('[data-testid="zone"]')]`;
@@ -2045,6 +2230,9 @@ async function main() {
   const guard = configGuard(STAMP, CONFIG_DIRS, { onAbort: () => child && !child.exitInfo && child.kill() });
   try {
     guard.backup(); // dans le try : restaurée par le finally même si la sauvegarde échoue à mi-chemin
+    // Blocs de code : lanceur factice (feature `test-hooks`, lib.rs) ; aucun terminal lancé.
+    process.env.NOTEAPP_FAKE_LAUNCH = path.join(RUN_DIR, "fake-launch.jsonl");
+    process.env.NOTEAPP_FAKE_TOOLCHAIN = "1";
     child = launch(exe, PORT, path.join(RUN_DIR, "app.log"), RUN_DIR);
     const target = await findPageTarget(PORT, child);
     cdp = new Cdp(target.webSocketDebuggerUrl);
