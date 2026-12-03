@@ -94,6 +94,25 @@ Décisions prises avec l'utilisateur avant réalisation. Chaque point est suivi 
   - **Supprimer la rangée d'en-tête** : interdit (« Supprimer le tableau » reste possible).
   - Lots : 1 style → 2 opérations pures → 3 rendu éditable → 4 garde de cellule → 5 touches → 6 mise en forme dans les cellules → 7 alignement automatique → 8 insertion « Tableau… » → 9 barre + poignées « + » → 10 collage d'un tableau dans une cellule → 11 E2E. Un commit par lot relu.
 
+## 10. Version 1.3.0 — coloration syntaxique et exécution du code (décidé le 03/12/2026, formulaire f4)
+- **Coloration légère** (mode riche) : les blocs ``` **sans langage** et le **`code en ligne`** reçoivent une coloration générique (mots-clés courants, chaînes, nombres, commentaires).
+- **Coloration complète** des blocs avec langage (```python…), chargée **à la demande** : web (JavaScript, TypeScript, JSON, HTML, CSS), scripts (Python, PowerShell, Bash, SQL), compilés (C#, Rust, C/C++, Java, Go), configuration (YAML, TOML, XML, Markdown, Dockerfile).
+- **Choix du langage** : **barre au-dessus du bloc actif**, à l'aspect de la pilule (comme la barre du tableau) : sélecteur de langage, copier, exécuter. Le langage reste stocké dans la clôture Markdown.
+- **Exécution** dans un **terminal externe** (Windows Terminal, sinon la console), pour : **PowerShell, Python, Node.js (JS/TS), Bash (Git Bash, sinon WSL), C# (`dotnet run fichier.cs`)**. SQL non exécutable en 1.3.0 (pas de base cible). Interpréteur absent → message clair.
+- **Aucune confirmation** avant exécution ; l'exécution est toujours un geste explicite (bouton), jamais automatique.
+- **Dossier de travail** : le dossier de la note.
+- **Extras** : bouton **copier** et **numéros de ligne** dans les blocs. Pas de bouton arrêter/relancer ni de raccourci d'exécution.
+- **Choix du 03/12/2026 (formulaire f5)** :
+  - Coloration complète aussi en mode Markdown ; pas de barre de bloc en mode Markdown ; « copier » seulement dans la barre.
+  - Choisir un langage écrit le nom long dans la clôture (`python`, `powershell`, `csharp`) ; un alias tapé à la main est conservé.
+  - Exécution dans un **nouvel onglet** de la fenêtre Windows Terminal existante ; PowerShell lancé **sans profil** ; TypeScript via Node 22.18+ natif, sans téléchargement automatique d'outils.
+  - Code contenant des caractères bidirectionnels invisibles : exécution refusée, et ces caractères sont rendus visibles.
+  - Avant d'exécuter, l'app enregistre la note et **Rust vérifie que le code figure dans un bloc de ce langage** du fichier enregistré.
+  - **Journal local** des exécutions : date, note, langage, interpréteur, taille et empreinte du code (jamais le code), 1 Mo maximum.
+  - Bouton « Exécuter » **grisé 2 s** après une modification du bloc venue d'ailleurs (synchronisation, autre colonne).
+  - Le code est écrit dans un dossier temporaire (`%TEMP%\NoteApp-run\…`) et lu par un lanceur fixe ; aucune donnée de l'utilisateur sur la ligne de commande.
+  - Plan validé en 10 lots : 1 coloration complète → 2 coloration générique → 3 numéros de ligne → 4 barre des blocs → 5-6 exécution côté Rust (en parallèle de 2 à 4) + relecture de sécurité → 7 bouton Exécuter → 8 E2E (lanceur factice) → 9 documentation → 10 version 1.3.0, puis installeur 1.3.0 et mise à jour de Note sur le poste de l'utilisateur.
+
 ## Organisation
 - Tous les sujets lancés en parallèle ; la vue scindée (et le réordonnancement, qui partage ses fichiers) passent d'abord par un plan validé par l'utilisateur.
 - Un commit par lot terminé et relu, sur `develop`, sans push.
