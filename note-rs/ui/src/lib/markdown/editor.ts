@@ -39,6 +39,7 @@ import { OVER_CAPS_NOTICE, type PasteTarget, clipboardGrid, pasteTarget, tablePa
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
+import { genericHighlightPlugin } from "./code/genericHighlight";
 import { codeHighlight } from "./code/highlight";
 import { codeLanguages } from "./code/languages";
 
@@ -388,6 +389,8 @@ export class MarkdownEditor {
           tableRich(),
           richEditing(),
           richTheme,
+          // Coloration légère des blocs sans langage et du code en ligne (code/genericHighlight.ts).
+          genericHighlightPlugin,
           linkBubble,
           linkBubbleFocus,
           linkBubbleTheme,

@@ -424,6 +424,20 @@ html[data-motion="off"] *::after {
   background: var(--soft);
   padding: 0 12px !important;
 }
+/* Coloration générique (code/genericHighlight.ts) : blocs sans langage, code en ligne. */
+.cm-gtok-kw {
+  color: var(--code-kw);
+}
+.cm-gtok-str {
+  color: var(--code-str);
+}
+.cm-gtok-num {
+  color: var(--code-num);
+}
+.cm-gtok-com {
+  color: var(--code-com);
+  font-style: italic;
+}
 .cm-mode-rich .cm-md-quote {
   border-left: 3px solid var(--accent-line);
   padding-left: 14px !important;
