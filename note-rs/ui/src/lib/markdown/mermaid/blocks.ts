@@ -25,10 +25,19 @@ export interface MermaidBlock extends AtomicBlock {
 
 const FENCE_RE = /^( {0,3})(`{3,}|~{3,})\s*(\S*)/;
 
+/**
+ * Le premier mot de l'info d'une clôture (texte après le marqueur) est
+ * `mermaid` (casse comprise, comme le rendu). Partagé avec les numéros de
+ * ligne (livePreview.ts) et la barre du bloc (code/fence.ts).
+ */
+export function isMermaidInfo(info: string): boolean {
+  return info.trim().split(/\s/, 1)[0] === "mermaid";
+}
+
 /** Le premier mot de l'info d'une ligne d'ouverture est `mermaid`. */
 export function isMermaidFenceLine(text: string): boolean {
   const m = FENCE_RE.exec(text);
-  return !!m && m[3] === "mermaid";
+  return !!m && isMermaidInfo(m[3]);
 }
 
 const lineInfo = (l: Line) => ({ from: l.from, to: l.to, text: l.text });

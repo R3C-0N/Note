@@ -17,6 +17,7 @@ import { isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState, TransactionSpec } from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
+import { isMermaidInfo } from "../mermaid/blocks";
 import { type CodeLang, resolveLanguage } from "./languages";
 
 export interface CodeFence {
@@ -65,7 +66,7 @@ export function fenceAt(state: EditorState, pos: number): CodeFence | null {
   const closeL = last && doc.lineAt(last.from).number !== openLine.number ? doc.lineAt(last.from) : null;
   const infoNode = node.getChild("CodeInfo");
   const info = infoNode ? doc.sliceString(infoNode.from, infoNode.to).trim() : "";
-  if (/^mermaid$/i.test(info.split(/\s/, 1)[0])) return null;
+  if (isMermaidInfo(info)) return null;
   let langWord: CodeFence["langWord"] = null;
   if (infoNode && info) {
     const raw = doc.sliceString(infoNode.from, infoNode.to);

@@ -12,6 +12,7 @@ import { type EditorState, Facet, Prec, type Range, StateEffect, StateField, Ran
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
 import { fencedCodeAt, inlineElements, linePrefix } from "./inline";
 import { renderedBlocks } from "./atomicBlocks";
+import { isMermaidInfo } from "./mermaid/blocks";
 import { unescapeWiki } from "./syntax";
 
 // ---------------------------------------------------------------- widgets
@@ -174,34 +175,38 @@ const INLINE_CLASS: Record<string, string> = {
 // - Rien sur les blocs Mermaid (widgets exclus par `inWidget` ; un ```mermaid
 //   non rendu — non fermé, dans une liste — est exclu par son info) ni en
 //   mode Markdown (décorations du mode riche seulement).
-// Décorations mises en cache (une par numéro et par largeur) : pas de
-// nouvel objet à chaque reconstruction.
+// Décorations mises en cache (une par numéro et par largeur, numéros
+// jusqu'à `LN_CACHE_MAX`) : pas de nouvel objet à chaque reconstruction, et
+// un cache borné (≈ 4 × 2000 entrées au plus).
+// Seules les lignes VISIBLES (`view.visibleRanges`) sont décorées : un long
+// bloc ne coûte que sa partie affichée ; le numéro reste compté depuis le
+// début du bloc.
+const LN_CACHE_MAX = 2000;
 const codeLineCache = new Map<string, Decoration>();
 
 function codeLineDeco(n: number, wide: string): Decoration {
   const key = `${wide}|${n}`;
-  let d = codeLineCache.get(key);
-  if (!d) {
-    d = n > 0
+  const hit = codeLineCache.get(key);
+  if (hit) return hit;
+  const d =
+    n > 0
       ? Decoration.line({ class: `cm-md-codeblock cm-md-code-ln${wide}`, attributes: { "data-ln": String(n) } })
       : Decoration.line({ class: `cm-md-codeblock${wide}` });
-    codeLineCache.set(key, d);
-  }
+  if (n <= LN_CACHE_MAX) codeLineCache.set(key, d);
   return d;
 }
 
-/** Info du bloc ``` dont le premier mot est `mermaid`. */
-function isMermaidInfo(state: EditorState, node: SyntaxNode): boolean {
-  const info = node.getChild("CodeInfo");
-  return !!info && /^mermaid$/i.test(state.doc.sliceString(info.from, info.to).split(/\s/, 1)[0]);
-}
+/** Taille du cache des numéros (tests). */
+export const codeLineCacheSize = () => codeLineCache.size;
 
 /**
- * Décorations de ligne d'un `FencedCode` ou d'un `CodeBlock` : fond du bloc
- * sur toutes ses lignes, numéro sur les lignes de contenu.
+ * Décorations de ligne d'un `FencedCode` ou d'un `CodeBlock`, limitées aux
+ * lignes de `ranges` (triées, comme `visibleRanges`) : fond du bloc sur
+ * toutes ses lignes, numéro sur les lignes de contenu.
  */
-function codeLines(state: EditorState, node: SyntaxNode, out: Range<Decoration>[]) {
+export function codeLineDecorations(state: EditorState, node: SyntaxNode, ranges: readonly { from: number; to: number }[]): Range<Decoration>[] {
   const doc = state.doc;
+  const out: Range<Decoration>[] = [];
   const first = doc.lineAt(node.from).number;
   const last = doc.lineAt(node.to).number;
   let contentFrom = first;
@@ -211,14 +216,23 @@ function codeLines(state: EditorState, node: SyntaxNode, out: Range<Decoration>[
     const marks = node.getChildren("CodeMark");
     const close = marks.length >= 2 ? doc.lineAt(marks[marks.length - 1].from).number : null;
     if (close !== null && close !== first) contentTo = close - 1;
-    if (isMermaidInfo(state, node)) contentTo = contentFrom - 1; // aucun numéro
+    const info = node.getChild("CodeInfo");
+    if (info && isMermaidInfo(doc.sliceString(info.from, info.to))) contentTo = contentFrom - 1; // aucun numéro
   }
   const count = Math.max(0, contentTo - contentFrom + 1);
   const wide = count >= 1000 ? " cm-md-code-w4" : count >= 100 ? " cm-md-code-w3" : "";
-  for (let ln = first; ln <= last; ln++) {
-    const n = ln >= contentFrom && ln <= contentTo ? ln - contentFrom + 1 : 0;
-    out.push(codeLineDeco(n, wide).range(doc.line(ln).from));
+  let done = first - 1; // dernière ligne décorée (plages consécutives : pas de doublon)
+  for (const r of ranges) {
+    if (r.to < node.from || r.from > node.to) continue;
+    const a = Math.max(first, doc.lineAt(Math.max(r.from, node.from)).number, done + 1);
+    const b = Math.min(last, doc.lineAt(Math.min(r.to, node.to)).number);
+    for (let ln = a; ln <= b; ln++) {
+      const n = ln >= contentFrom && ln <= contentTo ? ln - contentFrom + 1 : 0;
+      out.push(codeLineDeco(n, wide).range(doc.line(ln).from));
+    }
+    done = Math.max(done, b);
   }
+  return out;
 }
 
 function touches(state: EditorState, focused: boolean, from: number, to: number): boolean {
@@ -324,7 +338,7 @@ export function buildRich(view: EditorView): RichBuild {
           // Un bloc à cheval sur deux plages visibles n'est décoré qu'une fois.
           if (seenFences.has(node.from)) return false;
           seenFences.add(node.from);
-          codeLines(state, node.node, out);
+          out.push(...codeLineDecorations(state, node.node, view.visibleRanges));
           if (name === "FencedCode") {
             // Clôtures ``` cachées tant que le curseur n'est pas dans le bloc.
             const f = fencedCodeAt(state, node.from);
