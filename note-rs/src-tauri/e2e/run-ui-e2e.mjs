@@ -1279,7 +1279,7 @@ async function scenario(child) {
   // ---- tableaux, lot 10 (fin du bloc)
 
   // ---- tableaux, lot 9 : barre d'outils du tableau (début du bloc)
-  await step("barre d'outils du tableau (lot 9) : clic dans « a1 » ⇒ barre ; « + colonne à droite », Ctrl+Z, de nouveau, frappe (focus gardé) ; « Supprimer la rangée » ; poignée « + » au survol du bas du tableau ⇒ rangée ajoutée ; Markdown sur le disque", async () => {
+  await step("barre d'outils du tableau (lot 9) : clic dans « a1 » ⇒ barre ; « + colonne à droite », Ctrl+Z, de nouveau, frappe (focus gardé) ; « Supprimer la rangée » ; poignée « + » au survol du bas du tableau, atteinte en glissant jusqu'à elle ⇒ rangée ajoutée ; Markdown sur le disque", async () => {
     const content = "Avant.\n\n| A | B |\n|---|---|\n| a1 | b1 |\n\nAprès.\n";
     await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
       const p = await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: "Tableau barre" });
@@ -1322,6 +1322,16 @@ async function scenario(child) {
       return { x: r.left + r.width / 2, y: r.top + r.height / 2, kind: b.dataset.kind }; })()`);
     // Centre du « + » : dans la marge gauche (12 px avant le tableau), sur le bord bas (2 px de tolérance).
     const placedOk = !!(edge && hpos && hpos.kind === "row" && Math.abs(hpos.x - (edge.left - 12)) <= 2 && Math.abs(hpos.y - edge.bottom) <= 2);
+    // Trajet réel du bord au « + » (marge gauche, hors du cadre de l'éditeur) : la poignée ne doit pas disparaître en chemin.
+    let reached = false;
+    if (edge && hpos) {
+      for (const [dx, dy] of [[4, 0], [-2, 2], [-6, 3], [-9, 1]]) await mouse("mouseMoved", edge.left + dx, edge.bottom + dy, { button: "none" });
+      await mouse("mouseMoved", hpos.x, hpos.y, { button: "none" });
+      // Au-delà du délai de grâce (300 ms) : la poignée doit tenir sous le pointeur, pas seulement ne pas encore être masquée.
+      await sleep(350);
+      reached = await ev(`(() => { const b = document.querySelector(${J(HANDLE)}); const at = document.elementFromPoint(${hpos.x}, ${hpos.y});
+        return !!b && !!at && (at === b || b.contains(at)); })()`);
+    }
     if (hpos) await clickAt(hpos);
     const file = path.join(WS1, "Tableau barre.md");
     // Cellules du tableau sur le disque (alignement du lot 7 toléré : espaces et tirets ignorés).
@@ -1332,7 +1342,7 @@ async function scenario(child) {
     const rest = fs.existsSync(file) && body(file).body.includes("Avant.") && body(file).body.includes("Après.") && !body(file).body.includes("a1");
     await click(`document.querySelector('[data-node="Planning T3"] .name')`);
     await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
-    const checks = { grid, bar, exists, added, undone, again, typed, enabled, removed, handleOn, placedOk, disk: !!disk, rest };
+    const checks = { grid, bar, exists, added, undone, again, typed, enabled, removed, handleOn, placedOk, reached, disk: !!disk, rest };
     return { ok: Object.values(checks).every(Boolean), detail: { ...checks, edge, hpos, body: fs.existsSync(file) ? body(file).body : null } };
   });
   // ---- tableaux, lot 9 (fin du bloc)

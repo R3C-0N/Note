@@ -269,10 +269,10 @@
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 4px;
+    padding: var(--pill-pad);
     border-radius: 999px;
     background: var(--pill);
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+    box-shadow: var(--pill-shadow);
     white-space: nowrap;
     animation: pillIn 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
     transition:
@@ -305,8 +305,8 @@
     all: unset;
     cursor: pointer;
     box-sizing: border-box;
-    min-width: 34px;
-    height: 34px;
+    min-width: var(--pill-btn);
+    height: var(--pill-btn);
     padding: 0 8px;
     display: grid;
     place-content: center;

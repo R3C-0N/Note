@@ -2,7 +2,10 @@
 // du 02/12/2026) : au-dessus du tableau où se trouve la sélection, en mode
 // riche, éditeur (ou barre) focalisé, jamais en lecture seule.
 // - Actions : rangée au-dessus / en dessous, colonne à gauche / à droite,
-//   alignement de la colonne courante (gauche, centre, droite, aucun),
+//   alignement de la colonne courante (gauche, centre, droite ; « gauche »
+//   vaut aussi pour une colonne sans alignement `---`, qui s'affiche à
+//   gauche : bouton enfoncé, et le choisir remet `---`, le Markdown le plus
+//   simple, sans toucher à une colonne déjà en `:---`),
 //   supprimer la rangée (pas l'en-tête), la colonne (pas la dernière : la
 //   barre désigne alors « Supprimer le tableau »), le tableau.
 // - Pas de raccourci clavier (décision de l'utilisateur). Navigation au
@@ -85,7 +88,6 @@ export type ToolbarAction =
   | "align-left"
   | "align-center"
   | "align-right"
-  | "align-none"
   | "delete-row"
   | "delete-col"
   | "delete-table";
@@ -129,11 +131,14 @@ export function toolbarEdit(state: EditorState, target: ToolbarTarget, act: Tool
       return insertColumn(t, col, "right", row);
     case "align-left":
     case "align-center":
-    case "align-right":
-    case "align-none": {
+    case "align-right": {
+      const now = t.align[col] ?? null;
+      // « Gauche » : déjà affichée à gauche (`---` ou `:---`) ⇒ rien ; sinon `---` (pas de `:`).
+      if (act === "align-left" && (now === null || now === "left")) return null;
+      const align: ColumnAlign = act === "align-left" ? "none" : act === "align-center" ? "center" : "right";
       // Curseur sur la délimitation : ramené dans la cellule d'en-tête de la colonne.
       const pos = target.delim ? t.header.cells[Math.min(col, t.header.cells.length - 1)].from : head;
-      return setAlign(t, col, act.slice(6) as ColumnAlign, pos);
+      return setAlign(t, col, align, pos);
     }
     case "delete-row":
       return target.delim ? null : deleteRow(t, row, col);
@@ -182,7 +187,6 @@ const ICON = {
   alignLeft: '<path d="M2 4h12M2 8h7M2 12h10"/>',
   alignCenter: '<path d="M2 4h12M4.5 8h7M3 12h10"/>',
   alignRight: '<path d="M2 4h12M7 8h7M4 12h10"/>',
-  alignNone: '<path d="M2 4h12M2 8h12M2 12h12" stroke-dasharray="2 2"/>',
   delRow: '<rect x="2" y="5" width="12" height="6" rx="1"/><path d="M6 6.5l4 3M10 6.5l-4 3"/>',
   delCol: '<rect x="5" y="2" width="6" height="12" rx="1"/><path d="M6.5 6l3 4M9.5 6l-3 4"/>',
   delTable: '<rect x="2" y="2" width="12" height="12" rx="1.5"/><path d="M2 6h12M6 2v12M8.5 8.5l4 4M12.5 8.5l-4 4"/>',
@@ -201,7 +205,6 @@ const GROUPS: ButtonSpec[][] = [
     { act: "align-left", label: "Aligner la colonne à gauche", icon: ICON.alignLeft },
     { act: "align-center", label: "Centrer la colonne", icon: ICON.alignCenter },
     { act: "align-right", label: "Aligner la colonne à droite", icon: ICON.alignRight },
-    { act: "align-none", label: "Alignement par défaut (aucun)", icon: ICON.alignNone },
   ],
   [
     { act: "delete-row", label: "Supprimer la rangée", icon: ICON.delRow, danger: true },
@@ -241,7 +244,7 @@ function iconEl(markup: string): SVGSVGElement {
   svg.setAttribute("height", "16");
   svg.setAttribute("fill", "none");
   svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.4");
+  svg.setAttribute("stroke-width", "1.5"); // comme les icônes de la pilule de mise en forme
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
@@ -328,7 +331,8 @@ function createToolbar(view: EditorView): TooltipView {
       b.disabled = reason !== null;
       b.title = reason ?? b.dataset.label!;
       if (act.startsWith("align-")) {
-        const on = (act === "align-none" ? null : act.slice(6)) === align;
+        // Sans alignement (`---`), la colonne s'affiche à gauche : « gauche » enfoncé.
+        const on = act.slice(6) === (align ?? "left");
         b.classList.toggle("cm-table-toolbar-on", on);
         b.setAttribute("aria-pressed", String(on));
       }
@@ -350,7 +354,7 @@ function createToolbar(view: EditorView): TooltipView {
       const target = view.state.field(toolbarField, false)?.target;
       const head = view.state.selection.main.head;
       const rowFrom = target && !target.delim ? view.state.doc.lineAt(head).from : pos;
-      return toolbarAnchor(lineRect(view, pos), lineRect(view, rowFrom) ?? safeCoords(view, head), pageSpace(view), dom.offsetHeight || 34) ?? safeCoords(view, pos) ?? (null as unknown as Rect); // `null` : masquée (CodeMirror le prévoit)
+      return toolbarAnchor(lineRect(view, pos), lineRect(view, rowFrom) ?? safeCoords(view, head), pageSpace(view), dom.offsetHeight || 42) ?? safeCoords(view, pos) ?? (null as unknown as Rect); // `null` : masquée (CodeMirror le prévoit)
     },
     update(u: ViewUpdate) {
       if (u.docChanged || u.selectionSet || u.transactions.some((tr) => tr.reconfigured) || u.startState.field(toolbarField, false) !== u.state.field(toolbarField, false)) {

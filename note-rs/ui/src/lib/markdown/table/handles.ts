@@ -17,6 +17,15 @@
 // curseur dans la nouvelle cellule (colonne, ou rangée, du curseur s'il est
 // dans ce tableau).
 //
+// Atteindre le bouton : il est HORS du bord (marge gauche pour une rangée,
+// au-dessus du tableau pour une colonne), souvent hors du cadre de
+// `scrollDOM`. Zone d'accroche élargie (`handleAt` : couloir de `HIT` px du
+// bord jusqu'au-delà du bouton), suivi de la souris dans tout le document tant
+// qu'une poignée est montrée (`mouseleave` de `scrollDOM` ne la masque plus),
+// délai de grâce (`HANDLE_GRACE`) avant de la masquer (sortie du cadre
+// comprise), masquage immédiat si le pointeur quitte la fenêtre, et jamais
+// masquée tant que le pointeur est sur le bouton.
+//
 // Position par mesure (`requestMeasure`) : bords des rangées d'après les
 // rectangles des lignes affichées (`.cm-line`, `getBoundingClientRect`), bords
 // des colonnes d'après la grille d'une rangée affichée (pistes calculées de
@@ -56,29 +65,42 @@ export interface Handle {
   at: number;
 }
 
-/** Distance (px) au bord sous laquelle la poignée apparaît. */
+/** Distance (px) au bord sous laquelle la poignée apparaît (dans le tableau). */
 const NEAR = 6;
 /** Décalage (px) du centre de la poignée de rangée à gauche du tableau (bouton de 16 px : 4 px d'écart). */
 const HANDLE_MARGIN = 12;
+/**
+ * Demi-zone d'accroche (px) du bouton « + » : son demi-côté (8 px) et 4 px de
+ * marge. Hors du tableau (marge gauche pour une rangée, au-dessus pour une
+ * colonne), le couloir entre le bord et le bouton a cette demi-largeur : le
+ * pointeur qui va du bord au bouton ne quitte jamais la poignée.
+ */
+const HIT = 12;
+/** Délai de grâce (ms) avant de masquer la poignée quand le pointeur la quitte (trajet en biais vers le bouton). */
+export const HANDLE_GRACE = 300;
 
-/** Poignée la plus proche de (`x`, `y`), ou `null` (loin de tout bord). */
+/**
+ * Poignée la plus proche de (`x`, `y`), ou `null` (loin de tout bord).
+ * - Rangée (bord horizontal, bouton à `HANDLE_MARGIN` px à gauche du tableau) :
+ *   dans le tableau, à `near` px du bord ; dans la marge gauche jusqu'au-delà
+ *   du bouton, à `HIT` px du bord (couloir qui contient le bouton).
+ * - Colonne (bord vertical, bouton centré sur le haut du tableau) : dans le
+ *   tableau, à `near` px du bord ; au-dessus jusqu'au-delà du bouton, à `HIT` px.
+ */
 export function handleAt(g: TableGeometry, x: number, y: number, near = NEAR): Handle | null {
-  if (x < g.left - near || x > g.right + near || y < g.top - near || y > g.bottom + near) return null;
   let row: Handle | null = null;
   let col: Handle | null = null;
   let dRow = Infinity;
   let dCol = Infinity;
-  if (x >= g.left && x <= g.right) {
-    for (const r of g.rows) {
-      const d = Math.abs(y - r.y);
-      if (d <= near && d < dRow) [dRow, row] = [d, { kind: "row", index: r.index, at: r.y }];
-    }
+  const rowTol = x >= g.left && x <= g.right ? near : x < g.left && x >= g.left - HANDLE_MARGIN - HIT ? HIT : -1;
+  for (const r of g.rows) {
+    const d = Math.abs(y - r.y);
+    if (d <= rowTol && d < dRow) [dRow, row] = [d, { kind: "row", index: r.index, at: r.y }];
   }
-  if (y >= g.top && y <= g.bottom) {
-    for (const c of g.cols) {
-      const d = Math.abs(x - c.x);
-      if (d <= near && d < dCol) [dCol, col] = [d, { kind: "col", index: c.index, at: c.x }];
-    }
+  const colTol = y >= g.top && y <= g.bottom ? near : y < g.top && y >= g.top - HIT ? HIT : -1;
+  for (const c of g.cols) {
+    const d = Math.abs(x - c.x);
+    if (d <= colTol && d < dCol) [dCol, col] = [d, { kind: "col", index: c.index, at: c.x }];
   }
   if (row && col) return dRow <= dCol ? row : col;
   return row ?? col;
@@ -190,10 +212,16 @@ class TableHandles {
   /** Dernière position de la souris (fenêtre), `null` : hors de l'éditeur ou glissé en cours. */
   private mouse: { x: number; y: number } | null = null;
   private hover: Hover | null = null;
+  /** Pointeur sur le bouton « + » : la poignée reste, quoi qu'il arrive au reste. */
+  private onButton = false;
+  /** Masquage différé (délai de grâce), 0 : aucun. */
+  private graceTimer = 0;
+  /** Suivi de la souris dans tout le document (poignée montrée : le bouton déborde de `scrollDOM`). */
+  private tracking = false;
   private destroyed = false;
 
-  private readonly onMove = (e: MouseEvent) => {
-    if (e.target === this.button) return; // sur le « + » : la poignée reste
+  /** Mouvement de la souris (fenêtre) : position retenue, mesure demandée. */
+  private move(e: MouseEvent) {
     // Aucun tableau modifiable affiché (grille) : rien à mesurer.
     if (!this.view.plugin(tableGrid)?.count) {
       this.mouse = null;
@@ -203,8 +231,42 @@ class TableHandles {
     // Glissé (sélection à la souris) : pas de poignée.
     this.mouse = e.buttons ? null : { x: e.clientX, y: e.clientY };
     this.schedule();
+  }
+
+  private readonly onMove = (e: MouseEvent) => {
+    if (e.target === this.button) {
+      this.cancelGrace(); // sur le « + » : la poignée reste
+      return;
+    }
+    this.move(e);
+  };
+  /**
+   * Souris dans le document hors de `scrollDOM` (poignée montrée seulement) :
+   * le bouton de rangée est dans la marge gauche, celui de colonne au-dessus
+   * du tableau, souvent hors du cadre de l'éditeur. Le trajet du bord au
+   * bouton reste suivi.
+   */
+  private readonly onDocMove = (e: MouseEvent) => {
+    const t = e.target;
+    if (t instanceof Node && this.view.scrollDOM.contains(t)) return; // déjà vu par `onMove`
+    // Sur une bulle de l'éditeur (barre du tableau, lien) ou la pilule de mise en forme : pas de « + » dessous.
+    if (t instanceof Element && t.closest(".cm-tooltip, [data-testid='format-pill']")) return;
+    this.move(e);
   };
   private readonly onLeave = () => {
+    if (!this.hover) {
+      this.mouse = null;
+      this.show(null);
+      return;
+    }
+    // Poignée montrée : le pointeur va peut-être vers le bouton, hors du cadre
+    // de l'éditeur. Le suivi dans le document la confirme (zone d'accroche) ;
+    // sinon (pointeur sorti de la fenêtre, plus aucun mouvement) elle se
+    // masque au bout du délai de grâce.
+    if (!this.onButton) this.startGrace();
+  };
+  /** Pointeur sorti du document ou fenêtre quittée : rien ne suivra, masquage immédiat. */
+  private readonly onDocLeave = () => {
     this.mouse = null;
     this.show(null);
   };
@@ -227,6 +289,14 @@ class TableHandles {
     button.addEventListener("mousedown", (e) => {
       e.preventDefault();
       e.stopPropagation();
+    });
+    button.addEventListener("mouseenter", () => {
+      this.onButton = true;
+      this.cancelGrace();
+    });
+    button.addEventListener("mouseleave", () => {
+      this.onButton = false;
+      if (this.hover) this.schedule();
     });
     button.addEventListener("click", (e) => {
       e.preventDefault();
@@ -256,7 +326,57 @@ class TableHandles {
 
   private schedule() {
     if (this.destroyed) return;
-    this.view.requestMeasure({ key: this, read: () => this.read(), write: (h) => this.show(h) });
+    this.view.requestMeasure({ key: this, read: () => this.read(), write: (h) => this.apply(h) });
+  }
+
+  private cancelGrace() {
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    this.graceTimer = 0;
+  }
+
+  /**
+   * Résultat d'une mesure. Nouvelle poignée : montrée tout de suite. Plus de
+   * poignée sous le pointeur : masquée après le délai de grâce (pointeur qui
+   * coupe en biais vers le bouton), sauf glissé, lecture seule ou pointeur
+   * sorti (masquage immédiat), et jamais tant que le pointeur est sur le bouton.
+   */
+  private apply(h: Hover | null) {
+    if (this.destroyed) return; // mesure en file après le retrait de l'extension
+    if (h || !this.hover) {
+      this.show(h);
+      return;
+    }
+    if (this.onButton) return;
+    if (!this.mouse || this.view.state.readOnly) {
+      this.show(null);
+      return;
+    }
+    this.startGrace();
+  }
+
+  /** Masquage au bout du délai de grâce (déjà lancé : gardé tel quel). */
+  private startGrace() {
+    if (this.graceTimer) return;
+    this.graceTimer = window.setTimeout(() => {
+      this.graceTimer = 0;
+      if (!this.onButton && !this.destroyed) this.show(null);
+    }, HANDLE_GRACE);
+  }
+
+  private setTracking(on: boolean) {
+    if (on === this.tracking) return;
+    this.tracking = on;
+    const doc = this.view.dom.ownerDocument;
+    const win = doc.defaultView ?? window;
+    if (on) {
+      doc.addEventListener("mousemove", this.onDocMove, true);
+      doc.documentElement.addEventListener("mouseleave", this.onDocLeave);
+      win.addEventListener("blur", this.onDocLeave);
+    } else {
+      doc.removeEventListener("mousemove", this.onDocMove, true);
+      doc.documentElement.removeEventListener("mouseleave", this.onDocLeave);
+      win.removeEventListener("blur", this.onDocLeave);
+    }
   }
 
   /** Phase de lecture : tableau et bord sous la souris. */
@@ -271,22 +391,30 @@ class TableHandles {
     }
     // Marge d'une ligne : bas du tableau, ligne vide dessous (voir `tablesNear`).
     const [from, to] = pos === null ? [view.viewport.from, view.viewport.to] : [pos, pos];
+    // Deux tableaux proches (une ligne vide entre eux) : la poignée la plus proche du pointeur.
+    let best: Hover | null = null;
+    let dBest = Infinity;
     for (const t of tablesNear(view.state, from, to, 0)) {
       const g = geometry(view, t);
       const handle = g && handleAt(g, mouse.x, mouse.y);
       // Insertion refusée au-delà des plafonds (le tableau passerait en rendu de repli) : pas de « + ».
       if (!g || !handle) continue;
       const fits = handle.kind === "row" ? withinCaps(t.cols, rowCount(t) + 1) : withinCaps(t.cols + 1, rowCount(t));
-      if (fits) return { from: t.from, handle, g };
+      const d = Math.abs((handle.kind === "row" ? mouse.y : mouse.x) - handle.at);
+      if (fits && d < dBest) [dBest, best] = [d, { from: t.from, handle, g }];
     }
-    return null;
+    return best;
   }
 
   /** Phase d'écriture : bouton et trait placés dans le calque (coordonnées de `scrollDOM`). */
   private show(h: Hover | null) {
+    if (this.destroyed) return; // écouteurs du document jamais rajoutés après `destroy`
     this.hover = h;
+    this.cancelGrace();
+    this.setTracking(!!h);
     const { layer, button, guide } = this;
     if (!h) {
+      this.onButton = false;
       layer.classList.remove("cm-table-handles-on");
       button.removeAttribute("data-kind");
       return;
@@ -319,6 +447,8 @@ class TableHandles {
 
   destroy() {
     this.destroyed = true;
+    this.cancelGrace();
+    this.setTracking(false);
     this.view.scrollDOM.removeEventListener("mousemove", this.onMove);
     this.view.scrollDOM.removeEventListener("mouseleave", this.onLeave);
     window.removeEventListener("scroll", this.onScroll, true);

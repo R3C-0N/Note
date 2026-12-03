@@ -6,6 +6,8 @@
 // tableau de repli) ; deux éditeurs ; snapshot / restore.
 import { redo, undo } from "@codemirror/commands";
 import { ensureSyntaxTree } from "@codemirror/language";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("../markdown/mermaid/render", async (orig) => {
   const real = await orig<typeof import("../markdown/mermaid/render")>();
@@ -13,7 +15,7 @@ vi.mock("../markdown/mermaid/render", async (orig) => {
 });
 
 import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
-import { type TableGeometry, handleAt, setHandleGeometry } from "../markdown/table/handles";
+import { HANDLE_GRACE, type TableGeometry, handleAt, setHandleGeometry } from "../markdown/table/handles";
 import type { ParsedTable } from "../markdown/table/edit";
 import { pageSpace, toolbarAnchor } from "../markdown/table/toolbar";
 
@@ -188,6 +190,46 @@ describe("barre : apparition", () => {
   });
 });
 
+describe("barre : aspect de la pilule de mise en forme", () => {
+  // Sources lues depuis `ui/` (dossier de lancement de vitest).
+  const css = readFileSync(resolve("src/app.css"), "utf8").replace(/\r\n/g, "\n");
+  const pill = readFileSync(resolve("src/components/FormatPill.svelte"), "utf8").replace(/\r\n/g, "\n");
+  /** Corps de la règle CSS `selector` (première occurrence exacte). */
+  const rule = (text: string, selector: string) => {
+    const i = text.indexOf(`${selector} {`);
+    expect(i, selector).toBeGreaterThanOrEqual(0);
+    return text.slice(i, text.indexOf("}", i));
+  };
+
+  it("mêmes variables, rayon, ombre, taille des boutons, séparateurs et états que FormatPill", () => {
+    const box = rule(css, ".cm-editor .cm-tooltip.cm-table-toolbar");
+    for (const d of ["background: var(--pill);", "box-shadow: var(--pill-shadow);", "padding: var(--pill-pad);", "border-radius: 999px;", "z-index: 30;"]) expect(box).toContain(d);
+    const b = rule(css, ".cm-table-toolbar-btn");
+    for (const d of ["min-width: var(--pill-btn);", "height: var(--pill-btn);", "border-radius: 999px;", "color: var(--pill-text);"]) expect(b).toContain(d);
+    expect(rule(css, ".cm-table-toolbar-btn:hover,\n.cm-table-toolbar-btn:focus-visible")).toContain("background: var(--pill-hover);");
+    const on = rule(css, ".cm-table-toolbar-btn.cm-table-toolbar-on");
+    expect(on).toContain("background: var(--pill-text);");
+    expect(on).toContain("color: var(--pill);");
+    expect(rule(css, ".cm-table-toolbar-sep")).toContain("background: var(--pill-sep);");
+    expect(rule(css, ".cm-table-toolbar-btn:disabled")).toContain("opacity: 0.4;");
+    // Le gabarit vient des mêmes jetons que la pilule (pas de valeurs recopiées).
+    expect(rule(pill, "  .pill")).toContain("box-shadow: var(--pill-shadow);");
+    expect(rule(pill, "  .pill")).toContain("padding: var(--pill-pad);");
+    expect(rule(pill, "  .pb")).toContain("height: var(--pill-btn);");
+    for (const v of ["--pill-pad:", "--pill-btn:", "--pill-shadow:", "--pill-danger:"]) expect(rule(css, ":root")).toContain(v);
+  });
+
+  it("classes de la barre : pilule, boutons, séparateurs ; icônes au trait de la pilule", async () => {
+    const ed = make(DOC);
+    await focusAt(ed, p(ed, "1 |"));
+    const el = bar(ed)!;
+    expect(el.classList.contains("cm-tooltip")).toBe(true);
+    expect(el.querySelectorAll(".cm-table-toolbar-btn").length).toBe(10);
+    expect(el.querySelectorAll(".cm-table-toolbar-sep").length).toBe(3);
+    expect(el.querySelector("svg")!.getAttribute("stroke-width")).toBe("1.5");
+  });
+});
+
 describe("barre : actions (une transaction, un Ctrl+Z, curseur)", () => {
   async function run(a: string, cursorAt: string, expected: string) {
     const ed = make(DOC);
@@ -211,15 +253,47 @@ describe("barre : actions (une transaction, un Ctrl+Z, curseur)", () => {
   it("alignements de la colonne courante", async () => {
     const ed = await run("align-center", "b |", "Avant\n\n| a | ‸b |\n|---|:-:|\n| 1 | 2 |\n\nAprès\n");
     expect(btn(ed, "align-center").getAttribute("aria-pressed")).toBe("true");
+    expect(btn(ed, "align-left").getAttribute("aria-pressed")).toBe("false");
     act(ed, "align-right");
     expect(ed.lfText).toContain("|---|--:|");
     expect(btn(ed, "align-right").getAttribute("aria-pressed")).toBe("true");
+    // « Gauche » sur une colonne à droite : `---`, sans `:` (le Markdown le plus simple).
     act(ed, "align-left");
-    expect(ed.lfText).toContain("|---|:--|");
-    act(ed, "align-none");
     expect(ed.lfText).toContain("|---|---|");
-    expect(btn(ed, "align-none").getAttribute("aria-pressed")).toBe("true");
+    expect(btn(ed, "align-left").getAttribute("aria-pressed")).toBe("true");
     expect(sel(ed).head).toBe(p(ed, "b |"));
+    act(ed, "align-center");
+    act(ed, "align-left");
+    expect(ed.lfText).toContain("|---|---|");
+  });
+  it("alignement : pas de bouton « aucun » ; colonne `---` ⇒ « gauche » enfoncé, et le cliquer ne fait rien", async () => {
+    const ed = make(DOC);
+    await focusAt(ed, p(ed, "b |"));
+    expect(bar(ed)!.querySelector('[data-act="align-none"]')).toBeNull();
+    expect([...bar(ed)!.querySelectorAll("[data-act^='align-']")].map((b) => (b as HTMLElement).dataset.act)).toEqual(["align-left", "align-center", "align-right"]);
+    const left = btn(ed, "align-left");
+    expect(left.getAttribute("aria-label")).toBe("Aligner la colonne à gauche");
+    expect(left.getAttribute("aria-pressed")).toBe("true");
+    expect(left.classList.contains("cm-table-toolbar-on")).toBe(true);
+    expect(btn(ed, "align-center").getAttribute("aria-pressed")).toBe("false");
+    expect(btn(ed, "align-right").getAttribute("aria-pressed")).toBe("false");
+    const spy = vi.spyOn(ed.view, "dispatch");
+    act(ed, "align-left");
+    expect(spy).not.toHaveBeenCalled();
+    expect(ed.lfText).toBe(DOC);
+    expect(undo(ed.view)).toBe(false);
+  });
+  it("alignement : colonne déjà en `:---` ⇒ « gauche » enfoncé, gardée telle quelle au clic", async () => {
+    const doc = "Avant\n\n| a | b |\n|---|:--|\n| 1 | 2 |\n\nAprès\n";
+    const ed = make(doc);
+    await focusAt(ed, p(ed, "2 |"));
+    expect(btn(ed, "align-left").getAttribute("aria-pressed")).toBe("true");
+    act(ed, "align-left");
+    expect(ed.lfText).toBe(doc);
+    act(ed, "align-right");
+    expect(ed.lfText).toContain("|---|--:|");
+    act(ed, "align-left");
+    expect(ed.lfText).toContain("|---|---|");
   });
   it("supprimer la rangée", () => run("delete-row", "2 |", "Avant\n\n| a | ‸b |\n|---|---|\n\nAprès\n"));
   it("supprimer la colonne", () => run("delete-col", "b |", "Avant\n\n| ‸a |\n|---|\n| 1 |\n\nAprès\n"));
@@ -371,6 +445,19 @@ describe("poignées « + »", () => {
     ed.view.scrollDOM.dispatchEvent(new MouseEvent("mousemove", { clientX: x, clientY: y, buttons, bubbles: true }));
     await frame();
   }
+  /** Mouvement hors du cadre de l'éditeur (marge, au-dessus du tableau). */
+  async function docMove(x: number, y: number, buttons = 0, target: EventTarget = document.body) {
+    target.dispatchEvent(new MouseEvent("mousemove", { clientX: x, clientY: y, buttons, bubbles: true }));
+    await frame();
+  }
+  const on = (ed: MarkdownEditor) => layer(ed).classList.contains("cm-table-handles-on");
+  /** Écouteurs `mousemove` posés sur le document (suivi hors du cadre), à partir de maintenant. */
+  function trackDoc() {
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    return () => add.mock.calls.filter((c) => c[0] === "mousemove").length - remove.mock.calls.filter((c) => c[0] === "mousemove").length;
+  }
+  const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
   it("survol d'un bord de rangée ⇒ « + » ; clic ⇒ rangée insérée, un Ctrl+Z", async () => {
     setHandleGeometry(fakeGeometry);
@@ -440,8 +527,264 @@ describe("poignées « + »", () => {
     await hover(ed, 50, 131);
     expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
     expect(handle(ed).tabIndex).toBe(-1);
+    // Sortie du cadre de l'éditeur : la poignée reste le temps du délai de grâce
+    // (le bouton est souvent hors du cadre), puis se masque, pointeur loin de tout bord.
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
+    await docMove(400, 600);
+    await wait(HANDLE_GRACE + 50);
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(false);
+  });
+
+  it("sortie de l'éditeur sans poignée montrée : rien à suivre", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
     ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
     expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(false);
+  });
+
+  it("handleAt : couloir d'accroche du bord au bouton (marge gauche, au-dessus du tableau)", () => {
+    const g: TableGeometry = { left: 100, right: 300, top: 100, bottom: 190, rows: [1, 2, 3].map((i) => ({ index: i, y: 100 + 30 * i })), cols: [1, 2].map((i) => ({ index: i, x: 100 + 100 * i })) };
+    // Bouton de rangée centré en (88, y) : 16 px de côté, donc de 80 à 96.
+    for (const x of [99, 96, 92, 88, 80, 77]) expect(handleAt(g, x, 190)).toEqual({ kind: "row", index: 3, at: 190 });
+    expect(handleAt(g, 88, 199)).toEqual({ kind: "row", index: 3, at: 190 }); // bas du bouton (+8) et marge
+    expect(handleAt(g, 88, 160 - 10)).toEqual({ kind: "row", index: 2, at: 160 });
+    expect(handleAt(g, 70, 190)).toBeNull(); // au-delà du bouton
+    expect(handleAt(g, 88, 175)).toBeNull(); // entre deux bords
+    expect(handleAt(g, 150, 199)).toBeNull(); // sous le tableau, loin du bouton : seuil normal
+    // Bouton de colonne centré en (x, 100) : de 92 à 108 en hauteur.
+    for (const y of [101, 99, 95, 92, 88]) expect(handleAt(g, 300, y)).toEqual({ kind: "col", index: 2, at: 300 });
+    expect(handleAt(g, 309, 95)).toEqual({ kind: "col", index: 2, at: 300 });
+    expect(handleAt(g, 300, 87)).toBeNull();
+    expect(handleAt(g, 250, 95)).toBeNull();
+    // Coin haut gauche : ni rangée (aucune avant l'en-tête) ni colonne.
+    expect(handleAt(g, 90, 95)).toBeNull();
+  });
+
+  it("poignée de fin de tableau : trajet du bord au bouton hors du cadre, survol du bouton puis clic ⇒ rangée ajoutée", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    await focusAt(ed, p(ed, "1 |"));
+    // Bas du tableau (2 rangées : 100 + 60), ligne vide dessous.
+    await hover(ed, 30, 160, 0, p(ed, "Après") - 1);
+    expect(handle(ed).getAttribute("aria-label")).toBe("Ajouter une rangée à la fin");
+    // Le pointeur sort du cadre de l'éditeur (bouton à 12 px à gauche du tableau, x = 0).
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
+    for (const [x, y] of [[-2, 161], [-6, 163], [-10, 162]]) {
+      await docMove(x, y);
+      expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
+      expect(handle(ed).dataset.index).toBe("2");
+    }
+    // Sur le bouton : la poignée reste, même au-delà du délai de grâce.
+    handle(ed).dispatchEvent(new MouseEvent("mouseenter"));
+    handle(ed).dispatchEvent(new MouseEvent("mousemove", { clientX: -12, clientY: 160, bubbles: true }));
+    await wait(HANDLE_GRACE + 50);
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
+    press(handle(ed));
+    tree(ed);
+    expect(ed.lfText).toBe("Avant\n\n| a | b |\n|---|---|\n| 1 | 2 |\n|  |  |\n\nAprès\n");
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(false);
+  });
+
+  it("trajet en biais vers le bouton (hors de la zone un instant) : délai de grâce, la poignée reste et le clic insère", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    await focusAt(ed, p(ed, "1 |"));
+    await hover(ed, 30, 130); // entre l'en-tête et la rangée 1
+    expect(handle(ed).dataset.index).toBe("1");
+    await hover(ed, 10, 150); // hors de toute zone
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
+    handle(ed).dispatchEvent(new MouseEvent("mouseenter"));
+    await wait(HANDLE_GRACE + 50);
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
+    press(handle(ed));
+    tree(ed);
+    expect(ed.lfText).toBe("Avant\n\n| a | b |\n|---|---|\n|  |  |\n| 1 | 2 |\n\nAprès\n");
+  });
+
+  it("pointeur qui s'éloigne sans atteindre le bouton : masquée après le délai de grâce, pas avant", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    await hover(ed, 30, 130);
+    await hover(ed, 50, 115); // milieu d'une cellule
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
+    await wait(HANDLE_GRACE + 50);
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(false);
+    // Le bouton quitté : nouvelle mesure, puis masquage après le délai.
+    await hover(ed, 30, 130);
+    handle(ed).dispatchEvent(new MouseEvent("mouseenter"));
+    await hover(ed, 50, 115);
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
+    handle(ed).dispatchEvent(new MouseEvent("mouseleave"));
+    await frame();
+    await wait(HANDLE_GRACE + 50);
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(false);
+  });
+
+  it("poignée de fin de colonne (à droite) : du bord au bouton au-dessus du tableau, puis clic ⇒ colonne ajoutée", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    await focusAt(ed, p(ed, "1 |"));
+    await hover(ed, 201, 115);
+    expect(handle(ed).getAttribute("aria-label")).toBe("Ajouter une colonne à la fin");
+    for (const y of [104, 99, 94]) {
+      await hover(ed, 200, y);
+      expect(handle(ed).dataset.kind).toBe("col");
+    }
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
+    await docMove(200, 91);
+    expect(layer(ed).classList.contains("cm-table-handles-on")).toBe(true);
+    handle(ed).dispatchEvent(new MouseEvent("mouseenter"));
+    press(handle(ed));
+    tree(ed);
+    expect(ed.lfText).toBe("Avant\n\n| a | b |  |\n|---|---| --- |\n| 1 | 2 |\n\nAprès\n");
+  });
+
+  it("pointeur sorti de la fenêtre sans autre mouvement : masquée au bout du délai de grâce ; sortie du document ou fenêtre quittée : tout de suite", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    const tracked = trackDoc();
+    await hover(ed, 30, 130);
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(on(ed)).toBe(true);
+    await wait(HANDLE_GRACE + 50);
+    expect(on(ed)).toBe(false);
+    expect(tracked()).toBe(0);
+    await hover(ed, 30, 130);
+    document.documentElement.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(on(ed)).toBe(false);
+    await hover(ed, 30, 130);
+    window.dispatchEvent(new Event("blur"));
+    expect(on(ed)).toBe(false);
+    expect(tracked()).toBe(0);
+  });
+
+  it("sortie du cadre puis retour dans le couloir : le suivi confirme la poignée (délai annulé)", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    await hover(ed, 30, 130);
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
+    await docMove(-6, 131);
+    await wait(HANDLE_GRACE + 50);
+    expect(on(ed)).toBe(true);
+  });
+
+  it("pas de « + » sous une bulle de l'éditeur ou la pilule de mise en forme", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    await hover(ed, 30, 130);
+    expect(handle(ed).dataset.index).toBe("1");
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
+    const tip = ed.view.dom.appendChild(document.createElement("div"));
+    tip.className = "cm-tooltip";
+    const pill = document.body.appendChild(document.createElement("span"));
+    pill.dataset.testid = "format-pill";
+    const inner = pill.appendChild(document.createElement("button"));
+    await docMove(-6, 160, 0, tip);
+    await docMove(-6, 160, 0, inner);
+    expect(handle(ed).dataset.index).toBe("1");
+    await docMove(-6, 160);
+    expect(handle(ed).dataset.index).toBe("2");
+  });
+
+  it("deux tableaux séparés par une ligne vide : la poignée du tableau le plus proche du pointeur", async () => {
+    const doc = "| a | b |\n|---|---|\n| 1 | 2 |\n\n| c | d |\n|---|---|\n| 3 | 4 |\n";
+    const ed = make(doc);
+    const second = p(ed, "| c");
+    const seen = new Set<number>();
+    // Premier tableau : 100 → 160 ; second, juste dessous : 165 → 225 (bord en-tête / corps à 175).
+    setHandleGeometry((_v, t) => {
+      seen.add(t.from);
+      const top = t.from === second ? 165 : 100;
+      const edges = t.from === second ? [175, 225] : [130, 160];
+      return { left: 0, right: 200, top, bottom: edges[1], rows: edges.map((y, i) => ({ index: i + 1, y })), cols: [1, 2].map((i) => ({ index: i, x: 100 * i })) };
+    });
+    const blank = p(ed, "\n\n| c") + 1;
+    await hover(ed, -8, 172, 0, blank); // 12 px du bas du premier, 3 px du bord du second
+    expect(seen.size).toBe(2);
+    expect(handle(ed).dataset.index).toBe("1");
+    press(handle(ed));
+    tree(ed);
+    expect(ed.lfText).toBe("| a | b |\n|---|---|\n| 1 | 2 |\n\n| c | d |\n|---|---|\n|  |  |\n| 3 | 4 |\n");
+    undo(ed.view);
+    await hover(ed, -8, 163, 0, blank); // 3 px du bas du premier, 12 px du bord du second
+    expect(handle(ed).dataset.index).toBe("2");
+    press(handle(ed));
+    tree(ed);
+    // Rangée ajoutée au premier tableau (le second, quitté par le curseur, peut être réaligné : lot 7).
+    expect(ed.lfText.startsWith("| a | b |\n|---|---|\n| 1 | 2 |\n|  |  |\n\n| c")).toBe(true);
+    expect(ed.lfText.split("\n").filter((l) => l.startsWith("|")).length).toBe(7);
+  });
+
+  it("glissé hors du cadre pendant le suivi : masquée tout de suite", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    const tracked = trackDoc();
+    await hover(ed, 30, 130);
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
+    await docMove(-6, 131, 1);
+    expect(on(ed)).toBe(false);
+    expect(tracked()).toBe(0);
+  });
+
+  it("lecture seule pendant le suivi : masquée, suivi du document retiré", async () => {
+    setHandleGeometry(fakeGeometry);
+    const opts = options(DOC);
+    const ed = make(DOC);
+    const tracked = trackDoc();
+    await hover(ed, 30, 130);
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mouseleave"));
+    expect(tracked()).toBe(1);
+    ed.setOptions({ ...opts, readOnly: true });
+    await frame();
+    expect(on(ed)).toBe(false);
+    expect(tracked()).toBe(0);
+    await docMove(-6, 131);
+    expect(on(ed)).toBe(false);
+  });
+
+  it("destruction pendant le délai de grâce : rien ne reste (minuterie, écouteurs)", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    const tracked = trackDoc();
+    await hover(ed, 30, 130);
+    await hover(ed, 50, 115); // délai de grâce lancé
+    const lay = layer(ed);
+    expect(lay.classList.contains("cm-table-handles-on")).toBe(true);
+    editors.splice(editors.indexOf(ed), 1);
+    ed.destroy();
+    expect(tracked()).toBe(0);
+    await wait(HANDLE_GRACE + 50);
+    expect(tracked()).toBe(0);
+    expect(lay.isConnected).toBe(false);
+  });
+
+  it("mesure en file quand l'extension est retirée (mode Markdown) : aucun écouteur du document posé", async () => {
+    setHandleGeometry(fakeGeometry);
+    const opts = options(DOC);
+    const ed = make(DOC);
+    const tracked = trackDoc();
+    vi.spyOn(ed.view, "posAtCoords").mockReturnValue(p(ed, "| 1"));
+    ed.view.scrollDOM.dispatchEvent(new MouseEvent("mousemove", { clientX: 30, clientY: 130, bubbles: true }));
+    ed.setOptions({ ...opts, mode: "markdown" }); // avant la mesure
+    await frame();
+    await frame();
+    expect(tracked()).toBe(0);
+    expect(ed.view.scrollDOM.querySelector(".cm-table-handles")).toBeNull();
+  });
+
+  it("suivi dans le document seulement poignée montrée ; retiré à la destruction", async () => {
+    setHandleGeometry(fakeGeometry);
+    const ed = make(DOC);
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    const tracked = () => add.mock.calls.filter((c) => c[0] === "mousemove").length - remove.mock.calls.filter((c) => c[0] === "mousemove").length;
+    expect(tracked()).toBe(0);
+    await hover(ed, 30, 130);
+    expect(tracked()).toBe(1);
+    editors.splice(editors.indexOf(ed), 1);
+    ed.destroy();
+    expect(tracked()).toBe(0);
   });
 
   it("jamais sur un tableau de repli", async () => {

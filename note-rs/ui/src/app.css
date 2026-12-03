@@ -24,6 +24,12 @@
   --pill-hover: #2e2e33;
   --pill-text: #f2f2f2;
   --pill-sep: #3a3a40;
+  /* Gabarit commun de la pilule de mise en forme (FormatPill) et de la barre du tableau. */
+  --pill-pad: 4px;
+  --pill-btn: 34px;
+  --pill-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+  /* Actions destructrices sur fond de pilule (sombre dans les deux thèmes). */
+  --pill-danger: #ef6b64;
   --comment: rgba(242, 166, 90, 0.22);
   --comment-line: #f2a65a;
   --danger: #c2413b;
@@ -567,62 +573,67 @@ html[data-motion="off"] *::after {
   display: inline;
 }
 /* Barre d'outils du tableau (table/toolbar.ts) : tooltip CodeMirror au-dessus
-   du tableau actif. Sous la pilule de mise en forme (z-index 35) : elle ne la
-   masque jamais. Aucune animation. */
+   du tableau actif, même pilule que la mise en forme de la sélection
+   (FormatPill.svelte : variables --pill-*, rayon, ombre, boutons ronds,
+   séparateurs, états). Sous la pilule de mise en forme (z-index 35) : elle ne
+   la masque jamais. Aucune animation d'entrée. */
 .cm-editor .cm-tooltip.cm-table-toolbar {
   z-index: 30;
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
+  padding: var(--pill-pad);
   border: none;
-  border-radius: 9px;
-  background: var(--surface);
-  box-shadow: var(--shadow-pop);
+  border-radius: 999px;
+  background: var(--pill);
+  box-shadow: var(--pill-shadow);
   font-family: var(--font);
   white-space: nowrap;
 }
 .cm-table-toolbar-sep {
   width: 1px;
   height: 18px;
-  margin: 0 3px;
-  background: var(--border);
+  margin: 0 4px;
+  flex: 0 0 auto;
+  background: var(--pill-sep);
 }
 .cm-table-toolbar-btn {
   all: unset;
   box-sizing: border-box;
-  width: 28px;
-  height: 28px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  color: var(--text-2);
+  min-width: var(--pill-btn);
+  height: var(--pill-btn);
+  padding: 0 8px;
+  display: grid;
+  place-content: center;
+  border-radius: 999px;
+  color: var(--pill-text);
+  font-size: 14px;
+  font-family: var(--font);
   cursor: pointer;
+  transition: background 0.12s;
 }
-.cm-table-toolbar-btn:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--text);
-}
+.cm-table-toolbar-btn:hover,
 .cm-table-toolbar-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
+  background: var(--pill-hover);
 }
 .cm-table-toolbar-btn.cm-table-toolbar-on {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--pill-text);
+  color: var(--pill);
 }
-.cm-table-toolbar-danger:hover:not(:disabled) {
-  background: var(--danger-soft);
-  color: var(--danger);
+.cm-table-toolbar-danger:hover:not(:disabled),
+.cm-table-toolbar-danger:focus-visible {
+  color: var(--pill-danger);
 }
 .cm-table-toolbar-btn.cm-table-toolbar-suggest {
-  color: var(--danger);
-  box-shadow: inset 0 0 0 1px var(--danger);
+  color: var(--pill-danger);
+  box-shadow: inset 0 0 0 1px var(--pill-danger);
 }
 .cm-table-toolbar-btn:disabled {
-  opacity: 0.35;
+  opacity: 0.4;
   cursor: default;
+}
+.cm-table-toolbar-btn:disabled:hover {
+  background: none;
 }
 /* Poignées « + » (table/handles.ts) : calque dans le défileur de l'éditeur,
    transparent à la souris sauf le bouton. Trait d'insertion le long du bord. */
