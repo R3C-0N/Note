@@ -16,7 +16,8 @@
 //   Tant que le langage n'est pas chargé, le bloc est analysé en texte brut,
 //   puis réanalysé au chargement.
 // - Un chargement qui échoue ne lève rien : le langage est remplacé par un
-//   texte brut (le bloc reste lisible, sans coloration).
+//   texte brut (le bloc reste lisible, sans coloration), et retenté après
+//   `LOAD_RETRY_MS` (l'échec n'est pas gardé pour la session).
 // - Écarté : `@codemirror/language-data` (une centaine de chunks inutiles,
 //   alias non maîtrisés). Les modes hérités sont importés fichier par
 //   fichier (`@codemirror/legacy-modes/mode/<nom>`), jamais l'index.
@@ -36,25 +37,25 @@ export interface CodeLang {
   label: string;
   /** Minuscules, sans l'id. */
   aliases: readonly string[];
-  /** Coloration chargée à la demande ; `alias` : mot de la clôture (dialecte SQL). */
-  load: (alias?: string) => Promise<LanguageSupport>;
+  /** Coloration chargée à la demande ; `variant` : dialecte SQL, `tsx`. */
+  load: (variant?: string) => Promise<LanguageSupport>;
   /** Absent : non exécutable. */
   run?: RunLanguage;
 }
 
 const stream = (parser: StreamParser<unknown>) => new LanguageSupport(StreamLanguage.define(parser));
 
-/** Dialecte SQL selon le mot de la clôture ; `sql` ou autre : SQL standard. */
-async function loadSql(alias?: string): Promise<LanguageSupport> {
+/** Dialecte SQL (variante, voir `VARIANTS`) ; sinon SQL standard. */
+async function loadSql(variant?: string): Promise<LanguageSupport> {
   const m = await import("@codemirror/lang-sql");
   const dialect =
-    alias === "mysql"
+    variant === "mysql"
       ? m.MySQL
-      : alias === "postgresql" || alias === "postgres"
+      : variant === "postgresql"
         ? m.PostgreSQL
-        : alias === "sqlite"
+        : variant === "sqlite"
           ? m.SQLite
-          : alias === "tsql" || alias === "mssql"
+          : variant === "mssql"
             ? m.MSSQL
             : m.StandardSQL;
   return m.sql({ dialect });
@@ -64,7 +65,7 @@ export const CODE_LANGS: readonly CodeLang[] = [
   { id: "javascript", label: "JavaScript", aliases: ["js", "jsx", "mjs", "cjs", "node"], run: "javascript",
     load: async () => (await import("@codemirror/lang-javascript")).javascript({ jsx: true }) },
   { id: "typescript", label: "TypeScript", aliases: ["ts", "tsx", "mts"], run: "typescript",
-    load: async () => (await import("@codemirror/lang-javascript")).javascript({ typescript: true, jsx: true }) },
+    load: async (variant) => (await import("@codemirror/lang-javascript")).javascript({ typescript: true, jsx: variant === "tsx" }) },
   { id: "json", label: "JSON", aliases: ["jsonc"], load: async () => (await import("@codemirror/lang-json")).json() },
   { id: "html", label: "HTML", aliases: ["htm", "xhtml"], load: async () => (await import("@codemirror/lang-html")).html() },
   { id: "css", label: "CSS", aliases: [], load: async () => (await import("@codemirror/lang-css")).css() },
@@ -122,34 +123,61 @@ const plainText = StreamLanguage.define<null>({
   },
 });
 
-const SQL_KEYS: Record<string, string> = { mysql: "mysql", postgresql: "postgresql", postgres: "postgresql", sqlite: "sqlite", tsql: "mssql", mssql: "mssql" };
+/**
+ * Variante d'un langage selon le mot de la clôture (un parseur chacune) :
+ * dialecte SQL, JSX pour `tsx` seulement (`<T>(x: T) => x` est un
+ * générique en `ts`). `undefined` : variante par défaut.
+ */
+const VARIANTS: Record<string, Record<string, string>> = {
+  sql: { mysql: "mysql", postgresql: "postgresql", postgres: "postgresql", sqlite: "sqlite", tsql: "mssql", mssql: "mssql" },
+  typescript: { tsx: "tsx" },
+};
+const variantOf = (lang: CodeLang, word: string): string | undefined => VARIANTS[lang.id]?.[word];
 
-/** Description pour `markdown({ codeLanguages })` ; un chargement en échec donne du texte brut. */
-export function languageDescription(lang: CodeLang, alias?: string): LanguageDescription {
+/** Délai avant de retenter un chargement en échec (chunk introuvable…). */
+export const LOAD_RETRY_MS = 30_000;
+
+/**
+ * Description pour `markdown({ codeLanguages })`. Un chargement en échec
+ * donne du texte brut (aucune exception) et appelle `onFail` : l'appelant
+ * oublie alors la description, pour retenter plus tard (une
+ * LanguageDescription garde à vie le langage chargé).
+ */
+export function languageDescription(lang: CodeLang, variant?: string, onFail?: () => void): LanguageDescription {
   return LanguageDescription.of({
-    name: alias ? `${lang.label} (${alias})` : lang.label,
+    name: variant ? `${lang.label} (${variant})` : lang.label,
     alias: [lang.id, ...lang.aliases],
     load: () =>
-      lang.load(alias).catch((err: unknown) => {
+      lang.load(variant).catch((err: unknown) => {
         console.warn(`Coloration ${lang.label} indisponible :`, err);
+        onFail?.();
         return new LanguageSupport(plainText);
       }),
   });
 }
 
-/** Pour `markdown({ codeLanguages })` : LanguageDescription construites une fois. */
-export const codeLanguageDescriptions: readonly LanguageDescription[] = CODE_LANGS.map((l) => languageDescription(l));
-const descById = new Map(CODE_LANGS.map((l, i) => [l.id, codeLanguageDescriptions[i]] as const));
-/** Dialectes SQL : une description (donc un parseur) par dialecte, créée au premier besoin. */
-const sqlDescs = new Map<string, LanguageDescription>();
+/** Descriptions par langage et variante (`id` ou `id:variante`), créées au premier besoin. */
+const descs = new Map<string, LanguageDescription>();
+
+function describeCached(lang: CodeLang, variant?: string): LanguageDescription {
+  const key = variant ? `${lang.id}:${variant}` : lang.id;
+  let d = descs.get(key);
+  if (!d) {
+    const created = languageDescription(lang, variant, () => {
+      setTimeout(() => {
+        if (descs.get(key) === created) descs.delete(key);
+      }, LOAD_RETRY_MS);
+    });
+    descs.set(key, (d = created));
+  }
+  return d;
+}
+
+/** Une description par langage (variante par défaut). */
+export const codeLanguageDescriptions: readonly LanguageDescription[] = CODE_LANGS.map((l) => describeCached(l));
 
 export function codeLanguages(info: string): LanguageDescription | null {
   const word = fenceWord(info);
   const lang = byName.get(word);
-  if (!lang) return null;
-  const dialect = lang.id === "sql" ? SQL_KEYS[word] : undefined;
-  if (!dialect) return descById.get(lang.id) ?? null;
-  let d = sqlDescs.get(dialect);
-  if (!d) sqlDescs.set(dialect, (d = languageDescription(lang, dialect)));
-  return d;
+  return lang ? describeCached(lang, variantOf(lang, word)) : null;
 }

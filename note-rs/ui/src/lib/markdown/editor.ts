@@ -41,6 +41,7 @@ import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
 import { genericHighlightPlugin } from "./code/genericHighlight";
 import { codeHighlight } from "./code/highlight";
+import { codeEnter } from "./code/enter";
 import { codeLanguages } from "./code/languages";
 
 export type EditorMode = "rich" | "markdown";
@@ -320,6 +321,8 @@ export class MarkdownEditor {
     const extensions: Extension[] = [
       history(),
       keymap.of([...fmtKeys, ...editorDefaultKeymap, ...historyKeymap]),
+      // Entrée dans un bloc ``` : indentation recopiée, préfixe de citation gardé (avant le clavier de markdown()).
+      codeEnter,
       // Blocs avec langage : arbre du langage monté dans le bloc, chargé à la demande (code/languages.ts).
       markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight], codeLanguages }),
       syntaxHighlighting(mdHighlight),

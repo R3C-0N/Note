@@ -3,19 +3,23 @@
 // - Couleurs en variables CSS `--code-*` (app.css, thèmes clair et sombre,
 //   contraste ≥ 4.5:1 sur `--soft` et `--surface-2`) : changer de thème ne
 //   demande aucune reconfiguration.
-// - Portée : tout SAUF le Markdown lui-même (`scope`), pour que `meta`,
-//   `punctuation`… ne recolorent pas les marques du document. Le Markdown
-//   d'un bloc ```markdown est stylé par `mdHighlight` (editor.ts), comme le
+// - Portée : le CONTENU des blocs ``` avec info seulement. Pas
+//   `syntaxHighlighting` : lang-markdown monte aussi un arbre HTML sur le
+//   HTML en ligne (`<u>`, `<span class>`) et les blocs HTML du document, qui
+//   seraient colorés comme du code. Un ViewPlugin applique `highlightTree`
+//   aux seules plages `CodeText` de ces blocs, avec un surligneur qui ignore
+//   le Markdown (`isCodeTree`) : `meta`, `punctuation`… ne recolorent pas
+//   un bloc ```markdown, stylé par `mdHighlight` (editor.ts) comme le
 //   document.
 // - `all` : police à chasse fixe sur tout le code monté (les marques du
 //   Markdown parent, dont `CodeText` → monospace, ne descendent pas dans un
 //   arbre monté).
 import { markdownLanguage } from "@codemirror/lang-markdown";
-import { HighlightStyle, languageDataProp, syntaxHighlighting } from "@codemirror/language";
-import type { Extension } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { HighlightStyle, languageDataProp, syntaxTree } from "@codemirror/language";
+import type { Extension, Range } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import type { NodeType } from "@lezer/common";
-import { type Highlighter, tags as t } from "@lezer/highlight";
+import { type Highlighter, highlightTree, tags as t } from "@lezer/highlight";
 
 export const codeHighlightStyle = HighlightStyle.define(
   [
@@ -44,9 +48,54 @@ export const codeHighlighter: Highlighter = {
   scope: isCodeTree,
 };
 
-/** À ajouter aux extensions de l'éditeur, après la coloration du Markdown. */
+const markCache = new Map<string, Decoration>();
+const markOf = (cls: string) => {
+  let d = markCache.get(cls);
+  if (!d) markCache.set(cls, (d = Decoration.mark({ class: cls })));
+  return d;
+};
+
+function build(view: EditorView): DecorationSet {
+  const { state } = view;
+  const tree = syntaxTree(state);
+  const out: Range<Decoration>[] = [];
+  const seen = new Set<number>();
+  for (const { from, to } of view.visibleRanges) {
+    tree.iterate({
+      from,
+      to,
+      enter: (node) => {
+        if (node.name !== "FencedCode") return;
+        if (seen.has(node.from) || !node.node.getChild("CodeInfo")) return false;
+        seen.add(node.from);
+        for (const text of node.node.getChildren("CodeText")) {
+          const a = Math.max(text.from, from);
+          const b = Math.min(text.to, to);
+          if (a < b) highlightTree(tree, codeHighlighter, (f, e, cls) => void out.push(markOf(cls).range(f, e)), a, b);
+        }
+        return false;
+      },
+    });
+  }
+  return Decoration.set(out, true);
+}
+
+const codeHighlightPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = build(view);
+    }
+    update(u: ViewUpdate) {
+      if (u.docChanged || u.viewportChanged || syntaxTree(u.startState) !== syntaxTree(u.state)) this.decorations = build(u.view);
+    }
+  },
+  { decorations: (v) => v.decorations },
+);
+
+/** À ajouter aux extensions de l'éditeur (les deux modes). */
 export const codeHighlight: Extension = [
-  syntaxHighlighting(codeHighlighter),
-  // `syntaxHighlighting` ne monte les styles que d'un HighlightStyle : faits ici.
+  codeHighlightPlugin,
+  // Styles du HighlightStyle (classes générées) montés ici : il n'est pas passé à `syntaxHighlighting`.
   codeHighlightStyle.module ? EditorView.styleModule.of(codeHighlightStyle.module) : [],
 ];

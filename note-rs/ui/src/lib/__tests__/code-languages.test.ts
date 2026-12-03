@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { LanguageDescription, LanguageSupport } from "@codemirror/language";
 import { describe, expect, it, vi } from "vitest";
-import { CODE_LANGS, type CodeLang, codeLanguageDescriptions, codeLanguages, fenceWord, langById, languageDescription, resolveLanguage } from "../markdown/code/languages";
+import { CODE_LANGS, type CodeLang, LOAD_RETRY_MS, codeLanguageDescriptions, codeLanguages, fenceWord, langById, languageDescription, resolveLanguage } from "../markdown/code/languages";
 
 describe("registre des langages", () => {
   it("20 langages, ids et alias uniques, en minuscules", () => {
@@ -107,5 +107,45 @@ describe("chargement à la demande", () => {
     expect(support.language.name).toBe("plain");
     expect(warn).toHaveBeenCalledOnce();
     warn.mockRestore();
+  });
+});
+
+describe("variantes et nouvel essai (relecture du lot 1)", () => {
+  it("TypeScript : générique `<T>` analysé sans JSX en ts ; JSX en tsx seulement", async () => {
+    expect(codeLanguages("ts")).toBe(codeLanguages("typescript"));
+    expect(codeLanguages("tsx")).not.toBe(codeLanguages("ts"));
+    const code = "const id = <T>(x: T) => x;";
+    const errors = async (info: string) => {
+      const support = await codeLanguages(info)!.load();
+      const tree = support.language.parser.parse(code);
+      let n = 0;
+      tree.iterate({ enter: (node) => void (node.type.isError && n++) });
+      return { n, jsx: tree.toString().includes("JSX") };
+    };
+    expect(await errors("ts")).toEqual({ n: 0, jsx: false });
+    expect((await errors("tsx")).jsx).toBe(true);
+  });
+
+  it("chargement en échec : retenté après LOAD_RETRY_MS (l'échec n'est pas gardé)", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const go = langById("go")!;
+    const real = go.load;
+    try {
+      go.load = () => Promise.reject(new Error("chunk absent"));
+      const first = codeLanguages("go")!;
+      expect((await first.load()).language.name).toBe("plain");
+      expect(codeLanguages("golang")).toBe(first); // pas avant le délai
+      go.load = real;
+      vi.advanceTimersByTime(LOAD_RETRY_MS);
+      const second = codeLanguages("go")!;
+      expect(second).not.toBe(first);
+      expect((await second.load()).language.name).not.toBe("plain");
+      expect(codeLanguages("go")).toBe(second); // succès : gardé
+    } finally {
+      go.load = real;
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

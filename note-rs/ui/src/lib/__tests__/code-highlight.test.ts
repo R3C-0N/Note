@@ -111,6 +111,21 @@ describe("dans l'éditeur", () => {
     });
   }
 
+  for (const mode of ["markdown", "rich"] as const) {
+    it(`mode ${mode} : HTML en ligne et blocs HTML du document jamais colorés comme du code`, async () => {
+      await Promise.all([codeLanguages("html")!.load(), codeLanguages("js")!.load()]);
+      const ed = make('Texte <u>souligné</u> et <span class="x" style="color:red">rouge</span>.\n\n<div class="a">\n<!-- note -->\n</div>\n\n```html\n<p class="b">x</p>\n```\n', { mode });
+      const dom = ed.view.contentDOM;
+      // Seul le bloc ```html est coloré (balise, attribut, valeur, police à chasse fixe).
+      expect(textOf(dom, TAG)).toEqual(["<", "p", ">", "</", "p", ">"]);
+      expect(textOf(dom, STR)).toEqual(['"b"']);
+      expect(textOf(dom, COM)).toEqual([]);
+      const mono = textOf(dom, allClass).join("");
+      expect(mono).toContain("x");
+      expect(mono).not.toMatch(/souligné|rouge|span|div|note/);
+    });
+  }
+
   it("langage inconnu ou Mermaid : aucune coloration de code", () => {
     const ed = make('```foo\nconst s = "x";\n```\n\n```mermaid\ngraph TD; A-->B\n```\n');
     expect(ed.view.contentDOM.querySelector(`.${KW}, .${STR}`)).toBeNull();
