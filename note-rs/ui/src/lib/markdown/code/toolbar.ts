@@ -1,4 +1,5 @@
-// Barre du bloc de code (1.3.0, lot 4, plan §3.7 ; décisions D2, D3, D4) :
+// Barre du bloc de code (1.3.0, lots 4 et 7, plan §3.7 ; décisions D2, D3,
+// D4, D9, D13) :
 // pilule au-dessus du bloc ``` où se trouve la sélection, comme la barre du
 // tableau (table/toolbar.ts), en mode riche seulement (extension ajoutée par
 // `modeExt("rich")`), éditeur (ou barre) focalisé.
@@ -14,8 +15,15 @@
 //   2. copier (D3 : seulement ici) : le contenu sans clôtures ni
 //      indentation ; coche 1,5 s et « Copié » annoncé (`aria-live`) ; échec :
 //      `onToast` de l'hôte, sinon `console.warn`. Permis en lecture seule ;
-//   3. place réservée au bouton Exécuter (lot 7) : élément caché, sans
-//      gestionnaire, hors du parcours au clavier.
+//   3. Exécuter (lot 7) : visible seulement si l'hôte fournit `onRunCode`,
+//      hors lecture seule, pour un langage exécutable (`lang.run`). N'agit
+//      que sur un geste réel (`isTrustedEvent` : clic, ou Entrée / Espace sur
+//      le bouton) ; aucun raccourci, aucune confirmation (D13). Le code est
+//      lu dans l'état de l'éditeur au moment du clic. Grisé
+//      (`aria-disabled`, reste focalisable) pendant `RUN_GUARD_MS` après une
+//      modification externe du bloc (`runGuard.ts`, D9) et `RUN_COOLDOWN_MS`
+//      après un lancement (anti double-clic, par éditeur) ; réactivé à
+//      l'échéance par un minuteur.
 // - Clavier : on atteint la barre par Échap puis Tab depuis l'éditeur ;
 //   ←/→, Début/Fin d'un bouton à l'autre (un seul dans l'ordre de
 //   tabulation), Entrée / Espace agissent, Échap rend le focus au texte.
@@ -29,12 +37,15 @@ import { EditorView, type Rect, type Tooltip, type TooltipView, ViewPlugin, type
 import { lineEl } from "../table/handles";
 import { pageSpace, toolbarAnchor } from "../table/toolbar";
 import { type CodeFence, fenceAt, fenceCode, setFenceLanguage } from "./fence";
-import { CODE_LANGS } from "./languages";
+import { CODE_LANGS, type RunLanguage } from "./languages";
+import { isTrustedEvent, runBlockedUntil } from "./runGuard";
 
 /** Rappels de l'hôte (options de l'éditeur), lus à chaque action. */
 export interface CodeToolbarHost {
   /** Message court (copie impossible…). */
   onToast?: (msg: string) => void;
+  /** Bouton Exécuter ; absent : bouton caché. */
+  onRunCode?: (req: { language: RunLanguage; code: string }) => void;
 }
 
 const hostFacet = Facet.define<() => CodeToolbarHost, (() => CodeToolbarHost) | null>({
@@ -43,6 +54,12 @@ const hostFacet = Facet.define<() => CodeToolbarHost, (() => CodeToolbarHost) | 
 
 /** Durée de la coche après une copie réussie (ms). */
 export const COPIED_MS = 1500;
+/** Exécuter reste grisé ce temps (ms) après un lancement (anti double-clic). */
+export const RUN_COOLDOWN_MS = 1000;
+/** Dernier lancement par éditeur : survit à la barre recréée (focus perdu puis repris). */
+const lastRun = new WeakMap<EditorView, number>();
+/** Info-bulle du bouton grisé après une modification externe. */
+export const RUN_GUARD_TITLE = "Bloc modifié à l'instant hors de l'éditeur";
 /** Écart (px) entre la barre et la ligne d'ancrage (comme le tableau). */
 const GAP = 6;
 
@@ -151,8 +168,8 @@ function createToolbar(view: EditorView): TooltipView {
   checkIcon.style.display = "none";
   copyBtn.append(copyIcon, checkIcon);
 
-  // 3. Exécuter : place réservée (lot 7), caché et inerte.
-  const runBtn = button("run", "Exécuter dans un terminal");
+  // 3. Exécuter (caché tant que `refresh` ne l'a pas montré).
+  const runBtn = button("run", "Exécuter dans un terminal", "cm-code-toolbar-run");
   runBtn.hidden = true;
   runBtn.append(iconEl(ICON.run));
 
@@ -304,6 +321,44 @@ function createToolbar(view: EditorView): TooltipView {
     );
   });
 
+  // --- exécuter
+  let runTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Lancement possible maintenant : bloc exécutable, hôte prêt, pas de lecture seule. */
+  const runTarget = (state: EditorState) => {
+    const f = codeTarget(state);
+    const run = state.facet(hostFacet)?.().onRunCode;
+    return f?.lang?.run && run && !state.readOnly ? { f, language: f.lang.run, run } : null;
+  };
+  const refreshRun = (state: EditorState) => {
+    clearTimeout(runTimer);
+    const t = runTarget(state);
+    runBtn.hidden = !t;
+    if (!t) return;
+    const now = Date.now();
+    const guard = runBlockedUntil(state, t.f);
+    const until = Math.max(guard, (lastRun.get(view) ?? 0) + RUN_COOLDOWN_MS);
+    const off = until > now;
+    const label = `Exécuter dans un terminal (${t.f.lang!.label})`;
+    runBtn.setAttribute("aria-label", label);
+    runBtn.title = guard > now ? RUN_GUARD_TITLE : label;
+    if (off) runBtn.setAttribute("aria-disabled", "true");
+    else runBtn.removeAttribute("aria-disabled");
+    if (off) runTimer = setTimeout(() => refreshRun(view.state), until - now);
+  };
+  runBtn.addEventListener("click", (e) => {
+    if (!isTrustedEvent(e)) return; // geste réel seulement (§7.1)
+    const fromKeyboard = dom.contains(document.activeElement);
+    if (!fromKeyboard && !view.hasFocus) view.focus();
+    const state = view.state;
+    const t = runTarget(state);
+    if (!t || runBtn.hidden) return;
+    const now = Date.now();
+    if (now < runBlockedUntil(state, t.f) || now < (lastRun.get(view) ?? 0) + RUN_COOLDOWN_MS) return;
+    lastRun.set(view, now);
+    refreshRun(state);
+    t.run({ language: t.language, code: fenceCode(state, t.f) });
+  });
+
   // --- clavier de la barre
   let current = 0;
   const usable = () => buttons.filter((b) => !b.hidden && !b.disabled);
@@ -349,6 +404,7 @@ function createToolbar(view: EditorView): TooltipView {
     langBtn.setAttribute("aria-label", `Langage : ${label}`);
     if (ro) closePicker();
     else if (isOpen()) renderList();
+    refreshRun(state);
     const cur = buttons[current];
     if (!cur || cur.disabled || cur.hidden) setCurrent(usable()[0], false);
     else setCurrent(cur, false);
@@ -373,6 +429,7 @@ function createToolbar(view: EditorView): TooltipView {
     },
     destroy() {
       clearTimeout(copiedTimer);
+      clearTimeout(runTimer);
     },
   };
 }

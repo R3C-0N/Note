@@ -5,7 +5,7 @@
 import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ApiError, call, commands, errorText, events, isKind } from "./api";
-import type { AttachmentMeta, ErrorKind, ImportProgress, ImportReport, PageMeta, RecentPage, Settings, TreeNode, WorkspaceInfo } from "./api";
+import type { AttachmentMeta, ErrorKind, ImportProgress, ImportReport, PageMeta, RecentPage, RunLanguage, RunReport, Settings, TreeNode, WorkspaceInfo } from "./api";
 import { attachmentNameError, deleteDetails, extensionChange, extensionWarning, stemEnd } from "./attachmentName";
 import type { Autosaver } from "./autosave";
 import { coalesce, forWorkspace } from "./events";
@@ -123,6 +123,25 @@ export type EditorImportBlock = "wsChanged" | "attachment" | "switching" | "movi
 
 /** Issue d'un collage (`app.pasteIntoPage`). */
 export type PasteOutcome = "inserted" | "refused" | "empty" | "notInserted" | "aborted";
+
+/**
+ * Refus d'exécution d'un bloc de code côté front (`app.runCodeBlock`), avant
+ * tout appel à Rust (mêmes cas que `EditorImportBlock`).
+ */
+export const RUN_REFUSED: Record<EditorImportBlock, string> = {
+  wsChanged: "Exécution annulée : l'espace de travail a changé.",
+  attachment: "Une pièce jointe ne s'exécute pas.",
+  switching: "Exécution impossible pendant le changement d'espace de travail.",
+  moving: "Exécution impossible pendant un déplacement.",
+};
+/** Exécution annulée : la note n'a pas pu être enregistrée (Rust vérifie le code dans le fichier enregistré, D6). */
+export const RUN_UNSAVED = "Enregistrement impossible : exécution annulée.";
+
+/** Toast de succès d'une exécution lancée. */
+export function runLaunchedText(r: RunReport): string {
+  const where = r.terminal === "windowsTerminal" ? "Windows Terminal" : "une console";
+  return r.interpreter ? `Lancé dans ${where} : ${r.interpreter}` : `Lancé dans ${where}`;
+}
 
 /** Message quand les fichiers ne peuvent pas être transmis à Rust (hors WebView2). */
 export const DROP_UNAVAILABLE = "Import impossible : les fichiers déposés n'ont pas pu être transmis à l'application (dépôt de fichiers disponible seulement dans l'application de bureau).";
@@ -300,6 +319,8 @@ class AppState {
 
   /** Autosavers des panneaux ouverts (pour tout envoyer avant bascule/fermeture). */
   readonly savers = new Set<Autosaver>();
+  /** Pages dont une exécution de bloc est en cours d'envoi (enregistrement puis commande). */
+  private readonly runsInFlight = new Set<string>();
   /**
    * Autosavers de panneaux détruits qui envoient encore leur texte (démontage
    * avec frappe en attente). Un panneau de la même page monté au même moment
@@ -1825,6 +1846,46 @@ class AppState {
       await call(commands.revealAttachment(W, id));
     } catch (e) {
       await this.attachmentError(id, e, "afficher");
+    }
+  }
+
+  /**
+   * Exécute un bloc de code de la page `pageId` de l'espace `W` (bouton
+   * Exécuter de la barre du bloc ; `W` capturé à la création de l'éditeur).
+   * Refus d'abord, sans appel : espace changé, pièce jointe, bascule ou
+   * déplacement en cours (`RUN_REFUSED`). Puis la page est enregistrée
+   * (`flushPages([pageId])` : Rust vérifie que le code figure dans le fichier
+   * enregistré, D6) ; échec : rien n'est lancé (`RUN_UNSAVED`). Un seul envoi
+   * à la fois par page (le bouton a déjà son anti double-clic). Erreurs de
+   * Rust : son message tel quel (`unavailable`, `invalidInput`, `notFound`
+   * sont rédigés pour l'utilisateur). Aucune confirmation (D13).
+   */
+  async runCodeBlock(W: string, pageId: string, req: { language: RunLanguage; code: string }): Promise<void> {
+    const block = this.editorImportBlock(W, pageId);
+    if (block) {
+      this.toast(block === "attachment" ? "error" : "warn", RUN_REFUSED[block]);
+      return;
+    }
+    if (this.runsInFlight.has(pageId)) return;
+    this.runsInFlight.add(pageId);
+    try {
+      if (!(await this.flushPages([pageId]))) {
+        this.toast("warn", RUN_UNSAVED);
+        return;
+      }
+      const again = this.editorImportBlock(W, pageId);
+      if (again) {
+        this.toast("warn", RUN_REFUSED[again]);
+        return;
+      }
+      const r = await call(commands.runCodeBlock(W, pageId, req.language, req.code));
+      this.toast("info", runLaunchedText(r));
+    } catch (e) {
+      if (isKind(e, "workspaceChanged")) this.toast("warn", RUN_REFUSED.wsChanged);
+      else if (isKind(e, "unavailable") || isKind(e, "invalidInput") || isKind(e, "notFound")) this.toast("error", (e as Error).message);
+      else this.toast("error", `Exécution impossible : ${errorText(e)}`);
+    } finally {
+      this.runsInFlight.delete(pageId);
     }
   }
 

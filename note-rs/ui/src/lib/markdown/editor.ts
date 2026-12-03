@@ -4,7 +4,7 @@
 import { defaultKeymap, history, historyKeymap, isolateHistory } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
-import { Annotation, type ChangeDesc, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction, type TransactionSpec } from "@codemirror/state";
+import { type ChangeDesc, Compartment, EditorState, type Extension, StateEffect, StateField, Transaction, type TransactionSpec } from "@codemirror/state";
 import { EditorView, highlightSpecialChars, keymap, placeholder } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { tags as t } from "@lezer/highlight";
@@ -43,7 +43,8 @@ import { genericHighlightPlugin } from "./code/genericHighlight";
 import { codeToolbar } from "./code/toolbar";
 import { codeHighlight } from "./code/highlight";
 import { codeEnter } from "./code/enter";
-import { codeLanguages } from "./code/languages";
+import { type RunLanguage, codeLanguages } from "./code/languages";
+import { External, runGuardField } from "./code/runGuard";
 
 export type EditorMode = "rich" | "markdown";
 export type { BlockKind, CursorState, InlineMark, ListKind } from "./format";
@@ -182,6 +183,13 @@ export interface EditorOptions {
    * `console.warn`. Lu au moment de l'action (options courantes).
    */
   onToast?: (message: string) => void;
+  /**
+   * Bouton « Exécuter » de la barre du bloc de code (mode riche, langages
+   * exécutables). Absent : bouton caché. Appelé sur un geste réel de
+   * l'utilisateur seulement (clic, ou Entrée / Espace sur le bouton), avec
+   * le code lu au moment du clic. Lu au moment de l'action (options courantes).
+   */
+  onRunCode?: (req: { language: RunLanguage; code: string }) => void;
 }
 
 /**
@@ -261,8 +269,6 @@ export function textChanges(a: string, b: string): { from: number; to: number; i
   }
   return out;
 }
-
-const External = Annotation.define<boolean>();
 
 // Portée Markdown : ces styles (`meta`, `link`, `monospace`…) ne débordent
 // pas dans le code des blocs avec langage (coloré par `codeHighlight`).
@@ -348,6 +354,8 @@ export class MarkdownEditor {
       placeholder("Commencez à écrire…"),
       commentField,
       trackedPositions,
+      // Exécuter grisé 2 s après une modification externe d'un bloc ``` (code/runGuard.ts).
+      runGuardField,
       // Rappels lus sur les options courantes : un état repris (mémoire
       // d'onglet) prévient cet éditeur-ci, pas celui qui l'a quitté.
       pasteUndo(() => this.opts),
@@ -410,7 +418,7 @@ export class MarkdownEditor {
           richTheme,
           // Coloration légère des blocs sans langage et du code en ligne (code/genericHighlight.ts).
           genericHighlightPlugin,
-          // Barre du bloc ``` actif : langage, copier (code/toolbar.ts).
+          // Barre du bloc ``` actif : langage, copier, exécuter (code/toolbar.ts).
           codeToolbar(() => this.opts),
           linkBubble,
           linkBubbleFocus,

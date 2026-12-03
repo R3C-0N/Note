@@ -248,6 +248,7 @@
       onCursor: onCursor,
       onCommentClick: (id) => app.openComments(pageId, id, groupId),
       ...pasteOptions(),
+      ...codeOptions(),
     });
     if (draft) adoptDraft(draft, false);
     applyComments();
@@ -293,6 +294,18 @@
         queueMicrotask(() => void app.redoPasted(W, rec, (tokens) => (ed && editor === ed ? ed.dropLinks(tokens) : false)));
       },
       onReleasePastes: (tokens) => app.releasePasteTokens(W, tokens),
+    };
+  }
+
+  // Barre du bloc de code : messages (copie impossible…) et bouton Exécuter.
+  // `W` : celui de ce panneau (capturé à sa création) ; pas d'Exécuter pour
+  // une pièce jointe (Rust refuse aussi). Lu hors suivi : ne relance pas
+  // l'effet des réglages.
+  function codeOptions(): Pick<EditorOptions, "onToast" | "onRunCode"> {
+    const runnable = untrack(() => !app.isAttachment(pageId));
+    return {
+      onToast: (message) => app.toast("warn", message),
+      onRunCode: runnable ? (req) => void app.runCodeBlock(W, pageId, req) : undefined,
     };
   }
 
@@ -392,6 +405,7 @@
       onCursor: onCursor,
       onCommentClick: (id) => app.openComments(pageId, id, groupId),
       ...pasteOptions(),
+      ...codeOptions(),
     });
   });
 
