@@ -9,7 +9,8 @@
 //! - liste fermée de langages ([`RunLanguage`]) ; interpréteurs, options et
 //!   terminal fixés ici, jamais par la page ;
 //! - code refusé s'il dépasse [`MAX_CODE_BYTES`], contient `\0` ou un
-//!   caractère de contrôle de direction ([`contains_bidi`]) ;
+//!   caractère invisible ([`contains_refused_invisible`] : contrôles et
+//!   marques de direction, espace sans largeur…) ;
 //! - le code doit figurer dans un bloc de ce langage de la note **enregistrée**
 //!   ([`code_in_note`], vérifié par `AppCore::run_code_block`) ;
 //! - **aucune donnée de l'utilisateur sur une ligne de commande** : le code
@@ -23,14 +24,19 @@
 //! - dossiers temporaires de plus de 24 h purgés à chaque exécution et au
 //!   démarrage ([`purge_old`]) ;
 //! - journal local `run-log.jsonl` ([`append_log`]) : une ligne par tentative,
-//!   taille et empreinte du code, **jamais le code** ; 1 Mio au plus (puis
-//!   `run-log.1.jsonl`).
+//!   refus compris ([`Runner::log_refusal`]), taille et empreinte du code,
+//!   **jamais le code** ; 1 Mio au plus (puis `run-log.1.jsonl`), écritures
+//!   sérialisées par un verrou.
+//!
+//! Limite connue : le dossier de travail est le dossier de la note (décision
+//! de l'utilisateur) ; un `global.json` qui s'y trouve (ou au-dessus) peut
+//! choisir le SDK de `dotnet run` (`sdk.paths` compris).
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -170,8 +176,18 @@ pub fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-pub fn contains_bidi(s: &str) -> bool {
-    s.chars().any(is_bidi_control)
+/// Caractère invisible refusé dans un code exécuté : contrôles de direction
+/// ([`is_bidi_control`]), marques de direction (U+200E, U+200F, U+061C),
+/// espace sans largeur (U+200B), gluon de mots (U+2060) et U+FEFF **hors du
+/// début du texte** (`at_start`). Pas toute la catégorie Cf : U+200D (liant
+/// sans largeur) sert aux emoji. Liste partagée avec le front (`editor.ts`).
+pub fn is_refused_invisible(c: char, at_start: bool) -> bool {
+    is_bidi_control(c) || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{200B}' | '\u{2060}') || (c == '\u{FEFF}' && !at_start)
+}
+
+/// Vrai si `s` contient un caractère de [`is_refused_invisible`].
+pub fn contains_refused_invisible(s: &str) -> bool {
+    s.char_indices().any(|(i, c)| is_refused_invisible(c, i == 0))
 }
 
 /// Contrôles du code reçu, avant tout accès au workspace.
@@ -182,8 +198,10 @@ pub fn check_code(code: &str) -> AppResult<()> {
     if code.contains('\0') {
         return Err(invalid("Ce bloc contient un caractère nul : exécution refusée."));
     }
-    if contains_bidi(code) {
-        return Err(invalid("Ce bloc contient des caractères de contrôle de direction invisibles : exécution refusée."));
+    if contains_refused_invisible(code) {
+        return Err(invalid(
+            "Ce bloc contient des caractères invisibles (contrôle de direction, espace sans largeur…) : exécution refusée.",
+        ));
     }
     Ok(())
 }
@@ -193,31 +211,75 @@ pub fn to_lf(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Clôture d'ouverture : `(colonne, caractère, longueur, info)`. Indentation
-/// quelconque tolérée (bloc dans une liste) ; marqueurs de liste (`-`, `*`,
-/// `+`, `1.`, `1)`) avant la clôture acceptés.
-fn fence_open(line: &str) -> Option<(usize, char, usize, &str)> {
-    let mut rest = line.trim_start_matches(' ');
-    loop {
-        let before = rest;
-        if let Some(r) = rest.strip_prefix(['-', '*', '+'])
-            && r.starts_with(' ')
-        {
-            rest = r.trim_start_matches(' ');
-        } else {
-            let digits = rest.chars().take_while(char::is_ascii_digit).count();
-            if (1..=9).contains(&digits)
-                && let Some(r) = rest[digits..].strip_prefix(['.', ')'])
-                && r.starts_with(' ')
-            {
-                rest = r.trim_start_matches(' ');
-            }
+fn leading_spaces(s: &str) -> usize {
+    s.bytes().take_while(|b| *b == b' ').count()
+}
+
+/// Marqueur de liste en tête de `s` (`-`, `*`, `+`, `1.`, `1)`, au plus 9
+/// chiffres) suivi d'au moins une espace : `(longueur du marqueur, reste
+/// après le marqueur)`.
+fn list_marker(s: &str) -> Option<(usize, &str)> {
+    let len = if s.starts_with(['-', '*', '+']) {
+        1
+    } else {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) || !s[digits..].starts_with(['.', ')']) {
+            return None;
         }
-        if rest.len() == before.len() {
-            break;
-        }
+        digits + 1
+    };
+    let rest = &s[len..];
+    rest.starts_with(' ').then_some((len, rest))
+}
+
+/// Indentation acceptable : au plus 3 espaces de plus que le début de la
+/// ligne (0) ou que le contenu d'un élément de liste ouvert.
+fn indent_allowed(indent: usize, containers: &[usize]) -> bool {
+    indent <= 3 || containers.iter().any(|&c| indent >= c && indent - c <= 3)
+}
+
+/// Élément de liste (marqueurs imbriqués sur la même ligne compris) :
+/// colonne du contenu et reste de la ligne.
+fn list_item<'a>(line: &'a str, containers: &[usize]) -> Option<(usize, &'a str)> {
+    let indent = leading_spaces(line);
+    if !indent_allowed(indent, containers) {
+        return None;
     }
-    let col = line[..line.len() - rest.len()].chars().count();
+    let (mut col, mut rest) = (indent, &line[indent..]);
+    let mut found = false;
+    while let Some((len, after)) = list_marker(rest) {
+        let sp = leading_spaces(after);
+        // Plus de 4 espaces après le marqueur : une seule compte, la suite est
+        // du code indenté.
+        let sp = if sp > 4 { 1 } else { sp };
+        col += len + sp;
+        rest = &after[sp..];
+        found = true;
+    }
+    found.then_some((col, rest))
+}
+
+/// Clôture d'ouverture (CommonMark) : `(colonne, caractère, longueur, info)`.
+/// Au plus 3 espaces d'indentation par rapport à la ligne ou au contenu d'un
+/// élément de liste ouvert (`containers`) ; marqueurs de liste avant la
+/// clôture acceptés (`- ```py`).
+fn fence_open<'a>(line: &'a str, containers: &[usize]) -> Option<(usize, char, usize, &'a str)> {
+    let (col, rest) = match list_item(line, containers) {
+        Some((col, rest)) => {
+            let extra = leading_spaces(rest);
+            if extra > 3 {
+                return None;
+            }
+            (col + extra, &rest[extra..])
+        }
+        None => {
+            let indent = leading_spaces(line);
+            if !indent_allowed(indent, containers) {
+                return None;
+            }
+            (indent, &line[indent..])
+        }
+    };
     let ch = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let len = rest.chars().take_while(|c| *c == ch).count();
     if len < 3 {
@@ -246,33 +308,72 @@ fn strip_indent(line: &str, indent: usize) -> &str {
     &line[n..]
 }
 
+/// Met à jour les colonnes de contenu des éléments de liste ouverts d'après
+/// une ligne hors bloc (approximation : une continuation paresseuse ferme les
+/// listes plus indentées, ce qui ne peut que refuser une exécution).
+fn update_containers(line: &str, containers: &mut Vec<usize>) {
+    if line.trim().is_empty() {
+        return;
+    }
+    let indent = leading_spaces(line);
+    containers.retain(|&c| c <= indent);
+    if let Some((col, _)) = list_item(line, containers) {
+        containers.push(col);
+    }
+}
+
+/// Fin (index de ligne exclu) d'un commentaire HTML commençant ligne `i`
+/// (`<!--` après au plus 3 espaces : bloc HTML de type 2, jusqu'à la ligne
+/// contenant `-->`), ou `None`.
+fn html_comment_end(lines: &[&str], i: usize) -> Option<usize> {
+    let indent = leading_spaces(lines[i]);
+    let first = lines[i][indent..].strip_prefix("<!--").filter(|_| indent <= 3)?;
+    if first.contains("-->") {
+        return Some(i + 1);
+    }
+    let close = lines[i + 1..].iter().position(|l| l.contains("-->"));
+    Some(close.map_or(lines.len(), |k| i + 1 + k + 1))
+}
+
 /// Vrai si `note` contient un bloc clôturé de langage `language` dont le
 /// contenu est exactement `code` (fins de ligne normalisées en LF).
 ///
-/// Contenu d'un bloc = lignes entre les clôtures, indentation de la clôture
-/// d'ouverture retirée (au plus autant d'espaces par ligne, comme `fenceCode`
-/// côté front), jointes par `\n`. Bloc non fermé : jusqu'à la fin de la note
-/// (le saut de ligne final éventuel est toléré). Un bloc dans une citation
-/// (`> `) n'est pas reconnu : pas d'exécution depuis une citation.
+/// Repérage CommonMark simplifié : clôture d'au plus 3 espaces d'indentation
+/// (par rapport à la ligne ou au contenu d'un élément de liste ouvert),
+/// clôtures ignorées dans un commentaire HTML (`<!--` en tête de ligne
+/// jusqu'à `-->`). Contenu d'un bloc = lignes entre les clôtures, indentation
+/// de la clôture d'ouverture retirée (au plus autant d'espaces par ligne,
+/// comme `fenceCode` côté front), jointes par `\n`. Bloc non fermé : jusqu'à
+/// la fin de la note (le saut de ligne final éventuel est toléré). Un bloc
+/// dans une citation (`> `) n'est pas reconnu : pas d'exécution depuis une
+/// citation.
 pub fn code_in_note(note: &str, language: RunLanguage, code: &str) -> bool {
     let note = to_lf(note);
     let code = to_lf(code);
     let lines: Vec<&str> = note.split('\n').collect();
+    let mut containers: Vec<usize> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let Some((indent, ch, len, info)) = fence_open(lines[i]) else {
+        if let Some(end) = html_comment_end(&lines, i) {
+            i = end;
+            continue;
+        }
+        let line = lines[i];
+        let open = fence_open(line, &containers);
+        update_containers(line, &mut containers);
+        let Some((col, ch, len, info)) = open else {
             i += 1;
             continue;
         };
         let lang = info.split_whitespace().next().and_then(RunLanguage::from_info_word);
         let start = i + 1;
         let mut end = start;
-        while end < lines.len() && !is_fence_close(lines[end], indent, ch, len) {
+        while end < lines.len() && !is_fence_close(lines[end], col, ch, len) {
             end += 1;
         }
         let closed = end < lines.len();
         if lang == Some(language) {
-            let body = lines[start.min(lines.len())..end].iter().map(|l| strip_indent(l, indent)).collect::<Vec<_>>().join("\n");
+            let body = lines[start.min(lines.len())..end].iter().map(|l| strip_indent(l, col)).collect::<Vec<_>>().join("\n");
             if body == code || (!closed && body.strip_suffix('\n') == Some(code.as_str())) {
                 return true;
             }
@@ -442,7 +543,10 @@ pub fn resolve_interpreter(lang: RunLanguage, tc: &dyn Toolchain) -> AppResult<I
             if !sdks.lines().any(|l| l.trim_start().starts_with("10.")) {
                 return Err(missing());
             }
-            Ok(Interp::new(dotnet, &["run"], ".NET 10 (dotnet run)"))
+            // `--file` : le fichier est le programme, même si le dossier de
+            // travail (celui de la note) contient un `.csproj` (sinon
+            // `dotnet run x.cs` lancerait ce projet avec `x.cs` en argument).
+            Ok(Interp::new(dotnet, &["run", "--no-launch-profile", "--file"], ".NET 10 (dotnet run)"))
         }
     }
 }
@@ -507,18 +611,48 @@ pub fn write_job(dir: &Path, lang: RunLanguage, interp: &Interp, code: &str, cwd
 /// Supprime les sous-dossiers de `root` modifiés il y a plus de 24 h (par
 /// rapport à `now`). Au mieux : toute erreur est ignorée (terminal encore
 /// ouvert, dossier verrouillé…).
+///
+/// Prudence : rien n'est fait si `root` n'est pas un vrai dossier (lien
+/// symbolique, jonction ou autre point d'analyse) ; seuls les sous-dossiers
+/// ordinaires dont le nom est un UUID (ceux créés par [`Runner`]) sont
+/// supprimés.
 pub fn purge_old(root: &Path, now: SystemTime) {
+    if !is_plain_dir(root) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(root) else { return };
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_dir() {
+        if Uuid::parse_str(&entry.file_name().to_string_lossy()).is_err() {
             continue;
         }
+        let path = entry.path();
+        if !is_plain_dir(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
         let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > PURGE_AFTER);
         if old {
-            let _ = fs::remove_dir_all(entry.path());
+            let _ = fs::remove_dir_all(&path);
         }
     }
+}
+
+/// Dossier ordinaire : ni lien symbolique, ni jonction, ni autre point
+/// d'analyse (métadonnées lues **sans** suivre le lien).
+pub fn is_plain_dir(p: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else { return false };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 // ------------------------------------------------------------------ terminal
@@ -660,38 +794,65 @@ pub struct Runner {
     pub temp_root: PathBuf,
     /// `run-log.jsonl`.
     pub log_path: PathBuf,
+    /// Plafond du journal avant rotation ([`MAX_LOG_BYTES`]).
+    pub log_max_bytes: u64,
+    /// Sérialise écriture et rotation du journal (commandes simultanées).
+    log_lock: Arc<Mutex<()>>,
 }
 
 impl Runner {
     pub fn new(toolchain: Arc<dyn Toolchain>, launcher: Arc<dyn Launcher>, temp_root: PathBuf, log_path: PathBuf) -> Self {
-        Self { toolchain, launcher, temp_root, log_path }
+        Self { toolchain, launcher, temp_root, log_path, log_max_bytes: MAX_LOG_BYTES, log_lock: Arc::default() }
+    }
+
+    fn entry(workspace_id: Uuid, page_id: Uuid, language: RunLanguage, code: &str) -> LogEntry {
+        LogEntry {
+            at: chrono::Local::now().to_rfc3339(),
+            workspace_id,
+            page_id,
+            language,
+            interpreter: None,
+            terminal: None,
+            code_bytes: code.len(),
+            code_hash: code_hash(code),
+            ok: false,
+            error: None,
+        }
+    }
+
+    /// Ajoute `entry` au journal (au mieux : une erreur est seulement affichée).
+    fn write_log(&self, entry: &LogEntry) {
+        let _guard = self.log_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = append_log_with_limit(&self.log_path, entry, self.log_max_bytes) {
+            eprintln!("note-app: journal des exécutions inaccessible ({}) : {e}", self.log_path.display());
+        }
+    }
+
+    /// Inscrit au journal une demande refusée avant le lancement (système,
+    /// code, workspace, page, code absent de la note) : taille et empreinte
+    /// du code, jamais le code.
+    pub fn log_refusal(&self, workspace_id: Uuid, page_id: Uuid, language: RunLanguage, code: &str, error: &AppError) {
+        let mut entry = Self::entry(workspace_id, page_id, language, code);
+        entry.error = Some(error.message.clone());
+        self.write_log(&entry);
     }
 
     /// Lance l'exécution (sans l'attendre) et l'inscrit au journal.
     pub fn execute(&self, req: &RunRequest<'_>) -> AppResult<RunReport> {
         purge_old(&self.temp_root, SystemTime::now());
-        let mut entry = LogEntry {
-            at: chrono::Local::now().to_rfc3339(),
-            workspace_id: req.workspace_id,
-            page_id: req.page_id,
-            language: req.language,
-            interpreter: None,
-            terminal: None,
-            code_bytes: req.code.len(),
-            code_hash: code_hash(req.code),
-            ok: false,
-            error: None,
-        };
+        let mut entry = Self::entry(req.workspace_id, req.page_id, req.language, req.code);
         let result = self.launch(req, &mut entry);
         entry.ok = result.is_ok();
         entry.error = result.as_ref().err().map(|e| e.message.clone());
-        if let Err(e) = append_log(&self.log_path, &entry) {
-            eprintln!("note-app: journal des exécutions inaccessible ({}) : {e}", self.log_path.display());
-        }
+        self.write_log(&entry);
         result
     }
 
     fn launch(&self, req: &RunRequest<'_>, entry: &mut LogEntry) -> AppResult<RunReport> {
+        // `run.ps1` s'arrête aussi si le dossier disparaît entre-temps.
+        if !req.cwd.is_dir() {
+            return Err(AppError::new(ErrorKind::NotFound, "Dossier de la note introuvable : exécution annulée."));
+        }
         let tc = self.toolchain.as_ref();
         let interp = resolve_interpreter(req.language, tc)?;
         entry.interpreter = Some(interp.exe.to_string_lossy().into_owned());
@@ -699,9 +860,16 @@ impl Runner {
         if !tc.exists(&host) {
             return Err(unavailable("Windows PowerShell (powershell.exe) est introuvable : exécution impossible."));
         }
+        let io = |e: std::io::Error| AppError::new(ErrorKind::Io, format!("écriture des fichiers d'exécution impossible : {e}"));
+        fs::create_dir_all(&self.temp_root).map_err(io)?;
+        if !is_plain_dir(&self.temp_root) {
+            return Err(AppError::new(
+                ErrorKind::Io,
+                format!("dossier temporaire refusé (lien ou jonction) : {}", self.temp_root.display()),
+            ));
+        }
         let dir = self.temp_root.join(Uuid::new_v4().to_string());
-        let run_ps1 = write_job(&dir, req.language, &interp, req.code, req.cwd)
-            .map_err(|e| AppError::new(ErrorKind::Io, format!("écriture des fichiers d'exécution impossible : {e}")))?;
+        let run_ps1 = write_job(&dir, req.language, &interp, req.code, req.cwd).map_err(io)?;
         let wt = tc.which("wt.exe");
         let spec = build_launch(req.language, &host, &run_ps1, wt.as_deref())?;
         entry.terminal = Some(spec.terminal());
@@ -1230,15 +1398,22 @@ mod tests {
     // ------------------------------------------------------------- contrôles
 
     #[test]
-    fn bidi_controls_are_all_detected() {
-        for c in ('\u{202A}'..='\u{202E}').chain('\u{2066}'..='\u{2069}') {
+    fn invisible_characters_are_refused() {
+        let refused = ('\u{202A}'..='\u{202E}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{200E}', '\u{200F}', '\u{061C}', '\u{200B}', '\u{2060}', '\u{FEFF}']);
+        for c in refused {
             let code = format!("echo 1{c}2");
-            assert!(contains_bidi(&code), "{:04X}", c as u32);
+            assert!(contains_refused_invisible(&code), "{:04X}", c as u32);
             let e = check_code(&code).unwrap_err();
             assert_eq!(e.kind, ErrorKind::InvalidInput);
-            assert!(e.message.contains("direction"));
+            assert!(e.message.contains("invisibles"), "{}", e.message);
         }
-        assert!(!contains_bidi("é ‘’ — \u{200B} \u{2065} \u{206A} \u{2029}"));
+        // U+FEFF admis en tête seulement ; U+200D (emoji) et voisins admis.
+        assert!(check_code("\u{FEFF}echo 1").is_ok());
+        assert!(check_code("echo \u{FEFF}").is_err());
+        assert!(check_code("echo '👨\u{200D}👩\u{200D}👧'").is_ok());
+        assert!(!contains_refused_invisible("é ‘’ — \u{200C} \u{200D} \u{2065} \u{206A} \u{2029} \u{00AD}"));
     }
 
     #[test]
@@ -1290,6 +1465,19 @@ mod tests {
         assert!(!code_in_note("```py `x`\nx\n```", Python, "x"));
         // Texte hors bloc.
         assert!(!code_in_note("print(1)\n", Python, "print(1)"));
+        // CommonMark : 4 espaces = code indenté, pas une clôture.
+        assert!(!code_in_note("    ```py\n    x\n    ```\n", Python, "x"));
+        assert!(code_in_note("   ```py\n   x\n   ```\n", Python, "x"));
+        // Dans une liste : au plus 3 espaces de plus que le contenu de l'élément.
+        assert!(!code_in_note("- a\n\n      ```py\n      x\n      ```\n", Python, "x"));
+        assert!(code_in_note("- a\n  - b\n\n    ```py\n    x\n    ```\n", Python, "x"));
+        assert!(!code_in_note("- a\n\nfin de liste\n\n    ```py\n    x\n    ```\n", Python, "x"));
+        assert!(!code_in_note("-      ```py\n       x\n       ```\n", Python, "x"), "5 espaces après le marqueur : code indenté");
+        // Commentaire HTML : clôtures ignorées, bloc suivant reconnu.
+        assert!(!code_in_note("<!--\n```py\nx\n```\n-->\n", Python, "x"));
+        assert!(!code_in_note("<!-- ```py\nx\n``` -->\n", Python, "x"));
+        assert!(code_in_note("<!-- note -->\n```py\nx\n```\n", Python, "x"));
+        assert!(code_in_note("<!--\n```py\n-->\n```py\nx\n```\n", Python, "x"));
         // Clôture trop indentée (4 espaces de plus) : contenu.
         assert!(code_in_note("```py\na\n    ```\n```", Python, "a\n    ```"));
     }
@@ -1417,7 +1605,7 @@ mod tests {
         tc.on_path("dotnet.exe", dotnet).answer(dotnet, "--list-sdks", "8.0.404 [C:\\Program Files\\dotnet\\sdk]\r\n");
         assert_eq!(resolve_interpreter(RunLanguage::Csharp, &tc).unwrap_err().message, msg);
         tc.answer(dotnet, "--list-sdks", "8.0.404 [C:\\sdk]\r\n10.0.100 [C:\\sdk]\r\n");
-        assert_eq!(argv(&resolve_interpreter(RunLanguage::Csharp, &tc).unwrap()), (p(dotnet), strs(&["run"])));
+        assert_eq!(argv(&resolve_interpreter(RunLanguage::Csharp, &tc).unwrap()), (p(dotnet), strs(&["run", "--no-launch-profile", "--file"])));
     }
 
     // --------------------------------------------------------------- lancement
@@ -1475,6 +1663,16 @@ mod tests {
         }
         assert!(RUN_PS1.is_ascii());
         assert!(RUN_PS1.contains("job.json"));
+        // Préparation (job.json, variables, dossier de la note) : arrêt net en cas d'échec.
+        assert!(RUN_PS1.contains("Set-Location -LiteralPath $job.cwd -ErrorAction Stop"));
+        assert!(RUN_PS1.contains("exit 1"));
+        let prep_end = RUN_PS1.find("} catch {").unwrap();
+        assert!(RUN_PS1.find("Set-Location").unwrap() < prep_end);
+        assert!(RUN_PS1.find("& $job.exe @argv").unwrap() > prep_end);
+        // WSL : wslpath par le chemin absolu de wsl.exe (job.exe), résultat vérifié.
+        assert!(RUN_PS1.contains("& $job.exe -e wslpath -a -u $argv[-1]"));
+        assert!(!RUN_PS1.contains("& wsl.exe"));
+        assert!(RUN_PS1.contains("$LASTEXITCODE -ne 0"));
     }
 
     /// Dossier de note, code et titre piégés : rien sur la ligne de commande,
@@ -1524,18 +1722,52 @@ mod tests {
     fn purge_old_removes_only_old_directories() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        fs::create_dir_all(root.join("a")).unwrap();
-        fs::write(root.join("a").join("run.ps1"), "x").unwrap();
-        fs::create_dir_all(root.join("b")).unwrap();
+        let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join(&a)).unwrap();
+        fs::write(root.join(&a).join("run.ps1"), "x").unwrap();
+        fs::create_dir_all(root.join(&b)).unwrap();
+        fs::create_dir_all(root.join("pas-un-uuid")).unwrap();
         fs::write(root.join("fichier.txt"), "x").unwrap();
         let now = SystemTime::now();
         purge_old(root, now + Duration::from_secs(60 * 60));
-        assert!(root.join("a").is_dir() && root.join("b").is_dir(), "moins de 24 h : gardés");
+        assert!(root.join(&a).is_dir() && root.join(&b).is_dir(), "moins de 24 h : gardés");
         purge_old(root, now + Duration::from_secs(25 * 60 * 60));
-        assert!(!root.join("a").exists() && !root.join("b").exists(), "plus de 24 h : supprimés");
+        assert!(!root.join(&a).exists() && !root.join(&b).exists(), "plus de 24 h : supprimés");
+        assert!(root.join("pas-un-uuid").is_dir(), "nom autre qu'un UUID : jamais supprimé");
         assert!(root.join("fichier.txt").is_file(), "fichiers isolés ignorés");
+        // Racine qui est un fichier : rien.
+        purge_old(&root.join("fichier.txt"), now + Duration::from_secs(25 * 60 * 60));
+        assert!(root.join("fichier.txt").is_file());
         // Dossier absent : sans erreur.
         purge_old(&root.join("absent"), now);
+    }
+
+    /// Racine ou sous-dossier lien symbolique : jamais suivi ni vidé. (Créer
+    /// un lien demande le mode développeur ou des droits : test sauté sinon.)
+    #[cfg(windows)]
+    #[test]
+    fn purge_old_never_follows_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("cible");
+        let victim = target.join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("precieux.txt"), "x").unwrap();
+        let link_root = tmp.path().join("NoteApp-run");
+        if std::os::windows::fs::symlink_dir(&target, &link_root).is_err() {
+            eprintln!("liens symboliques non autorisés : test sauté");
+            return;
+        }
+        assert!(!is_plain_dir(&link_root));
+        let later = SystemTime::now() + Duration::from_secs(25 * 60 * 60);
+        purge_old(&link_root, later);
+        assert!(victim.join("precieux.txt").is_file(), "racine-lien : rien supprimé");
+        // Sous-dossier lien au nom d'UUID dans une vraie racine.
+        let root = tmp.path().join("racine");
+        fs::create_dir_all(&root).unwrap();
+        let link = root.join(Uuid::new_v4().to_string());
+        std::os::windows::fs::symlink_dir(&target, &link).unwrap();
+        purge_old(&root, later);
+        assert!(victim.join("precieux.txt").is_file(), "sous-dossier lien : rien supprimé");
     }
 
     #[test]
@@ -1642,7 +1874,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let launcher = Arc::new(RecordingLauncher::default());
         let r = runner(FakeToolchain::everything(), launcher.clone(), tmp.path());
-        let report = r.execute(&request(RunLanguage::Python, "print(1)", Path::new(r"C:\notes"))).unwrap();
+        let report = r.execute(&request(RunLanguage::Python, "print(1)", tmp.path())).unwrap();
         assert_eq!(report, RunReport { terminal: RunTerminal::WindowsTerminal, interpreter: "Python 3.13.1 (py.exe)".into() });
         let calls = launcher.calls();
         assert_eq!(calls.len(), 1);
@@ -1655,11 +1887,81 @@ mod tests {
     }
 
     #[test]
+    fn execute_refuses_a_missing_note_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = Arc::new(RecordingLauncher::default());
+        let r = runner(FakeToolchain::everything(), launcher.clone(), tmp.path());
+        let e = r.execute(&request(RunLanguage::Python, "print(1)", &tmp.path().join("disparu"))).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        assert!(launcher.calls().is_empty());
+        assert!(!tmp.path().join("run").exists());
+    }
+
+    #[test]
+    fn execute_refuses_a_linked_temp_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = Arc::new(RecordingLauncher::default());
+        let mut r = runner(FakeToolchain::everything(), launcher.clone(), tmp.path());
+        // Racine temporaire qui est un fichier : refus.
+        fs::write(tmp.path().join("fichier"), "x").unwrap();
+        r.temp_root = tmp.path().join("fichier");
+        assert!(r.execute(&request(RunLanguage::Python, "print(1)", tmp.path())).is_err());
+        assert!(launcher.calls().is_empty());
+    }
+
+    #[test]
+    fn log_refusal_records_size_and_hash_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = runner(FakeToolchain::everything(), Arc::new(RecordingLauncher::default()), tmp.path());
+        let err = AppError::new(ErrorKind::InvalidInput, "refus");
+        r.log_refusal(Uuid::nil(), Uuid::nil(), RunLanguage::Bash, "rm -rf secret", &err);
+        let text = fs::read_to_string(tmp.path().join("data").join(LOG_FILE)).unwrap();
+        assert!(!text.contains("secret"));
+        let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!((v["ok"].clone(), v["error"].clone(), v["language"].clone()), (serde_json::json!(false), serde_json::json!("refus"), serde_json::json!("bash")));
+        assert_eq!(v["codeBytes"], "rm -rf secret".len());
+        assert_eq!(v["codeHash"], code_hash("rm -rf secret"));
+        assert!(v["interpreter"].is_null() && v["terminal"].is_null());
+    }
+
+    /// Écritures simultanées avec rotations : aucune ligne perdue ni mêlée.
+    #[test]
+    fn concurrent_log_writes_are_serialized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut r = runner(FakeToolchain::everything(), Arc::new(RecordingLauncher::default()), tmp.path());
+        r.log_max_bytes = 4096;
+        let r = Arc::new(r);
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let r = Arc::clone(&r);
+                std::thread::spawn(move || {
+                    for i in 0..40 {
+                        let err = AppError::new(ErrorKind::InvalidInput, format!("t{t} i{i}"));
+                        r.log_refusal(Uuid::nil(), Uuid::nil(), RunLanguage::Python, "x", &err);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        for name in [LOG_FILE, LOG_FILE_OLD] {
+            let text = fs::read_to_string(tmp.path().join("data").join(name)).unwrap();
+            for line in text.lines() {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{name} : {e} : {line}"));
+                assert_eq!(v["ok"], false);
+            }
+        }
+        let current = fs::metadata(tmp.path().join("data").join(LOG_FILE)).unwrap().len();
+        assert!(current <= 4096 + 512, "{current}");
+    }
+
+    #[test]
     fn execute_falls_back_to_console_when_wt_fails() {
         let tmp = tempfile::tempdir().unwrap();
         let launcher = Arc::new(RecordingLauncher { fail_wt: true, ..Default::default() });
         let r = runner(FakeToolchain::everything(), launcher.clone(), tmp.path());
-        let report = r.execute(&request(RunLanguage::Bash, "ls", Path::new(r"C:\notes"))).unwrap();
+        let report = r.execute(&request(RunLanguage::Bash, "ls", tmp.path())).unwrap();
         assert_eq!(report.terminal, RunTerminal::Console);
         assert_eq!(launcher.calls().len(), 1);
         assert!(launcher.calls()[0].new_console);
@@ -1670,14 +1972,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let launcher = Arc::new(RecordingLauncher::default());
         let r = runner(FakeToolchain::windows(), launcher.clone(), tmp.path());
-        let e = r.execute(&request(RunLanguage::Python, "print(1)", Path::new(r"C:\notes"))).unwrap_err();
+        let e = r.execute(&request(RunLanguage::Python, "print(1)", tmp.path())).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Unavailable);
         assert!(launcher.calls().is_empty());
         assert!(!tmp.path().join("run").exists(), "rien d'écrit sans interpréteur");
 
         let failing = Arc::new(RecordingLauncher { fail_all: true, ..Default::default() });
         let r = runner(FakeToolchain::everything(), failing, tmp.path());
-        let e = r.execute(&request(RunLanguage::Javascript, "1", Path::new(r"C:\notes"))).unwrap_err();
+        let e = r.execute(&request(RunLanguage::Javascript, "1", tmp.path())).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Unavailable);
         assert!(e.message.starts_with("Lancement du terminal impossible"));
 

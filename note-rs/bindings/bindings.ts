@@ -79,10 +79,12 @@ export const commands = {
 	 *  **enregistré** la page : `code` doit figurer dans un bloc de ce langage du
 	 *  contenu enregistré, sinon `invalidInput` (rien n'est lancé). Refus
 	 *  `invalidInput` aussi pour une pièce jointe, un code de plus de 1 Mo ou
-	 *  contenant des caractères de contrôle de direction ; `unavailable` si
-	 *  l'interpréteur ou le terminal manque, ou hors de Windows (message à
-	 *  afficher tel quel). Chaque tentative est notée dans le journal local
-	 *  (`run-log.jsonl`, sans le code).
+	 *  contenant des caractères invisibles (contrôles et marques de direction,
+	 *  espace sans largeur…) ; `notFound` si le dossier de la page a disparu ;
+	 *  `unavailable` si l'interpréteur ou le terminal manque, ou hors de Windows
+	 *  (message à afficher tel quel). Chaque demande, refusée ou lancée, est
+	 *  notée dans le journal local (`run-log.jsonl` : taille et empreinte du
+	 *  code, jamais le code).
 	 */
 	runCodeBlock: (expectedWorkspaceId: string, pageId: string, language: RunLanguage, code: string, options?: InvokeOptions) => typedError<RunReport, AppError>(__TAURI_INVOKE("run_code_block", { expectedWorkspaceId, pageId, language, code }, options)),
 	/**

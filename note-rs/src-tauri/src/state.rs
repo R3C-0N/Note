@@ -1435,13 +1435,25 @@ impl AppCore {
     /// Exécute `code` (bloc `language` de la page `page`) dans un terminal
     /// externe (décisions du 27/11/2026, section 10). Contrôles, dans l'ordre :
     /// système pris en charge (Windows) ; code ([`run::check_code`] : taille,
-    /// `\0`, caractères bidi) ; sous le verrou du workspace `ws` (sinon
+    /// `\0`, caractères invisibles) ; sous le verrou du workspace `ws` (sinon
     /// `workspaceChanged`) : page connue, pas une pièce jointe, `code` présent
     /// dans un bloc de ce langage du contenu **enregistré**
     /// ([`run::code_in_note`]), dossier de travail = dossier de la page
-    /// (calculé ici, jamais reçu). Détection, fichiers temporaires, lancement
+    /// (calculé ici, jamais reçu). Un refus est inscrit au journal
+    /// ([`Runner::log_refusal`]). Détection, fichiers temporaires, lancement
     /// et journal hors du verrou ([`Runner::execute`]).
     pub fn run_code_block(&self, ws: Uuid, page: Uuid, language: RunLanguage, code: &str, runner: &Runner) -> AppResult<RunReport> {
+        match self.run_checks(ws, page, language, code) {
+            Ok(cwd) => runner.execute(&RunRequest { workspace_id: ws, page_id: page, language, code, cwd: &cwd }),
+            Err(e) => {
+                runner.log_refusal(ws, page, language, code, &e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Contrôles de [`Self::run_code_block`] ; dossier de travail.
+    fn run_checks(&self, ws: Uuid, page: Uuid, language: RunLanguage, code: &str) -> AppResult<PathBuf> {
         if !run::platform_supported() {
             return Err(AppError::new(
                 ErrorKind::Unavailable,
@@ -1449,7 +1461,7 @@ impl AppCore {
             ));
         }
         run::check_code(code)?;
-        let cwd = self.with_active(ws, |active| {
+        self.with_active(ws, |active| {
             if active.store.get_attachment(page).is_ok() {
                 return Err(AppError::new(ErrorKind::InvalidInput, "Une pièce jointe ne s'exécute pas."));
             }
@@ -1461,8 +1473,7 @@ impl AppCore {
                 ));
             }
             Ok(active.store.page_dir(page)?)
-        })?;
-        runner.execute(&RunRequest { workspace_id: ws, page_id: page, language, code, cwd: &cwd })
+        })
     }
 
     /// Protocole `noteatt` : image désignée par le chemin d'URL `uri_path`

@@ -137,8 +137,15 @@ fn refusals_launch_nothing() {
     assert_eq!(err.message, "Une pièce jointe ne s'exécute pas.");
 
     assert!(launcher.calls().is_empty());
-    // Refus avant la tentative : rien au journal, aucun dossier temporaire.
-    assert!(e.log_lines().is_empty());
+    // Refus journalisés (taille et empreinte, jamais le code), aucun dossier temporaire.
+    let log = e.log_lines();
+    assert_eq!(log.len(), 6, "{log:?}");
+    assert!(log.iter().all(|l| l["ok"] == false && l["error"].is_string() && l["interpreter"].is_null()));
+    assert_ne!(log[0]["workspaceId"], e.ws.to_string(), "workspace demandé, pas l'actif");
+    assert_eq!(log[4]["codeBytes"], bidi.len());
+    assert_eq!(log[4]["codeHash"], note_app_lib::run::code_hash(bidi));
+    let text = std::fs::read_to_string(e.tmp.path().join("exec").join(LOG_FILE)).unwrap();
+    assert!(!text.contains("print(") && !text.contains("Get-Date"), "{text}");
     assert!(!e.tmp.path().join("exec").join("run").exists());
     e.core.shutdown();
 }
