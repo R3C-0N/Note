@@ -29,6 +29,7 @@ import {
 } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
+import { codeBlockEnter } from "./code/enter";
 import { type InlineEl, type InlineKind, type PrefixSeg, SPACE_SENSITIVE, inlineElements, linePrefix } from "./inline";
 import { richPreview } from "./livePreview";
 
@@ -363,10 +364,14 @@ export function richDelete(view: EditorView): boolean {
  * couper la marque `# `) ; devant des marques fermantes cachées en fin de
  * ligne, coupe après elles ; derrière des marques ouvrantes en début de
  * contenu, coupe avant elles. Puis laisse faire Entrée habituelle.
+ * Dans un bloc ``` (contenu ou fin de la ligne d'ouverture, même dans un
+ * élément de liste `- ```py|`) : Entrée du bloc (`codeBlockEnter`), comme
+ * en mode Markdown, et non la suite de liste.
  */
 export function richEnter(view: EditorView): boolean {
   const { state } = view;
   if (state.readOnly || !single(state)) return false;
+  if (codeBlockEnter(view)) return true;
   const pos = state.selection.main.head;
   const line = state.doc.lineAt(pos);
   const pre = linePrefix(state, line);

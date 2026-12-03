@@ -121,4 +121,27 @@ describe("Entrée dans un bloc ```", () => {
   it("fin de ligne d'ouverture d'un bloc cité : préfixe gardé", () => {
     expect(enter("> ```python|\n> x\n> ```\n", "markdown").text).toBe("> ```python\n> |\n> x\n> ```\n");
   });
+
+  it("fin de ligne d'ouverture dans une liste : marqueur remplacé par des espaces, `>` gardé", () => {
+    for (const mode of ["rich", "markdown"] as const) {
+      expect(enter("- ```py|\n  x\n  ```\n", mode)).toEqual({ text: "- ```py\n  |\n  x\n  ```\n", inBlock: true });
+      expect(enter("1. ```py|\n   x\n   ```\n", mode)).toEqual({ text: "1. ```py\n   |\n   x\n   ```\n", inBlock: true });
+      expect(enter("> - ```py|\n>   x\n>   ```\n", mode)).toEqual({ text: "> - ```py\n>   |\n>   x\n>   ```\n", inBlock: true });
+    }
+  });
+
+  it("Mermaid : casse exacte comme le rendu (```Mermaid est un bloc de code ordinaire)", () => {
+    const run = (doc: string) => {
+      const v = new EditorView({
+        parent: document.body.appendChild(document.createElement("div")),
+        state: EditorState.create({ doc: doc.replace("|", ""), selection: { anchor: doc.indexOf("|") }, extensions: [markdown({ base: markdownLanguage })] }),
+      });
+      ensureSyntaxTree(v.state, v.state.doc.length, 10_000);
+      const r = codeBlockEnter(v);
+      v.destroy();
+      return r;
+    };
+    expect(run("```mermaid\n  a|\n```\n")).toBe(false);
+    expect(run("```Mermaid\n  a|\n```\n")).toBe(true);
+  });
 });

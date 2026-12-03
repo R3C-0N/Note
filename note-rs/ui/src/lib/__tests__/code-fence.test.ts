@@ -74,6 +74,29 @@ describe("fenceCode", () => {
     expect(code("- élément\n\n  ```sh\n  echo 1\n    echo 2\n  ```\n", "echo 1")).toBe("echo 1\n  echo 2");
   });
 
+  it("citation imbriquée : préfixes > > retirés", () => {
+    expect(code("> > ```js\n> > a\n> >  b\n> > ```\n", "a\n")).toBe("a\n b");
+  });
+
+  it("tabulation dans le préfixe : colonnes comptées (multiple de 4)", () => {
+    // Clôture en colonne 2 ; une tabulation (jusqu'à la colonne 4) laisse 2 espaces.
+    expect(code("- élément\n\n  ```sh\n\techo 1\n  echo 2\n  ```\n", "echo 2")).toBe("  echo 1\necho 2");
+  });
+
+  it("~~~ contenant une ligne ``` d'une autre longueur : une seule clôture", () => {
+    const s = st("~~~\n```\nx\n````\n~~~\n");
+    const f = at(s, "x\n")!;
+    expect(f.marker).toBe("~~~");
+    expect(fenceCode(s, f)).toBe("```\nx\n````");
+  });
+
+  it("bloc non fermé dans une liste", () => {
+    const s = st("- ```sh\n  a\n  b\n");
+    const f = at(s, "a\n")!;
+    expect(f.closeLine).toBeNull();
+    expect(fenceCode(s, f)).toBe("a\nb");
+  });
+
   it("bloc dans une citation : préfixe > retiré", () => {
     expect(code("> ```js\n> a\n> > b\n> ```\n", "a\n")).toBe("a\n> b");
   });
@@ -91,10 +114,29 @@ describe("setFenceLanguage", () => {
     expect(apply("~~~ foo\nx\n~~~\n", "x\n", "csharp")).toBe("~~~ csharp\nx\n~~~\n");
   });
 
-  it("ajoute après le marqueur ; retire avec l'espace qui suit", () => {
+  it("ajoute après le marqueur ; retire le mot seul (l'attribut ne devient pas le langage)", () => {
     expect(apply("```\nx\n```\n", "x\n", "python")).toBe("```python\nx\n```\n");
-    expect(apply('```js title="a"\nx\n```\n', "x\n", null)).toBe('```title="a"\nx\n```\n');
+    expect(apply('```python title="x"\nx\n```\n', "x\n", null)).toBe('``` title="x"\nx\n```\n');
+    expect(apply("``` js  title\nx\n```\n", "x\n", null)).toBe("``` title\nx\n```\n");
     expect(apply("```sh\nx\n```\n", "x\n", null)).toBe("```\nx\n```\n");
+    // Après retrait, l'info restante n'est pas lue comme un langage.
+    const s = st('``` title="x"\nx\n```\n');
+    expect(at(s, "x\n")!.langWord).toBeNull();
+  });
+
+  it("info sans langage (attributs seuls) : pas lue comme langage ; un langage choisi est inséré devant", () => {
+    const s = st('```title="x"\na\n```\n\n``` {.numberLines}\nb\n```\n');
+    expect(at(s, "a\n")!.langWord).toBeNull();
+    expect(at(s, "a\n")!.lang).toBeNull();
+    expect(at(s, "b\n")!.langWord).toBeNull();
+    expect(apply('```title="x"\na\n```\n', "a\n", "python")).toBe('```python title="x"\na\n```\n');
+    expect(apply("```{.numberLines}\nb\n```\n", "b\n", "csharp")).toBe("```csharp {.numberLines}\nb\n```\n");
+    expect(apply("``` {.numberLines}\nb\n```\n", "b\n", "bash")).toBe("```bash {.numberLines}\nb\n```\n");
+    expect(apply('```title="x"\na\n```\n', "a\n", null)).toBeNull();
+    // Mots de langage admis : lettres, chiffres, + # - _ .
+    expect(at(st("```c++\nz\n```\n"), "z\n")!.lang?.id).toBe("cpp");
+    expect(at(st("```c#\nz\n```\n"), "z\n")!.lang?.id).toBe("csharp");
+    expect(at(st("```objective-c\nz\n```\n"), "z\n")!.langWord).not.toBeNull();
   });
 
   it("même langage (alias compris) ou déjà sans langage : rien", () => {

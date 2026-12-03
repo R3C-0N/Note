@@ -11,25 +11,29 @@
 //   est coupée au début de son indentation. Chaque plage est traitée
 //   (multi-curseurs) ; si l'une n'est pas dans le contenu d'un bloc ```,
 //   Entrée habituelle pour toutes.
-// - Aussi en fin de ligne d'ouverture d'un bloc fermé (`> ```py|`) ;
+// - Aussi en fin de ligne d'ouverture d'un bloc fermé (`> ```py|`,
+//   `- ```py|` : marqueur de liste remplacé par des espaces) ;
 //   sinon, les lignes de clôture et les blocs Mermaid gardent le
 //   comportement habituel.
 import { EditorSelection, type EditorState, type Extension, Prec } from "@codemirror/state";
 import { type EditorView, keymap } from "@codemirror/view";
 import { fencedCodeAt } from "../inline";
+import { fenceAt } from "./fence";
 
-const FENCE = /(`{3,}|~{3,})\s*(\S*)/;
-
-/** Colonne de la clôture du bloc ``` dont `pos` est sur une ligne de contenu (ou en fin de ligne d'ouverture), sinon null. */
-function fenceColumn(state: EditorState, pos: number): number | null {
-  const f = fencedCodeAt(state, pos);
+/**
+ * Colonne de la clôture du bloc ``` dont `pos` est sur une ligne de contenu
+ * (ou en fin de ligne d'ouverture : `open`), sinon null. La clôture est lue
+ * dans l'arbre syntaxique (`fenceAt` : premier `CodeMark` de la ligne
+ * d'ouverture, jamais un ``` trouvé plus loin dans l'info) ; bloc Mermaid
+ * (`isMermaidInfo`, casse exacte comme le rendu) : null.
+ */
+function fenceColumn(state: EditorState, pos: number): { col: number; open: boolean } | null {
+  const f = fenceAt(state, pos);
   if (!f) return null;
   const line = state.doc.lineAt(pos);
-  const atOpenEnd = line.number === f.openLine.number && pos === line.to && !!f.closeLine;
-  if ((line.number <= f.openLine.number && !atOpenEnd) || (f.closeLine && line.number >= f.closeLine.number)) return null;
-  const m = FENCE.exec(f.openLine.text);
-  if (!m || m[2].toLowerCase() === "mermaid") return null;
-  return m.index;
+  const atOpenEnd = line.from === f.openLine.from && pos === line.to && !!f.closeLine;
+  if ((line.from <= f.openLine.from && !atOpenEnd) || (f.closeLine && line.from >= f.closeLine.from)) return null;
+  return { col: f.indent, open: atOpenEnd };
 }
 
 export function codeBlockEnter(view: EditorView): boolean {
@@ -44,11 +48,15 @@ export function codeBlockEnter(view: EditorView): boolean {
   if (cols.some((c) => c === null)) return false;
   let i = 0;
   const tr = state.changeByRange((r) => {
-    const fenceCol = cols[i++]!;
+    const { col: fenceCol, open } = cols[i++]!;
     const line = state.doc.lineAt(r.from);
     const before = line.text.slice(0, r.from - line.from);
     let container = before.slice(0, fenceCol);
-    if (!/^[ \t>]*$/.test(container)) container = /^[ \t>]*/.exec(before)![0];
+    // Ligne d'ouverture dans une liste (`- ```py`, `1. ```py`, `> - ```py`) :
+    // le marqueur de liste devient des espaces (la nouvelle ligne reste dans
+    // l'élément) ; les `>` de citation sont gardés.
+    if (open) container = container.replace(/[^ \t>]/g, " ");
+    else if (!/^[ \t>]*$/.test(container)) container = /^[ \t>]*/.exec(before)![0];
     const indent = /^[ \t]*/.exec(before.slice(container.length))![0];
     let from = r.from;
     let to = r.to;
