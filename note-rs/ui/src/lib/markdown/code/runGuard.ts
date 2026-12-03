@@ -5,7 +5,8 @@
 // - Externe : transaction marquée `External` (texte remplacé de l'extérieur :
 //   synchronisation, autre colonne de la vue scindée, rechargement depuis le
 //   disque, état repris), ou `Transaction.remote`, ou collage / dépôt
-//   (`input.paste`, `input.drop` : le texte vient d'ailleurs), ou sans
+//   (`input.paste`, `input.drop`, collage de tableau `input.table` de
+//   `table/pasteGrid.ts` : le texte vient d'ailleurs), ou sans
 //   événement d'origine utilisateur (`input`, `delete`, `move`, `undo`,
 //   `redo`, `select`). Une frappe, un Entrée, une suppression ne grisent rien.
 // - Le champ ne connaît pas les blocs : il garde les plages modifiées (dans le
@@ -40,7 +41,7 @@ const USER_EVENTS = ["input", "delete", "move", "undo", "redo", "select"];
 export function isExternalChange(tr: Transaction): boolean {
   if (!tr.docChanged) return false;
   if (tr.annotation(External) || tr.annotation(Transaction.remote)) return true;
-  if (tr.isUserEvent("input.paste") || tr.isUserEvent("input.drop")) return true;
+  if (tr.isUserEvent("input.paste") || tr.isUserEvent("input.drop") || tr.isUserEvent("input.table")) return true;
   return !USER_EVENTS.some((e) => tr.isUserEvent(e));
 }
 

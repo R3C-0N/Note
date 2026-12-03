@@ -21,7 +21,7 @@ import { type DropMode, newDropId, postDroppedFiles } from "./fileDrop";
 import { type ImportJob, applyProgress, newJob } from "./importJobs";
 import { importReportToast } from "./importReport";
 import { linkedFileName } from "./linkTarget";
-import type { EditorMode, PasteRec, TrackedPos } from "./markdown/editor";
+import type { EditorMode, EditorOptions, PasteRec, TrackedPos } from "./markdown/editor";
 import { type AttachedLinks, type EditorLinkTarget, insertImported } from "./editorDrop";
 import { pasteTokens } from "./markdown/pasteUndo";
 import { type PastePlan, confirmDownloadText, confirmLargeText, ignoredLines, keptText, nameList, settleUnpathed, splitByPath } from "./editorPaste";
@@ -136,6 +136,10 @@ export const RUN_REFUSED: Record<EditorImportBlock, string> = {
 };
 /** Exécution annulée : la note n'a pas pu être enregistrée (Rust vérifie le code dans le fichier enregistré, D6). */
 export const RUN_UNSAVED = "Enregistrement impossible : exécution annulée.";
+/** Exécution annulée : la note est en conflit avec le disque (bandeau « Recharger » / « Garder ma version »). */
+export const RUN_CONFLICT = "Exécution annulée : la note est en conflit avec sa version sur le disque. Résolvez d'abord le conflit (« Recharger » ou « Garder ma version »).";
+/** Second clic pendant l'envoi d'une exécution de la même page. */
+export const RUN_BUSY = "Exécution déjà en cours d'envoi pour cette note.";
 
 /** Toast de succès d'une exécution lancée. */
 export function runLaunchedText(r: RunReport): string {
@@ -1856,7 +1860,8 @@ class AppState {
    * déplacement en cours (`RUN_REFUSED`). Puis la page est enregistrée
    * (`flushPages([pageId])` : Rust vérifie que le code figure dans le fichier
    * enregistré, D6) ; échec : rien n'est lancé (`RUN_UNSAVED`). Un seul envoi
-   * à la fois par page (le bouton a déjà son anti double-clic). Erreurs de
+   * à la fois par page (le bouton a déjà son anti double-clic ; sinon
+   * `RUN_BUSY`) ; conflit en attente : `RUN_CONFLICT`. Erreurs de
    * Rust : son message tel quel (`unavailable`, `invalidInput`, `notFound`
    * sont rédigés pour l'utilisateur). Aucune confirmation (D13).
    */
@@ -1866,11 +1871,14 @@ class AppState {
       this.toast(block === "attachment" ? "error" : "warn", RUN_REFUSED[block]);
       return;
     }
-    if (this.runsInFlight.has(pageId)) return;
+    if (this.runsInFlight.has(pageId)) {
+      this.toast("info", RUN_BUSY);
+      return;
+    }
     this.runsInFlight.add(pageId);
     try {
       if (!(await this.flushPages([pageId]))) {
-        this.toast("warn", RUN_UNSAVED);
+        this.toast("warn", this.inConflict(pageId) ? RUN_CONFLICT : RUN_UNSAVED);
         return;
       }
       const again = this.editorImportBlock(W, pageId);
@@ -1887,6 +1895,23 @@ class AppState {
     } finally {
       this.runsInFlight.delete(pageId);
     }
+  }
+
+  /** La page a un conflit en attente de choix (panneau suspendu ou brouillon gardé en conflit). */
+  private inConflict(pageId: string): boolean {
+    return [...this.savers].some((s) => s.key === pageId && s.isSuspended) || !!this.drafts[pageId]?.conflict;
+  }
+
+  /**
+   * Options de la barre du bloc de code pour l'éditeur de la page `pageId`
+   * de l'espace `W` (capturé à la création du panneau, `PagePane`) :
+   * messages en toast ; Exécuter absent pour une pièce jointe.
+   */
+  codeEditorOptions(W: string, pageId: string): Pick<EditorOptions, "onToast" | "onRunCode"> {
+    return {
+      onToast: (message) => this.toast("warn", message),
+      onRunCode: this.isAttachment(pageId) ? undefined : (req) => void this.runCodeBlock(W, pageId, req),
+    };
   }
 
   /**

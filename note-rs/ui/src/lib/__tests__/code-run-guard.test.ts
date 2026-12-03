@@ -34,6 +34,7 @@ describe("isExternalChange", () => {
     expect(isExternalChange(s.update({ changes: ch, annotations: Transaction.remote.of(true) }))).toBe(true);
     expect(isExternalChange(s.update({ changes: ch, userEvent: "input.paste" }))).toBe(true);
     expect(isExternalChange(s.update({ changes: ch, userEvent: "input.drop" }))).toBe(true);
+    expect(isExternalChange(s.update({ changes: ch, userEvent: "input.table" }))).toBe(true);
     expect(isExternalChange(s.update({ changes: ch }))).toBe(true);
   });
   it("utilisateur : frappe, suppression, déplacement, annuler/rétablir ; rien sans modification", () => {

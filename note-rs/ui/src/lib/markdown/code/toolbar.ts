@@ -23,7 +23,11 @@
 //      (`aria-disabled`, reste focalisable) pendant `RUN_GUARD_MS` après une
 //      modification externe du bloc (`runGuard.ts`, D9) et `RUN_COOLDOWN_MS`
 //      après un lancement (anti double-clic, par éditeur) ; réactivé à
-//      l'échéance par un minuteur.
+//      l'échéance par un minuteur. Caché aussi pour un bloc que Rust ne
+//      reconnaîtrait pas (citation, tabulation : `runnable.ts`). Clic ignoré
+//      `RUN_ARM_MS` après l'apparition ou le déplacement de la barre ;
+//      Entrée / Espace maintenus ne relancent pas, et après un lancement au
+//      clavier le focus revient au texte.
 // - Clavier : on atteint la barre par Échap puis Tab depuis l'éditeur ;
 //   ↑/↓ sur le bouton de langage ouvrent le panneau ; ←/→, Début/Fin
 //   d'un bouton à l'autre (un seul dans l'ordre de tabulation), Entrée /
@@ -40,6 +44,7 @@ import { pageSpace, toolbarAnchor } from "../table/toolbar";
 import { type CodeFence, fenceAt, fenceCode, setFenceLanguage } from "./fence";
 import { CODE_LANGS, type RunLanguage } from "./languages";
 import { isTrustedEvent, runBlockedUntil } from "./runGuard";
+import { runnableFence } from "./runnable";
 
 /** Rappels de l'hôte (options de l'éditeur), lus à chaque action. */
 export interface CodeToolbarHost {
@@ -57,6 +62,12 @@ const hostFacet = Facet.define<() => CodeToolbarHost, (() => CodeToolbarHost) | 
 export const COPIED_MS = 1500;
 /** Exécuter reste grisé ce temps (ms) après un lancement (anti double-clic). */
 export const RUN_COOLDOWN_MS = 1000;
+/**
+ * Clic sur Exécuter ignoré ce temps (ms) après l'apparition ou le
+ * déplacement de la barre : un clic destiné au texte ne tombe pas sur un
+ * bouton apparu sous le pointeur.
+ */
+export const RUN_ARM_MS = 400;
 /** Dernier lancement par éditeur : survit à la barre recréée (focus perdu puis repris). */
 const lastRun = new WeakMap<EditorView, number>();
 /** Info-bulle du bouton grisé après une modification externe. */
@@ -346,7 +357,7 @@ function createToolbar(view: EditorView): TooltipView {
   const runTarget = (state: EditorState) => {
     const f = codeTarget(state);
     const run = state.facet(hostFacet)?.().onRunCode;
-    return f?.lang?.run && run && !state.readOnly ? { f, language: f.lang.run, run } : null;
+    return f?.lang?.run && run && !state.readOnly && runnableFence(state, f) ? { f, language: f.lang.run, run } : null;
   };
   const refreshRun = (state: EditorState) => {
     clearTimeout(runTimer);
@@ -364,6 +375,35 @@ function createToolbar(view: EditorView): TooltipView {
     else runBtn.removeAttribute("aria-disabled");
     if (off) runTimer = setTimeout(() => refreshRun(view.state), until - now);
   };
+  /** Heure d'apparition (ou de déplacement) de la barre : voir `RUN_ARM_MS`. */
+  let armedAt = Date.now();
+  const isActivation = (k: string) => k === "Enter" || k === " ";
+  // Entrée / Espace maintenus : la répétition ne relance rien.
+  runBtn.addEventListener("keydown", (e) => {
+    if (e.repeat && isActivation(e.key)) e.preventDefault();
+  });
+  // Après un lancement au clavier, le focus revient au texte ; la touche
+  // encore maintenue n'y écrit rien (répétitions avalées jusqu'au relâché).
+  let stopSwallow: (() => void) | null = null;
+  const swallowRepeats = () => {
+    stopSwallow?.();
+    const swallow = (ev: KeyboardEvent) => {
+      if (ev.repeat && isActivation(ev.key)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    };
+    const up = (ev: KeyboardEvent) => {
+      if (isActivation(ev.key)) stopSwallow?.();
+    };
+    view.dom.addEventListener("keydown", swallow, true);
+    view.dom.addEventListener("keyup", up, true);
+    stopSwallow = () => {
+      view.dom.removeEventListener("keydown", swallow, true);
+      view.dom.removeEventListener("keyup", up, true);
+      stopSwallow = null;
+    };
+  };
   runBtn.addEventListener("click", (e) => {
     if (!isTrustedEvent(e)) return; // geste réel seulement (§7.1)
     const fromKeyboard = dom.contains(document.activeElement);
@@ -372,9 +412,14 @@ function createToolbar(view: EditorView): TooltipView {
     const t = runTarget(state);
     if (!t || runBtn.hidden) return;
     const now = Date.now();
+    if (now - armedAt < RUN_ARM_MS) return;
     if (now < runBlockedUntil(state, t.f) || now < (lastRun.get(view) ?? 0) + RUN_COOLDOWN_MS) return;
     lastRun.set(view, now);
     refreshRun(state);
+    if (fromKeyboard) {
+      swallowRepeats();
+      view.focus();
+    }
     t.run({ language: t.language, code: fenceCode(state, t.f) });
   });
 
@@ -419,6 +464,7 @@ function createToolbar(view: EditorView): TooltipView {
     if (f.from !== lastFrom) {
       if (lastFrom >= 0) closePicker();
       lastFrom = f.from;
+      armedAt = Date.now();
     }
     const label = fenceLabel(state, f);
     langText.textContent = label;
@@ -456,6 +502,7 @@ function createToolbar(view: EditorView): TooltipView {
       clearTimeout(copiedTimer);
       clearTimeout(runTimer);
       clearTimeout(blurTimer);
+      stopSwallow?.();
     },
   };
 }

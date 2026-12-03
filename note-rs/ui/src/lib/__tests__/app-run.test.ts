@@ -6,7 +6,9 @@
 // terminal, aucun interpréteur).
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { TreeNode } from "$bindings";
-import { RUN_REFUSED, RUN_UNSAVED, runLaunchedText } from "../app.svelte";
+import { RUN_BUSY, RUN_CONFLICT, RUN_REFUSED, RUN_UNSAVED, runLaunchedText } from "../app.svelte";
+import type { Autosaver } from "../autosave";
+import type { Draft } from "../drafts";
 
 type Err = { kind: string; message: string };
 
@@ -106,6 +108,23 @@ describe("app.runCodeBlock : enregistrement puis commande", () => {
     expect(toasts(app)).toEqual([`warn: ${RUN_UNSAVED}`]);
   });
 
+  it("conflit en attente (panneau suspendu ou brouillon en conflit) : résoudre d'abord", async () => {
+    const app = await fresh();
+    flushOk = false;
+    const saver = { key: "P", isSuspended: true } as unknown as Autosaver;
+    app.savers.add(saver);
+    try {
+      await app.runCodeBlock("W", "P", REQ);
+    } finally {
+      app.savers.delete(saver);
+    }
+    app.drafts = { P: { conflict: true } as unknown as Draft };
+    await app.runCodeBlock("W", "P", REQ);
+    app.drafts = {};
+    expect(calls.log).toEqual(["flush", "flush"]);
+    expect(toasts(app)).toEqual([`warn: ${RUN_CONFLICT}`, `warn: ${RUN_CONFLICT}`]);
+  });
+
   it("bascule commencée pendant l'enregistrement : rien n'est lancé", async () => {
     const app = await fresh();
     vi.spyOn(app, "flushPages").mockImplementation(async () => ((app.switching = true), true));
@@ -120,6 +139,7 @@ describe("app.runCodeBlock : enregistrement puis commande", () => {
     calls.runWait = new Promise<void>((r) => (release = r));
     const first = app.runCodeBlock("W", "P", REQ);
     await app.runCodeBlock("W", "P", REQ);
+    expect(toasts(app)).toEqual([`info: ${RUN_BUSY}`]);
     release();
     await first;
     expect(calls.run).toHaveLength(1);
@@ -142,6 +162,24 @@ describe("app.runCodeBlock : erreurs de Rust", () => {
     calls.runRes = { status: "error", error };
     await app.runCodeBlock("W", "P", REQ);
     expect(toasts(app)).toEqual([expected]);
+  });
+});
+
+describe("app.codeEditorOptions (branchement de PagePane)", () => {
+  it("page : onRunCode transmet W et pageId capturés ; onToast en avertissement", async () => {
+    const app = await fresh();
+    const o = app.codeEditorOptions("W", "P");
+    o.onToast!("Copie impossible");
+    o.onRunCode!(REQ);
+    await vi.waitFor(() => expect(calls.run).toHaveLength(1));
+    expect(calls.run[0]).toEqual(["W", "P", "python", "print(1)"]);
+    expect(toasts(app)[0]).toBe("warn: Copie impossible");
+  });
+
+  it("pièce jointe : pas d'onRunCode (bouton caché)", async () => {
+    const app = await fresh();
+    expect(app.codeEditorOptions("W", "pdf").onRunCode).toBeUndefined();
+    expect(app.codeEditorOptions("W", "pdf").onToast).toBeTypeOf("function");
   });
 });
 

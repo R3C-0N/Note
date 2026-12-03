@@ -297,16 +297,12 @@
     };
   }
 
-  // Barre du bloc de code : messages (copie impossible…) et bouton Exécuter.
-  // `W` : celui de ce panneau (capturé à sa création) ; pas d'Exécuter pour
-  // une pièce jointe (Rust refuse aussi). Lu hors suivi : ne relance pas
+  // Barre du bloc de code : messages (copie impossible…) et bouton Exécuter
+  // (`app.codeEditorOptions` : `W` de ce panneau, capturé à sa création ;
+  // pas d'Exécuter pour une pièce jointe). Lu hors suivi : ne relance pas
   // l'effet des réglages.
   function codeOptions(): Pick<EditorOptions, "onToast" | "onRunCode"> {
-    const runnable = untrack(() => !app.isAttachment(pageId));
-    return {
-      onToast: (message) => app.toast("warn", message),
-      onRunCode: runnable ? (req) => void app.runCodeBlock(W, pageId, req) : undefined,
-    };
+    return untrack(() => app.codeEditorOptions(W, pageId));
   }
 
   // Défilement noté PENDANT la vie du panneau (à chaque défilement, sélection,

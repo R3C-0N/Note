@@ -1,0 +1,14 @@
+{
+  "_comment": "Parité front ↔ Rust pour Exécuter (1.3.0, lot 7) : `code` = fenceCode au curseur (sur `at`), `runnable` = bouton proposé (runnableFence) = code_in_note(note, language, code) côté Rust. Lu par ui/src/lib/__tests__/code-run-parity.test.ts et src-tauri/tests/run_parity.rs.",
+  "cases": [
+    { "name": "bloc simple", "note": "# Titre\n\n```python\nprint('a')\nprint('b')\n```\n\nTexte\n", "at": "print('a')", "language": "python", "code": "print('a')\nprint('b')", "runnable": true },
+    { "name": "liste : indentation de la clôture retirée", "note": "- étape\n\n  ```powershell\n  Get-Date\n    indenté\n  ```\n", "at": "Get-Date", "language": "powershell", "code": "Get-Date\n  indenté", "runnable": true },
+    { "name": "marqueur de liste sur la ligne d'ouverture", "note": "1. ```py\n   print(1)\n   ```\n", "at": "print", "language": "python", "code": "print(1)", "runnable": true },
+    { "name": "citation", "note": "> ```py\n> print(1)\n> ```\n", "at": "print", "language": "python", "code": "print(1)", "runnable": false },
+    { "name": "tabulation dans le contenu d'un bloc de liste", "note": "- a\n\n  ```py\n\tprint(1)\n  ```\n", "at": "print", "language": "python", "code": "  print(1)", "runnable": false },
+    { "name": "tabulation avant la clôture (liste)", "note": "- a\n\n\t```py\n\tprint(1)\n\t```\n", "at": "print", "language": "python", "code": "print(1)", "runnable": false },
+    { "name": "bloc non fermé", "note": "```py\na\nb\n", "at": "a\n", "language": "python", "code": "a\nb", "runnable": true },
+    { "name": "clôture ~~~", "note": "~~~bash\nls\n~~~\n", "at": "ls", "language": "bash", "code": "ls", "runnable": true },
+    { "name": "clôture de 4 contenant ```", "note": "````js\nconst s = `\n```\n`;\n````\n", "at": "const", "language": "javascript", "code": "const s = `\n```\n`;", "runnable": true }
+  ]
+}

@@ -21,7 +21,7 @@ vi.mock("../markdown/mermaid/render", async (orig) => {
 });
 
 import { RUN_GUARD_MS } from "../markdown/code/runGuard";
-import { RUN_COOLDOWN_MS, RUN_GUARD_TITLE } from "../markdown/code/toolbar";
+import { RUN_ARM_MS, RUN_COOLDOWN_MS, RUN_GUARD_TITLE } from "../markdown/code/toolbar";
 import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
 
 const RangeProto = Range.prototype as Partial<Range>;
@@ -71,6 +71,11 @@ function press(el: HTMLElement) {
   expect(down.defaultPrevented).toBe(true);
   el.click();
 }
+/** Faux minuteurs, puis délai d'armement passé (clic accepté). */
+async function armed() {
+  vi.useFakeTimers();
+  await vi.advanceTimersByTimeAsync(RUN_ARM_MS);
+}
 const opts = (ed: MarkdownEditor) => (ed as unknown as { opts: EditorOptions }).opts;
 
 const DOC = "Avant\n\n```py\nprint(1)\n```\n\nAprès\n";
@@ -119,6 +124,7 @@ describe("Exécuter : lancement", () => {
     const ed = make(DOC, { onRunCode: first });
     ed.setOptions({ ...opts(ed), onRunCode: later });
     await into(ed, "print");
+    await armed();
     // Frappe juste avant le clic : le code lu est celui de l'instant du clic.
     const at = ed.lfText.indexOf("1)");
     ed.view.dispatch({ changes: { from: at, to: at + 1, insert: "42" }, userEvent: "input.type" });
@@ -132,6 +138,7 @@ describe("Exécuter : lancement", () => {
     const onRunCode = vi.fn();
     const ed = make("- élément\n\n  ```ps1\n  Get-Date\n    Write-Host 1\n  ```\n", { onRunCode });
     await into(ed, "Get-Date");
+    await armed();
     press(run(ed));
     expect(onRunCode).toHaveBeenCalledWith({ language: "powershell", code: "Get-Date\n  Write-Host 1" });
   });
@@ -141,6 +148,7 @@ describe("Exécuter : lancement", () => {
     const onRunCode = vi.fn();
     const ed = make(DOC, { onRunCode });
     await into(ed, "print");
+    await armed();
     press(run(ed)); // jsdom : isTrusted faux
     run(ed).dispatchEvent(new MouseEvent("click", { bubbles: true }));
     expect(onRunCode).not.toHaveBeenCalled();
@@ -150,7 +158,7 @@ describe("Exécuter : lancement", () => {
     const onRunCode = vi.fn();
     const ed = make(DOC, { onRunCode });
     await into(ed, "print");
-    vi.useFakeTimers();
+    await armed();
     press(run(ed));
     await vi.advanceTimersByTimeAsync(200);
     expect(off(ed)).toBe(true);
@@ -168,7 +176,7 @@ describe("Exécuter : garde après modification externe (D9)", () => {
     const onRunCode = vi.fn();
     const ed = make(DOC, { onRunCode });
     await into(ed, "print");
-    vi.useFakeTimers();
+    await armed();
     ed.setText(DOC.replace("print(1)", "print(2)"));
     expect(off(ed)).toBe(true);
     expect(run(ed).title).toBe(RUN_GUARD_TITLE);
@@ -202,5 +210,78 @@ describe("Exécuter : garde après modification externe (D9)", () => {
     await into(ed, "print");
     ed.setText(DOC.replace("Après", "Après, modifié ailleurs"));
     expect(off(ed)).toBe(false);
+  });
+});
+
+describe("Exécuter : corrections de relecture", () => {
+  it("clic dans les 400 ms après l'apparition ou le déplacement de la barre : ignoré", async () => {
+    const onRunCode = vi.fn();
+    const ed = make(DOC, { onRunCode });
+    await into(ed, "print");
+    vi.useFakeTimers();
+    press(run(ed));
+    expect(onRunCode).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(RUN_ARM_MS);
+    // Barre déplacée (texte ajouté au-dessus du bloc) : réarmée.
+    ed.view.dispatch({ changes: { from: 0, insert: "Titre\n\n" }, userEvent: "input.type" });
+    press(run(ed));
+    expect(onRunCode).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(RUN_ARM_MS);
+    press(run(ed));
+    expect(onRunCode).toHaveBeenCalledTimes(1);
+  });
+
+  it("Entrée maintenue sur Exécuter : la répétition est bloquée", async () => {
+    const ed = make(DOC, { onRunCode: () => {} });
+    await into(ed, "print");
+    const repeat = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true });
+    run(ed).dispatchEvent(repeat);
+    expect(repeat.defaultPrevented).toBe(true);
+    const first = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    run(ed).dispatchEvent(first);
+    expect(first.defaultPrevented).toBe(false);
+  });
+
+  it("lancement au clavier : focus rendu au texte, répétitions avalées jusqu'au relâché", async () => {
+    const onRunCode = vi.fn();
+    const ed = make(DOC, { onRunCode });
+    await into(ed, "print");
+    await armed();
+    run(ed).focus();
+    run(ed).click(); // activation clavier (focus dans la barre)
+    expect(onRunCode).toHaveBeenCalledTimes(1);
+    expect(ed.view.hasFocus).toBe(true);
+    const held = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true });
+    ed.view.contentDOM.dispatchEvent(held);
+    expect(held.defaultPrevented).toBe(true);
+    ed.view.contentDOM.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+    const later = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true });
+    ed.view.contentDOM.dispatchEvent(later);
+    expect(ed.lfText).not.toBe(DOC); // Entrée de nouveau traitée par l'éditeur
+  });
+
+  it("lancement à la souris : le focus reste où il est (éditeur)", async () => {
+    const ed = make(DOC, { onRunCode: () => {} });
+    await into(ed, "print");
+    await armed();
+    press(run(ed));
+    expect(ed.view.hasFocus).toBe(true);
+  });
+
+  it("bloc que Rust ne reconnaît pas (citation, tabulation) : Exécuter caché, copier présent", async () => {
+    const ed = make("> ```py\n> print(1)\n> ```\n\n- a\n\n  ```py\n\tprint(2)\n  ```\n", { onRunCode: () => {} });
+    for (const needle of ["print(1)", "print(2)"]) {
+      await into(ed, needle);
+      expect(run(ed).hidden, needle).toBe(true);
+      expect(bar(ed)!.querySelector<HTMLButtonElement>('[data-act="copy"]')!.hidden).toBe(false);
+    }
+  });
+
+  it("collage de tableau (input.table) touchant le bloc : grisé", async () => {
+    const ed = make(DOC, { onRunCode: () => {} });
+    await into(ed, "print");
+    const at = ed.lfText.indexOf("print");
+    ed.view.dispatch({ changes: { from: at, insert: "| a |\n" }, userEvent: "input.table" });
+    expect(off(ed)).toBe(true);
   });
 });
