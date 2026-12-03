@@ -424,6 +424,38 @@ html[data-motion="off"] *::after {
   background: var(--soft);
   padding: 0 12px !important;
 }
+/* Numéros de ligne des blocs de code (livePreview.ts, `codeLines`) : attribut
+   `data-ln` affiché par un pseudo-élément, donc jamais copié ni sélectionné.
+   Sélecteur renforcé (.cm-line) : l'emporte aussi sur le retrait d'une citation. */
+.cm-mode-rich .cm-line.cm-md-code-ln {
+  position: relative;
+  padding-left: calc(12px + 3.5ch) !important;
+}
+.cm-mode-rich .cm-md-code-ln::before {
+  content: attr(data-ln);
+  position: absolute;
+  left: 12px;
+  top: 0;
+  width: 2.5ch;
+  text-align: right;
+  color: var(--muted);
+  opacity: 0.7;
+  user-select: none;
+  pointer-events: none;
+}
+/* Gouttière élargie : blocs de 100 lignes ou plus (w3), 1000 ou plus (w4). */
+.cm-mode-rich .cm-line.cm-md-code-ln.cm-md-code-w3 {
+  padding-left: calc(12px + 4.5ch) !important;
+}
+.cm-mode-rich .cm-md-code-ln.cm-md-code-w3::before {
+  width: 3.5ch;
+}
+.cm-mode-rich .cm-line.cm-md-code-ln.cm-md-code-w4 {
+  padding-left: calc(12px + 5.5ch) !important;
+}
+.cm-mode-rich .cm-md-code-ln.cm-md-code-w4::before {
+  width: 4.5ch;
+}
 /* Coloration générique (code/genericHighlight.ts) : blocs sans langage, code en ligne. */
 .cm-gtok-kw {
   color: var(--code-kw);

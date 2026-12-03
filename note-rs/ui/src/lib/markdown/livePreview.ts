@@ -7,6 +7,7 @@
 // refusée (syntaxe visible). Rien n'est réécrit tant que l'utilisateur ne tape
 // pas : fidélité à l'octet. Le mode « Markdown » montre la syntaxe brute.
 import { syntaxTree } from "@codemirror/language";
+import type { SyntaxNode } from "@lezer/common";
 import { type EditorState, Facet, Prec, type Range, StateEffect, StateField, RangeSetBuilder } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, WidgetType } from "@codemirror/view";
 import { fencedCodeAt, inlineElements, linePrefix } from "./inline";
@@ -161,6 +162,65 @@ const INLINE_CLASS: Record<string, string> = {
   code: "cm-md-code",
 };
 
+// ---------------------------------------------------------------- numéros de ligne
+// Blocs de code (1.3.0, lot 3) : chaque ligne de CONTENU d'un bloc ``` (pas
+// les clôtures) ou d'un bloc indenté porte `data-ln` (1, 2…), affiché par un
+// pseudo-élément `::before` (app.css) : jamais copié, jamais dans le texte.
+// - Numéro calculé depuis le début du bloc, pas par un compteur CSS :
+//   CodeMirror ne met dans le DOM que la partie visible d'un long bloc.
+// - Identiques curseur dedans ou dehors (clôtures visibles ou cachées).
+// - Bloc de 100 lignes ou plus : `cm-md-code-w3` (1000 et plus : `w4`) sur
+//   toutes ses lignes, pour élargir la gouttière.
+// - Rien sur les blocs Mermaid (widgets exclus par `inWidget` ; un ```mermaid
+//   non rendu — non fermé, dans une liste — est exclu par son info) ni en
+//   mode Markdown (décorations du mode riche seulement).
+// Décorations mises en cache (une par numéro et par largeur) : pas de
+// nouvel objet à chaque reconstruction.
+const codeLineCache = new Map<string, Decoration>();
+
+function codeLineDeco(n: number, wide: string): Decoration {
+  const key = `${wide}|${n}`;
+  let d = codeLineCache.get(key);
+  if (!d) {
+    d = n > 0
+      ? Decoration.line({ class: `cm-md-codeblock cm-md-code-ln${wide}`, attributes: { "data-ln": String(n) } })
+      : Decoration.line({ class: `cm-md-codeblock${wide}` });
+    codeLineCache.set(key, d);
+  }
+  return d;
+}
+
+/** Info du bloc ``` dont le premier mot est `mermaid`. */
+function isMermaidInfo(state: EditorState, node: SyntaxNode): boolean {
+  const info = node.getChild("CodeInfo");
+  return !!info && /^mermaid$/i.test(state.doc.sliceString(info.from, info.to).split(/\s/, 1)[0]);
+}
+
+/**
+ * Décorations de ligne d'un `FencedCode` ou d'un `CodeBlock` : fond du bloc
+ * sur toutes ses lignes, numéro sur les lignes de contenu.
+ */
+function codeLines(state: EditorState, node: SyntaxNode, out: Range<Decoration>[]) {
+  const doc = state.doc;
+  const first = doc.lineAt(node.from).number;
+  const last = doc.lineAt(node.to).number;
+  let contentFrom = first;
+  let contentTo = last;
+  if (node.name === "FencedCode") {
+    contentFrom = first + 1;
+    const marks = node.getChildren("CodeMark");
+    const close = marks.length >= 2 ? doc.lineAt(marks[marks.length - 1].from).number : null;
+    if (close !== null && close !== first) contentTo = close - 1;
+    if (isMermaidInfo(state, node)) contentTo = contentFrom - 1; // aucun numéro
+  }
+  const count = Math.max(0, contentTo - contentFrom + 1);
+  const wide = count >= 1000 ? " cm-md-code-w4" : count >= 100 ? " cm-md-code-w3" : "";
+  for (let ln = first; ln <= last; ln++) {
+    const n = ln >= contentFrom && ln <= contentTo ? ln - contentFrom + 1 : 0;
+    out.push(codeLineDeco(n, wide).range(doc.line(ln).from));
+  }
+}
+
 function touches(state: EditorState, focused: boolean, from: number, to: number): boolean {
   if (!focused) return false;
   for (const r of state.selection.ranges) if (r.from <= to && r.to >= from) return true;
@@ -261,13 +321,11 @@ export function buildRich(view: EditorView): RichBuild {
         }
         if (name === "FencedCode" || name === "CodeBlock") {
           if (inWidget(node.from)) return false;
-          for (let p = node.from; p <= node.to; ) {
-            const line = doc.lineAt(p);
-            out.push(lineDeco("cm-md-codeblock").range(line.from));
-            p = line.to + 1;
-          }
-          if (name === "FencedCode" && !seenFences.has(node.from)) {
-            seenFences.add(node.from);
+          // Un bloc à cheval sur deux plages visibles n'est décoré qu'une fois.
+          if (seenFences.has(node.from)) return false;
+          seenFences.add(node.from);
+          codeLines(state, node.node, out);
+          if (name === "FencedCode") {
             // Clôtures ``` cachées tant que le curseur n'est pas dans le bloc.
             const f = fencedCodeAt(state, node.from);
             if (f && !touches(state, focused, f.from, f.to)) {
