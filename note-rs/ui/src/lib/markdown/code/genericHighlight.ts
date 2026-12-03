@@ -28,14 +28,16 @@ function build(view: EditorView): DecorationSet {
   const widgets = state.facet(renderedBlocks);
   const inWidget = (pos: number) => widgets.some((b) => pos >= b.from && pos <= b.to);
   const out: Range<Decoration>[] = [];
-  const seen = new Set<number>();
+  // Un bloc peut s'étendre sur plusieurs plages visibles (repli au milieu) :
+  // noté une fois, avec la fin de la DERNIÈRE plage qui le touche, puis lexé
+  // une seule fois ; seuls les jetons qui touchent une plage visible sont gardés.
+  const ranges = view.visibleRanges;
+  const blocks = new Map<number, { to: number; visTo: number; inline: boolean }>();
   const lex = (from: number, to: number, visTo: number, inline: boolean) => {
-    if (from >= to || seen.has(from)) return;
-    seen.add(from);
-    const end = Math.min(to, inline ? to : doc.lineAt(Math.min(visTo, doc.length)).to);
-    for (const t of genericLex(doc.sliceString(from, end), { inline })) {
-      if (t.to > t.from) out.push(marks[t.kind].range(from + t.from, from + t.to));
-    }
+    if (from >= to) return;
+    const b = blocks.get(from);
+    if (b) b.visTo = Math.max(b.visTo, visTo);
+    else blocks.set(from, { to, visTo, inline });
   };
   for (const { from, to } of view.visibleRanges) {
     syntaxTree(state).iterate({
@@ -60,6 +62,14 @@ function build(view: EditorView): DecorationSet {
         }
       },
     });
+  }
+  for (const [from, { to, visTo, inline }] of blocks) {
+    const end = Math.min(to, inline ? to : doc.lineAt(Math.min(visTo, doc.length)).to);
+    for (const t of genericLex(doc.sliceString(from, end), { inline })) {
+      const a = from + t.from;
+      const z = from + t.to;
+      if (z > a && ranges.some((r) => z >= r.from && a <= r.to)) out.push(marks[t.kind].range(a, z));
+    }
   }
   return Decoration.set(out, true);
 }

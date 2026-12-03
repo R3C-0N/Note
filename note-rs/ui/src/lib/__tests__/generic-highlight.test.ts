@@ -2,9 +2,16 @@
 // Coloration générique en mode riche (1.3.0, lot 2) : présente dans un bloc
 // sans langage, un bloc indenté et le code en ligne ; absente d'un bloc avec
 // langage, d'un bloc Mermaid, d'une cellule de tableau et du mode Markdown.
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
+import { EditorState, StateField } from "@codemirror/state";
+import { Decoration, type DecorationSet, EditorView } from "@codemirror/view";
+import { tags as t } from "@lezer/highlight";
 import { afterEach, describe, expect, it } from "vitest";
 import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
+import { genericHighlightPlugin } from "../markdown/code/genericHighlight";
+import { codeHighlight, codeHighlightStyle } from "../markdown/code/highlight";
+import { codeLanguages } from "../markdown/code/languages";
 
 const RangeProto = Range.prototype as Partial<Range>;
 RangeProto.getClientRects ??= () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
@@ -76,5 +83,36 @@ describe("coloration générique", () => {
     expect(tokens(ed).kw).toEqual([]);
     ed.view.dispatch({ changes: { from: 4, to: 5, insert: "while true" } });
     expect(tokens(ed).kw).toEqual(["while", "true"]);
+  });
+});
+
+describe("bloc coupé par un repli (deux plages visibles)", () => {
+  it("coloré dans chaque plage : générique et complète", async () => {
+    await codeLanguages("js")!.load();
+    // Plage repliée d'au moins 20 caractères (sinon CodeMirror ne la retire pas des plages visibles).
+    const mid = "x\n".repeat(20);
+    const plain = "```\nif a\n" + mid + "return b\n```\n";
+    const js = "```js\nif (a) {}\n" + mid + "return 1\n```\n";
+    for (const [doc, kw] of [[plain, "cm-gtok-kw"], [js, null]] as const) {
+      const hideFrom = doc.indexOf("\nx") + 1;
+      const hideTo = doc.lastIndexOf("x") + 1;
+      // Repli simulé : remplacement de plusieurs lignes au milieu du bloc.
+      const fold = StateField.define<DecorationSet>({
+        create: () => Decoration.set([Decoration.replace({ block: false }).range(hideFrom, hideTo)]),
+        update: (d) => d,
+        provide: (f) => EditorView.decorations.from(f),
+      });
+      const view = new EditorView({
+        parent: document.body.appendChild(document.createElement("div")),
+        state: EditorState.create({ doc, extensions: [markdown({ base: markdownLanguage, codeLanguages }), codeHighlight, genericHighlightPlugin, fold] }),
+      });
+      ensureSyntaxTree(view.state, doc.length, 10_000);
+      view.dispatch({});
+      expect(view.visibleRanges.length, "deux plages").toBe(2);
+      const cls = kw ?? codeHighlightStyle.style([t.keyword])!.split(" ").filter((c) => c !== codeHighlightStyle.style([]))[0];
+      const words = [...view.contentDOM.querySelectorAll(`.${cls}`)].map((e) => e.textContent);
+      expect(words).toEqual(["if", "return"]);
+      view.destroy();
+    }
   });
 });

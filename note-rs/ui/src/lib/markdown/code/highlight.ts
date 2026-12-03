@@ -59,15 +59,14 @@ function build(view: EditorView): DecorationSet {
   const { state } = view;
   const tree = syntaxTree(state);
   const out: Range<Decoration>[] = [];
-  const seen = new Set<number>();
   for (const { from, to } of view.visibleRanges) {
     tree.iterate({
       from,
       to,
       enter: (node) => {
         if (node.name !== "FencedCode") return;
-        if (seen.has(node.from) || !node.node.getChild("CodeInfo")) return false;
-        seen.add(node.from);
+        // Pas de dédoublonnage entre plages visibles : un bloc coupé par un repli est coloré dans chacune.
+        if (!node.node.getChild("CodeInfo")) return false;
         for (const text of node.node.getChildren("CodeText")) {
           const a = Math.max(text.from, from);
           const b = Math.min(text.to, to);

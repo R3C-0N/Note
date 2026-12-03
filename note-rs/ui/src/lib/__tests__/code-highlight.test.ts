@@ -2,12 +2,14 @@
 // Coloration complète des blocs avec langage (1.3.0, lot 1) : chaque famille
 // produit mots-clés / chaînes / commentaires ; dans l'éditeur, le code monté
 // est coloré dans les deux modes, le Markdown autour ne l'est pas ; les
-// contrôles bidirectionnels sont rendus visibles (D10).
+// caractères invisibles refusés par Rust sont rendus visibles (D10).
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorState } from "@codemirror/state";
 import { type Tag, highlightTree, tags as t } from "@lezer/highlight";
 import { afterEach, describe, expect, it } from "vitest";
-import { BIDI_CONTROLS, type EditorOptions, MarkdownEditor } from "../markdown/editor";
+import { BIDI_CONTROLS, type EditorOptions, MarkdownEditor, REFUSED_INVISIBLES } from "../markdown/editor";
 import { codeHighlightStyle, codeHighlighter } from "../markdown/code/highlight";
 import { codeLanguages, langById } from "../markdown/code/languages";
 
@@ -131,14 +133,42 @@ describe("dans l'éditeur", () => {
     expect(ed.view.contentDOM.querySelector(`.${KW}, .${STR}`)).toBeNull();
   });
 
-  it("contrôles bidirectionnels rendus visibles (D10)", () => {
-    for (const ch of ["‪", "‫", "‬", "‭", "‮", "⁦", "⁧", "⁨", "⁩"]) {
-      expect(BIDI_CONTROLS.test(ch)).toBe(true);
-      const ed = make(`a${ch}b`);
-      expect(ed.view.contentDOM.querySelectorAll(".cm-specialChar")).toHaveLength(1);
+  /** Caractères refusés par Rust (`is_bidi_control` + `is_refused_invisible`, run.rs), lus dans le source. */
+  function rustRefused(): Set<number> {
+    const src = readFileSync(resolve(process.cwd(), "../src-tauri/src/run.rs"), "utf8");
+    const a = src.indexOf("pub fn is_bidi_control");
+    // Fin du corps de `is_refused_invisible` (accolade fermante en début de ligne).
+    const b = src.indexOf("\n}", src.indexOf("pub fn is_refused_invisible"));
+    expect(a).toBeGreaterThan(-1);
+    const out = new Set<number>();
+    for (const m of src.slice(a, b).matchAll(/'\\u\{([0-9A-Fa-f]+)\}'(?:\.\.='\\u\{([0-9A-Fa-f]+)\}')?/g)) {
+      const lo = parseInt(m[1], 16);
+      const hi = m[2] ? parseInt(m[2], 16) : lo;
+      for (let c = lo; c <= hi; c++) out.add(c);
+    }
+    return out;
+  }
+
+  it("caractères refusés par Rust : même liste, rendus visibles (D10)", () => {
+    const refused = rustRefused();
+    expect(refused.size).toBe(15);
+    for (let c = 0; c <= 0xffff; c++) expect(REFUSED_INVISIBLES.test(String.fromCharCode(c)), c.toString(16)).toBe(refused.has(c));
+    for (const c of refused) {
+      const ed = make(`a${String.fromCharCode(c)}b`);
+      expect(ed.view.contentDOM.querySelectorAll(".cm-specialChar"), c.toString(16)).toHaveLength(1);
       ed.destroy();
       editors.splice(editors.indexOf(ed), 1);
     }
-    expect(BIDI_CONTROLS.test("‏")).toBe(false); // déjà dans la liste par défaut de CodeMirror
+    for (let c = 0x202a; c <= 0x202e; c++) expect(BIDI_CONTROLS.test(String.fromCharCode(c))).toBe(true);
+  });
+
+  it("admis, pas forcés à l'affichage : U+200C, U+200D (emoji), U+00AD", () => {
+    for (const c of [0x200c, 0x200d, 0xad]) {
+      const ed = make(`a${String.fromCharCode(c)}b`);
+      expect(ed.view.contentDOM.querySelectorAll(".cm-specialChar"), c.toString(16)).toHaveLength(0);
+      ed.destroy();
+      editors.splice(editors.indexOf(ed), 1);
+    }
   });
 });
+

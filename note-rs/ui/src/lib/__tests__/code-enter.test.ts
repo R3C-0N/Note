@@ -3,10 +3,13 @@
 // ligne coupée recopiée, préfixe de citation / liste gardé, le curseur reste
 // dans le bloc ; même résultat que le langage soit chargé (Python, JS) ou
 // inconnu, dans les deux modes.
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
-import { runScopeHandlers } from "@codemirror/view";
+import { EditorSelection, EditorState } from "@codemirror/state";
+import { EditorView, runScopeHandlers } from "@codemirror/view";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { type EditorMode, MarkdownEditor } from "../markdown/editor";
+import { codeBlockEnter, codeEnter } from "../markdown/code/enter";
 import { codeLanguages } from "../markdown/code/languages";
 import { fencedCodeAt } from "../markdown/inline";
 
@@ -26,10 +29,13 @@ afterEach(() => {
 
 /** Entrée au `|` de `doc` ; rend le texte avec `|` au curseur, et si le curseur est resté dans le bloc. */
 function enter(doc: string, mode: EditorMode) {
+  // Deux `|` : sélection entre les deux.
   const pos = doc.indexOf("|");
+  const pos2 = doc.indexOf("|", pos + 1);
+  const anchor = pos2 < 0 ? pos : pos2 - 1;
   const parent = document.body.appendChild(document.createElement("div"));
   const ed = new MarkdownEditor(parent, {
-    doc: doc.replace("|", ""),
+    doc: doc.replaceAll("|", ""),
     mode,
     spellcheck: false,
     lang: "fr-FR",
@@ -41,7 +47,7 @@ function enter(doc: string, mode: EditorMode) {
   });
   editors.push(ed);
   if (ensureSyntaxTree(ed.view.state, ed.view.state.doc.length, 10_000) !== syntaxTree(ed.view.state)) ed.view.dispatch({});
-  ed.view.dispatch({ selection: { anchor: pos } });
+  ed.view.dispatch({ selection: { anchor, head: pos } });
   runScopeHandlers(ed.view, new KeyboardEvent("keydown", { key: "Enter" }), "editor");
   const s = ed.view.state;
   ensureSyntaxTree(s, s.doc.length, 10_000);
@@ -62,6 +68,12 @@ const CASES: [string, string, string][] = [
   ["liste dans une citation", "> - item\n>   ```L\n>   x = 1|\n>   ```\n", "> - item\n>   ```L\n>   x = 1\n>   |\n>   ```\n"],
   ["liste numérotée", "1. item\n   ```L\n   x = (1,|\n   ```\n", "1. item\n   ```L\n   x = (1,\n   |\n   ```\n"],
   ["milieu de ligne", "```L\n  ab|cd\n```\n", "```L\n  ab\n  |cd\n```\n"],
+  ["tabulations recopiées telles quelles", "```L\n\t\tx = 1|\n```\n", "```L\n\t\tx = 1\n\t\t|\n```\n"],
+  ["tabulation et espaces mêlés", "> ```L\n>\t  x|\n> ```\n", "> ```L\n>\t  x\n>\t  |\n> ```\n"],
+  ["espaces après le curseur retirés", "```L\n  ab|   cd\n```\n", "```L\n  ab\n  |cd\n```\n"],
+  ["ligne blanche : rien de blanc laissé derrière", "```L\n    |\n```\n", "```L\n\n    |\n```\n"],
+  ["sélection remplacée, préfixe de citation gardé", "> ```L\n>   ab|cd|ef\n> ```\n", "> ```L\n>   ab\n>   |ef\n> ```\n"],
+  ["sélection sur deux lignes du bloc", "> ```L\n> a|b\n> c|d\n> ```\n", "> ```L\n> a\n> |d\n> ```\n"],
 ];
 
 describe("Entrée dans un bloc ```", () => {
@@ -78,6 +90,33 @@ describe("Entrée dans un bloc ```", () => {
       });
     }
   }
+
+  it("plusieurs curseurs : chaque plage traitée ; une hors bloc → Entrée habituelle pour toutes", () => {
+    const view = (doc: string, ranges: [number, number][]) =>
+      new EditorView({
+        parent: document.body.appendChild(document.createElement("div")),
+        state: EditorState.create({
+          doc,
+          selection: EditorSelection.create(ranges.map(([a, h]) => EditorSelection.range(a, h))),
+          extensions: [EditorState.allowMultipleSelections.of(true), codeEnter, markdown({ base: markdownLanguage, codeLanguages })],
+        }),
+      });
+    const doc = "> ```python\n>     a = 1\n>   bb = 2\n> ```\n";
+    const v = view(doc, [
+      [doc.indexOf("1") + 1, doc.indexOf("1") + 1],
+      [doc.indexOf("bb") + 1, doc.indexOf("bb") + 2],
+    ]);
+    ensureSyntaxTree(v.state, v.state.doc.length, 10_000);
+    expect(codeBlockEnter(v)).toBe(true);
+    expect(v.state.doc.toString()).toBe("> ```python\n>     a = 1\n>     \n>   b\n>   = 2\n> ```\n");
+    expect(v.state.selection.ranges.map((r) => v.state.doc.lineAt(r.head).text)).toEqual([">     ", ">   = 2"]);
+    v.destroy();
+    const out = "Texte\n\n```python\nx\n```\n";
+    const w = view(out, [[2, 2], [out.indexOf("x") + 1, out.indexOf("x") + 1]]);
+    ensureSyntaxTree(w.state, w.state.doc.length, 10_000);
+    expect(codeBlockEnter(w)).toBe(false);
+    w.destroy();
+  });
 
   it("fin de ligne d'ouverture d'un bloc cité : préfixe gardé", () => {
     expect(enter("> ```python|\n> x\n> ```\n", "markdown").text).toBe("> ```python\n> |\n> x\n> ```\n");

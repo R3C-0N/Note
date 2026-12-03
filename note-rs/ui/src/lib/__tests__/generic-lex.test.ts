@@ -25,18 +25,28 @@ describe("genericLex : commentaires", () => {
   it("// jusqu'à la fin de ligne ; /* */ sur plusieurs lignes", () => {
     expect(toks("a // b\nc")).toEqual(["com:// b"]);
     expect(toks("x /* a\nb */ if")).toEqual(["com:/* a\nb */", "kw:if"]);
-    expect(toks("/* jamais fermé\nif")).toEqual(["com:/* jamais fermé\nif"]);
+    // Non fermé : s'arrête en fin de ligne.
+    expect(toks("/* jamais fermé\nif")).toEqual(["com:/* jamais fermé", "kw:if"]);
+  });
+  it("// après : (URL) n'est pas un commentaire", () => {
+    expect(only("curl https://exemple.fr/a // vrai", "com")).toEqual(["// vrai"]);
+    expect(only('url = "http://x"\nfile:///c/d', "com")).toEqual([]);
+  });
+  it("/* dans un chemin ou un motif : pas un commentaire", () => {
+    expect(only("cp src/**/*.ts dist/\nls **/*.md\nrm a/*.o", "com")).toEqual([]);
+    expect(only("x = 1; /* a */ f(/* b */)", "com")).toEqual(["/* a */", "/* b */"]);
   });
   it("# : commentaire en début de ligne ou après une espace, suivi d'une espace", () => {
     expect(only("# commentaire\n  # indenté\nx = 1 # fin\n#\n", "com")).toEqual(["# commentaire", "# indenté", "# fin", "#"]);
     expect(only("#include <x>\ncolor: #fff;\na#b\nx = 1 #pas", "com")).toEqual([]);
   });
-  it("-- suivi d'une espace (SQL), en début de ligne ou après une espace", () => {
-    expect(only("SELECT 1 -- note\n-- ligne\nx-- y\nls --help", "com")).toEqual(["-- note", "-- ligne"]);
+  it("-- suivi d'une espace (SQL), en début de ligne seulement", () => {
+    expect(only("-- ligne\n  -- indenté\nSELECT 1 -- note\ngit checkout -- f\nx-- y\nls --help", "com")).toEqual(["-- ligne", "-- indenté"]);
   });
-  it("code en ligne : ni # ni -- ; /* */ borné à la ligne", () => {
+  it("code en ligne : ni #, ni --, ni /*", () => {
     expect(only("# titre", "com", true)).toEqual([]);
     expect(only("x -- y", "com", true)).toEqual([]);
+    expect(only("src/**/*.ts /* c */", "com", true)).toEqual([]);
     expect(only("a // b", "com", true)).toEqual(["// b"]);
   });
   it("pas de commentaire dans une chaîne", () => {
@@ -58,8 +68,12 @@ describe("genericLex : mots-clés", () => {
     expect(only("if iffy elif notify return returned", "kw")).toEqual(["if", "elif", "return"]);
     expect(only("my_if if_x $if", "kw")).toEqual([]);
   });
-  it("casse : True/None tels quels, SQL en majuscules, pas de casse mixte", () => {
+  it("casse : True/None tels quels, SQL en majuscules seulement (courte liste)", () => {
     expect(only("True None SELECT x FROM t WHERE y Select", "kw")).toEqual(["True", "None", "SELECT", "FROM", "WHERE"]);
+    expect(only("IF RETURN CLASS TODO", "kw")).toEqual([]);
+  });
+  it("mots courants en prose ou dans un journal : pas des mots-clés", () => {
+    expect(only("type in is as with end from default where select then do match package using case string and or not", "kw")).toEqual([]);
   });
   it("exemple mixte", () => {
     expect(toks('def f(x):\n    return "ok" if x > 0x10 else None  # fin')).toEqual([

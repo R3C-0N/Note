@@ -282,11 +282,21 @@ const mdHighlight = HighlightStyle.define([
 ], { scope: markdownLanguage });
 
 /**
- * Caractères invisibles rendus visibles (D10) : ceux de CodeMirror par
- * défaut, plus tous les contrôles bidirectionnels (U+202A–U+202E,
- * U+2066–U+2069), dont une partie seulement est dans la liste par défaut.
+ * Caractères invisibles refusés à l'exécution par Rust (`run.rs`,
+ * `is_refused_invisible`) : contrôles bidirectionnels (U+202A–U+202E,
+ * U+2066–U+2069), marques de direction (U+200E, U+200F, U+061C), espace
+ * sans largeur (U+200B), gluon de mots (U+2060), U+FEFF. Rendus visibles
+ * (D10), parité testée (code-highlight.test.ts).
  */
+export const REFUSED_INVISIBLES = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b\u2060\ufeff]/;
+/** Contrôles bidirectionnels seuls (sous-ensemble). */
 export const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/;
+/**
+ * Liste complète passée à `highlightSpecialChars` : celle de CodeMirror par
+ * défaut SANS le tiret conditionnel U+00AD (admis, comme U+200C et U+200D,
+ * qui ne sont pas dans la liste), plus les caractères refusés ci-dessus.
+ */
+const SPECIAL_CHARS = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffc]/gu; // drapeau g exigé par CodeMirror (MatchDecorator)
 
 const FORMATS: InlineFormat[] = ["bold", "italic", "strike", "highlight", "code", "wikilink", "underline"];
 
@@ -333,7 +343,7 @@ export class MarkdownEditor {
       markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight], codeLanguages }),
       syntaxHighlighting(mdHighlight),
       codeHighlight,
-      highlightSpecialChars({ addSpecialChars: BIDI_CONTROLS }),
+      highlightSpecialChars({ specialChars: SPECIAL_CHARS }),
       EditorView.lineWrapping,
       placeholder("Commencez à écrire…"),
       commentField,

@@ -6,15 +6,23 @@
 //   chiffre (`l'objet`, `don't`) n'ouvre pas de chaîne.
 // - Nombres : 0x…, décimaux, exposants, séparateur `_`, jamais dans un
 //   identifiant (`a1`, `1abc` non).
-// - Commentaires : `//…`, `/* … */` (sur plusieurs lignes dans un bloc),
-//   `#…` seulement s'il est suivi d'une espace ou de la fin de ligne ET en
-//   début de ligne (après espaces) ou précédé d'une espace (`#include`,
-//   `#fff`, `a#b` ne le sont pas), `-- ` (SQL, Lua) en début de ligne ou
-//   précédé d'une espace (`x-- ` n'en est pas un).
-// - Mots-clés : liste fermée, mot entier ; un mot TOUT en majuscules vaut
-//   sa forme en minuscules (SQL : `SELECT`, `WHERE`).
-// - `inline` (code en ligne) : une seule ligne, pas de commentaire `#` ni
-//   `--` (`# titre`, `-- option` y sont plus souvent du texte).
+// - Commentaires :
+//   - `//…`, sauf après `:` (`https://…`, `curl http://x`) ;
+//   - `/* … */` sur plusieurs lignes dans un bloc, seulement après une
+//     espace, un début de ligne ou une ponctuation ouvrante (pas dans un
+//     chemin ou un motif : `src/**/*.ts`, `**/*.md`) ; non fermé, il
+//     s'arrête en fin de ligne ;
+//   - `#…` seulement s'il est suivi d'une espace ou de la fin de ligne ET
+//     en début de ligne (après espaces) ou précédé d'une espace
+//     (`#include`, `#fff`, `a#b` ne le sont pas) ;
+//   - `-- ` (SQL, Lua) seulement en début de ligne (après espaces) :
+//     `git checkout -- f`, `x-- ` n'en sont pas.
+// - Mots-clés : liste fermée de mots propres au code (les mots courants en
+//   prose ou dans un journal — type, in, is, as, with, end, from, where… —
+//   en sont exclus), mot entier ; en majuscules, seulement une courte liste
+//   SQL (`SELECT`, `FROM`, `WHERE`…).
+// - `inline` (code en ligne) : une seule ligne, ni `#` ni `--` ni `/*`
+//   (`# titre`, `-- option`, `src/**/*.ts` y sont plus souvent du texte).
 export type GenericTok = "kw" | "str" | "num" | "com";
 export interface GenericToken {
   from: number;
@@ -23,13 +31,18 @@ export interface GenericToken {
 }
 
 export const GENERIC_KEYWORDS: ReadonlySet<string> = new Set([
-  "if", "else", "elif", "for", "foreach", "while", "do", "return", "function", "func", "fn", "def",
-  "class", "struct", "enum", "interface", "import", "from", "export", "const", "let", "var", "new",
-  "this", "self", "true", "false", "null", "nil", "None", "True", "False", "and", "or", "not", "in",
-  "is", "try", "catch", "except", "finally", "throw", "raise", "async", "await", "yield", "switch",
-  "case", "break", "continue", "default", "public", "private", "protected", "static", "void", "int",
-  "string", "bool", "echo", "then", "fi", "done", "select", "where", "lambda", "with", "as", "using",
-  "package", "type", "match", "end", "undefined",
+  "if", "else", "elif", "for", "foreach", "while", "return", "function", "func", "fn", "def",
+  "class", "struct", "enum", "interface", "import", "export", "const", "let", "var", "new",
+  "this", "self", "true", "false", "null", "nil", "None", "True", "False", "try", "catch", "except",
+  "finally", "throw", "raise", "async", "await", "yield", "switch", "break", "continue", "public",
+  "private", "protected", "static", "void", "int", "bool", "echo", "fi", "done", "lambda", "undefined",
+]);
+
+/** Mots-clés SQL reconnus en MAJUSCULES seulement. */
+export const SQL_UPPER_KEYWORDS: ReadonlySet<string> = new Set([
+  "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "JOIN", "LEFT",
+  "INNER", "ON", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "AND", "OR", "NOT", "NULL", "AS", "IN",
+  "IS", "CREATE", "TABLE", "DROP", "ALTER", "DISTINCT", "UNION",
 ]);
 
 const isIdent = (c: string) => /[\p{L}\p{N}_$]/u.test(c);
@@ -60,16 +73,15 @@ export function genericLex(text: string, opts: { inline?: boolean } = {}): Gener
     const next = text[i + 1] ?? "";
     const afterSpace = prev === "\n" || isSpace(prev);
     // Commentaires.
-    if (c === "/" && next === "/") {
+    if (c === "/" && next === "/" && prev !== ":" && prev !== "/") {
       const e = lineEnd(i);
       out.push({ from: i, to: e, kind: "com" });
       i = e;
       continue;
     }
-    if (c === "/" && next === "*") {
+    if (!inline && c === "/" && next === "*" && (afterSpace || "([{,;=".includes(prev))) {
       const close = text.indexOf("*/", i + 2);
-      let e = close < 0 ? n : close + 2;
-      if (inline) e = Math.min(e, lineEnd(i));
+      const e = close < 0 ? lineEnd(i) : close + 2;
       out.push({ from: i, to: e, kind: "com" });
       i = e;
       lineStart = false;
@@ -81,7 +93,7 @@ export function genericLex(text: string, opts: { inline?: boolean } = {}): Gener
       i = e;
       continue;
     }
-    if (!inline && c === "-" && next === "-" && (lineStart || afterSpace) && isSpace(text[i + 2] ?? "")) {
+    if (!inline && c === "-" && next === "-" && lineStart && isSpace(text[i + 2] ?? "")) {
       const e = lineEnd(i);
       out.push({ from: i, to: e, kind: "com" });
       i = e;
@@ -112,7 +124,7 @@ export function genericLex(text: string, opts: { inline?: boolean } = {}): Gener
       let j = i + 1;
       while (j < n && isIdent(text[j])) j++;
       const word = text.slice(i, j);
-      if (GENERIC_KEYWORDS.has(word) || (word.length > 1 && word === word.toUpperCase() && /^[A-Z]+$/.test(word) && GENERIC_KEYWORDS.has(word.toLowerCase()))) {
+      if (GENERIC_KEYWORDS.has(word) || SQL_UPPER_KEYWORDS.has(word)) {
         out.push({ from: i, to: j, kind: "kw" });
       }
       i = j;
