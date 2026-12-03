@@ -25,8 +25,9 @@
 //      après un lancement (anti double-clic, par éditeur) ; réactivé à
 //      l'échéance par un minuteur.
 // - Clavier : on atteint la barre par Échap puis Tab depuis l'éditeur ;
-//   ←/→, Début/Fin d'un bouton à l'autre (un seul dans l'ordre de
-//   tabulation), Entrée / Espace agissent, Échap rend le focus au texte.
+//   ↑/↓ sur le bouton de langage ouvrent le panneau ; ←/→, Début/Fin
+//   d'un bouton à l'autre (un seul dans l'ordre de tabulation), Entrée /
+//   Espace agissent, Échap rend le focus au texte.
 // - `mousedown` bloqué sur la barre (sauf dans le champ de filtre) : focus et
 //   sélection de l'éditeur restent en place.
 // - Les rappels de l'hôte (options de l'éditeur) sont lus au moment de
@@ -66,8 +67,13 @@ const GAP = 6;
 /** Bloc ``` qui contient toute la sélection principale, ou `null`. */
 export function codeTarget(state: EditorState): CodeFence | null {
   const { from, to, head } = state.selection.main;
-  const f = fenceAt(state, head);
-  return f && from >= f.from && to <= f.to ? f : null;
+  // Curseur dans l'indentation (ou le préfixe `>`) d'une ligne : le bloc est
+  // cherché au premier caractère utile, et la barre reste si la sélection
+  // commence dans la ligne d'ouverture (bloc dans une liste, une citation).
+  const line = state.doc.lineAt(head);
+  const lead = /^[ \t>]*/.exec(line.text)![0].length;
+  const f = fenceAt(state, Math.max(head, line.from + lead));
+  return f && from >= f.openLine.from && to <= f.to ? f : null;
 }
 
 // ------------------------------------------------------------- sélecteur
@@ -270,6 +276,7 @@ function createToolbar(view: EditorView): TooltipView {
   });
   input.addEventListener("keydown", (e) => {
     e.stopPropagation(); // pas la navigation de la barre
+    if (e.isComposing || e.keyCode === 229) return; // composition IME : Entrée valide le mot, pas un langage
     if (e.key === "ArrowDown") setActive(active + 1);
     else if (e.key === "ArrowUp") setActive(active - 1);
     else if (e.key === "Home" && e.ctrlKey) setActive(0);
@@ -280,13 +287,24 @@ function createToolbar(view: EditorView): TooltipView {
     else return;
     e.preventDefault();
   });
+  // Focus parti hors de la barre : panneau fermé. Sans destination
+  // (`relatedTarget` nul : fenêtre quittée par Alt+Tab, clic sur une zone non
+  // focalisable), décidé au tour suivant : si le focus est resté dans la
+  // barre (fenêtre seulement mise en arrière-plan), le panneau reste ouvert.
+  let blurTimer: ReturnType<typeof setTimeout> | undefined;
   dom.addEventListener("focusout", (e) => {
     const to = e.relatedTarget as Node | null;
-    if (isOpen() && (!to || !dom.contains(to))) closePicker();
+    if (!isOpen() || (to && dom.contains(to))) return;
+    if (to) return closePicker();
+    clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => {
+      if (isOpen() && !dom.contains(dom.ownerDocument.activeElement)) closePicker();
+    }, 0);
   });
 
   // --- copier
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  let destroyed = false;
   const showCopied = (on: boolean) => {
     copyIcon.style.display = on ? "none" : "";
     checkIcon.style.display = on ? "" : "none";
@@ -313,6 +331,7 @@ function createToolbar(view: EditorView): TooltipView {
     }
     p.then(
       () => {
+        if (destroyed) return; // barre détruite pendant l'écriture : rien à montrer
         clearTimeout(copiedTimer);
         showCopied(true);
         copiedTimer = setTimeout(() => showCopied(false), COPIED_MS);
@@ -369,6 +388,11 @@ function createToolbar(view: EditorView): TooltipView {
     if (focus) b.focus();
   };
   dom.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && e.target === langBtn && !langBtn.disabled) {
+      e.preventDefault();
+      if (!isOpen()) openPicker();
+      return;
+    }
     const l = usable();
     const i = l.indexOf(document.activeElement as HTMLButtonElement);
     let next: HTMLButtonElement | undefined;
@@ -428,8 +452,10 @@ function createToolbar(view: EditorView): TooltipView {
       }
     },
     destroy() {
+      destroyed = true;
       clearTimeout(copiedTimer);
       clearTimeout(runTimer);
+      clearTimeout(blurTimer);
     },
   };
 }

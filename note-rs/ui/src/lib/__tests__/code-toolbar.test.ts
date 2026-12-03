@@ -13,7 +13,7 @@ vi.mock("../markdown/mermaid/render", async (orig) => {
   return { ...real, renderMermaid: vi.fn(async () => ({ ok: true, svg: "<svg></svg>" }) as const) };
 });
 
-import { COPIED_MS, filterLanguages } from "../markdown/code/toolbar";
+import { COPIED_MS, codeTarget, filterLanguages } from "../markdown/code/toolbar";
 import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
 
 const RangeProto = Range.prototype as Partial<Range>;
@@ -211,5 +211,109 @@ describe("copier", () => {
     expect(first).not.toHaveBeenCalled();
     expect(later).toHaveBeenCalledWith("Copie impossible");
     expect(bar(ed)!.querySelector("[aria-live=polite]")!.textContent).toBe("");
+  });
+});
+
+describe("relecture de la barre : clavier, focus, cycle de vie", () => {
+  const picker = (ed: MarkdownEditor) => bar(ed)!.querySelector<HTMLElement>(".cm-code-picker")!;
+
+  it("↓ ou ↑ sur le bouton de langage ouvrent le panneau", async () => {
+    const ed = make(DOC);
+    await into(ed, "print");
+    for (const k of ["ArrowDown", "ArrowUp"]) {
+      btn(ed, "lang").focus();
+      key(btn(ed, "lang"), k);
+      expect(picker(ed).hidden, k).toBe(false);
+      expect(document.activeElement).toBe(input(ed));
+      key(input(ed), "Escape");
+      expect(picker(ed).hidden).toBe(true);
+    }
+  });
+
+  it("fenêtre quittée (Alt+Tab, focusout sans destination) : le panneau reste ouvert", async () => {
+    const ed = make(DOC);
+    await into(ed, "print");
+    press(btn(ed, "lang"));
+    input(ed).dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+    await flush();
+    expect(picker(ed).hidden).toBe(false);
+    expect(document.activeElement).toBe(input(ed));
+  });
+
+  it("clic hors de la barre, panneau ouvert : panneau fermé, rien d'écrit", async () => {
+    const ed = make(DOC);
+    await into(ed, "print");
+    press(btn(ed, "lang"));
+    expect(picker(ed).hidden).toBe(false);
+    ed.view.focus(); // clic dans le texte
+    await flush();
+    expect(picker(ed).hidden).toBe(true);
+    expect(ed.lfText).toBe(DOC);
+  });
+
+  it("Entrée pendant une composition IME : ignorée", async () => {
+    const ed = make(DOC);
+    await into(ed, "print");
+    press(btn(ed, "lang"));
+    input(ed).value = "ba";
+    input(ed).dispatchEvent(new Event("input"));
+    input(ed).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
+    expect(ed.lfText).toBe(DOC);
+    expect(picker(ed).hidden).toBe(false);
+    key(input(ed), "Enter");
+    expect(ed.lfText).toBe(DOC.replace("```py", "```bash"));
+  });
+
+  it("Échap depuis un bouton rend le focus à l'éditeur", async () => {
+    const ed = make(DOC);
+    await into(ed, "print");
+    btn(ed, "copy").focus();
+    key(btn(ed, "copy"), "Escape");
+    expect(ed.view.hasFocus).toBe(true);
+    expect(bar(ed)!.contains(document.activeElement)).toBe(false);
+  });
+
+  it("éditeur détruit pendant la copie : ni erreur ni coche", async () => {
+    let done!: () => void;
+    writeText.mockImplementationOnce(() => new Promise<void>((r) => (done = r)));
+    const ed = make(DOC);
+    await into(ed, "print");
+    const live = bar(ed)!.querySelector("[aria-live=polite]")!;
+    const copy = btn(ed, "copy");
+    press(copy);
+    editors.splice(editors.indexOf(ed), 1);
+    ed.destroy();
+    done();
+    await flush();
+    expect(live.textContent).toBe("");
+    expect(copy.classList.contains("cm-code-toolbar-done")).toBe(false);
+  });
+
+  it("autre bloc choisi, panneau ouvert : panneau fermé, rien d'écrit", async () => {
+    const doc = "```py\nun\n```\n\n```sh\ndeux\n```\n";
+    const ed = make(doc);
+    await into(ed, "un");
+    press(btn(ed, "lang"));
+    expect(picker(ed).hidden).toBe(false);
+    ed.view.dispatch({ selection: { anchor: ed.lfText.indexOf("deux") }, userEvent: "select" });
+    await flush();
+    expect(picker(ed).hidden).toBe(true);
+    expect(btn(ed, "lang").textContent).toBe("Bash");
+    expect(ed.lfText).toBe(doc);
+  });
+
+  it("curseur dans l'indentation de la ligne d'ouverture (bloc de liste) : barre gardée", async () => {
+    const doc = "- élément\n\n  ```sh\n  echo 1\n  ```\n";
+    const ed = make(doc);
+    ed.view.focus();
+    const open = ed.lfText.indexOf("  ```sh");
+    ed.view.dispatch({ selection: { anchor: open + 1 }, userEvent: "select" });
+    await flush();
+    expect(codeTarget(ed.view.state)?.lang?.id).toBe("bash");
+    expect(bar(ed)).not.toBeNull();
+    // Ligne hors bloc : rien.
+    ed.view.dispatch({ selection: { anchor: 1 }, userEvent: "select" });
+    await flush();
+    expect(codeTarget(ed.view.state)).toBeNull();
   });
 });

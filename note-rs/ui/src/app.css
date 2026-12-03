@@ -744,6 +744,13 @@ html[data-motion="off"] *::after {
 .cm-code-toolbar-btn:focus-visible {
   background: var(--pill-hover);
 }
+/* Anneau de focus (effacé par `all: unset`) : texte de la pilule sur fond
+   de pilule, contraste élevé dans les deux thèmes ; dessiné à l'intérieur
+   pour ne pas déborder de la pilule. Vaut aussi pour Exécuter grisé. */
+.cm-code-toolbar-btn:focus-visible {
+  outline: 2px solid var(--pill-text);
+  outline-offset: -2px;
+}
 .cm-code-toolbar-btn:disabled {
   opacity: 0.4;
   cursor: default;
