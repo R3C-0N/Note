@@ -409,6 +409,13 @@ export class MarkdownEditor {
   private modeExt(mode: EditorMode): Extension {
     return mode === "rich"
       ? [
+          // Coloration légère des blocs sans langage et du code en ligne
+          // (code/genericHighlight.ts). AVANT richPreview : une source de
+          // décorations de plus haute priorité est dessinée À L'INTÉRIEUR des
+          // marques des sources suivantes ; la marque `cm-md-code` (fond,
+          // padding, arrondi) englobe ainsi les jetons au lieu d'être coupée
+          // en morceaux espacés.
+          genericHighlightPlugin,
           richPreview,
           // Avant richEditing : son Entrée (fermer un ```mermaid) passe d'abord.
           mermaidRich(),
@@ -416,8 +423,6 @@ export class MarkdownEditor {
           tableRich(),
           richEditing(),
           richTheme,
-          // Coloration légère des blocs sans langage et du code en ligne (code/genericHighlight.ts).
-          genericHighlightPlugin,
           // Barre du bloc ``` actif : langage, copier, exécuter (code/toolbar.ts).
           codeToolbar(() => this.opts),
           linkBubble,

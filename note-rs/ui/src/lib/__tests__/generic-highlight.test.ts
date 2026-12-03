@@ -66,6 +66,17 @@ describe("coloration générique", () => {
     expect(tokens(ed)).toEqual({ kw: ["if", "return"], str: ['"a"'], num: ["0x10"], com: [] });
   });
 
+  it("code en ligne : un seul élément porte le style du code en ligne, jetons à l'intérieur (fond et arrondi continus)", () => {
+    const ed = make("Voir `let n = 42;` ici, puis `x` seul.\n");
+    const codes = [...ed.view.contentDOM.querySelectorAll(".cm-md-code")];
+    expect(codes.map((e) => e.textContent)).toEqual(["let n = 42;", "x"]);
+    expect(tokens(ed)).toEqual({ kw: ["let"], str: [], num: ["42"], com: [] });
+    for (const g of ed.view.contentDOM.querySelectorAll('[class*="cm-gtok-"]')) {
+      expect(g.closest(".cm-md-code")).toBe(codes[0]);
+      expect(g.querySelector(".cm-md-code")).toBeNull();
+    }
+  });
+
   it("absente : bloc avec langage (connu ou non), bloc Mermaid, cellule de tableau", () => {
     const ed = make(
       '```js\nif (x) return "a"; // c\n```\n\n```foo\nif x return 1\n```\n\n```mermaid\ngraph TD; A-->B\n```\n\n| a | b |\n|---|---|\n| `if x` | "s" 1 |\n',
