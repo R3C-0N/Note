@@ -13,7 +13,7 @@
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{run, spawn};
@@ -165,13 +165,45 @@ pub fn file_stamp(p: &Path) -> Option<FileStamp> {
 
 /// Cache de la détection : la version n'est relue que si le fichier change
 /// (chemin, taille ou date de modification : mise à jour du CLI en place).
-/// Un CLI absent n'est pas mis en cache (l'utilisateur peut l'installer).
+///
+/// - Le verrou n'est **jamais** tenu pendant la sonde `--version` (jusqu'à
+///   5 s) : une seule sonde à la fois ; les appels concurrents attendent son
+///   résultat sur une variable de condition, au plus [`PROBE_WAIT`], puis
+///   repartent avec « version inconnue » (détection en cours), sans bloquer.
+/// - Ne sont mis en cache que les succès : un CLI absent (l'utilisateur peut
+///   l'installer) ou une sonde en échec / hors délai (relancée au prochain
+///   appel) ne le sont pas.
 #[derive(Debug, Default)]
 pub struct CliCache {
-    info: Mutex<Option<(CliInfo, Option<FileStamp>)>>,
+    state: Mutex<CacheState>,
+    done: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    info: Option<(CliInfo, Option<FileStamp>)>,
+    probing: bool,
+}
+
+/// Attente maximale d'un appel pendant la sonde d'un autre.
+pub const PROBE_WAIT: Duration = Duration::from_secs(6);
+
+/// Remet `probing` à faux et réveille les appels en attente, même si la sonde
+/// panique.
+struct ProbeGuard<'a>(&'a CliCache);
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().probing = false;
+        self.0.done.notify_all();
+    }
 }
 
 impl CliCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Détecte (ou reprend du cache) le CLI.
     pub fn detect(&self) -> Result<CliInfo, Vec<String>> {
         self.detect_with(locate_claude, |p| read_version(p, VERSION_TIMEOUT))
@@ -183,27 +215,65 @@ impl CliCache {
         locate: impl FnOnce() -> Result<PathBuf, Vec<String>>,
         version: impl FnOnce(&Path) -> Option<String>,
     ) -> Result<CliInfo, Vec<String>> {
+        self.detect_waiting(locate, version, PROBE_WAIT)
+    }
+
+    fn detect_waiting(
+        &self,
+        locate: impl FnOnce() -> Result<PathBuf, Vec<String>>,
+        version: impl FnOnce(&Path) -> Option<String>,
+        wait: Duration,
+    ) -> Result<CliInfo, Vec<String>> {
         let path = match locate() {
             Ok(p) => p,
             Err(tried) => {
-                *self.info.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.lock().info = None;
                 return Err(tried);
             }
         };
         let stamp = file_stamp(&path);
-        let mut guard = self.info.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((info, _)) = guard.as_ref().filter(|(i, s)| i.path == path && *s == stamp) {
-            return Ok(info.clone());
+        let cached = |st: &CacheState| {
+            st.info.as_ref().filter(|(i, s)| i.path == path && *s == stamp).map(|(i, _)| i.clone())
+        };
+        let unknown = || CliInfo { path: path.clone(), version: None, version_ok: false };
+
+        let mut st = self.lock();
+        if let Some(info) = cached(&st) {
+            return Ok(info);
         }
+        if st.probing {
+            // Une autre sonde est en cours : attendre son résultat, borné.
+            let until = Instant::now() + wait;
+            while st.probing {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(unknown());
+                }
+                st = self.done.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            if let Some(info) = cached(&st) {
+                return Ok(info);
+            }
+            // Sonde de l'autre appel en échec : pas de nouvelle sonde tout de
+            // suite (le prochain appel réessaiera).
+            return Ok(unknown());
+        }
+        st.probing = true;
+        drop(st);
+
+        let guard = ProbeGuard(self);
         let v = version(&path);
-        let info = CliInfo { version_ok: v.as_deref() == Some(EXPECTED_CLAUDE_VERSION), version: v, path };
-        *guard = Some((info.clone(), stamp));
+        let info = CliInfo { version_ok: v.as_deref() == Some(EXPECTED_CLAUDE_VERSION), version: v, path: path.clone() };
+        if info.version.is_some() {
+            self.lock().info = Some((info.clone(), stamp));
+        }
+        drop(guard);
         Ok(info)
     }
 
     /// Oublie la détection (bouton « Réessayer »).
     pub fn clear(&self) {
-        *self.info.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.lock().info = None;
     }
 }
 
@@ -266,6 +336,72 @@ mod tests {
         let tried = locate_with(&unc).unwrap_err();
         // Profil UNC non essayé ; surcharge UNC refusée ; PATH sans dossier utilisable.
         assert_eq!(tried, vec![r"NOTEAPP_CLAUDE_PATH=\\srv\bin\claude.exe".to_string(), "PATH (claude.exe)".to_string()]);
+    }
+
+    #[test]
+    fn failed_or_timed_out_probe_is_not_cached() {
+        let c = CliCache::default();
+        let p = || Ok(PathBuf::from("C:\\a\\claude.exe"));
+        assert_eq!(c.detect_with(p, |_| None).unwrap().version, None);
+        // Le prochain appel sonde de nouveau (et réussit).
+        let ok = c.detect_with(p, |_| Some(EXPECTED_CLAUDE_VERSION.into())).unwrap();
+        assert!(ok.version_ok);
+        assert!(c.detect_with(p, |_| panic!("succès en cache")).unwrap().version_ok);
+    }
+
+    #[test]
+    fn probe_runs_without_the_lock_and_only_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let c = Arc::new(CliCache::default());
+        let probes = Arc::new(AtomicUsize::new(0));
+        let p = || Ok(PathBuf::from("C:\\a\\claude.exe"));
+        let slow = {
+            let probes = probes.clone();
+            move |_: &Path| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(600));
+                Some(EXPECTED_CLAUDE_VERSION.to_string())
+            }
+        };
+        let first = {
+            let c = c.clone();
+            std::thread::spawn(move || c.detect_with(p, slow).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        // Pendant la sonde : le verrou est libre.
+        let t = Instant::now();
+        let _ = c.lock().info.is_some();
+        assert!(t.elapsed() < Duration::from_millis(100), "verrou tenu pendant la sonde");
+        // Appels concurrents : pas de seconde sonde ; ils lisent le résultat.
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let c = c.clone();
+                std::thread::spawn(move || c.detect_with(p, |_| panic!("seconde sonde")).unwrap())
+            })
+            .collect();
+        for w in waiters {
+            assert!(w.join().unwrap().version_ok);
+        }
+        assert!(first.join().unwrap().version_ok);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        // Attente bornée : « version inconnue » sans bloquer au-delà.
+        let c2 = Arc::new(CliCache::default());
+        let long = {
+            let c2 = c2.clone();
+            std::thread::spawn(move || {
+                c2.detect_with(p, |_| {
+                    std::thread::sleep(Duration::from_millis(800));
+                    Some("2.1.339".into())
+                })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        let early = c2.detect_waiting(p, |_| panic!("seconde sonde"), Duration::from_millis(100)).unwrap();
+        assert_eq!(early.version, None);
+        assert!(t.elapsed() < Duration::from_millis(500));
+        assert!(long.join().unwrap().unwrap().version_ok);
     }
 
     #[test]
