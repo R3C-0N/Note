@@ -95,10 +95,13 @@
     width = AI_PANEL_W,
     onOpenPage,
     modalOpen = () => false,
+    pageTitle = () => undefined,
   }: {
     width?: number;
     /** Clic sur une source : ouvrir la page. */
     onOpenPage: (pageId: string) => void;
+    /** Titre d'une page (cible d'insertion nommée). */
+    pageTitle?: (pageId: string) => string | undefined;
     /** Un dialogue de l'app est ouvert : Échap lui revient. */
     modalOpen?: () => boolean;
   } = $props();
@@ -268,7 +271,7 @@
     {/if}
 
     {#each messages as m (m.id)}
-      <AiMessage message={m} {onOpenPage} onInsert={insert} />
+      <AiMessage message={m} {onOpenPage} onInsert={insert} insertTarget={() => ai.activeEditor()?.pageId ?? null} {pageTitle} />
     {/each}
 
     {#if localError}

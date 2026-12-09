@@ -99,9 +99,14 @@ function editor(readOnly = false) {
   return inserted;
 }
 
+const TITLES: Record<string, string> = { [PAGE]: "Ma note", [OTHER]: "Autre note" };
+
 function panel(modal = { open: false }) {
   const opened: string[] = [];
-  const cmp = mount(AiPanel, { target: document.body, props: { onOpenPage: (id: string) => opened.push(id), modalOpen: () => modal.open } });
+  const cmp = mount(AiPanel, {
+    target: document.body,
+    props: { onOpenPage: (id: string) => opened.push(id), modalOpen: () => modal.open, pageTitle: (id: string) => TITLES[id] },
+  });
   cleanup.push(() => unmount(cmp));
   flushSync();
   return { opened };
@@ -346,6 +351,32 @@ describe("insertion et copie", () => {
     expect(document.body.textContent).toContain("Inséré dans la note.");
   });
 
+  it("éditeur actif sur une autre page que la question ⇒ cible nommée, confirmation demandée", async () => {
+    const inserted = editor();
+    panel();
+    type("Q");
+    click(byTest("ai-send"));
+    await tick();
+    emit(lastRequestId(), { type: "delta", text: "R" });
+    emit(lastRequestId(), { type: "done" });
+    // L'utilisateur passe dans une autre note (même espace) avant d'insérer.
+    const other: string[] = [];
+    cleanup.push(
+      ai.registerEditor("g2", OTHER, { getText: () => "", insertAtCursor: (t: string) => (other.push(t), true) }, W),
+    );
+    click(byTest("ai-insert"));
+    expect(other).toEqual([]);
+    expect(byTest("ai-insert-confirm")?.textContent).toContain("« Autre note »");
+    click(byTest("ai-insert-cancel"));
+    expect(byTest("ai-insert-confirm")).toBeNull();
+    expect(other).toEqual([]);
+    click(byTest("ai-insert"));
+    expect(byTest("ai-insert-ok")?.textContent).toBe("Insérer dans « Autre note »");
+    click(byTest("ai-insert-ok"));
+    expect(other).toEqual(["R"]);
+    expect(inserted).toEqual([]);
+  });
+
   it("après insertion, le focus revient au dernier éditeur actif", async () => {
     const inserted = editor();
     // Éditeur (hors panneau) qui a eu le focus avant le panneau.
@@ -505,7 +536,9 @@ describe("consentement de première utilisation", () => {
     const dlg = mount(AiConsent, { target: document.body });
     cleanup.push(() => unmount(dlg));
     flushSync();
-    expect(byTest("ai-consent")?.textContent).toContain("Anthropic");
+    const txt = byTest("ai-consent")!.textContent!;
+    for (const part of ["Anthropic", "question", "titre de la note", "sélection avec le texte autour", "échanges précédents", "Tout l'espace", "notes trouvées"]) expect(txt).toContain(part);
+    expect(txt).not.toContain("Rien d'autre");
     expect(ipc.starts).toHaveLength(0);
     click(byTest("ai-consent-accept"));
     await tick();

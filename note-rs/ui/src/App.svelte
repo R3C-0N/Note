@@ -275,7 +275,7 @@
       {/each}
     </div>
     {#if aiOpen}
-      <AiPanel width={aiWidth} onOpenPage={(id) => app.openPage(id)} {modalOpen} />
+      <AiPanel width={aiWidth} onOpenPage={(id) => app.openPage(id)} {modalOpen} pageTitle={(id) => app.shownMeta(id)?.title} />
     {/if}
     <!-- Boutons de fenêtre : coin haut-droit de la fenêtre, hors de la rangée de zones
          qui défile (toujours visibles) ; la barre d'onglets de droite leur garde la place. -->

@@ -45,10 +45,11 @@
       <p>L'assistant passe par Claude Code et votre abonnement Claude. Pour répondre, il envoie à <b>Anthropic</b> :</p>
       <ul>
         <li>votre question ou la consigne choisie ;</li>
-        <li>le texte de la note ouverte (ou de la sélection) ;</li>
-        <li>avec « Tout l'espace », des extraits d'autres notes de l'espace.</li>
+        <li>le titre de la note et son texte, ou la sélection avec le texte autour ;</li>
+        <li>les échanges précédents de la conversation ;</li>
+        <li>avec « Tout l'espace », le contenu des notes trouvées dans l'espace.</li>
       </ul>
-      <p>Rien d'autre n'est envoyé, et les conversations ne sont pas enregistrées sur le disque.</p>
+      <p>Les conversations ne sont pas enregistrées sur le disque.</p>
     </div>
     <div class="actions">
       <button type="button" class="u btn" onclick={() => ai.declineConsent()} data-testid="ai-consent-decline">Annuler</button>

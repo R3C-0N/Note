@@ -14,11 +14,17 @@
     message,
     onOpenPage,
     onInsert,
+    insertTarget = () => null,
+    pageTitle = () => undefined,
   }: {
     message: AiChatMessage;
     onOpenPage: (pageId: string) => void;
     /** Insère le texte au curseur ; `false` si aucune note ne peut le recevoir. */
     onInsert: (text: string) => boolean;
+    /** Page de l'éditeur qui recevra l'insertion (dernier éditeur actif de l'espace courant), ou null. */
+    insertTarget?: () => string | null;
+    /** Titre d'une page (confirmation d'insertion). */
+    pageTitle?: (pageId: string) => string | undefined;
   } = $props();
 
   let body = $state<HTMLElement | null>(null);
@@ -70,7 +76,20 @@
     announce = message.state === "done" && el ? (el.textContent ?? "") : "";
   });
 
+  /** Insertion dans une autre note que celle de la question : cible nommée, confirmation demandée. */
+  let confirmTarget = $state<string | null>(null);
+
   function insert() {
+    const target = insertTarget();
+    if (target && message.pageId && target !== message.pageId) {
+      confirmTarget = pageTitle(target) ?? "une autre note";
+      return;
+    }
+    doInsert();
+  }
+
+  function doInsert() {
+    confirmTarget = null;
     const ok = onInsert(answerForInsert(message.text, message.sources));
     flash(ok ? { kind: "ok", text: "Inséré dans la note." } : { kind: "err", text: "Aucune note modifiable ouverte : placez le curseur dans une note." }, ok ? 2000 : 4000);
   }
@@ -117,6 +136,13 @@
       </div>
     {/if}
     <div class="sr" aria-live="polite" data-testid="ai-announce">{announce}</div>
+    {#if confirmTarget !== null}
+      <div class="confirm" role="group" aria-label="Confirmer l'insertion" data-testid="ai-insert-confirm">
+        <span>La réponse portait sur une autre note. Insérer dans « {confirmTarget} » ?</span>
+        <button type="button" class="u act strong" onclick={doInsert} data-testid="ai-insert-ok">Insérer dans « {confirmTarget} »</button>
+        <button type="button" class="u act" onclick={() => (confirmTarget = null)} data-testid="ai-insert-cancel">Annuler</button>
+      </div>
+    {/if}
     {#if feedback}
       <p class="fb" class:bad={feedback.kind === "err"} role="status">{feedback.text}</p>
     {/if}
@@ -286,6 +312,24 @@
     transition:
       background 0.12s,
       color 0.12s;
+  }
+  .confirm {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--soft);
+    font-size: 12.5px;
+    color: var(--body);
+  }
+  .confirm span {
+    flex: 1 1 100%;
+  }
+  .act.strong {
+    color: var(--text);
+    font-weight: 600;
   }
   .act:hover {
     background: var(--hover);
