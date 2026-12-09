@@ -13,8 +13,13 @@ const PAGE = "33333333-3333-4333-8333-333333333333";
 type Res<T> = { status: "ok"; data: T } | { status: "error"; error: { kind: string; message: string } };
 
 const ipc = vi.hoisted(() => ({
-  listener: null as null | ((e: { payload: unknown }) => void),
+  /** Écouteurs ACTIFS (un doublement se voit à la longueur). */
+  listeners: [] as ((e: { payload: unknown }) => void)[],
   listens: 0,
+  /** Nombre de prochains `listen` qui échouent. */
+  listenFail: 0,
+  /** `listen` suspendu jusqu'à l'appel de `release`. */
+  listenHold: null as null | { release: () => void },
   starts: [] as { W: string; request: Record<string, unknown> }[],
   cancels: [] as string[],
   startRes: null as null | Res<unknown>,
@@ -51,10 +56,23 @@ vi.mock("../api", async (importOriginal) => {
       aiStream: {
         listen: (cb: (e: { payload: unknown }) => void) => {
           ipc.listens++;
-          ipc.listener = cb;
-          return Promise.resolve(() => {
-            ipc.listener = null;
-          });
+          if (ipc.listenFail > 0) {
+            ipc.listenFail--;
+            return Promise.reject(new Error("listen KO"));
+          }
+          const attach = () => {
+            ipc.listeners.push(cb);
+            return () => {
+              ipc.listeners = ipc.listeners.filter((l) => l !== cb);
+            };
+          };
+          if (ipc.listenHold) {
+            const h = ipc.listenHold;
+            return new Promise((resolve) => {
+              h.release = () => resolve(attach());
+            });
+          }
+          return Promise.resolve(attach());
         },
       },
     },
@@ -70,7 +88,7 @@ function memoryConsent(v = true): ConsentStore & { v: boolean } {
 
 function emit(requestId: string, event: AiStreamEvent, workspaceId = W) {
   const p: AiStream = { workspaceId, requestId, event };
-  ipc.listener?.({ payload: p });
+  for (const l of ipc.listeners) l({ payload: p });
 }
 
 let frames: (() => void)[] = [];
@@ -88,8 +106,10 @@ function editor(text = "Texte de la note", cursor = 5) {
 }
 
 beforeEach(async () => {
-  ipc.listener = null;
+  ipc.listeners = [];
   ipc.listens = 0;
+  ipc.listenFail = 0;
+  ipc.listenHold = null;
   ipc.starts = [];
   ipc.cancels = [];
   ipc.startRes = null;
@@ -240,6 +260,7 @@ describe("filtrage des événements", () => {
     await svc.init();
     await svc.init();
     expect(ipc.listens).toBe(1);
+    expect(ipc.listeners).toHaveLength(1);
   });
 });
 
@@ -443,5 +464,117 @@ describe("éditeurs et insertion au curseur", () => {
     const ro = { ...editor().api, isReadOnly: () => true };
     svc.registerEditor("g1", PAGE, ro);
     expect(svc.insertAtCursor("X")).toBe(false);
+  });
+});
+
+describe("corrections de relecture", () => {
+  it("1. un rappel qui lève ne bloque ni sa demande ni les autres", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const boom = () => {
+      throw new Error("rappel");
+    };
+    const a = svc.run({ action: "rewrite", pageId: PAGE, noteText: "a", selection: "a" }, { onDelta: boom, onDone: boom, onPhase: boom });
+    const gotB: string[] = [];
+    const b = svc.run({ action: "rewrite", pageId: PAGE, noteText: "b", selection: "b" }, { onDelta: (_c, f) => gotB.push(f) });
+    await tick();
+    emit(a.requestId, { type: "delta", text: "A" });
+    emit(b.requestId, { type: "delta", text: "B" });
+    runFrames();
+    expect(gotB).toEqual(["B"]);
+    emit(a.requestId, { type: "done" });
+    expect(svc.inflightCount).toBe(1);
+    emit(b.requestId, { type: "done" });
+    expect(svc.inflightCount).toBe(0);
+    spy.mockRestore();
+  });
+
+  it("2. init rejoué après échec ; dispose pendant init : écouteur tardif retiré, jamais doublé", async () => {
+    ipc.listeners = [];
+    ipc.listenFail = 1;
+    const s = new AiService({ consent: memoryConsent() });
+    await expect(s.init()).rejects.toThrow("listen KO");
+    await s.init();
+    expect(ipc.listeners).toHaveLength(1);
+    s.dispose();
+    expect(ipc.listeners).toHaveLength(0);
+
+    ipc.listenHold = { release: () => {} };
+    const s2 = new AiService({ consent: memoryConsent() });
+    const p = s2.init();
+    s2.dispose();
+    const hold = ipc.listenHold;
+    ipc.listenHold = null;
+    const p2 = s2.init(); // nouvel init après dispose
+    hold.release();
+    await p;
+    await p2;
+    expect(ipc.listeners).toHaveLength(1);
+    s2.dispose();
+    expect(ipc.listeners).toHaveLength(0);
+  });
+
+  it("3. rateLimited ⇒ « limite atteinte » malgré une alerte non bloquante ; quota gardé à la bascule", async () => {
+    const r = svc.run({ action: "rewrite", pageId: PAGE, noteText: "a", selection: "a" });
+    await tick();
+    emit(r.requestId, { type: "quota", quota: { window: "fiveHour", utilization: 0.95, resetsAt: null, blocked: false } });
+    emit(r.requestId, { type: "error", error: { code: "rateLimited", message: "Limite." } });
+    expect(svc.quota?.blocked).toBe(true);
+    expect(svc.quotaMessage).toBe("Limite d'utilisation de votre abonnement Claude atteinte.");
+    svc.setWorkspace(W2);
+    expect(svc.quotaMessage).toBe("Limite d'utilisation de votre abonnement Claude atteinte.");
+  });
+
+  it("4. historique : 6 tours comme Rust ; un tour trop long est tronqué (fin gardée)", async () => {
+    svc.registerEditor("g1", PAGE, editor().api);
+    const answer = async (q: string, a: string) => {
+      svc.ask(q);
+      await tick();
+      const id = ipc.starts[ipc.starts.length - 1].request.requestId as string;
+      emit(id, { type: "delta", text: a });
+      emit(id, { type: "done" });
+    };
+    for (let k = 1; k <= 4; k++) await answer(`Q${k}`, `R${k}`);
+    expect(svc.history().map((t) => t.text)).toEqual(["Q2", "R2", "Q3", "R3", "Q4", "R4"]);
+    await answer("Q5", "x".repeat(15_995) + "FIN");
+    const h = svc.history();
+    expect(h.length).toBeGreaterThan(1);
+    expect(h[h.length - 1].text.endsWith("FIN")).toBe(true);
+    expect(h.reduce((n, t) => n + t.text.length, 0)).toBeLessThanOrEqual(16_000);
+    expect(h[h.length - 2]).toEqual({ role: "user", text: "Q5" });
+  });
+
+  it("5. annulée pendant init : ai_start jamais appelé", async () => {
+    ipc.listenHold = { release: () => {} };
+    const s = new AiService({ consent: memoryConsent() });
+    s.setWorkspace(W);
+    const r = s.run({ action: "rewrite", pageId: PAGE, noteText: "a", selection: "a" });
+    r.cancel();
+    ipc.listenHold.release();
+    await tick();
+    await tick();
+    expect(ipc.starts).toHaveLength(0);
+    s.dispose();
+  });
+
+  it("6. l'éditeur actif est celui de l'espace courant", () => {
+    const a = editor();
+    const b = editor();
+    svc.registerEditor("g1", "pA", a.api);
+    svc.registerEditor("g2", "pB", b.api, W2);
+    expect(svc.activeEditor()?.pageId).toBe("pA");
+    expect(svc.insertAtCursor("X")).toBe(true);
+    expect(a.inserted).toEqual(["X"]);
+    expect(b.inserted).toEqual([]);
+    svc.setWorkspace(W2);
+    expect(svc.activeEditor()?.pageId).toBe("pB");
+  });
+
+  it("10. dispose résout les attentes de consentement (refus)", async () => {
+    const s = new AiService({ consent: memoryConsent(false) });
+    const p = s.ensureConsent();
+    expect(s.consentPending).toBe(true);
+    s.dispose();
+    await expect(p).resolves.toBe(false);
+    expect(s.consentPending).toBe(false);
   });
 });

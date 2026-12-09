@@ -98,6 +98,8 @@ export interface AiEditorApi {
 export interface AiEditorEntry {
   groupId: string;
   pageId: string;
+  /** Espace de la page (par défaut : l'espace courant à l'enregistrement). */
+  workspaceId: string | null;
   api: AiEditorApi;
 }
 
@@ -109,7 +111,8 @@ export interface ConsentStore {
 
 // --------------------------------------------------------------- constantes
 
-/** Bornes de l'historique renvoyé (plan §1.5 ; Rust borne aussi). */
+/** Bornes de l'historique renvoyé : tours (messages) et caractères, comme
+ * `prompt.rs` (MAX_HISTORY_TURNS, MAX_HISTORY_CHARS). */
 export const HISTORY_MAX_TURNS = 6;
 export const HISTORY_MAX_CHARS = 16_000;
 /** Seuil d'alerte de quota (plan §8). */
@@ -217,6 +220,8 @@ export class AiService {
   #consentWaiters: ((ok: boolean) => void)[] = [];
   #unlisten: (() => void) | null = null;
   #listening: Promise<void> | null = null;
+  /** Génération d'écoute (invalidée par `dispose`). */
+  #gen = 0;
 
   constructor(opts: { schedule?: FrameScheduler; consent?: ConsentStore } = {}) {
     this.#schedule = opts.schedule ?? defaultScheduler;
@@ -228,17 +233,30 @@ export class AiService {
 
   /** Écoute `ai-stream` (une seule fois). À appeler au démarrage de l'app. */
   init(): Promise<void> {
-    this.#listening ??= events.aiStream
-      .listen(({ payload }) => this.onStream(payload))
-      .then((un) => {
-        this.#unlisten = un;
-      });
+    if (!this.#listening) {
+      const gen = ++this.#gen;
+      this.#listening = events.aiStream
+        .listen(({ payload }) => this.onStream(payload))
+        .then((un) => {
+          // `dispose` est passé entre-temps : cet écouteur tardif est
+          // retiré aussitôt, jamais doublé.
+          if (gen !== this.#gen) un();
+          else this.#unlisten = un;
+        })
+        .catch((e: unknown) => {
+          // Échec : un prochain `init` réessaie.
+          if (gen === this.#gen) this.#listening = null;
+          throw e;
+        });
+    }
     return this.#listening;
   }
 
-  /** Arrête l'écoute et annule tout (tests, fermeture). */
+  /** Arrête l'écoute, annule tout et clôt les attentes de consentement (tests, fermeture). */
   dispose(): void {
+    this.#gen++;
     this.cancelAll();
+    this.settleConsent(false);
     this.#unlisten?.();
     this.#unlisten = null;
     this.#listening = null;
@@ -254,7 +272,7 @@ export class AiService {
     this.cancelAll();
     this.#W = W;
     this.phase = "idle";
-    this.quota = null;
+    // Le quota concerne le compte, pas l'espace : l'alerte est gardée.
   }
 
   /** Relit l'état du CLI (aucun appel à l'IA). */
@@ -410,13 +428,22 @@ export class AiService {
         i++;
       }
     }
+    // Même règle que Rust (`prompt.rs`, push_history) : les HISTORY_MAX_TURNS
+    // derniers tours (messages), du plus récent au plus ancien, chacun tronqué
+    // (fin gardée) à la place restante : un tour trop long est raccourci, il
+    // ne fait pas perdre tout l'historique.
+    const flat: AiTurn[] = pairs.flatMap(([q, a]) => [
+      { role: "user" as const, text: q },
+      { role: "assistant" as const, text: a },
+    ]);
     const turns: AiTurn[] = [];
     let chars = 0;
-    for (let k = pairs.length - 1; k >= 0 && turns.length < HISTORY_MAX_TURNS * 2; k--) {
-      const [q, a] = pairs[k];
-      if (chars + q.length + a.length > HISTORY_MAX_CHARS) break;
-      chars += q.length + a.length;
-      turns.unshift({ role: "user", text: q }, { role: "assistant", text: a });
+    for (let k = flat.length - 1; k >= 0 && turns.length < HISTORY_MAX_TURNS; k--) {
+      const room = HISTORY_MAX_CHARS - chars;
+      if (room <= 0) break;
+      const text = tailChars(flat[k].text, room);
+      chars += Array.from(text).length;
+      turns.unshift({ role: flat[k].role, text });
     }
     return turns;
   }
@@ -435,7 +462,7 @@ export class AiService {
   run(req: AiRunRequest, handlers: AiRunHandlers = {}): AiRun {
     const W = this.#W;
     const refuse = (e: AiFrontError): AiRun => {
-      queueMicrotask(() => handlers.onError?.(e, ""));
+      queueMicrotask(() => safe(() => handlers.onError?.(e, "")));
       return { requestId: "", cancel: () => {} };
     };
     if (!W) return refuse(this.localError("noWorkspace"));
@@ -472,6 +499,8 @@ export class AiService {
   private async start(f: Inflight, W: string, request: AiRequest): Promise<void> {
     try {
       await this.init();
+      // Annulée pendant `init` : rien n'est lancé.
+      if (!this.#inflight.has(f.id)) return;
       const r = await call(commands.aiStart(W, request));
       if (r.status === "refused") this.finish(f, r.error);
       // Annulée pendant l'appel : le premier `ai_cancel` a pu passer avant que
@@ -514,7 +543,7 @@ export class AiService {
         break;
       case "sources":
         if (f.message) f.message.sources = ev.sources;
-        f.handlers.onSources?.(ev.sources);
+        safe(() => f.handlers.onSources?.(ev.sources));
         break;
       case "delta":
         if (!ev.text) break;
@@ -543,7 +572,7 @@ export class AiService {
   /** Applique les deltas en attente (une fois par image ; appelable en test). */
   flush(): void {
     this.#flushQueued = false;
-    for (const f of this.#inflight.values()) this.apply(f);
+    for (const f of [...this.#inflight.values()]) this.apply(f);
   }
 
   private apply(f: Inflight) {
@@ -552,25 +581,27 @@ export class AiService {
     f.pending = "";
     f.text += chunk;
     if (f.message) f.message.text = f.text;
-    f.handlers.onDelta?.(chunk, f.text);
+    safe(() => f.handlers.onDelta?.(chunk, f.text));
   }
 
   private setPhase(f: Inflight, phase: AiUiPhase) {
     if (f.phase === phase) return;
     f.phase = phase;
     if (f.message && (this.panelRequestId === null || this.panelRequestId === f.id)) this.phase = phase;
-    f.handlers.onPhase?.(phase);
+    safe(() => f.handlers.onPhase?.(phase));
   }
 
   /** Fin d'une demande : `error === null` ⇒ succès. */
   private finish(f: Inflight, error: AiError | AiFrontError | null) {
     if (!this.#inflight.has(f.id)) return;
-    this.apply(f);
+    // Retirée AVANT tout rappel : une exception d'un rappel ne peut pas
+    // laisser la demande « en vol » ni bloquer le panneau.
     this.#inflight.delete(f.id);
+    this.apply(f);
     const cancelled = error?.code === "cancelled";
     if (error && !cancelled) this.noteCliError(error);
     if (!error && this.cli === "notLoggedIn") this.setCli("ok", null);
-    if (error?.code === "rateLimited" && !this.quota) {
+    if (error?.code === "rateLimited" && !this.quota?.blocked) {
       this.quota = { window: "other", utilization: 1, resetsAt: null, blocked: true };
     }
     if (f.message) {
@@ -582,8 +613,9 @@ export class AiService {
       }
     }
     if (!f.message) this.setPhase(f, error ? (cancelled ? "idle" : "error") : "done");
-    if (error) f.handlers.onError?.({ code: error.code, message: error.message }, f.text);
-    else f.handlers.onDone?.(f.text);
+    const text = f.text;
+    if (error) safe(() => f.handlers.onError?.({ code: error.code, message: error.message }, text));
+    else safe(() => f.handlers.onDone?.(text));
   }
 
   private noteCliError(e: AiError | AiFrontError) {
@@ -614,6 +646,7 @@ export class AiService {
     this.settleConsent(true);
   }
 
+  /** Refus, ou fermeture du dialogue sans accepter (Échap, croix) : les attentes reçoivent `false`. */
   declineConsent(): void {
     this.settleConsent(false);
   }
@@ -638,8 +671,8 @@ export class AiService {
    * même groupe remplace le précédent (changement de page). Renvoie la
    * fonction de désinscription (sans effet si un autre éditeur a pris la place).
    */
-  registerEditor(groupId: string, pageId: string, api: AiEditorApi): () => void {
-    const entry: AiEditorEntry = { groupId, pageId, api };
+  registerEditor(groupId: string, pageId: string, api: AiEditorApi, workspaceId: string | null = this.#W): () => void {
+    const entry: AiEditorEntry = { groupId, pageId, workspaceId, api };
     this.#editors.set(groupId, entry);
     this.touchEditor(groupId);
     return () => {
@@ -655,10 +688,13 @@ export class AiService {
     this.#editorOrder = [...this.#editorOrder.filter((g) => g !== groupId), groupId];
   }
 
-  /** Dernier éditeur actif, ou null. */
+  /** Dernier éditeur actif de l'espace courant, ou null. */
   activeEditor(): AiEditorEntry | null {
-    const g = this.#editorOrder[this.#editorOrder.length - 1];
-    return (g && this.#editors.get(g)) || null;
+    for (let i = this.#editorOrder.length - 1; i >= 0; i--) {
+      const e = this.#editors.get(this.#editorOrder[i]);
+      if (e && e.workspaceId === this.#W) return e;
+    }
+    return null;
   }
 
   /**
@@ -675,6 +711,21 @@ export class AiService {
 }
 
 // -------------------------------------------------------------- utilitaires
+
+/** Appelle un rappel de l'interface sans laisser son exception casser le service. */
+function safe(fn: () => void): void {
+  try {
+    fn();
+  } catch (e) {
+    console.error("assistant : rappel en erreur", e);
+  }
+}
+
+/** Derniers `max` caractères (points de code, comme Rust). */
+function tailChars(s: string, max: number): string {
+  const cps = Array.from(s);
+  return cps.length <= max ? s : cps.slice(cps.length - max).join("");
+}
 
 /** Erreur de commande de `ai_start` ⇒ erreur d'assistant. */
 function startError(e: unknown): AiFrontError {

@@ -53,6 +53,17 @@ describe("filterSlash (Q11)", () => {
     expect(filterSlash("2024")).toEqual([]);
     expect(filterSlash("zzz")).toEqual([]);
   });
+  it("mot suivi d'un espace : permis tant qu'une entrée correspond (libellés à plusieurs mots)", () => {
+    expect(filterSlash("faire ").map((a) => a.id)).toEqual(["chart"]);
+    expect(filterSlash("faire un").map((a) => a.id)).toEqual(["chart"]);
+    expect(filterSlash("ecrire avec").map((a) => a.id)).toEqual(["write"]);
+    expect(filterSlash("faire x")).toEqual([]);
+    expect(filterSlash("2024 ")).toEqual([]);
+  });
+  it("chart : consigne facultative (contrat)", () => {
+    expect(ACTIONS.chart.needsInstruction).toBe(false);
+    expect(ACTIONS.write.needsInstruction).toBe(true);
+  });
   it("Espace juste après « / » ⇒ fermé", () => {
     expect(filterSlash(" ")).toEqual([]);
     expect(filterSlash(" ecrire")).toEqual([]);

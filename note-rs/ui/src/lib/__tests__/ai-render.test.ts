@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Lot 7 : rendu sûr des réponses de l'assistant (aucun HTML interprété).
 import { describe, expect, it, vi } from "vitest";
-import { type AiSourceRef, answerForInsert, citedSources, parseBlocks, parseInline, renderAnswer } from "../ai/render";
+import { AnswerView, type AiSourceRef, answerForInsert, citedSources, parseBlocks, parseInline, renderAnswer, stableCut } from "../ai/render";
 
 const SOURCES: AiSourceRef[] = [
   { n: 1, pageId: "p1", title: "Réunion lundi" },
@@ -153,5 +153,46 @@ describe("answerForInsert", () => {
   it("retire les citations connues, garde le Markdown et le code", () => {
     const text = "Point **clé** [1].\n\n- a [2]\n- `t[1]`\n\n```\narr[1] = 0 [2]\n```\nInconnue [9]";
     expect(answerForInsert(text, SOURCES)).toBe("Point **clé**.\n\n- a\n- `t[1]`\n\n```\narr[1] = 0 [2]\n```\nInconnue [9]");
+  });
+});
+
+describe("corrections de relecture (rendu)", () => {
+  it("7a. « ```foo``` » sur une ligne : code en ligne, pas d'ouverture de bloc", () => {
+    const b = parseBlocks("```foo```\nsuite");
+    expect(b).toEqual([{ kind: "p", inlines: [{ t: "code", text: "foo" }, { t: "text", text: "\nsuite" }] }]);
+    expect(parseBlocks("~~~ a`b\nx\n~~~")[0]).toEqual({ kind: "code", lang: "a`b", text: "x" });
+  });
+
+  it("7b. rendu en flux : identique au rendu complet, blocs terminés gardés tels quels", () => {
+    const text = "# T\n\nPara **un** [1].\n\n- a\n- b\n\n```js\nconst x = 1;\n\nlet y;\n```\n\n2. deux\n3. trois\n\nFin `c`";
+    const root = document.createElement("div");
+    const view = new AnswerView(root, { sources: SOURCES });
+    let firstNode: Node | null = null;
+    for (let i = 1; i <= text.length; i += 3) {
+      view.update(text.slice(0, i));
+      if (i > 10 && !firstNode) firstNode = root.firstChild;
+    }
+    view.update(text);
+    const ref = document.createElement("div");
+    ref.appendChild(renderAnswer(text, { sources: SOURCES }));
+    expect(root.innerHTML).toBe(ref.innerHTML);
+    expect(root.firstChild).toBe(firstNode); // le titre n'a pas été refait
+    // Texte qui ne prolonge pas le précédent : remise à zéro.
+    view.update("Autre");
+    expect(root.textContent).toBe("Autre");
+  });
+
+  it("7c. stableCut : ligne vide hors code seulement, dernière ligne incomplète exclue", () => {
+    expect(stableCut("a\n\nb")).toBe(3);
+    expect(stableCut("```\na\n\nb")).toBe(0);
+    expect(stableCut("a\n")).toBe(0);
+    expect(stableCut("a\n\n```\nx\n```\n\nc", 3)).toBe(14);
+  });
+
+  it("8. answerForInsert : HTML brut neutralisé hors code", () => {
+    const text = 'Voir <img src=x onerror="alert(1)"> et </script> ; a < b ; `<b>x</b>`\n\n```html\n<div>ok</div>\n```\nDéjà \\<u>';
+    expect(answerForInsert(text)).toBe(
+      'Voir \\<img src=x onerror="alert(1)"> et \\</script> ; a < b ; `<b>x</b>`\n\n```html\n<div>ok</div>\n```\nDéjà \\<u>',
+    );
   });
 });

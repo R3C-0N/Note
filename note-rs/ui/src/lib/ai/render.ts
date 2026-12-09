@@ -33,7 +33,20 @@ export type Block =
   | { kind: "ol"; start: number; items: Inline[][] }
   | { kind: "code"; lang: string; text: string };
 
-const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)/;
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+
+/**
+ * Ouverture de bloc de code (` ``` ` ou `~~~`), ou null. Comme CommonMark,
+ * l'info d'une clôture en accents graves ne contient pas d'accent grave :
+ * « ```foo``` » est du code en ligne, pas l'ouverture d'un bloc.
+ */
+function openFence(line: string): { marker: string; lang: string } | null {
+  const m = FENCE.exec(line);
+  if (!m) return null;
+  const info = m[2];
+  if (m[1][0] === "`" && info.includes("`")) return null;
+  return { marker: m[1], lang: info.trim().split(/\s+/)[0] ?? "" };
+}
 const BULLET = /^ {0,3}[-*+•]\s+(.*)$/;
 const ORDERED = /^ {0,3}(\d{1,9})[.)]\s+(.*)$/;
 const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
@@ -59,15 +72,14 @@ export function parseBlocks(text: string, known?: ReadonlySet<number>): Block[] 
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fence = FENCE.exec(line);
+    const fence = openFence(line);
     if (fence) {
       flushPara();
       flushList();
-      const marker = fence[1];
       const body: string[] = [];
       i++;
-      while (i < lines.length && !closesFence(lines[i], marker)) body.push(lines[i++]);
-      blocks.push({ kind: "code", lang: fence[2] ?? "", text: body.join("\n") });
+      while (i < lines.length && !closesFence(lines[i], fence.marker)) body.push(lines[i++]);
+      blocks.push({ kind: "code", lang: fence.lang, text: body.join("\n") });
       continue;
     }
     if (!line.trim()) {
@@ -346,27 +358,104 @@ export function citedSources(text: string, sources: readonly AiSourceRef[]): AiS
 /**
  * Texte à insérer dans la note depuis une réponse : le Markdown est gardé tel
  * quel (la note est du Markdown), seules les citations `[n]` de sources connues
- * sont retirées (elles n'ont pas de sens hors du panneau). Le code (blocs et
- * `code` en ligne) n'est jamais touché : `a[1]` y reste intact.
+ * sont retirées (elles n'ont pas de sens hors du panneau), et le HTML brut est
+ * neutralisé (`<img onerror…>` devient `\<img onerror…>`, affiché comme du
+ * texte). Le code (blocs et `code` en ligne) n'est jamais touché : `a[1]` et
+ * `<div>` y restent intacts.
  */
 export function answerForInsert(text: string, sources: readonly AiSourceRef[] = []): string {
   const known = new Set(sources.map((s) => s.n));
   const strip = (s: string) =>
     s
       .split(/(`+[^`]*`+)/)
-      .map((part, k) => (k % 2 ? part : part.replace(/ ?\[(\d{1,3})\](?!\()/g, (m, n) => (known.has(Number(n)) ? "" : m))))
+      .map((part, k) =>
+        k % 2
+          ? part
+          : part
+              .replace(/ ?\[(\d{1,3})\](?!\()/g, (m, n) => (known.has(Number(n)) ? "" : m))
+              // HTML brut neutralisé : `\<` s'affiche « < » et n'ouvre aucune balise
+              // (un `<` déjà échappé, précédé d'un nombre impair de `\`, est laissé).
+              .replace(/(^|[^\\])((?:\\\\)*)<(?=[A-Za-z/!?])/g, "$1$2\\<"),
+      )
       .join("");
   const out: string[] = [];
   let fence: string | null = null;
   for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
-    const f = FENCE.exec(line);
+    const f = openFence(line);
     if (fence) {
       out.push(line);
       if (closesFence(line, fence)) fence = null;
     } else if (f) {
-      fence = f[1];
+      fence = f.marker;
       out.push(line);
     } else out.push(strip(line).replace(/[ \t]+$/, ""));
   }
   return out.join("\n").trim();
+}
+
+/**
+ * Fin de la partie STABLE d'une réponse en flux : début de la ligne qui suit
+ * la dernière ligne vide complète hors bloc de code, à partir de `from` (un
+ * début de ligne déjà stable). `parseBlocks` repart de zéro après une telle
+ * ligne : les blocs d'avant ne changeront plus quand du texte s'ajoute.
+ */
+export function stableCut(text: string, from = 0): number {
+  let pos = from;
+  let fence: string | null = null;
+  let cut = from;
+  for (;;) {
+    const nl = text.indexOf("\n", pos);
+    if (nl === -1) break; // dernière ligne incomplète : jamais stable
+    const line = text.slice(pos, nl);
+    if (fence) {
+      if (closesFence(line, fence)) fence = null;
+    } else {
+      const f = openFence(line);
+      if (f) fence = f.marker;
+      else if (!line.trim()) cut = nl + 1;
+    }
+    pos = nl + 1;
+  }
+  return cut;
+}
+
+/**
+ * Rendu en flux : les blocs terminés sont rendus une seule fois et gardés ;
+ * seul le dernier bloc (après la dernière ligne vide hors code) est refait à
+ * chaque mise à jour. Le coût d'une image reste celui du dernier bloc, pas de
+ * toute la réponse. Résultat identique à `renderAnswer(text)`.
+ */
+export class AnswerView {
+  #root: Element;
+  #opts: RenderOptions;
+  #stable = "";
+  #tail: Node[] = [];
+
+  constructor(root: Element, opts: RenderOptions = {}) {
+    this.#root = root;
+    this.#opts = opts;
+  }
+
+  /** Texte complet de la réponse jusqu'ici. */
+  update(text: string): void {
+    text = text.replace(/\r\n?/g, "\n");
+    if (!text.startsWith(this.#stable)) this.reset();
+    for (const n of this.#tail) n.parentNode?.removeChild(n);
+    this.#tail = [];
+    const cut = stableCut(text, this.#stable.length);
+    if (cut > this.#stable.length) {
+      this.#root.appendChild(renderAnswer(text.slice(this.#stable.length, cut), this.#opts));
+      this.#stable = text.slice(0, cut);
+    }
+    const tail = renderAnswer(text.slice(cut), this.#opts);
+    this.#tail = [...tail.childNodes];
+    this.#root.appendChild(tail);
+  }
+
+  /** Vide la vue (nouvelle réponse, sources changées). */
+  reset(): void {
+    this.#root.replaceChildren();
+    this.#stable = "";
+    this.#tail = [];
+  }
 }
