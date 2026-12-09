@@ -21,7 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   CONFIG_DIRS, Cdp, HERE, NOTE_RS, build, closeApp as closeAppWith, configGuard, findPageTarget, launch as launchIn,
-  log, noteAppPids, rmRetry, sleep, waitUiReady,
+  log, noteAppPids, rmRetry, sleep, waitUiReady, watchClaude,
 } from "./lib.mjs";
 
 const args = process.argv.slice(2);
@@ -63,6 +63,34 @@ async function waitFor(cdp, expr, timeoutMs) {
     if (v || Date.now() > end) return v;
     await sleep(200);
   }
+}
+
+/**
+ * Assistant IA côté backend (1.4.0, lot 12), par le vrai IPC. Doublure sans
+ * processus (`NOTEAPP_FAKE_AI`, posée par lib.mjs) : jamais la vraie CLI.
+ * Réglages relus puis remis tels quels (tous les champs renvoyés).
+ */
+async function aiChecks(cdp, ctx) {
+  const P = "assistant";
+  const r = await cdp.eval(`(async () => {
+    const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+    const req = (action) => ({ requestId: crypto.randomUUID(), action, pageId: crypto.randomUUID(), scope: "note", noteText: "Le chat dort.", question: "Que fait le chat ?" });
+    const status = await inv("ai_status");
+    const s0 = await inv("get_settings");
+    const noConsent = await inv("ai_start", { expectedWorkspaceId: ${JSON.stringify(ctx.W)}, request: req("chat") });
+    await inv("set_settings", { settings: { ...s0, aiEnabled: false, aiConsent: true } });
+    const disabled = await inv("ai_start", { expectedWorkspaceId: ${JSON.stringify(ctx.W)}, request: req("rewrite") });
+    const statusOff = await inv("ai_status");
+    await inv("set_settings", { settings: s0 });
+    const s1 = await inv("get_settings");
+    return { status, noConsent, disabled, statusOff, restored: JSON.stringify(s1) === JSON.stringify(s0), s0 };
+  })()`);
+  record(P, "ai_status (CLI factice, aucun processus) : activé, disponible, version attendue, sans problème",
+    r.status.enabled && r.status.available && r.status.versionOk && r.status.problem === null, r.status);
+  record(P, "ai_start sans consentement ⇒ refusé « consentRequired » (rien lancé, page non lue)",
+    r.noConsent.status === "refused" && r.noConsent.error?.code === "consentRequired", { consentAvant: r.s0.aiConsent ?? null, ...r.noConsent });
+  record(P, "assistant désactivé (réglages) ⇒ ai_start refusé « disabled », ai_status « disabled » ; réglages remis à l'identique",
+    r.disabled.status === "refused" && r.disabled.error?.code === "disabled" && r.statusOff.problem?.code === "disabled" && r.restored, { disabled: r.disabled, statusOff: r.statusOff, restored: r.restored });
 }
 
 async function runPhase(cdp, phase, expr) {
@@ -181,11 +209,17 @@ async function main() {
   fs.copyFileSync(path.join(NOTE_RS, "target", "debug", "note-app.exe"), exe);
   log(`dossier de travail : ${RUN_DIR}`);
   let child, cdp, ctx;
+  let watcher = null;
+  const appPids = [];
   try {
     backupConfig(); // dans le try : restaurée par le finally même si la sauvegarde échoue à mi-chemin
+    // Tout claude.exe lancé par l'app serait relevé (sessions Claude Code du poste exclues par le parent).
+    watcher = watchClaude(path.join(RUN_DIR, "claude-watch.jsonl"));
+    if (!(await watcher.ready())) throw new Error("surveillance des processus claude.exe non démarrée");
     // ---- lancement 1
     log("== lancement 1");
     child = liveChild = launch(exe, BASE_PORT, path.join(RUN_DIR, "app-1.log"));
+    appPids.push(child.pid);
     ({ cdp } = await attach(BASE_PORT, child, "lancement-1"));
     const p1 = await runPhase(cdp, "phase-1", `window.__e2e.phase1(${JSON.stringify(WS_DIR)})`);
     ctx = p1.ctx;
@@ -208,6 +242,7 @@ async function main() {
     ctx = p3.ctx;
     log("événements reçus (lancement 1) : " + JSON.stringify(ctx.eventCounts));
     await uiLog(cdp, "lancement-1", results.filter((r) => /^phase-[123]$/.test(r.phase)).length);
+    await aiChecks(cdp, ctx);
     if (cdp.console.length) log("console (lancement 1) :\n  " + cdp.console.join("\n  "));
     cdp.close();
     await closeApp(child, "lancement-1");
@@ -216,6 +251,7 @@ async function main() {
     // ---- lancement 2 : persistance
     log("== lancement 2 (même configuration)");
     child = liveChild = launch(exe, BASE_PORT + 1, path.join(RUN_DIR, "app-2.log"));
+    appPids.push(child.pid);
     const a2 = await attach(BASE_PORT + 1, child, "lancement-2");
     cdp = a2.cdp;
     // L'interface rouvre le workspace actif et sa session (onglet Q3 Planning + panneau Note App v2).
@@ -243,6 +279,13 @@ async function main() {
     }
     const pids = noteAppPids();
     record("nettoyage", "aucun process note-app restant", pids.length === 0, pids);
+    if (watcher) {
+      await sleep(800);
+      watcher.stop();
+      const byApp = watcher.launchedBy(appPids);
+      record("nettoyage", "aucun claude.exe (ni fake-claude.exe) lancé par l'app pendant l'E2E (relevé des processus toutes les 300 ms)", byApp.length === 0,
+        { appPids, byApp, releves: watcher.read().length });
+    }
     await restoreConfig();
     if (!KEEP) {
       await rmRetry(WS_DIR);

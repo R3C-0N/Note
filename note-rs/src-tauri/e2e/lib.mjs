@@ -43,11 +43,21 @@ export function build() {
   if (r.status !== 0) throw new Error(`cargo build a échoué (status ${r.status}, ${r.error || ""})`);
 }
 
-export function launch(exe, port, logFile, cwd) {
+/**
+ * Lance l'app. `browserArgs` : arguments WebView2 ajoutés au port de débogage
+ * (ex. `--disable-webgl`). **Jamais la vraie CLI Claude** : sans scénario
+ * fourni (`NOTEAPP_FAKE_AI`) ni faux CLI (`NOTEAPP_CLAUDE_PATH`),
+ * `NOTEAPP_FAKE_AI` pointe sur un chemin absent : la doublure sans processus
+ * (feature `test-hooks`) répond `testing::SUCCESS` et l'état du CLI
+ * (`ai_status`, ouvert par les Réglages) ne lance pas `claude.exe --version`.
+ */
+export function launch(exe, port, logFile, cwd, { browserArgs = [] } = {}) {
   const out = fs.openSync(logFile, "a");
+  const env = { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: [`--remote-debugging-port=${port}`, ...browserArgs].join(" ") };
+  if (!env.NOTEAPP_FAKE_AI && !env.NOTEAPP_CLAUDE_PATH) env.NOTEAPP_FAKE_AI = path.join(cwd, "fake-ai-absent");
   const child = spawn(exe, [], {
     cwd,
-    env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` },
+    env,
     stdio: ["ignore", out, out],
   });
   child.exitInfo = null;
@@ -96,6 +106,7 @@ export class Cdp {
     this.next = 1;
     this.pending = new Map();
     this.console = [];
+    this.log = [];
     this.ws.onmessage = (m) => {
       const msg = JSON.parse(m.data);
       if (msg.id && this.pending.has(msg.id)) {
@@ -104,6 +115,10 @@ export class Cdp {
         msg.error ? reject(new Error(JSON.stringify(msg.error))) : resolve(msg.result);
       } else if (msg.method === "Runtime.consoleAPICalled") {
         this.console.push(`${msg.params.type}: ` + msg.params.args.map((a) => a.value ?? a.description).join(" "));
+      } else if (msg.method === "Log.entryAdded") {
+        // Journal du navigateur (violations CSP, erreurs réseau…) : après `Log.enable`, qui renvoie aussi les entrées antérieures.
+        const e = msg.params.entry;
+        this.log.push({ level: e.level, source: e.source, text: e.text, url: e.url ?? null });
       } else if (msg.method === "Runtime.exceptionThrown") {
         this.console.push("exception: " + JSON.stringify(msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text));
       }
@@ -235,6 +250,51 @@ export function configGuard(stamp, dirs = CONFIG_DIRS, { onAbort } = {}) {
       restoreSync();
       const res = dirs.map((d) => ({ dir: d, before: state.get(d)?.kind, exists: fs.existsSync(d) }));
       record?.("nettoyage", name, res.every((s) => s.exists === (s.before !== "absent")), res);
+    },
+  };
+}
+
+// ---------------------------------------------------------------- surveillance des CLI Claude
+/**
+ * Relève toutes les 300 ms les processus `claude.exe` / `fake-claude.exe` (pid,
+ * parent, création) dans `outFile` (une ligne JSON par processus vu). Les
+ * sessions Claude Code déjà ouvertes sur le poste y figurent aussi : on ne
+ * retient (`launchedBy`) que ceux créés après le départ ET dont le parent est
+ * l'un des `note-app` lancés par l'E2E. Ligne de commande non relevée.
+ */
+export function watchClaude(outFile) {
+  const startedAt = new Date();
+  const ps = `$out = ${JSON.stringify(outFile).replace(/"/g, "'")}; $seen = @{};
+    while ($true) {
+      Get-CimInstance Win32_Process -Filter "Name='claude.exe' OR Name='fake-claude.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+        if (-not $seen.ContainsKey($_.ProcessId)) {
+          $seen[$_.ProcessId] = 1
+          $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.ParentProcessId)" -ErrorAction SilentlyContinue
+          [pscustomobject]@{ pid = $_.ProcessId; name = $_.Name; ppid = $_.ParentProcessId; parent = $p.Name; created = $_.CreationDate.ToUniversalTime().ToString('o') } | ConvertTo-Json -Compress | Add-Content -Path $out -Encoding utf8
+        }
+      }
+      if (-not $ready) { $ready = 1; '{"ready":1}' | Add-Content -Path $out -Encoding utf8 }
+      Start-Sleep -Milliseconds 300
+    }`;
+  fs.writeFileSync(outFile, "");
+  const w = spawn("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { stdio: "ignore", windowsHide: true });
+  // PowerShell écrit pendant qu'on lit : EBUSY possible, quelques reprises.
+  const readText = () => { for (let i = 0; i < 20; i++) { try { return fs.readFileSync(outFile, "utf8"); } catch { sleepSync(50); } } return ""; };
+  const read = () => readText().split(/\r?\n/).map((l) => l.replace(/^\uFEFF/, "")).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((x) => x && x.pid);
+  const raw = readText;
+  return {
+    startedAt,
+    /** Premier relevé écrit (PowerShell et CIM démarrent en quelques secondes). */
+    async ready(timeoutMs = 30000) {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) { if (raw().includes('"ready"')) return true; await sleep(200); }
+      return false;
+    },
+    stop() { try { w.kill(); } catch { /* déjà arrêté */ } },
+    read,
+    /** Processus Claude créés pendant l'E2E par un des `appPids` (ou par un process nommé note-app.exe). */
+    launchedBy(appPids) {
+      return read().filter((x) => new Date(x.created) >= startedAt && (appPids.includes(x.ppid) || /^note-app\.exe$/i.test(x.parent ?? "")));
     },
   };
 }

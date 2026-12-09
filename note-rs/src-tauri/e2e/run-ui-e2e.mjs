@@ -4,6 +4,12 @@
 // de démonstration créé dans %TEMP%. Captures d'écran PNG de la vraie fenêtre.
 //
 //   node note-rs/src-tauri/e2e/run-ui-e2e.mjs [--skip-build] [--keep] [--port 9343] [--shots <dossier>]
+//     (mise au point : [--ai-only] seulement l'assistant IA, [--skip-fallback] sans le 2e lancement sans WebGL)
+//
+// Assistant IA (1.4.0) : jamais la vraie CLI Claude. Réponses rejouées sans processus
+// (`NOTEAPP_FAKE_AI`, feature `test-hooks`) ; tout claude.exe lancé par l'app est relevé
+// (lib.mjs, `watchClaude`) et fait échouer l'E2E. 2e lancement (port + 1) avec
+// `--disable-gpu --disable-webgl` : orbe en repli CSS.
 //
 // La configuration de l'utilisateur (%APPDATA% / %LOCALAPPDATA%\com.noteapp.desktop)
 // est mise de côté puis restaurée ; aucun process note-app ne reste. Code 0 si tout passe.
@@ -12,11 +18,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
-import { CONFIG_DIRS, Cdp, NOTE_RS, build, closeApp, configGuard, findPageTarget, launch, log, noteAppPids, rmRetry, sleep, waitUiReady } from "./lib.mjs";
+import { spawnSync } from "node:child_process";
+import { CONFIG_DIRS, Cdp, NOTE_RS, build, closeApp, configGuard, findPageTarget, launch, log, noteAppPids, rmRetry, sleep, waitUiReady, watchClaude } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const SKIP_BUILD = args.includes("--skip-build");
+// Mise au point seulement : --ai-only saute les scénarios d'avant l'assistant ; --skip-fallback, le lancement sans WebGL.
+const AI_ONLY = args.includes("--ai-only");
+const SKIP_FALLBACK = args.includes("--skip-fallback");
 const KEEP = args.includes("--keep");
 const PORT = Number(opt("--port")) || 9343;
 const STAMP = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
@@ -96,7 +106,7 @@ const KEYS = {
   k: { code: "KeyK", vk: 75 }, z: { code: "KeyZ", vk: 90 }, y: { code: "KeyY", vk: 89 }, w: { code: "KeyW", vk: 87 }, a: { code: "KeyA", vk: 65 },
   PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
   ArrowRight: { code: "ArrowRight", vk: 39 }, 1: { code: "Digit1", vk: 49 }, 2: { code: "Digit2", vk: 50 },
-  Tab: { code: "Tab", vk: 9 },
+  Tab: { code: "Tab", vk: 9 }, j: { code: "KeyJ", vk: 74 },
 };
 async function key(k, modifiers = 0) {
   const d = KEYS[k];
@@ -379,6 +389,14 @@ async function scenario(child) {
     })()`);
     return { ok: v && v.crumb === "Projets /" && v.title === "Planning T3" && v.boxes === 3 && v.checked === 1 && v.wiki[0] === "Note App" && !v.stars && v.h2 && /^Modifié/.test(v.edited), detail: v };
   });
+
+  if (AI_ONLY) {
+    await aiScenarios(step, ids);
+    await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+    await key("End", CTRL);
+    await type(" Fin.");
+    return { pendingAtClose: await ev(`document.querySelector(${J(MAIN)}).dataset.saveState`) };
+  }
 
   await step("sélection à la souris ⇒ pilule de mise en forme", async () => {
     await dragSelect(MAIN, "Garder une surface réduite");
@@ -1532,6 +1550,10 @@ async function scenario(child) {
     }
   });
 
+  // ---- assistant IA (1.4.0, lot 12) : panneau, consentement, pilule, menu « / »,
+  // graphique, sécurité d'exécution, réglages, orbe. Scénarios rejoués (FAKE_AI).
+  await aiScenarios(step, ids);
+
   // ---- vue scindée : zones côte à côte (lot 5). Sélecteurs ciblant une zone :
   // [data-testid="zone"] (de gauche à droite), chacune avec sa barre d'onglets.
   const ZONES = `[...document.querySelectorAll('[data-testid="zone"]')]`;
@@ -2216,6 +2238,630 @@ async function importScenarios(step, ids) {
   return prep;
 }
 
+// ---------------------------------------------------------------- assistant IA (1.4.0, lot 12)
+// Aucun vrai appel : la doublure sans processus de la feature `test-hooks`
+// (`NOTEAPP_FAKE_AI` = FAKE_AI) rejoue, à chaque demande, `<action>.jsonl`
+// (sinon `default.jsonl`) ; un fichier `cliMissing` simule un CLI absent
+// (src-tauri/src/ai/mod.rs, `ScriptedCli`). Format : src-tauri/src/ai/testing.rs.
+const FAKE_AI = path.join(RUN_DIR, "fake-ai");
+const AI_INIT = J({ type: "system", subtype: "init", cwd: "C:\\tmp", session_id: "e2e", tools: [], mcp_servers: [], model: "claude-haiku-5-5", permissionMode: "dontAsk", slash_commands: [], apiKeySource: "none", claude_code_version: "2.1.339" });
+/** Scénario d'une réponse `text` : `first` ms avant le premier morceau, `chunks` morceaux espacés de `gap` ms ; `hang` : jamais de fin (Stop / Échap). */
+function aiScenario(text, { first = 0, chunks = 3, gap = 40, hang = false } = {}) {
+  const se = (event) => J({ type: "stream_event", event });
+  const L = [AI_INIT, se({ type: "message_start", message: { model: "claude-haiku-5-5", id: "msg_e2e", type: "message", role: "assistant", content: [] } }),
+    se({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })];
+  if (first) L.push(`#sleep ${first}`);
+  const chars = Array.from(text);
+  const n = Math.max(1, Math.min(chunks, chars.length));
+  for (let i = 0; i < n; i++) {
+    L.push(se({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: chars.slice(Math.floor((i * chars.length) / n), Math.floor(((i + 1) * chars.length) / n)).join("") } }));
+    if (gap) L.push(`#sleep ${gap}`);
+  }
+  if (hang) return L.concat("#hang").join("\n") + "\n";
+  L.push(J({ type: "assistant", message: { model: "claude-haiku-5-5", id: "msg_e2e", type: "message", role: "assistant", content: [{ type: "text", text }] } }));
+  L.push(se({ type: "content_block_stop", index: 0 }), se({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 2, output_tokens: 10 } }), se({ type: "message_stop" }));
+  L.push(J({ type: "result", subtype: "success", is_error: false, duration_ms: 100, num_turns: 1, result: text, total_cost_usd: 0, usage: { input_tokens: 2, output_tokens: 10 }, permission_denials: [], terminal_reason: "completed", api_error_status: null }));
+  return L.join("\n") + "\n";
+}
+/** Réponse rejouée pour l'action `action` (id du contrat : chat, rewrite, summarize, chart…). */
+function setAi(action, text, opts) {
+  fs.mkdirSync(FAKE_AI, { recursive: true });
+  fs.writeFileSync(path.join(FAKE_AI, `${action}.jsonl`), aiScenario(text, opts));
+}
+
+const AIP = '[data-testid="ai-panel"]';
+const aiQ = (sel) => `document.querySelector(${J(AIP + " " + sel)})`;
+const LAST_ANSWER = `(() => { const a = [...document.querySelectorAll(${J(AIP + ' [data-testid="ai-answer"]')})].at(-1); if (!a) return null;
+  const ans = a.querySelector(".answer");
+  return { state: a.dataset.state, text: ans?.textContent ?? "", strong: ans?.querySelectorAll("strong").length ?? 0, active: !!ans?.querySelector("script,img,a,iframe,object"),
+    reads: [...a.querySelectorAll('[data-testid="ai-reads"] .rchip')].map((e) => e.textContent), readsLabel: a.querySelector('[data-testid="ai-reads"] .rl')?.textContent ?? null,
+    cites: [...a.querySelectorAll(".ai-cite")].map((e) => ({ n: e.textContent, title: e.title })), sources: [...a.querySelectorAll('[data-testid="ai-sources"] .cite')].map((e) => e.title),
+    cancelled: !!a.querySelector('[data-testid="ai-cancelled"]'), error: a.querySelector('[data-testid="ai-error"]')?.dataset.code ?? null,
+    insert: !!a.querySelector('[data-testid="ai-insert"]'), count: document.querySelectorAll(${J(AIP + ' [data-testid="ai-answer"]')}).length }; })()`;
+const HERO_ORB = `document.querySelector(${J(AIP + " .hero .ai-orb")})`;
+const panelShown = () => ev(`!!${$(AIP)}`);
+
+/** Point (milieu ou fin) de `needle` dans l'éditeur de la section `sec` (texte coupé en jetons : plage sur plusieurs nœuds). */
+async function edPoint(sec, needle, where = "mid") {
+  const p = await ev(`(() => {
+    const root = document.querySelector(${J(sec + " .cm-content")}); if (!root) return null;
+    const line = [...root.querySelectorAll(".cm-line")].find((l) => l.textContent.includes(${J(needle)})); if (!line) return null;
+    line.scrollIntoView({ block: "nearest" });
+    const start = line.textContent.indexOf(${J(needle)}), end = start + ${needle.length};
+    const r = document.createRange(); const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    for (let n, at = 0; (n = w.nextNode()); at += n.data.length) {
+      if (start >= at && start < at + n.data.length) r.setStart(n, start - at);
+      if (end > at && end <= at + n.data.length) { r.setEnd(n, end - at); break; }
+    }
+    const b = r.getBoundingClientRect(); if (!b.width) return null;
+    return { x: ${J(where)} === "end" ? b.right - 1 : b.left + b.width / 2, y: (b.top + b.bottom) / 2 }; })()`);
+  if (!p) throw new Error("texte introuvable dans l'éditeur : " + needle);
+  return p;
+}
+
+/** Thème appliqué par l'attribut `<html data-theme>` (celui que suivent l'app, l'orbe et Mermaid) sans passer par les réglages : le focus, la pilule et les sessions IA restent en place. */
+async function setThemeAttr(t) {
+  await ev(`document.documentElement.dataset.theme = ${J(t)}`);
+  await sleep(450);
+}
+/** Capture en clair puis en sombre (thème clair remis). */
+async function shotPair(base, what) {
+  for (const [t, fr] of [["light", "clair"], ["dark", "sombre"]]) {
+    await setThemeAttr(t);
+    await shot(`${base}-${fr}.png`, `${what} (thème ${fr})`, { keepToasts: true });
+  }
+  await setThemeAttr("light");
+}
+/** Capture d'un élément (marge `pad`), clair puis sombre. */
+async function shotElPair(base, what, elExpr, pad = 14) {
+  for (const [t, fr] of [["light", "clair"], ["dark", "sombre"]]) {
+    await setThemeAttr(t);
+    const r = await ev(`(() => { const e = ${elExpr}; if (!e) return null; const b = e.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height, state: e.dataset.state ?? null, renderer: e.dataset.renderer ?? null }; })()`);
+    const name = `${base}-${fr}.png`;
+    if (!r || !r.w) { record("captures", `${name} — ${what}`, false, "élément absent"); continue; }
+    const clip = { x: Math.max(0, r.x - pad), y: Math.max(0, r.y - pad), width: r.w + 2 * pad, height: r.h + 2 * pad, scale: 1 };
+    const s = await cdp.send("Page.captureScreenshot", { format: "png", clip });
+    const file = path.join(SHOTS, name);
+    fs.writeFileSync(file, Buffer.from(s.data, "base64"));
+    record("captures", `${name} — ${what} (thème ${fr})`, fs.statSync(file).size > 300, { file, bytes: fs.statSync(file).size, state: r.state, renderer: r.renderer });
+  }
+  await setThemeAttr("light");
+}
+
+/** Réglage « Animations » par le dialogue des réglages (panneau Assistant fermé : navigation dépliée). */
+async function setMotion(v) {
+  await click($('[data-testid="settings-button"]'));
+  await click(`document.querySelector('[data-motion-choice="${v}"]')`);
+  const ok = await waitFor(`document.documentElement.dataset.motion === ${J(v)}`);
+  await key("Escape");
+  await waitFor(`!document.querySelector('[data-testid="settings"]')`);
+  return ok;
+}
+
+/** Réglages de l'app sur le disque (settings.json de la configuration de test). */
+function settingsOnDisk() {
+  const f = CONFIG_DIRS.map((d) => path.join(d, "settings.json")).find((p) => fs.existsSync(p));
+  try { return f ? JSON.parse(rd(f)) : null; } catch { return null; }
+}
+
+async function aiScenarios(step, ids) {
+  const MAIN = 'section[data-page="Planning T3"]';
+  const q3File = path.join(WS1, "Projets", "Planning T3.md");
+  const openQ3 = async () => {
+    if (await panelShown()) await closePanel();
+    await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+    await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+  };
+  const openPanel = async () => {
+    if (await panelShown()) return true;
+    await key("j", CTRL);
+    return waitFor(`!!${$(AIP)}`, 5000);
+  };
+  const closePanel = async () => {
+    if (!(await panelShown())) return true;
+    await click(aiQ('[data-testid="ai-close"]'));
+    return waitFor(`!${$(AIP)}`, 5000);
+  };
+  const ask = async (q) => {
+    await click(aiQ('[data-testid="ai-input"]'));
+    await type(q);
+    await key("Enter");
+  };
+  const waitAnswer = (cond, ms = 10000) => waitFor(`(() => { const a = ${LAST_ANSWER}; return a && (${cond}) ? a : null; })()`, ms);
+  const targets = async () => (await (await fetch(`http://127.0.0.1:${PORT}/json/list`)).json()).map((t) => ({ id: t.id, type: t.type, url: t.url, title: t.title }));
+  const fakeLaunch = process.env.NOTEAPP_FAKE_LAUNCH;
+  const launches = () => (fs.existsSync(fakeLaunch) ? lf(rd(fakeLaunch)).split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const runDirs = [];
+
+  // Ctrl+J vu par la page (après le gestionnaire de l'app : la touche doit être neutralisée) ; violations CSP de la page.
+  await ev(`(() => { window.__ctrlJ = []; window.addEventListener("keydown", (e) => { if (e.ctrlKey && e.key.toLowerCase() === "j") window.__ctrlJ.push(e.defaultPrevented); });
+    window.__csp = []; document.addEventListener("securitypolicyviolation", (e) => window.__csp.push(e.violatedDirective + " " + e.blockedURI)); })()`);
+  const motion0 = (await ev(`document.documentElement.dataset.motion`)) || "system";
+
+  await step("IA : Ctrl+J (éditeur) ouvre le panneau Assistant, focus dans le champ ; WebView2 n'ouvre pas ses Téléchargements (ni cible edge://, ni fenêtre) ; Ctrl+J le referme ; touche neutralisée (defaultPrevented)", async () => {
+    await openQ3();
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    const before = await targets();
+    await key("j", CTRL);
+    const open = await waitFor(`!!${$(AIP)}`, 5000);
+    const focus = await waitFor(`document.activeElement?.dataset.testid === "ai-input"`, 3000);
+    await sleep(1200);
+    const after = await targets();
+    const added = after.filter((t) => !before.some((b) => b.id === t.id));
+    const foreign = after.filter((t) => !/^https?:\/\/tauri\.localhost\//.test(t.url));
+    const wins = spawnSync("powershell", ["-NoProfile", "-Command", "Get-Process | Where-Object { $_.MainWindowTitle -match 'Téléchargements|Downloads' } | ForEach-Object { $_.ProcessName + ': ' + $_.MainWindowTitle }"], { encoding: "utf8", timeout: 20000 }).stdout.trim();
+    const status = await ev(`${aiQ('[data-testid="ai-status"]')}?.textContent.trim()`);
+    const toggle = await ev(`document.querySelector('[data-testid="ai-toggle"]')?.getAttribute("aria-pressed")`);
+    await shotPair("ia-01-panneau-vide", "Assistant : panneau vide (orbe, suggestions, « Peut lire »)");
+    await shotElPair("ia-02-orbe-repos", "orbe du panneau au repos", HERO_ORB);
+    await key("j", CTRL);
+    const closed = await waitFor(`!${$(AIP)}`, 5000);
+    const prevented = await ev(`window.__ctrlJ.slice()`);
+    return { ok: open && focus && closed && added.length === 0 && foreign.length === 0 && !wins && prevented.length === 2 && prevented.every(Boolean) && status === "Prêt" && toggle === "true",
+      detail: { open, focus, closed, added, foreign, wins, prevented, status, toggle } };
+  });
+
+  await step("IA : 1re question ⇒ dialogue de consentement (focus dedans ; clavier bloqué derrière : Ctrl+J, frappe, Tab) ; Échap le ferme sans rien lancer, la question reste ; Entrée ⇒ dialogue ; Accepter ⇒ flux puis réponse rendue (gras, sans HTML actif) ; aiConsent sur le disque", async () => {
+    setAi("chat", "Le chat dort **sur le canapé**.", { chunks: 6, gap: 150 });
+    await openQ3();
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    await openPanel();
+    const Q = "Que fait le chat ?";
+    await ask(Q);
+    const dialog = await waitFor(`!!document.querySelector('[data-testid="ai-consent"]')`, 4000);
+    const focusIn = await waitFor(`!!document.activeElement?.closest('[data-testid="ai-consent"]')`, 2000);
+    const edBefore = await ev(`document.querySelector(${J(MAIN + " .cm-content")}).textContent`);
+    await key("j", CTRL);
+    const stillOpen = (await panelShown()) && (await ev(`!!document.querySelector('[data-testid="ai-consent"]')`));
+    await type("zzz");
+    const tabs = [];
+    for (let i = 0; i < 4; i++) {
+      await key("Tab");
+      tabs.push(await ev(`(() => { const a = document.activeElement; return !a || a === document.body ? "body" : a.closest('[data-testid="ai-consent"]') ? "dialogue" : a.closest(${J(AIP)}) ? "panneau" : a.closest(".cm-editor") ? "éditeur" : a.tagName; })()`));
+    }
+    const inputVal = await ev(`${aiQ('[data-testid="ai-input"]')}.value`);
+    const edAfter = await ev(`document.querySelector(${J(MAIN + " .cm-content")}).textContent`);
+    const blocked = stillOpen && inputVal === Q && edAfter === edBefore && tabs.every((t) => t === "dialogue" || t === "body");
+    await key("Escape");
+    const declined = await waitFor(`!document.querySelector('[data-testid="ai-consent"]')`, 3000);
+    await sleep(400);
+    const noAnswer = (await ev(LAST_ANSWER)) === null;
+    const kept = await ev(`${aiQ('[data-testid="ai-input"]')}.value`);
+    const consent0 = settingsOnDisk()?.aiConsent ?? null;
+    await click(aiQ('[data-testid="ai-input"]'));
+    await key("Enter");
+    const again = await waitFor(`!!document.querySelector('[data-testid="ai-consent"]')`, 4000);
+    await click(`document.querySelector('[data-testid="ai-consent-accept"]')`);
+    const gone = await waitFor(`!document.querySelector('[data-testid="ai-consent"]')`, 3000);
+    const streaming = await waitAnswer(`a.state === "streaming" && a.text.length > 0`, 6000);
+    const done = await waitAnswer(`a.state === "done"`, 10000);
+    const user = await ev(`[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-user-msg"]')})].map((e) => e.textContent)`);
+    const consent1 = await waitDisk(() => settingsOnDisk()?.aiConsent === true, 4000);
+    await shotPair("ia-03-panneau-reponse", "Assistant : question et réponse rendue");
+    await shotElPair("ia-04-orbe-termine", "orbe du panneau, réponse terminée", HERO_ORB);
+    const ok = dialog && focusIn && blocked && declined && noAnswer && kept === Q && consent0 !== true && again && gone && !!streaming && done?.text === "Le chat dort sur le canapé." && done.strong === 1 && !done.active && done.insert && J(user) === J([Q]) && consent1;
+    return { ok, detail: { dialog, focusIn, stillOpen, inputVal, tabs, edUnchanged: edAfter === edBefore, declined, noAnswer, kept, consent0, again, gone, streaming, done, user, consent1 } };
+  });
+
+  await step("IA : « Insérer dans la note » ⇒ réponse au curseur (fin de « Planning T3 ») sur le disque, focus rendu à l'éditeur ; un Ctrl+Z ⇒ fichier d'avant", async () => {
+    const before = body(q3File).body;
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    await key("End", CTRL);
+    await click(`[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-insert"]')})].at(-1)`);
+    const after = await waitDisk(() => { const b = body(q3File).body; return b !== before && b.includes("Le chat dort **sur le canapé**.") ? b : null; }, 6000);
+    const atEnd = !!after && after.startsWith(before.replace(/\n+$/, "")) && after.trimEnd().endsWith("Le chat dort **sur le canapé**.");
+    const focusBack = await waitFor(`!!document.activeElement?.closest(${J(MAIN + " .cm-editor")})`, 2000);
+    if (!focusBack) await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+    await key("z", CTRL);
+    const undone = await waitDisk(() => body(q3File).body === before, 6000);
+    return { ok: atEnd && focusBack && undone, detail: { atEnd, focusBack, undone, tail: after?.slice(-120) } };
+  });
+
+  await step("IA : portée « Tout l'espace » ⇒ « Lecture… » puis puces des notes lues, orbe « réflexion » avant le 1er mot ; [n] ⇒ sources cliquables ; clic sur une source ⇒ la page s'ouvre", async () => {
+    setAi("chat", "La surveillance recharge le panneau ouvert [1]. Le planning en dépend [2].", { first: 2500, chunks: 4, gap: 150 });
+    await openPanel();
+    await click(`[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-scope"] button')})].find((b) => b.textContent.includes("Tout l'espace"))`);
+    const scopeOn = await ev(`[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-scope"] button')})].find((b) => b.textContent.includes("Tout l'espace"))?.getAttribute("aria-pressed")`);
+    await ask("Comment fonctionne la surveillance des fichiers ?");
+    const reading = await waitAnswer(`a.state === "streaming" && a.readsLabel === "Lecture…" && a.reads.length > 0`, 4000);
+    const listen = await ev(`${HERO_ORB}?.dataset.state`);
+    await shotElPair("ia-05-orbe-reflexion", "orbe du panneau, avant le premier mot (réflexion)", HERO_ORB);
+    const done = await waitAnswer(`a.state === "done" && a.count >= 2`, 12000);
+    await shotPair("ia-06-panneau-sources", "Assistant : « Tout l'espace », notes lues et sources citées");
+    const target = done?.cites.find((c) => c.title === "Note App")?.title ?? done?.cites[0]?.title;
+    if (target) await click(`[...document.querySelectorAll(${J(AIP + " .ai-cite")})].find((e) => e.title === ${J(target)})`);
+    const opened = target ? await waitFor(`!!document.querySelector(${J(`section[data-page="${target}"] .cm-content`)}) && [...document.querySelectorAll('[role="tab"][aria-selected="true"]')].some((t) => t.textContent.includes(${J(target)}))`, 5000) : false;
+    // Portée remise à « Cette note » ; retour à « Planning T3 ».
+    await click(`[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-scope"] button')})].find((b) => b.textContent.includes("Cette note"))`);
+    await openQ3();
+    const ok = scopeOn === "true" && !!reading && listen === "listen" && done && done.reads.includes("Note App") && done.cites.length >= 1 && done.sources.length >= 1 && opened;
+    return { ok, detail: { scopeOn, reading, listen, done, target, opened } };
+  });
+
+  await step("IA : Stop (bouton) puis Échap depuis le champ puis Échap depuis l'éditeur pendant une réponse ⇒ « Réponse interrompue », panneau ouvert ; orbe « rédaction » animée (Animations : Toujours) et figée (Jamais)", async () => {
+    setAi("chat", "Une longue réponse qui arrive lentement, mot après mot, pour tester l'arrêt.", { chunks: 4, gap: 400, hang: true });
+    const frames = async () => {
+      const a = await ev(`document.querySelector(${J(AIP + " .hero canvas")})?.toDataURL() ?? null`);
+      await sleep(450);
+      const b = await ev(`document.querySelector(${J(AIP + " .hero canvas")})?.toDataURL() ?? null`);
+      return a && b ? (a === b ? "figée" : "animée") : "sans canvas";
+    };
+    const motionOn = await setMotion("on");
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    await openPanel();
+    await ask("Réponds lentement.");
+    const s1 = await waitAnswer(`a.state === "streaming" && a.text.length > 0`, 6000);
+    const write = await ev(`${HERO_ORB}?.dataset.state`);
+    const animOn = await frames();
+    await shotElPair("ia-07-orbe-redaction", "orbe du panneau pendant la rédaction", HERO_ORB);
+    await shotPair("ia-08-panneau-flux", "Assistant : réponse en cours, bouton Stop");
+    await click(aiQ('[data-testid="ai-stop"]'));
+    const stopped = await waitAnswer(`a.cancelled && a.state === "cancelled"`, 5000);
+    const sendBack = await waitFor(`!!${aiQ('[data-testid="ai-send"]')}`, 3000);
+
+    await ask("Encore, lentement.");
+    const s2 = await waitAnswer(`a.state === "streaming" && a.text.length > 0 && a.count >= 2`, 6000);
+    const inInput = await ev(`document.activeElement?.dataset.testid === "ai-input"`);
+    await key("Escape");
+    const esc1 = await waitAnswer(`a.cancelled`, 5000);
+
+    await closePanel();
+    const motionOff = await setMotion("off");
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    await openPanel();
+    await ask("Une dernière fois.");
+    const s3 = await waitAnswer(`a.state === "streaming" && a.text.length > 0 && a.count >= 3`, 6000);
+    const animOff = await frames();
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    const inEditor = await ev(`!!document.activeElement?.closest(${J(MAIN + " .cm-editor")})`);
+    await key("Escape");
+    const esc2 = await waitAnswer(`a.cancelled`, 5000);
+    const stillOpen = await panelShown();
+    await closePanel();
+    const restored = await setMotion(motion0);
+    const ok = motionOn && !!s1 && write === "write" && animOn === "animée" && !!stopped && sendBack && !!s2 && inInput && !!esc1 && motionOff && !!s3 && animOff === "figée" && inEditor && !!esc2 && stillOpen && restored;
+    return { ok, detail: { motion0, motionOn, write, animOn, stopped: !!stopped, sendBack, inInput, esc1: !!esc1, motionOff, animOff, inEditor, esc2: esc2 ?? (await ev(LAST_ANSWER)), stillOpen, restored } };
+  });
+
+  await step("IA : CLI absente (scénario cliMissing) ⇒ bandeau « introuvable », statut « Indisponible », champ désactivé, orbe en erreur ; CLI revenue ⇒ bandeau retiré", async () => {
+    fs.writeFileSync(path.join(FAKE_AI, "cliMissing"), "");
+    let detail;
+    try {
+      await clickAt(await edPoint(MAIN, "Trois paris"));
+      await openPanel();
+      const banner = await waitFor(`${aiQ('[data-testid="ai-cli"]')}?.dataset.cli === "missing" ? ${aiQ('[data-testid="ai-cli"]')}.textContent.trim() : null`, 5000);
+      const st = await ev(`({ status: ${aiQ('[data-testid="ai-status"]')}?.textContent.trim(), disabled: ${aiQ('[data-testid="ai-input"]')}?.disabled, orb: ${HERO_ORB}?.dataset.state,
+        toggle: document.querySelector('[data-testid="ai-toggle"]')?.getAttribute("aria-label") })`);
+      await shotPair("ia-09-cli-absente", "Assistant : Claude Code introuvable");
+      await shotElPair("ia-10-orbe-erreur", "orbe du panneau en erreur (CLI absente)", HERO_ORB);
+      detail = { banner, ...st };
+    } finally {
+      fs.rmSync(path.join(FAKE_AI, "cliMissing"), { force: true });
+    }
+    await closePanel();
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    await openPanel();
+    const back = await waitFor(`!${aiQ('[data-testid="ai-cli"]')} && ${aiQ('[data-testid="ai-input"]')}?.disabled === false`, 5000);
+    await closePanel();
+    const ok = /introuvable/.test(detail.banner ?? "") && detail.status === "Indisponible" && detail.disabled === true && detail.orb === "error" && /Indisponible/.test(detail.toggle ?? "") && back;
+    return { ok, detail: { ...detail, back } };
+  });
+
+  const SEL = "Garder une surface réduite";
+  const pillAi = async () => {
+    // Sélection précédente réduite d'abord (un Ctrl+Z la rétablit) : un appui DANS une sélection la glisserait (glisser-déposer du texte).
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    await edPoint(MAIN, SEL);
+    await dragSelect(MAIN, SEL);
+    await click(`document.querySelector('[data-testid="format-pill"] [data-testid="pill-ai"]')`);
+    const menu = await waitFor(`!!document.querySelector('[data-testid="pill-ai-menu"]')`, 3000);
+    return menu;
+  };
+  await step("IA : pilule ⇒ mode IA ⇒ Réécrire ⇒ réponse en flux sur place (disque inchangé pendant la génération) ⇒ Garder ⇒ disque ; un Ctrl+Z ⇒ fichier d'avant", async () => {
+    setAi("rewrite", "Conserver une surface minimale", { chunks: 3, gap: 300 });
+    await openQ3();
+    const before = body(q3File).body;
+    const raw0 = fs.readFileSync(q3File);
+    const menu = await pillAi();
+    await shotPair("ia-11-pilule-menu", "pilule en mode IA : actions sur la sélection");
+    await click(`document.querySelector('[data-testid="pill-ai-rewrite"]')`);
+    const gen = await waitFor(`document.querySelector('[data-testid="pill-ai-gen"]')?.dataset.status ?? null`, 3000);
+    await shotPair("ia-12-pilule-generation", "pilule en mode IA : génération sur place");
+    const done = await waitFor(`document.querySelector('[data-testid="pill-ai-gen"]')?.dataset.status === "done" ? document.querySelector(".cm-ai-out")?.textContent : null`, 8000);
+    const untouched = fs.readFileSync(q3File).equals(raw0);
+    await shotPair("ia-13-pilule-suggestion", "pilule en mode IA : suggestion, Garder / Abandonner");
+    await click(`document.querySelector('[data-testid="pill-ai-keep"]')`);
+    const kept = await waitDisk(() => { const b = body(q3File).body; return b.includes("Conserver une surface minimale") && !b.includes(SEL) ? b : null; }, 6000);
+    const exact = kept === before.replace(SEL, "Conserver une surface minimale");
+    if (!(await ev(`!!document.activeElement?.closest(${J(MAIN + " .cm-editor")})`))) await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
+    await key("z", CTRL);
+    const undone = await waitDisk(() => body(q3File).body === before, 6000);
+    return { ok: menu && !!gen && done === "Conserver une surface minimale" && untouched && exact && undone, detail: { menu, gen, done, untouched, exact, undone } };
+  });
+
+  await step("IA : pilule ⇒ Réécrire ⇒ Abandonner ⇒ fichier identique à l'octet, texte d'origine affiché", async () => {
+    setAi("rewrite", "Texte à ne pas garder", { chunks: 2, gap: 100 });
+    const raw0 = fs.readFileSync(q3File);
+    const menu = await pillAi();
+    await click(`document.querySelector('[data-testid="pill-ai-rewrite"]')`);
+    const done = await waitFor(`document.querySelector('[data-testid="pill-ai-gen"]')?.dataset.status === "done"`, 8000);
+    await click(`document.querySelector('[data-testid="pill-ai-discard"]')`);
+    const cleared = await waitFor(`!document.querySelector('[data-testid="pill-ai-gen"]') && !document.querySelector(".cm-ai-out, [data-testid='ai-inline-pending']")`, 3000);
+    await sleep(1500); // au-delà du débounce de l'autosave
+    const same = fs.readFileSync(q3File).equals(raw0);
+    const shown = await ev(`document.querySelector(${J(MAIN + " .cm-content")}).textContent.includes(${J(SEL)})`);
+    const line = await ev(`[...document.querySelectorAll(${J(MAIN + " .cm-line")})].map((l) => l.textContent).find((t) => t.includes("Trois paris")) ?? null`);
+    const paris = (t) => lf(t).split("\n").find((l) => l.includes("Trois paris"));
+    const diskLine = paris(body(q3File).body);
+    return { ok: menu && done && cleared && same && shown, detail: { menu, done, cleared, same, shown, line, diskLine, before: paris(raw0.toString("utf8")) } };
+  });
+
+  await step("IA : pilule ⇒ Réécrire ⇒ Échap pendant le flux (panneau Assistant ouvert à côté) ⇒ session close, fichier identique à l'octet ; le panneau n'est ni fermé ni touché", async () => {
+    setAi("rewrite", "Une réécriture lente qui sera interrompue", { chunks: 5, gap: 500 });
+    await clickAt(await edPoint(MAIN, "Trois paris"));
+    await openPanel();
+    const answers0 = (await ev(LAST_ANSWER))?.count ?? 0;
+    const raw0 = fs.readFileSync(q3File);
+    const menu = await pillAi();
+    await click(`document.querySelector('[data-testid="pill-ai-rewrite"]')`);
+    const gen = await waitFor(`document.querySelector('[data-testid="pill-ai-gen"]')?.dataset.status ?? null`, 3000);
+    await sleep(700);
+    await key("Escape");
+    const cleared = await waitFor(`!document.querySelector('[data-testid="pill-ai-gen"]') && !document.querySelector(".cm-ai-out, [data-testid='ai-inline-pending']")`, 3000);
+    await sleep(1500);
+    const same = fs.readFileSync(q3File).equals(raw0);
+    const panel = await panelShown();
+    const answers1 = (await ev(LAST_ANSWER))?.count ?? 0;
+    await closePanel();
+    return { ok: menu && !!gen && cleared && same && panel && answers1 === answers0, detail: { menu, gen, cleared, same, panel, answers0, answers1 } };
+  });
+
+  // ---- menu « / », graphique et sécurité : page dédiée à la racine.
+  const AI_PAGE = "Assistant IA";
+  const SEC = `section[data-page="${AI_PAGE}"]`;
+  const aiFile = path.join(WS1, `${AI_PAGE}.md`);
+  const AI_CONTENT = ["Compte rendu : budget validé, recrutement en mars, lancement en juin.", "", "```python", 'print("main")', "```", "", "Fin du compte rendu.", ""].join("\n");
+  await ev(`(async () => { const inv = (c, a) => window.__TAURI_INTERNALS__.invoke(c, a);
+    const p = await inv("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: ${J(AI_PAGE)} });
+    await inv("update_content", { expectedWorkspaceId: ${J(ids.W)}, id: p.id, content: ${J(AI_CONTENT)} }); return p.id; })()`);
+  await waitFor(`!!document.querySelector('[data-node="${AI_PAGE}"] .name')`, 8000);
+  const openAiPage = async () => {
+    if (await panelShown()) await closePanel();
+    await click(`document.querySelector('[data-node="${AI_PAGE}"] .name')`);
+    return waitFor(`document.querySelector(${J(SEC + " .cm-content")})?.textContent.includes("Fin du compte rendu")`);
+  };
+  const atDocEnd = async () => {
+    await clickAt(await edPoint(SEC, "Fin du compte rendu", "end"));
+    await key("End", CTRL);
+  };
+  const slashMenu = () => ev(`(() => { const m = document.querySelector('[data-testid="ai-slash-menu"]'); return m ? [...m.querySelectorAll('[role="option"]')].map((o) => o.dataset.testid.replace("ai-slash-opt-", "")) : null; })()`);
+  const slashBlock = () => ev(`document.querySelector('[data-testid="ai-slash-block"]')?.dataset.status ?? null`);
+
+  await step("IA : « / » en début de ligne ⇒ menu (6 entrées) ; « rés » filtre ⇒ « Résumer cette note » ⇒ aperçu dans un bloc (disque inchangé) ⇒ Garder ⇒ résumé à la place de « /rés » sur le disque", async () => {
+    setAi("summarize", "Budget validé ; recrutement en mars ; lancement en juin.", { chunks: 3, gap: 150 });
+    const opened = await openAiPage();
+    await atDocEnd();
+    await key("Enter");
+    await type("/");
+    const menu = await waitFor(`(() => { const m = document.querySelector('[data-testid="ai-slash-menu"]'); return m ? [...m.querySelectorAll('[role="option"]')].map((o) => o.dataset.testid.replace("ai-slash-opt-", "")) : null; })()`, 3000);
+    await shotPair("ia-14-slash-menu", "menu « / » de l'assistant");
+    for (const c of "rés") await type(c);
+    const filtered = await slashMenu();
+    // La saisie « /rés » est du texte ordinaire : enregistrée par l'autosave. Disque figé ensuite.
+    const typed = await waitDisk(() => body(aiFile).body.includes("/rés"), 6000);
+    const raw0 = fs.readFileSync(aiFile);
+    await click(`document.querySelector('[data-testid="ai-slash-opt-summarize"]')`);
+    const status = await waitFor(`(() => { const s = document.querySelector('[data-testid="ai-slash-block"]')?.dataset.status; return s === "done" ? s : null; })()`, 8000);
+    const out = await ev(`document.querySelector('[data-testid="ai-slash-out"]')?.textContent ?? null`);
+    await shotPair("ia-15-slash-bloc", "bloc « / » : résumé proposé, Garder / Réessayer / Abandonner");
+    await sleep(900);
+    const untouched = fs.readFileSync(aiFile).equals(raw0);
+    await click(`document.querySelector('[data-testid="ai-slash-keep"]')`);
+    const kept = await waitDisk(() => { const b = body(aiFile).body; return b.includes("Budget validé ; recrutement en mars ; lancement en juin.") && !b.includes("/rés") ? b : null; }, 6000);
+    const ok = opened && typed && J(menu) === J(["summarize", "continue", "plan", "write", "chart", "table"]) && J(filtered) === J(["summarize"]) && status === "done" && /Budget validé/.test(out ?? "") && untouched && !!kept && !(await slashBlock());
+    return { ok, detail: { opened, menu, filtered, status, out, untouched, kept: kept?.slice(-160) } };
+  });
+
+  await step("IA : « / » collé à un caractère (« 1/2 », URL « https://exemple.fr/a ») ⇒ aucun menu, texte tapé tel quel sur le disque", async () => {
+    await atDocEnd();
+    await key("Enter");
+    const seen = [];
+    for (const c of ["U", "n", "e", " ", "1", "/", "2", " ", "v", "o", "i", "r", " ", "https:", "/", "/", "exemple.fr", "/", "a"]) {
+      await type(c);
+      if (c === "/") seen.push(await slashMenu());
+    }
+    const disk = await waitDisk(() => body(aiFile).body.includes("Une 1/2 voir https://exemple.fr/a") || body(aiFile).body.includes("Une 1/2 voir <https://exemple.fr/a>"), 6000);
+    return { ok: seen.length === 4 && seen.every((m) => m === null) && disk, detail: { seen, disk, tail: body(aiFile).body.slice(-120) } };
+  });
+
+  await step("IA : « / » ⇒ « Faire un graphique » ⇒ réponse Mermaid ⇒ Garder ⇒ bloc ```mermaid sur le disque", async () => {
+    setAi("chart", '```mermaid\npie title Répartition\n  "Budget" : 60\n  "Équipe" : 40\n```', { chunks: 3, gap: 100 });
+    await atDocEnd();
+    await key("Enter");
+    await type("/");
+    for (const c of "graph") await type(c);
+    const filtered = await slashMenu();
+    await click(`document.querySelector('[data-testid="ai-slash-opt-chart"]')`);
+    const status = await waitFor(`document.querySelector('[data-testid="ai-slash-block"]')?.dataset.status === "done"`, 8000);
+    await click(`document.querySelector('[data-testid="ai-slash-keep"]')`);
+    const kept = await waitDisk(() => lf(body(aiFile).body).includes('```mermaid\npie title Répartition\n  "Budget" : 60\n  "Équipe" : 40\n```') && !body(aiFile).body.includes("/graph"), 6000);
+    return { ok: (filtered ?? []).includes("chart") && status && kept, detail: { filtered, status, kept, tail: body(aiFile).body.slice(-200) } };
+  });
+
+  await step("IA : « / » ⇒ « Faire un graphique » ⇒ réponse SVG ⇒ Garder ⇒ « Graphique …svg » écrit à côté de la note (assaini) et lien inséré ; Ctrl+Z ⇒ lien retiré, fichier mis de côté (.note/paste-undo)", async () => {
+    const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60" width="120" height="60"><rect x="10" y="10" width="40" height="40" fill="#2a9d8f"/><rect x="70" y="25" width="40" height="25" fill="#7b5ea7"/></svg>';
+    setAi("chart", "```svg\n" + SVG + "\n```", { chunks: 3, gap: 100 });
+    const svgs = () => fs.readdirSync(WS1).filter((n) => /^Graphique .*\.svg$/.test(n));
+    const stash = () => (fs.existsSync(path.join(WS1, ".note", "paste-undo")) ? fs.readdirSync(path.join(WS1, ".note", "paste-undo")) : []);
+    const svgs0 = svgs();
+    const stash0 = stash();
+    await atDocEnd();
+    await key("Enter");
+    await type("/");
+    for (const c of "graph") await type(c);
+    await click(`document.querySelector('[data-testid="ai-slash-opt-chart"]')`);
+    const status = await waitFor(`document.querySelector('[data-testid="ai-slash-block"]')?.dataset.status === "done"`, 8000);
+    const summary = await ev(`document.querySelector('[data-testid="ai-slash-svg"]')?.textContent ?? null`);
+    await shotPair("ia-16-slash-svg", "bloc « / » : graphique SVG proposé");
+    const before = body(aiFile).body;
+    await click(`document.querySelector('[data-testid="ai-slash-keep"]')`);
+    const file = await waitDisk(() => svgs().find((n) => !svgs0.includes(n)) ?? null, 8000);
+    const linked = file && (await waitDisk(() => { const b = body(aiFile).body; return (b.includes(file) || b.includes(encodeURI(file)) || b.includes(file.replace(/ /g, "%20"))) && !b.includes("/graph") ? b : null; }, 6000));
+    const svgText = file ? rd(path.join(WS1, file)) : "";
+    const clean = /^<svg/.test(svgText.trim()) && /<rect/.test(svgText) && !/script|foreignObject|href=["']http/i.test(svgText);
+    await ev(`document.querySelector(${J(SEC + " .cm-content")}).focus()`);
+    await key("z", CTRL);
+    const unlinked = await waitDisk(() => { const b = body(aiFile).body; return file && !b.includes(file) && !b.includes(file.replace(/ /g, "%20")) ? b : null; }, 6000);
+    const removed = await waitDisk(() => file && !fs.existsSync(path.join(WS1, file)), 6000);
+    const stashed = stash().some((n) => !stash0.includes(n));
+    return { ok: status && !!summary && !!file && !!linked && clean && !!unlinked && removed && stashed && unlinked === before, detail: { status, summary, file, linked: linked?.slice(-200), clean, svgText: svgText.slice(0, 300), unlinked: !!unlinked, sameAsBefore: unlinked === before, removed, stashed } };
+  });
+
+  await step("IA (sécurité) : bloc ```python inséré par l'IA ⇒ 1er Exécuter (clic réel) ⇒ confirmation montrant le code, lanceur factice muet ; Exécuter ⇒ un lancement ; bloc écrit par l'utilisateur ⇒ lancé sans confirmation", async () => {
+    setAi("chat", 'Voici le script :\n\n```python\nprint("ia")\n```', { chunks: 3, gap: 100 });
+    await atDocEnd();
+    await openPanel();
+    await ask("Écris un petit script Python.");
+    const answered = await waitAnswer(`a.state === "done" && a.text.includes('print("ia")')`, 10000);
+    await click(`[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-insert"]')})].at(-1)`);
+    const inserted = await waitDisk(() => lf(body(aiFile).body).includes('```python\nprint("ia")\n```'), 6000);
+    await closePanel();
+    const BAR = SEC + ' [data-testid="code-toolbar"]';
+    const runBtn = `document.querySelector(${J(BAR + ' [data-act="run"]')})`;
+    const runReady = `!!${runBtn} && !${runBtn}.hidden && !${runBtn}.hasAttribute("aria-disabled")`;
+    await clickAt(await edPoint(SEC, 'print("ia")'));
+    const ready1 = await waitFor(runReady, 6000);
+    await sleep(600);
+    const n0 = launches().length;
+    await click(runBtn);
+    const confirm = await waitFor(`document.querySelector('[data-testid="ai-run-confirm"]') ? document.querySelector('[data-testid="ai-run-confirm"] pre')?.textContent : null`, 3000);
+    await sleep(800);
+    const silent = launches().length === n0;
+    await shotPair("ia-17-confirmation-execution", "confirmation avant d'exécuter un code écrit par l'assistant");
+    await click(`document.querySelector('[data-testid="ai-run-ok"]')`);
+    const l1 = await waitDisk(() => (launches().length === n0 + 1 ? launches().at(-1) : null), 8000);
+    if (l1?.spec?.cwd) runDirs.push(l1.spec.cwd);
+    await sleep(1300); // au-delà de RUN_COOLDOWN_MS
+    await clickAt(await edPoint(SEC, 'print("main")'));
+    const ready2 = await waitFor(runReady, 6000);
+    await sleep(600); // la barre ignore un clic dans les RUN_ARM_MS (400 ms) qui suivent son apparition
+    await click(runBtn);
+    const l2 = await waitDisk(() => (launches().length === n0 + 2 ? launches().at(-1) : null), 8000);
+    if (l2?.spec?.cwd) runDirs.push(l2.spec.cwd);
+    const noConfirm = !(await ev(`!!document.querySelector('[data-testid="ai-run-confirm"]')`));
+    for (const d of runDirs) if (/NoteApp-run/i.test(d)) await rmRetry(d);
+    const ok = !!answered && inserted && ready1 && confirm === 'print("ia")' && silent && lf(l1?.snippet ?? "").trim() === 'print("ia")' && ready2 && lf(l2?.snippet ?? "").trim() === 'print("main")' && noConfirm;
+    return { ok, detail: { answered: !!answered, inserted, ready1, confirm, silent, l1: l1?.snippet ?? null, ready2, l2: l2?.snippet ?? null, noConfirm, launches: launches().length - n0 } };
+  });
+
+  await step("IA : Réglages ⇒ désactiver l'assistant ⇒ ni bouton orbe, ni « Écrire avec l'IA », ni Ctrl+J (touche toujours neutralisée), ni bouton IA de la pilule ; réactivé ⇒ de retour ; aiEnabled sur le disque", async () => {
+    await openAiPage();
+    const toggleSettings = async () => {
+      await click($('[data-testid="settings-button"]'));
+      await click(`document.querySelector('[data-testid="ai-enabled-toggle"]')`);
+      await sleep(300);
+      await key("Escape");
+      await waitFor(`!document.querySelector('[data-testid="settings"]')`);
+    };
+    const shown0 = await ev(`({ toggle: !!document.querySelector('[data-testid="ai-toggle"]'), end: !!document.querySelector('[data-testid="ai-write-end"]') })`);
+    await toggleSettings();
+    const off = await waitFor(`!document.querySelector('[data-testid="ai-toggle"]') && !document.querySelector('[data-testid="ai-write-end"]')`, 4000);
+    const disk0 = await waitDisk(() => settingsOnDisk()?.aiEnabled === false, 4000);
+    await clickAt(await edPoint(SEC, "Fin du compte rendu"));
+    const n = (await ev(`window.__ctrlJ.length`)) ?? 0;
+    await key("j", CTRL);
+    await sleep(500);
+    const noPanel = !(await panelShown());
+    const prevented = await ev(`window.__ctrlJ.length === ${n + 1} && window.__ctrlJ.at(-1) === true`);
+    await clickAt(await edPoint(SEC, "budget validé")); // ligne amenée dans la vue, sélection réduite
+    await dragSelect(SEC, "budget validé");
+    const pill = await waitFor(`!!document.querySelector('[data-testid="format-pill"]')`, 3000);
+    const selText = await ev(`getSelection().toString()`);
+    const active = await ev(`document.activeElement?.className ?? null`);
+    const noPillAi = await ev(`!document.querySelector('[data-testid="format-pill"] [data-testid="pill-ai"]')`);
+    await key("End", CTRL);
+    await toggleSettings();
+    const on = await waitFor(`!!document.querySelector('[data-testid="ai-toggle"]')`, 4000);
+    const disk1 = await waitDisk(() => settingsOnDisk()?.aiEnabled === true, 4000);
+    const ok = shown0.toggle && shown0.end && off && disk0 && noPanel && prevented && pill && noPillAi && on && disk1;
+    return { ok, detail: { shown0, off, disk0, noPanel, prevented, pill, selText, active, noPillAi, on, disk1 } };
+  });
+
+  await step("IA : orbe WebGL (chunks OrbGl et engine chargés sous la CSP réelle, rendu « gl »), aucune violation CSP (page et journal du navigateur), Ctrl+J toujours neutralisé", async () => {
+    await clickAt(await edPoint(SEC, "Fin du compte rendu"));
+    await openPanel();
+    const renderer = await waitFor(`(() => { const a = document.querySelector('[data-testid="ai-toggle"] .ai-orb')?.dataset.renderer, b = ${HERO_ORB}?.dataset.renderer; return a === "gl" && b === "gl" ? { toggle: a, hero: b } : null; })()`, 8000);
+    const chunks = await ev(`performance.getEntriesByType("resource").map((e) => e.name.split("/").pop()).filter((n) => /^(OrbGl|engine)-.*\\.js$/.test(n))`);
+    const csp = await ev(`window.__csp.slice()`);
+    const logCsp = cdp.log.filter((e) => /Content Security Policy|Refused to/i.test(e.text));
+    const conCsp = cdp.console.filter((l) => /Content Security Policy|Refused to/i.test(l));
+    const prevented = await ev(`window.__ctrlJ.every(Boolean)`);
+    await closePanel();
+    const ok = !!renderer && chunks.some((n) => n.startsWith("OrbGl-")) && chunks.some((n) => n.startsWith("engine-")) && csp.length === 0 && logCsp.length === 0 && conCsp.length === 0 && prevented;
+    return { ok, detail: { renderer, chunks, csp, logCsp, conCsp, prevented, logEntries: cdp.log.length } };
+  });
+
+  await setThemeAttr("light");
+  if (await panelShown()) await closePanel();
+  await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+  await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+}
+
+/**
+ * Second lancement sans WebGL (`--disable-gpu --disable-webgl` passés à WebView2 par
+ * WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS) : l'orbe se replie sur le CSS ; « Animations :
+ * Jamais » coupe ses animations CSS. Même configuration de test que le 1er lancement.
+ */
+async function fallbackLaunch(exe, appPids, onChild) {
+  const P = "orbe-css";
+  const port = PORT + 1;
+  const child = launch(exe, port, path.join(RUN_DIR, "app-2.log"), RUN_DIR, { browserArgs: ["--disable-gpu", "--disable-webgl"] });
+  appPids.push(child.pid);
+  onChild(child);
+  try {
+    const target = await findPageTarget(port, child);
+    cdp = new Cdp(target.webSocketDebuggerUrl);
+    await cdp.ready;
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.enable");
+    await cdp.send("Log.enable");
+    const st = await waitUiReady(cdp);
+    const ready = await waitFor(`!!document.querySelector('[data-testid="ai-toggle"]') && !!document.querySelector('section[data-page] .cm-content')`, 15000);
+    const noGl = await ev(`!document.createElement("canvas").getContext("webgl2") && !document.createElement("canvas").getContext("webgl")`);
+    const css = await waitFor(`document.querySelector('[data-testid="ai-toggle"] .ai-orb')?.dataset.renderer === "css"`, 10000);
+    record(P, "relancé avec --disable-gpu --disable-webgl : WebGL indisponible ⇒ orbe de la barre d'onglets en repli CSS", st?.ui && ready && noGl && css, { st, ready, noGl, css });
+    await click(`document.querySelector("section[data-page] .cm-line")`);
+    await key("j", CTRL);
+    const panel = await waitFor(`${HERO_ORB}?.dataset.renderer === "css"`, 8000);
+    const anim = await ev(`(() => { const p = document.querySelector(${J(AIP + " .hero .ai-orb .pw")}); return p ? getComputedStyle(p).animationName : null; })()`);
+    await shotPair("ia-18-orbe-css-panneau", "panneau Assistant, orbe en repli CSS (WebGL désactivé)");
+    await shotElPair("ia-19-orbe-css", "orbe du panneau en repli CSS", HERO_ORB);
+    record(P, "panneau ouvert (Ctrl+J) : grande orbe en repli CSS, pétales animés", panel && !!anim && anim !== "none", { panel, anim });
+    await key("j", CTRL);
+    await waitFor(`!${$(AIP)}`, 4000);
+    const motion0 = (await ev(`document.documentElement.dataset.motion`)) || "system";
+    const off = await setMotion("off");
+    await key("j", CTRL);
+    await waitFor(`!!${$(AIP)}`, 4000);
+    const still = await ev(`(() => { const o = ${HERO_ORB}; if (!o) return null; const p = o.querySelector(".pw");
+      return { still: o.classList.contains("still"), anim: p ? getComputedStyle(p).animationName : null, running: o.getAnimations({ subtree: true }).filter((a) => a.playState === "running").length }; })()`);
+    await key("j", CTRL);
+    await waitFor(`!${$(AIP)}`, 4000);
+    const back = await setMotion(motion0);
+    record(P, "Animations : Jamais (mouvement réduit) ⇒ orbe CSS sans animation en cours ; réglage remis", off && still && still.anim === "none" && still.running === 0 && back, { motion0, off, still, back });
+    const csp = cdp.log.filter((e) => /Content Security Policy|Refused to/i.test(e.text));
+    record(P, "aucune violation CSP (journal du navigateur)", csp.length === 0, csp);
+    cdp.close();
+    cdp = null;
+    await closeApp(child, record, P);
+  } catch (e) {
+    record(P, "exception", false, e.stack || String(e));
+    if (cdp) cdp.close();
+    cdp = null;
+    if (!child.exitInfo) { child.kill(); await sleep(1000); }
+  }
+}
+
 // ---------------------------------------------------------------- main
 async function main() {
   if (noteAppPids().length) throw new Error("un process note-app tourne déjà : fermez-le (instance unique) avant l'E2E");
@@ -2226,6 +2872,8 @@ async function main() {
   fs.copyFileSync(path.join(NOTE_RS, "target", "debug", "note-app.exe"), exe);
   log(`dossier de travail : ${RUN_DIR}\ncaptures : ${SHOTS}`);
   let child;
+  let watcher = null;
+  const appPids = [];
   // Ctrl+C / fermeture de la console : l'app est tuée puis la configuration restaurée.
   const guard = configGuard(STAMP, CONFIG_DIRS, { onAbort: () => child && !child.exitInfo && child.kill() });
   try {
@@ -2233,12 +2881,22 @@ async function main() {
     // Blocs de code : lanceur factice (feature `test-hooks`, lib.rs) ; aucun terminal lancé.
     process.env.NOTEAPP_FAKE_LAUNCH = path.join(RUN_DIR, "fake-launch.jsonl");
     process.env.NOTEAPP_FAKE_TOOLCHAIN = "1";
+    // Assistant IA : scénarios rejoués sans processus (jamais la vraie CLI) ; aucun faux CLI.
+    fs.mkdirSync(FAKE_AI, { recursive: true });
+    fs.writeFileSync(path.join(FAKE_AI, "default.jsonl"), aiScenario("Réponse par défaut."));
+    process.env.NOTEAPP_FAKE_AI = FAKE_AI;
+    delete process.env.NOTEAPP_CLAUDE_PATH;
+    // Tout claude.exe lancé par l'app serait relevé ici (sessions Claude Code du poste exclues par le parent).
+    watcher = watchClaude(path.join(RUN_DIR, "claude-watch.jsonl"));
+    if (!(await watcher.ready())) throw new Error("surveillance des processus claude.exe non démarrée");
     child = launch(exe, PORT, path.join(RUN_DIR, "app.log"), RUN_DIR);
+    appPids.push(child.pid);
     const target = await findPageTarget(PORT, child);
     cdp = new Cdp(target.webSocketDebuggerUrl);
     await cdp.ready;
     await cdp.send("Runtime.enable");
     await cdp.send("Page.enable");
+    await cdp.send("Log.enable");
     const end = await scenario(child);
     // Bruit connu : chaque message WebView2 `note-drop:<id>` est aussi lu par le handler IPC
     // de Tauri, qui le rejette (« JSON error: expected ident… ») sans effet (README, « Points ouverts »).
@@ -2251,15 +2909,26 @@ async function main() {
     const q3 = body(path.join(WS1, "Projets", "Planning T3.md")).body;
     record("disque", "frappe non encore envoyée à la fermeture ⇒ enregistrée (flush via onCloseRequested)",
       q3.endsWith(" Fin.") || q3.endsWith(" Fin.\n"), { saveStateAtClose: end.pendingAtClose, tail: q3.slice(-80) });
+    // Orbe sans WebGL : second lancement (même configuration de test).
+    if (!SKIP_FALLBACK) await fallbackLaunch(exe, appPids, (c) => (child = c));
   } catch (e) {
     record("runner", "exception", false, e.stack || String(e));
   } finally {
     if (cdp) cdp.close();
     if (child && !child.exitInfo) { child.kill(); await sleep(1000); }
-    const lf = path.join(RUN_DIR, "app.log");
-    if (fs.existsSync(lf) && fs.statSync(lf).size) log("--- app.log\n" + rd(lf).trim());
+    for (const f of ["app.log", "app-2.log"]) {
+      const lfile = path.join(RUN_DIR, f);
+      if (fs.existsSync(lfile) && fs.statSync(lfile).size) log(`--- ${f}\n` + rd(lfile).trim());
+    }
     const pids = noteAppPids();
     record("nettoyage", "aucun process note-app restant", pids.length === 0, pids);
+    if (watcher) {
+      await sleep(800);
+      watcher.stop();
+      const byApp = watcher.launchedBy(appPids);
+      record("nettoyage", "aucun claude.exe (ni fake-claude.exe) lancé par l'app pendant l'E2E (relevé des processus toutes les 300 ms)", byApp.length === 0,
+        { appPids, byApp, releves: watcher.read().length, fichier: path.join(RUN_DIR, "claude-watch.jsonl") });
+    }
     await guard.restore(record);
     if (!KEEP) {
       await rmRetry(WS1);
