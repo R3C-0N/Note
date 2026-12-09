@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
+    AiRequest, AiStart, AiStatus, AttachReport, ChartSvgReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -702,4 +702,18 @@ pub async fn ai_start(state: State<'_, AppState>, expected_workspace_id: Uuid, r
 #[specta::specta]
 pub async fn ai_cancel(state: State<'_, AppState>, request_id: Uuid) -> AppResult<bool> {
     state.core.ai_cancel(request_id)
+}
+
+/// Image SVG d'un graphique de l'assistant (texte du bloc ```svg, clôture
+/// tolérée) : assainie (liste blanche d'éléments et d'attributs, au plus
+/// 512 Ko), puis écrite à côté de la note `pageId` sous « Graphique
+/// AAAA-MM-JJ HH-MM-SS.svg ». Renvoie le lien Markdown relatif à insérer
+/// (`markdownLink`) et un jeton d'annulation (`undoPaste`). Erreurs :
+/// `invalidInput` (SVG refusé), `workspaceChanged`, `notFound` (page inconnue
+/// ou pièce jointe).
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_save_chart_svg(state: State<'_, AppState>, expected_workspace_id: Uuid, page_id: Uuid, svg: String) -> AppResult<ChartSvgReport> {
+    let at = chrono::Local::now().naive_local();
+    blocking(&state, move |c| c.ai_save_chart_svg(expected_workspace_id, page_id, &svg, at)).await
 }

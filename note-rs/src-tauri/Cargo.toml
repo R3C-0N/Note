@@ -73,6 +73,9 @@ tokio = { version = "1", features = ["sync"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 # Analyse et résolution relative des adresses (redirections). Déjà tiré par tauri.
 url = "2"
+# Analyse du SVG d'un graphique de l'assistant, réécrit depuis une liste
+# blanche (`src/ai/svg.rs`). Version déjà au Cargo.lock.
+quick-xml = "0.42"
 
 # Contrat TypeScript. Versions épinglées (`=`) : specta v2 est encore en RC.
 specta = { version = "=2.0.0-rc.28", features = ["derive", "uuid", "chrono"] }

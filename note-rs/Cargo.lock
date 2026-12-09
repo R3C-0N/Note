@@ -2548,6 +2548,7 @@ dependencies = [
  "note-app",
  "note-core",
  "note-search",
+ "quick-xml",
  "serde",
  "serde_json",
  "specta",

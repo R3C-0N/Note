@@ -524,6 +524,26 @@ pub struct PasteReport {
     pub undo_token: Option<Uuid>,
 }
 
+/// Réponse de `aiSaveChartSvg` : image SVG d'un graphique de l'assistant,
+/// assainie puis écrite à côté de la note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChartSvgReport {
+    /// Id de la pièce jointe créée.
+    pub id: Uuid,
+    /// Nom final (« Graphique AAAA-MM-JJ HH-MM-SS.svg », « (2) » si doublon).
+    pub name: String,
+    /// Chemin relatif à la racine du workspace (séparateur `/`).
+    pub rel_path: String,
+    /// Lien à insérer au curseur, relatif à la note : `![nom](<nom>)`.
+    pub markdown_link: String,
+    /// Jeton d'annulation (comme un collage : `undoPaste`) ; `null` si
+    /// l'empreinte du fichier n'a pas pu être prise.
+    pub undo_token: Option<Uuid>,
+    /// Éléments, attributs ou règles CSS retirés par l'assainissement.
+    pub removed: u32,
+}
+
 /// Motif d'échec du téléchargement d'une image web (`downloadImages`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]

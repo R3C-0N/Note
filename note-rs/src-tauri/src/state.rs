@@ -50,7 +50,7 @@ use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntr
 use crate::download::{self, DownloadPolicy, MAX_DOWNLOAD_URLS, download_permit, fetch_with, run_bounded};
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
-    AiErrorCode, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, LinkKind, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
+    AiErrorCode, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, ChartSvgReport, LinkKind, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
     DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
@@ -1671,6 +1671,58 @@ impl AppCore {
             let question = request.question.clone().unwrap_or_default();
             let src = WsContext { core: self, ws: a };
             self.ai.start(a.id, &request, &page.meta.title, cli, || crate::ai::context::gather(&src, page.meta.id, &question))
+        })
+    }
+
+    /// Image SVG d'un graphique de l'assistant (bloc ```svg de l'action
+    /// « graphique ») : assainie ([`crate::ai::svg::sanitize_svg`], liste
+    /// blanche, au plus 512 Ko ; refus `invalidInput`), puis écrite à côté de
+    /// la note `page` comme un dépôt sur l'éditeur (dossier de son `.md` réel ;
+    /// page-dossier : dans son dossier), sous « Graphique AAAA-MM-JJ
+    /// HH-MM-SS.svg » (heure locale `at`, « (2) » si doublon). Même chemin
+    /// qu'un dépôt en copie : cache, ordre, `attachments.json`, `index.json`,
+    /// `tree-changed`, jeton d'annulation. Le fichier assaini transite par un
+    /// dossier temporaire du système (hors workspace), supprimé ensuite.
+    /// Refus : workspace changé (`workspaceChanged`), page inconnue ou pièce
+    /// jointe (`notFound`).
+    pub fn ai_save_chart_svg(&self, ws: Uuid, page: Uuid, svg: &str, at: chrono::NaiveDateTime) -> AppResult<ChartSvgReport> {
+        self.ensure_running()?;
+        let clean = crate::ai::svg::sanitize_svg(svg).map_err(|e| AppError::new(ErrorKind::InvalidInput, e.to_string()))?;
+        self.with_active(ws, |a| {
+            // Page (jamais une pièce jointe) : `notFound` sinon.
+            a.store.get_page(page)?;
+            let name = format!("Graphique {}.svg", at.format("%Y-%m-%d %H-%M-%S"));
+            let dir = std::env::temp_dir().join(format!("note-chart-{}", Uuid::new_v4()));
+            let src = dir.join(&name);
+            let written = std::fs::create_dir(&dir).and_then(|()| std::fs::write(&src, clean.svg.as_bytes()));
+            let res = match written {
+                Ok(()) => {
+                    let cancel = AtomicBool::new(false);
+                    let progress = |_: &str, _: u64, _: u64| {};
+                    let ctl = ImportControl { cancel: &cancel, progress: &progress };
+                    a.store.import(std::slice::from_ref(&src), ImportDest::Beside { page }, note_core::ImportMode::Copy, &ctl)
+                }
+                Err(e) => Err(note_core::CoreError::Io { path: src.clone(), source: e }),
+            };
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut r = res?;
+            self.after_mutation(a, !r.imported.is_empty());
+            let (Some(item), Some(link)) = (r.imported.first(), r.links.first()) else {
+                return Err(match r.failed.pop() {
+                    Some(f) => f.error.into(),
+                    None => AppError::internal("graphique SVG sans élément importé"),
+                });
+            };
+            let undo_token = self.register_paste(a, page, item.id, item.content_hash);
+            let (meta, _) = a.store.attachment_stamp(item.id, item.content_hash)?;
+            Ok(ChartSvgReport {
+                id: item.id,
+                name: item.name.clone(),
+                rel_path: meta.relative_path,
+                markdown_link: link.clone(),
+                undo_token,
+                removed: u32::try_from(clean.removed).unwrap_or(u32::MAX),
+            })
         })
     }
 

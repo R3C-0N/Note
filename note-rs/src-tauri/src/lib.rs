@@ -97,6 +97,7 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::ai_status,
             commands::ai_start,
             commands::ai_cancel,
+            commands::ai_save_chart_svg,
         ])
         .events(collect_events![
             WorkspaceChanged,

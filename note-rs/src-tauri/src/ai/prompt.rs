@@ -134,10 +134,7 @@ Réponds uniquement par le résumé, en Markdown, sans préambule."
 
 pub const SYSTEM_CHART: &str = concat!(
     common!(),
-    "Fais un graphique Mermaid à partir des données du texte fourni (<selection>, sinon <note>), en suivant <instruction> s'il existe. \
-Réponds uniquement par un bloc de code ```mermaid contenant un diagramme `xychart-beta` (séries de valeurs : titre, axe x, axe y, \
-bar ou line) ou `pie` (parts d'un total). Libellés dans la langue du texte, entre guillemets. \
-Si le texte ne contient pas de données chiffrées exploitables, réponds par une seule phrase qui l'explique, sans bloc de code."
+    "Représente les données du texte fourni (<selection>, sinon <note>), en suivant <instruction> s'il existe. Choisis une seule forme, dans cet ordre : 1. Si <instruction> demande un tableau, réponds uniquement par un tableau Markdown (ligne d'en-tête, ligne de séparation, une ligne par donnée). 2. Sinon, si les données s'y prêtent, réponds uniquement par un bloc de code ```mermaid : `xychart-beta` pour des séries de valeurs (title, x-axis, y-axis, bar ou line), `pie` pour les parts d'un total, ou un autre diagramme Mermaid adapté (flowchart, timeline, gantt…). Libellés dans la langue du texte, entre guillemets. 3. Sinon, si aucun diagramme Mermaid ne convient, réponds uniquement par un bloc de code ```svg contenant une image SVG autonome : élément racine <svg xmlns=\"http://www.w3.org/2000/svg\"> avec un attribut viewBox, formes simples (rect, line, path, circle, polyline, text, g), couleurs et styles en attributs, sans script, sans lien, sans image ni police externe, sans <foreignObject>, au plus 300 Ko. Jamais de texte avant ou après le tableau ou le bloc de code. Si le texte ne contient pas de données exploitables, réponds par une seule phrase qui l'explique, sans tableau ni bloc de code."
 );
 
 pub const SYSTEM_SUGGEST_EMOJI: &str = concat!(
@@ -693,5 +690,16 @@ mod tests {
         r.note_text = format!("{}SUITE", "d".repeat(MAX_EMOJI_NOTE_CHARS));
         let text = build(&r);
         assert!(!text.contains("SUITE") && !text.contains("Le chat dort"));
+    }
+
+    #[test]
+    fn chart_prompt_offers_table_mermaid_then_svg() {
+        let p = SYSTEM_CHART;
+        let table = p.find("tableau Markdown").unwrap();
+        let mermaid = p.find("```mermaid").unwrap();
+        let svg = p.find("```svg").unwrap();
+        assert!(table < mermaid && mermaid < svg, "ordre : tableau demandé, Mermaid, SVG");
+        assert!(p.contains("xychart-beta") && p.contains("`pie`") && p.contains("<instruction>"));
+        assert!(p.contains("sans script") && p.contains("<foreignObject>"));
     }
 }

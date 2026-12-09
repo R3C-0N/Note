@@ -9,6 +9,8 @@
 //! - `locate`, `spawn`, `run`, `journal`, `testing` : recherche du CLI,
 //!   lancement (arguments constants, environnement filtré, Job Object),
 //!   supervision (délais, plafonds, annulation), journal sans texte, doublures ;
+//! - [`svg`] : assainissement du SVG d'un graphique (liste blanche) avant
+//!   son écriture à côté de la note ;
 //! - [`context`] : notes de l'espace lues pour la portée « Tout l'espace » ;
 //! - [`AiService`] : requêtes en vol (au plus [`MAX_CONCURRENT`]), protocole
 //!   branché sur le superviseur, événements `ai-stream`, annulation (une,
@@ -24,6 +26,7 @@ pub mod prompt;
 pub mod protocol;
 pub mod run;
 pub mod spawn;
+pub mod svg;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod testing;
 

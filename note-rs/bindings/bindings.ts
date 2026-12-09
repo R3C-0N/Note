@@ -197,6 +197,16 @@ export const commands = {
 	 *  cours. Sans vérification ni verrou du workspace (comme une annulation d'import).
 	 */
 	aiCancel: (requestId: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("ai_cancel", { requestId }, options)),
+	/**
+	 *  Image SVG d'un graphique de l'assistant (texte du bloc ```svg, clôture
+	 *  tolérée) : assainie (liste blanche d'éléments et d'attributs, au plus
+	 *  512 Ko), puis écrite à côté de la note `pageId` sous « Graphique
+	 *  AAAA-MM-JJ HH-MM-SS.svg ». Renvoie le lien Markdown relatif à insérer
+	 *  (`markdownLink`) et un jeton d'annulation (`undoPaste`). Erreurs :
+	 *  `invalidInput` (SVG refusé), `workspaceChanged`, `notFound` (page inconnue
+	 *  ou pièce jointe).
+	 */
+	aiSaveChartSvg: (expectedWorkspaceId: string, pageId: string, svg: string, options?: InvokeOptions) => typedError<ChartSvgReport, AppError>(__TAURI_INVOKE("ai_save_chart_svg", { expectedWorkspaceId, pageId, svg }, options)),
 };
 
 /** Events */
@@ -531,6 +541,28 @@ export type Backlink = {
 	/**  Ligne contenant le lien. */
 	context: string,
 	link: PageLink,
+};
+
+/**
+ *  Réponse de `aiSaveChartSvg` : image SVG d'un graphique de l'assistant,
+ *  assainie puis écrite à côté de la note.
+ */
+export type ChartSvgReport = {
+	/**  Id de la pièce jointe créée. */
+	id: string,
+	/**  Nom final (« Graphique AAAA-MM-JJ HH-MM-SS.svg », « (2) » si doublon). */
+	name: string,
+	/**  Chemin relatif à la racine du workspace (séparateur `/`). */
+	relPath: string,
+	/**  Lien à insérer au curseur, relatif à la note : `![nom](<nom>)`. */
+	markdownLink: string,
+	/**
+	 *  Jeton d'annulation (comme un collage : `undoPaste`) ; `null` si
+	 *  l'empreinte du fichier n'a pas pu être prise.
+	 */
+	undoToken: string | null,
+	/**  Éléments, attributs ou règles CSS retirés par l'assainissement. */
+	removed: number,
 };
 
 /**
