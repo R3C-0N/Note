@@ -3,7 +3,7 @@
 //!
 //! Noms côté front (kebab-case dérivé du nom du type par tauri-specta) :
 //! `workspace-changed`, `workspace-updated`, `tree-changed`, `page-changed`,
-//! `pages-rewritten`, `store-warning`, `import-progress`.
+//! `pages-rewritten`, `store-warning`, `import-progress`, `ai-stream`.
 
 use std::sync::Mutex;
 
@@ -11,7 +11,7 @@ use serde::Serialize;
 use specta::Type;
 use uuid::Uuid;
 
-use crate::dto::WorkspaceInfo;
+use crate::dto::{AiError, AiPhase, AiQuota, AiSource, WorkspaceInfo};
 
 /// Le workspace actif a changé (`null` : plus de workspace actif).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
@@ -87,6 +87,37 @@ pub struct ImportProgress {
     pub file: String,
     pub done: f64,
     pub total: f64,
+}
+
+/// Suite d'une demande à l'assistant (`ai_start` ⇒ `started`). Le front
+/// filtre par `workspaceId` + `requestId`. Ordre : `status` (et `sources` en
+/// portée « Tout l'espace »), puis des `delta`, et **toujours un seul**
+/// événement final : `done` ou `error` (`cancelled` compris). `quota` peut
+/// arriver à tout moment avant l'événement final.
+#[derive(Debug, Clone, PartialEq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStream {
+    pub workspace_id: Uuid,
+    pub request_id: Uuid,
+    pub event: AiStreamEvent,
+}
+
+/// Contenu d'un événement `ai-stream` (discriminé par `type`).
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AiStreamEvent {
+    /// Étape en cours.
+    Status { phase: AiPhase },
+    /// Notes lues (portée « Tout l'espace »), numérotées comme les `[n]` de la réponse.
+    Sources { sources: Vec<AiSource> },
+    /// Morceau de texte à ajouter à la réponse (regroupés par lots).
+    Delta { text: String },
+    /// Alerte de limite d'utilisation de l'abonnement.
+    Quota { quota: AiQuota },
+    /// Réponse complète (fin normale).
+    Done,
+    /// Fin en erreur : le texte déjà reçu est partiel.
+    Error { error: AiError },
 }
 
 /// Événement applicatif, indépendant de Tauri.

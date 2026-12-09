@@ -678,6 +678,295 @@ pub struct WorkspaceInfo {
     pub active: bool,
 }
 
+// ------------------------------------------------------------- assistant IA
+
+/// Action demandée à l'assistant. Les consignes (prompts système) sont fixées
+/// côté Rust pour chaque action : le front ne choisit que l'action et des
+/// paramètres bornés, jamais le texte des consignes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiAction {
+    /// Question du panneau (`question` requis ; `history` ; portée note ou espace).
+    Chat,
+    /// Pilule « Expliquer » : la sélection, expliquée ; réponse dans le panneau.
+    Explain,
+    /// Pilule « Réécrire » (`selection` requis) : remplacement sur place.
+    Rewrite,
+    /// Pilule « Raccourcir » (`selection` requis).
+    Shorten,
+    /// Pilule « Développer » (`selection` requis).
+    Expand,
+    /// Pilule « Traduire » (`selection` et `targetLang` requis).
+    Translate,
+    /// Slash / « Écrire avec l'IA » : texte à insérer au curseur selon
+    /// `instruction` (requis), avec le texte avant/après le curseur.
+    Write,
+    /// Slash « Continuer » : suite du texte qui précède le curseur.
+    Continue,
+    /// Slash « Résumer » : la sélection si elle existe, sinon la note.
+    Summarize,
+    /// Extra « Faire un graphique » : un bloc Mermaid (`xychart-beta` ou
+    /// `pie`) tiré de la sélection (ou de la note) ; `instruction` facultative.
+    Chart,
+    /// Extra « Suggérer » des emojis pour l'icône de la page (titre + début
+    /// de la note) : la réponse est une liste d'emojis séparés par des espaces.
+    SuggestEmoji,
+}
+
+/// Ce que l'assistant peut lire pour une question du panneau. Ignoré pour les
+/// autres actions (toujours la note seule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiScope {
+    /// Cette note (texte envoyé par l'éditeur).
+    #[default]
+    Note,
+    /// Tout l'espace : cette note, plus les notes trouvées par la recherche
+    /// sur la question et les notes liées (lues côté Rust, bornées).
+    Workspace,
+}
+
+/// Langue cible de « Traduire » (liste fermée).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiLanguage {
+    Fr,
+    En,
+    Es,
+    De,
+    It,
+}
+
+/// Modèle (alias du CLI Claude Code, liste fermée).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiModel {
+    Haiku,
+    Sonnet,
+    Opus,
+}
+
+/// Modèles utilisés selon l'endroit d'où part la demande.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModels {
+    /// Panneau (`chat`, `explain`). Défaut : Sonnet.
+    pub panel: AiModel,
+    /// Pilule, slash et extras (toutes les autres actions). Défaut : Haiku.
+    pub inline: AiModel,
+}
+
+impl Default for AiModels {
+    fn default() -> Self {
+        Self { panel: AiModel::Sonnet, inline: AiModel::Haiku }
+    }
+}
+
+/// Auteur d'un tour de l'historique du panneau.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiRole {
+    User,
+    Assistant,
+}
+
+/// Tour précédent de la conversation du panneau (renvoyé dans le prompt,
+/// borné : les plus anciens sont retirés en premier).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTurn {
+    pub role: AiRole,
+    pub text: String,
+}
+
+/// Demande à l'assistant (`ai_start`). Les champs inutiles à l'action sont
+/// ignorés ; un champ requis absent ou vide ⇒ `invalidInput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiRequest {
+    /// Choisi par le front (UUID v4) **avant** l'appel, pour écouter
+    /// `ai-stream` sans course ; un id déjà en cours ⇒ `invalidInput`.
+    pub request_id: Uuid,
+    pub action: AiAction,
+    /// Page de l'éditeur (son titre est lu côté Rust) ; pièce jointe refusée.
+    pub page_id: Uuid,
+    #[serde(default)]
+    pub scope: AiScope,
+    /// Texte courant de l'éditeur (modifications non encore enregistrées comprises).
+    pub note_text: String,
+    /// Position du curseur dans `noteText`, en unités UTF-16 (indice JS) ;
+    /// sert à centrer la fenêtre envoyée quand la note est trop longue.
+    #[serde(default)]
+    pub cursor: Option<u32>,
+    /// Texte sélectionné (pilule ; facultatif pour `summarize` / `chart`).
+    #[serde(default)]
+    pub selection: Option<String>,
+    /// Texte juste avant la sélection ou le curseur (contexte, tronqué côté Rust).
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Texte juste après la sélection ou le curseur (contexte, tronqué côté Rust).
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Question du panneau (`chat`).
+    #[serde(default)]
+    pub question: Option<String>,
+    /// Consigne libre du slash (`write`, facultative pour `chart`).
+    #[serde(default)]
+    pub instruction: Option<String>,
+    /// Langue cible (`translate`).
+    #[serde(default)]
+    pub target_lang: Option<AiLanguage>,
+    /// Tours précédents de la conversation (`chat`), du plus ancien au plus récent.
+    #[serde(default)]
+    pub history: Vec<AiTurn>,
+}
+
+/// Code d'erreur de l'assistant (message français joint, à afficher tel quel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiErrorCode {
+    /// `claude.exe` introuvable : installer Claude Code puis se connecter.
+    CliMissing,
+    /// Version du CLI non vérifiée (avertissement seulement dans `AiStatus`).
+    CliVersion,
+    /// Claude Code n'est pas connecté à un compte (`claude` puis `/login`).
+    NotLoggedIn,
+    /// Limite d'utilisation de l'abonnement atteinte.
+    RateLimited,
+    /// Pas de réponse dans les délais.
+    Timeout,
+    /// Annulée (Stop, Échap, fermeture, bascule de workspace).
+    Cancelled,
+    /// Le CLI a échoué ou renvoyé une sortie illisible.
+    ProcessFailed,
+    /// Texte envoyé ou réponse trop long.
+    TooLarge,
+    /// L'IA a tenté d'utiliser un outil : arrêtée (ne doit jamais arriver).
+    ToolRefused,
+    /// Le workspace a changé pendant la génération.
+    WorkspaceChanged,
+    /// Trop de demandes en cours.
+    Busy,
+    /// Assistant désactivé dans les réglages.
+    Disabled,
+}
+
+/// Erreur de l'assistant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiError {
+    pub code: AiErrorCode,
+    /// En français, destiné à l'utilisateur.
+    pub message: String,
+}
+
+impl AiErrorCode {
+    /// Message par défaut, en français.
+    pub fn default_message(self) -> &'static str {
+        match self {
+            Self::CliMissing => {
+                "Claude Code est introuvable. Installez-le, connectez-vous en lançant « claude » dans un terminal, puis relancez Note."
+            }
+            Self::CliVersion => "Cette version de Claude Code n'a pas été vérifiée avec Note : l'assistant peut mal fonctionner.",
+            Self::NotLoggedIn => "Claude Code n'est pas connecté. Lancez « claude » dans un terminal et connectez-vous (/login), puis réessayez.",
+            Self::RateLimited => "La limite d'utilisation de votre abonnement Claude est atteinte. Réessayez plus tard.",
+            Self::Timeout => "L'assistant n'a pas répondu à temps.",
+            Self::Cancelled => "Demande annulée.",
+            Self::ProcessFailed => "Claude Code a échoué. Réessayez ; si le problème persiste, lancez « claude » dans un terminal pour vérifier.",
+            Self::TooLarge => "Le texte est trop long pour l'assistant.",
+            Self::ToolRefused => "L'assistant a tenté une action non autorisée : la demande a été arrêtée.",
+            Self::WorkspaceChanged => "L'espace de travail a changé : demande arrêtée.",
+            Self::Busy => "Trop de demandes en cours : attendez la fin de l'une d'elles.",
+            Self::Disabled => "L'assistant est désactivé dans les réglages.",
+        }
+    }
+}
+
+impl AiError {
+    /// Erreur avec le message par défaut du code.
+    pub fn new(code: AiErrorCode) -> Self {
+        Self { code, message: code.default_message().to_string() }
+    }
+
+    pub fn with_message(code: AiErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+/// Réponse de `ai_start` : la demande est partie (la suite arrive par
+/// `ai-stream`), ou elle est refusée avant tout lancement (CLI absent,
+/// trop de demandes, texte trop long, assistant désactivé). Aucun événement
+/// n'est émis pour une demande refusée.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum AiStart {
+    Started,
+    Refused { error: AiError },
+}
+
+/// État de l'assistant sur ce poste (`ai_status` : aucun appel à l'IA).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStatus {
+    /// Une demande peut être lancée (`ai_start` ne sera pas refusé pour
+    /// `cliMissing` ni `disabled`).
+    pub available: bool,
+    pub cli_found: bool,
+    /// Sortie de `claude --version` (ex. `2.1.339`), si lue.
+    pub version: Option<String>,
+    /// `false` : version inattendue (avertissement, l'assistant reste utilisable).
+    pub version_ok: bool,
+    /// Problème à afficher (`cliMissing`, `cliVersion`, `disabled`), sinon `null`.
+    /// « Non connecté » n'est connu qu'à la première demande (`notLoggedIn`).
+    pub problem: Option<AiError>,
+    /// Modèles retenus (réglages).
+    pub models: AiModels,
+}
+
+/// Étape d'une demande en cours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiPhase {
+    /// Lecture du contexte (recherche dans l'espace).
+    Reading,
+    /// CLI lancé, en attente du premier mot.
+    Thinking,
+    /// Texte en cours d'arrivée.
+    Writing,
+}
+
+/// Note lue pour répondre (portée « Tout l'espace ») : `[n]` dans la réponse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSource {
+    pub n: u32,
+    pub page_id: Uuid,
+    pub title: String,
+}
+
+/// Fenêtre de limite d'utilisation de l'abonnement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiQuotaWindow {
+    FiveHour,
+    SevenDay,
+    Other,
+}
+
+/// Alerte de quota : émise quand l'utilisation d'une fenêtre atteint 90 %
+/// ou que la limite est atteinte (`blocked`).
+#[derive(Debug, Clone, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AiQuota {
+    pub window: AiQuotaWindow,
+    /// Part utilisée, de 0 à 1.
+    pub utilization: f64,
+    /// Remise à zéro (secondes depuis l'époque Unix), si connue.
+    pub resets_at: Option<f64>,
+    /// Limite atteinte : les demandes sont refusées jusqu'à `resetsAt`.
+    pub blocked: bool,
+}
+
 pub(crate) fn path_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }

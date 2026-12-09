@@ -176,10 +176,30 @@ export const commands = {
 	getSession: (workspaceId: string, options?: InvokeOptions) => typedError<SessionState, AppError>(__TAURI_INVOKE("get_session", { workspaceId }, options)),
 	/**  Enregistre la session de `workspaceId` (tout workspace enregistré, actif ou non). */
 	setSession: (workspaceId: string, session: SessionState, options?: InvokeOptions) => typedError<SessionState, AppError>(__TAURI_INVOKE("set_session", { workspaceId, session }, options)),
+	/**
+	 *  État de l'assistant sur ce poste (CLI trouvé, version, modèles) ; n'appelle
+	 *  jamais l'IA.
+	 */
+	aiStatus: (options?: InvokeOptions) => typedError<AiStatus, AppError>(__TAURI_INVOKE("ai_status", undefined, options)),
+	/**
+	 *  Lance une demande à l'assistant. Le front choisit `request.requestId` et
+	 *  écoute `ai-stream` **avant** l'appel. `started` : la suite (étapes, texte,
+	 *  fin) arrive par `ai-stream` ; `refused` : rien n'est lancé, aucun
+	 *  événement. Erreurs de commande : `workspaceChanged`, `notFound` (page
+	 *  inconnue ou pièce jointe), `invalidInput` (champ requis absent, id déjà en cours).
+	 */
+	aiStart: (expectedWorkspaceId: string, request: AiRequest, options?: InvokeOptions) => typedError<AiStart, AppError>(__TAURI_INVOKE("ai_start", { expectedWorkspaceId, request }, options)),
+	/**
+	 *  Annule la demande `requestId` (Stop, Échap, fermeture du panneau…) : elle
+	 *  se termine par `ai-stream` `error` / `cancelled`. `true` si elle était en
+	 *  cours. Sans vérification du workspace (comme une annulation d'import).
+	 */
+	aiCancel: (requestId: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("ai_cancel", { requestId }, options)),
 };
 
 /** Events */
 export const events = {
+	aiStream: makeEvent<AiStream, AiStream>("ai-stream"),
 	importProgress: makeEvent<ImportProgress, ImportProgress>("import-progress"),
 	pageChanged: makeEvent<PageChanged, PageChanged>("page-changed"),
 	pagesRewritten: makeEvent<PagesRewritten, PagesRewritten>("pages-rewritten"),
@@ -190,6 +210,244 @@ export const events = {
 };
 
 /* Types */
+/**
+ *  Action demandée à l'assistant. Les consignes (prompts système) sont fixées
+ *  côté Rust pour chaque action : le front ne choisit que l'action et des
+ *  paramètres bornés, jamais le texte des consignes.
+ */
+export type AiAction = 
+/**  Question du panneau (`question` requis ; `history` ; portée note ou espace). */
+"chat" | 
+/**  Pilule « Expliquer » : la sélection, expliquée ; réponse dans le panneau. */
+"explain" | 
+/**  Pilule « Réécrire » (`selection` requis) : remplacement sur place. */
+"rewrite" | 
+/**  Pilule « Raccourcir » (`selection` requis). */
+"shorten" | 
+/**  Pilule « Développer » (`selection` requis). */
+"expand" | 
+/**  Pilule « Traduire » (`selection` et `targetLang` requis). */
+"translate" | 
+/**
+ *  Slash / « Écrire avec l'IA » : texte à insérer au curseur selon
+ *  `instruction` (requis), avec le texte avant/après le curseur.
+ */
+"write" | 
+/**  Slash « Continuer » : suite du texte qui précède le curseur. */
+"continue" | 
+/**  Slash « Résumer » : la sélection si elle existe, sinon la note. */
+"summarize" | 
+/**
+ *  Extra « Faire un graphique » : un bloc Mermaid (`xychart-beta` ou
+ *  `pie`) tiré de la sélection (ou de la note) ; `instruction` facultative.
+ */
+"chart" | 
+/**
+ *  Extra « Suggérer » des emojis pour l'icône de la page (titre + début
+ *  de la note) : la réponse est une liste d'emojis séparés par des espaces.
+ */
+"suggestEmoji";
+
+/**  Erreur de l'assistant. */
+export type AiError = {
+	code: AiErrorCode,
+	/**  En français, destiné à l'utilisateur. */
+	message: string,
+};
+
+/**  Code d'erreur de l'assistant (message français joint, à afficher tel quel). */
+export type AiErrorCode = 
+/**  `claude.exe` introuvable : installer Claude Code puis se connecter. */
+"cliMissing" | 
+/**  Version du CLI non vérifiée (avertissement seulement dans `AiStatus`). */
+"cliVersion" | 
+/**  Claude Code n'est pas connecté à un compte (`claude` puis `/login`). */
+"notLoggedIn" | 
+/**  Limite d'utilisation de l'abonnement atteinte. */
+"rateLimited" | 
+/**  Pas de réponse dans les délais. */
+"timeout" | 
+/**  Annulée (Stop, Échap, fermeture, bascule de workspace). */
+"cancelled" | 
+/**  Le CLI a échoué ou renvoyé une sortie illisible. */
+"processFailed" | 
+/**  Texte envoyé ou réponse trop long. */
+"tooLarge" | 
+/**  L'IA a tenté d'utiliser un outil : arrêtée (ne doit jamais arriver). */
+"toolRefused" | 
+/**  Le workspace a changé pendant la génération. */
+"workspaceChanged" | 
+/**  Trop de demandes en cours. */
+"busy" | 
+/**  Assistant désactivé dans les réglages. */
+"disabled";
+
+/**  Langue cible de « Traduire » (liste fermée). */
+export type AiLanguage = "fr" | "en" | "es" | "de" | "it";
+
+/**  Modèle (alias du CLI Claude Code, liste fermée). */
+export type AiModel = "haiku" | "sonnet" | "opus";
+
+/**  Modèles utilisés selon l'endroit d'où part la demande. */
+export type AiModels = {
+	/**  Panneau (`chat`, `explain`). Défaut : Sonnet. */
+	panel: AiModel,
+	/**  Pilule, slash et extras (toutes les autres actions). Défaut : Haiku. */
+	inline: AiModel,
+};
+
+/**  Étape d'une demande en cours. */
+export type AiPhase = 
+/**  Lecture du contexte (recherche dans l'espace). */
+"reading" | 
+/**  CLI lancé, en attente du premier mot. */
+"thinking" | 
+/**  Texte en cours d'arrivée. */
+"writing";
+
+/**
+ *  Alerte de quota : émise quand l'utilisation d'une fenêtre atteint 90 %
+ *  ou que la limite est atteinte (`blocked`).
+ */
+export type AiQuota = {
+	window: AiQuotaWindow,
+	/**  Part utilisée, de 0 à 1. */
+	utilization: number | null,
+	/**  Remise à zéro (secondes depuis l'époque Unix), si connue. */
+	resetsAt: number | null,
+	/**  Limite atteinte : les demandes sont refusées jusqu'à `resetsAt`. */
+	blocked: boolean,
+};
+
+/**  Fenêtre de limite d'utilisation de l'abonnement. */
+export type AiQuotaWindow = "fiveHour" | "sevenDay" | "other";
+
+/**
+ *  Demande à l'assistant (`ai_start`). Les champs inutiles à l'action sont
+ *  ignorés ; un champ requis absent ou vide ⇒ `invalidInput`.
+ */
+export type AiRequest = {
+	/**
+	 *  Choisi par le front (UUID v4) **avant** l'appel, pour écouter
+	 *  `ai-stream` sans course ; un id déjà en cours ⇒ `invalidInput`.
+	 */
+	requestId: string,
+	action: AiAction,
+	/**  Page de l'éditeur (son titre est lu côté Rust) ; pièce jointe refusée. */
+	pageId: string,
+	scope?: AiScope,
+	/**  Texte courant de l'éditeur (modifications non encore enregistrées comprises). */
+	noteText: string,
+	/**
+	 *  Position du curseur dans `noteText`, en unités UTF-16 (indice JS) ;
+	 *  sert à centrer la fenêtre envoyée quand la note est trop longue.
+	 */
+	cursor?: number | null,
+	/**  Texte sélectionné (pilule ; facultatif pour `summarize` / `chart`). */
+	selection?: string | null,
+	/**  Texte juste avant la sélection ou le curseur (contexte, tronqué côté Rust). */
+	before?: string | null,
+	/**  Texte juste après la sélection ou le curseur (contexte, tronqué côté Rust). */
+	after?: string | null,
+	/**  Question du panneau (`chat`). */
+	question?: string | null,
+	/**  Consigne libre du slash (`write`, facultative pour `chart`). */
+	instruction?: string | null,
+	/**  Langue cible (`translate`). */
+	targetLang?: AiLanguage | null,
+	/**  Tours précédents de la conversation (`chat`), du plus ancien au plus récent. */
+	history?: AiTurn[],
+};
+
+/**  Auteur d'un tour de l'historique du panneau. */
+export type AiRole = "user" | "assistant";
+
+/**
+ *  Ce que l'assistant peut lire pour une question du panneau. Ignoré pour les
+ *  autres actions (toujours la note seule).
+ */
+export type AiScope = 
+/**  Cette note (texte envoyé par l'éditeur). */
+"note" | 
+/**
+ *  Tout l'espace : cette note, plus les notes trouvées par la recherche
+ *  sur la question et les notes liées (lues côté Rust, bornées).
+ */
+"workspace";
+
+/**  Note lue pour répondre (portée « Tout l'espace ») : `[n]` dans la réponse. */
+export type AiSource = {
+	n: number,
+	pageId: string,
+	title: string,
+};
+
+/**
+ *  Réponse de `ai_start` : la demande est partie (la suite arrive par
+ *  `ai-stream`), ou elle est refusée avant tout lancement (CLI absent,
+ *  trop de demandes, texte trop long, assistant désactivé). Aucun événement
+ *  n'est émis pour une demande refusée.
+ */
+export type AiStart = { status: "started" } | { status: "refused"; error: AiError };
+
+/**  État de l'assistant sur ce poste (`ai_status` : aucun appel à l'IA). */
+export type AiStatus = {
+	/**
+	 *  Une demande peut être lancée (`ai_start` ne sera pas refusé pour
+	 *  `cliMissing` ni `disabled`).
+	 */
+	available: boolean,
+	cliFound: boolean,
+	/**  Sortie de `claude --version` (ex. `2.1.339`), si lue. */
+	version: string | null,
+	/**  `false` : version inattendue (avertissement, l'assistant reste utilisable). */
+	versionOk: boolean,
+	/**
+	 *  Problème à afficher (`cliMissing`, `cliVersion`, `disabled`), sinon `null`.
+	 *  « Non connecté » n'est connu qu'à la première demande (`notLoggedIn`).
+	 */
+	problem: AiError | null,
+	/**  Modèles retenus (réglages). */
+	models: AiModels,
+};
+
+/**
+ *  Suite d'une demande à l'assistant (`ai_start` ⇒ `started`). Le front
+ *  filtre par `workspaceId` + `requestId`. Ordre : `status` (et `sources` en
+ *  portée « Tout l'espace »), puis des `delta`, et **toujours un seul**
+ *  événement final : `done` ou `error` (`cancelled` compris). `quota` peut
+ *  arriver à tout moment avant l'événement final.
+ */
+export type AiStream = {
+	workspaceId: string,
+	requestId: string,
+	event: AiStreamEvent,
+};
+
+/**  Contenu d'un événement `ai-stream` (discriminé par `type`). */
+export type AiStreamEvent = 
+/**  Étape en cours. */
+{ type: "status"; phase: AiPhase } | 
+/**  Notes lues (portée « Tout l'espace »), numérotées comme les `[n]` de la réponse. */
+{ type: "sources"; sources: AiSource[] } | 
+/**  Morceau de texte à ajouter à la réponse (regroupés par lots). */
+{ type: "delta"; text: string } | 
+/**  Alerte de limite d'utilisation de l'abonnement. */
+{ type: "quota"; quota: AiQuota } | 
+/**  Réponse complète (fin normale). */
+{ type: "done" } | 
+/**  Fin en erreur : le texte déjà reçu est partiel. */
+{ type: "error"; error: AiError };
+
+/**
+ *  Tour précédent de la conversation du panneau (renvoyé dans le prompt,
+ *  borné : les plus anciens sont retirés en premier).
+ */
+export type AiTurn = {
+	role: AiRole,
+	text: string,
+};
+
 /**  Erreur d'une commande. */
 export type AppError = {
 	kind: ErrorKind,

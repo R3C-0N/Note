@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
+    AiError, AiErrorCode, AiModels, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -666,4 +666,51 @@ pub async fn set_session(
     session: SessionState,
 ) -> AppResult<SessionState> {
     blocking(&state, move |c| c.set_session(workspace_id, session)).await
+}
+
+// ------------------------------------------------------------- assistant IA
+//
+// Contrat (lot 1) : commandes **en bouchon** — `ai_status` signale le CLI
+// absent, `ai_start` vérifie le workspace et la page puis refuse
+// (`cliMissing`) ; aucun processus n'est lancé. Le branchement réel (CLI
+// Claude Code, événement `ai-stream`) vient au lot 4.
+
+/// État de l'assistant sur ce poste (CLI trouvé, version, modèles) ; n'appelle
+/// jamais l'IA.
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_status() -> AppResult<AiStatus> {
+    Ok(AiStatus {
+        available: false,
+        cli_found: false,
+        version: None,
+        version_ok: false,
+        problem: Some(AiError::new(AiErrorCode::CliMissing)),
+        models: AiModels::default(),
+    })
+}
+
+/// Lance une demande à l'assistant. Le front choisit `request.requestId` et
+/// écoute `ai-stream` **avant** l'appel. `started` : la suite (étapes, texte,
+/// fin) arrive par `ai-stream` ; `refused` : rien n'est lancé, aucun
+/// événement. Erreurs de commande : `workspaceChanged`, `notFound` (page
+/// inconnue ou pièce jointe), `invalidInput` (champ requis absent, id déjà en cours).
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_start(state: State<'_, AppState>, expected_workspace_id: Uuid, request: AiRequest) -> AppResult<AiStart> {
+    blocking(&state, move |c| {
+        c.get_page(expected_workspace_id, request.page_id)?;
+        Ok(AiStart::Refused { error: AiError::new(AiErrorCode::CliMissing) })
+    })
+    .await
+}
+
+/// Annule la demande `requestId` (Stop, Échap, fermeture du panneau…) : elle
+/// se termine par `ai-stream` `error` / `cancelled`. `true` si elle était en
+/// cours. Sans vérification du workspace (comme une annulation d'import).
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_cancel(request_id: Uuid) -> AppResult<bool> {
+    let _ = request_id;
+    Ok(false)
 }

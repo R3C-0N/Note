@@ -200,6 +200,50 @@ print(1)
     assert!(invoke(&webview, "run_code_block", args("sql", "print(1)")).is_err());
     assert!(invoke(&webview, "run_code_block", args("Python", "print(1)")).is_err());
     assert!(launcher.calls().len() <= 1);
+
+    // Assistant IA (contrat, lot 1 : bouchon) : statut sans appel à l'IA,
+    // demande vérifiée (workspace, page) puis refusée `cliMissing`.
+    let status = invoke(&webview, "ai_status", json!({})).unwrap();
+    assert_eq!(status["available"], false, "{status}");
+    assert_eq!(status["problem"]["code"], "cliMissing", "{status}");
+    assert_eq!(status["models"], json!({ "panel": "sonnet", "inline": "haiku" }));
+    let request = |page: &Value| {
+        json!({
+            "requestId": "11111111-2222-4333-8444-555555555555",
+            "action": "translate",
+            "pageId": page,
+            "scope": "note",
+            "noteText": "Bonjour",
+            "cursor": 0,
+            "selection": "Bonjour",
+            "before": null,
+            "after": null,
+            "question": null,
+            "instruction": null,
+            "targetLang": "en",
+            "history": [{ "role": "user", "text": "?" }]
+        })
+    };
+    let start = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": request(&pid) })).unwrap();
+    assert_eq!(start["status"], "refused", "{start}");
+    assert_eq!(start["error"]["code"], "cliMissing", "{start}");
+    assert!(start["error"]["message"].as_str().unwrap().contains("Claude Code"));
+    // Champs facultatifs omis : acceptés (défauts).
+    let minimal = json!({ "requestId": "11111111-2222-4333-8444-555555555556", "action": "chat", "pageId": pid, "noteText": "", "question": "?" });
+    assert_eq!(invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": minimal })).unwrap()["status"], "refused");
+    let err = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": nobody, "request": request(&pid) })).unwrap_err();
+    assert_eq!(err["kind"], "workspaceChanged", "{err}");
+    let unknown = json!("00000000-0000-0000-0000-000000000000");
+    let err = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": request(&unknown) })).unwrap_err();
+    assert_eq!(err["kind"], "notFound", "{err}");
+    // Action ou langue hors liste : refus de Tauri (désérialisation).
+    let mut bad = request(&pid);
+    bad["action"] = json!("hack");
+    assert!(invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": bad })).is_err());
+    let mut bad = request(&pid);
+    bad["targetLang"] = json!("klingon");
+    assert!(invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": bad })).is_err());
+    assert_eq!(invoke(&webview, "ai_cancel", json!({ "requestId": "11111111-2222-4333-8444-555555555555" })).unwrap(), false);
     core.shutdown();
 }
 
@@ -263,6 +307,25 @@ fn bindings_are_up_to_date() {
         "export type RunReport",
         "export type RunTerminal = \"windowsTerminal\" | \"console\"",
         "\"unavailable\"",
+        "aiStatus",
+        "aiStart",
+        "aiCancel",
+        "export type AiRequest",
+        "export type AiAction",
+        "export type AiScope = ",
+        "export type AiLanguage",
+        "export type AiModel",
+        "export type AiStatus",
+        "export type AiStart",
+        "export type AiErrorCode",
+        "\"cliMissing\"",
+        "\"notLoggedIn\"",
+        "\"rateLimited\"",
+        "\"suggestEmoji\"",
+        "\"ai-stream\"",
+        "aiStream",
+        "export type AiStreamEvent",
+        "export type AiQuota",
     ] {
         assert!(fresh.contains(needle), "{needle} absent des bindings générés");
     }
@@ -288,4 +351,31 @@ fn tauri_sink_emits_typed_events() {
     sink.emit(AppEvent::TreeChanged(TreeChanged { workspace_id: ws, external: true }));
     let payload: Value = serde_json::from_str(&rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).unwrap();
     assert_eq!(payload, json!({ "workspaceId": ws, "external": true }));
+}
+
+/// Forme JSON de `ai-stream` (charge camelCase, contenu discriminé par `type`).
+#[test]
+fn ai_stream_payload_shape() {
+    use note_app_lib::dto::{AiError, AiErrorCode, AiPhase, AiQuota, AiQuotaWindow, AiSource};
+    use note_app_lib::events::{AiStream, AiStreamEvent};
+    let ws = uuid::Uuid::nil();
+    let rid = uuid::Uuid::max();
+    let page = uuid::Uuid::from_u128(7);
+    let ser = |event: AiStreamEvent| serde_json::to_value(AiStream { workspace_id: ws, request_id: rid, event }).unwrap();
+    let v = ser(AiStreamEvent::Status { phase: AiPhase::Thinking });
+    assert_eq!(v, json!({ "workspaceId": ws, "requestId": rid, "event": { "type": "status", "phase": "thinking" } }));
+    assert_eq!(ser(AiStreamEvent::Delta { text: "a".into() })["event"], json!({ "type": "delta", "text": "a" }));
+    assert_eq!(ser(AiStreamEvent::Done)["event"], json!({ "type": "done" }));
+    assert_eq!(
+        ser(AiStreamEvent::Sources { sources: vec![AiSource { n: 1, page_id: page, title: "T".into() }] })["event"],
+        json!({ "type": "sources", "sources": [{ "n": 1, "pageId": page, "title": "T" }] })
+    );
+    assert_eq!(
+        ser(AiStreamEvent::Quota { quota: AiQuota { window: AiQuotaWindow::FiveHour, utilization: 0.9, resets_at: Some(1.0), blocked: false } })["event"],
+        json!({ "type": "quota", "quota": { "window": "fiveHour", "utilization": 0.9, "resetsAt": 1.0, "blocked": false } })
+    );
+    assert_eq!(
+        ser(AiStreamEvent::Error { error: AiError::new(AiErrorCode::Cancelled) })["event"],
+        json!({ "type": "error", "error": { "code": "cancelled", "message": "Demande annulée." } })
+    );
 }
