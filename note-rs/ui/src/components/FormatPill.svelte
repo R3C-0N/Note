@@ -9,7 +9,8 @@
   // les listes, le code et le commentaire.
   // Position FIXE (coordonnées de la fenêtre) : posée dans le conteneur défilant
   // (overflow: auto), elle y serait découpée, et passerait « sous » la barre latérale.
-  import { cubicIn } from "svelte/easing";
+  import { untrack } from "svelte";
+  import { cubicIn, cubicOut } from "svelte/easing";
   import { motionReduced } from "../lib/app.svelte";
   import type { BlockKind, InlineFormat, LineFormat } from "../lib/markdown/format";
   import { blockEntry, blockMenu } from "../lib/markdown/blocks";
@@ -128,6 +129,62 @@
   /** Marge minimale entre la pilule et les bords de la fenêtre. */
   const MARGIN = 8;
   let root = $state<HTMLElement | null>(null);
+  // Transitions entre les modes (retour utilisateur : « il manque les animations
+  // de la bulle quand on appuie sur les outils IA ») : le contenu sortant s'efface
+  // (retiré du flux, il ne pousse plus la pilule), le nouveau entre en fondu avec
+  // un léger glissement (depuis la droite en avançant, depuis la gauche au retour),
+  // et la pilule passe en douceur d'une largeur à l'autre (`morph`, plus bas),
+  // autour de son centre : elle ne saute pas.
+  /** Étape affichée : mise en forme, actions IA, langues, génération. */
+  const stage = $derived(ai ? "gen" : menu);
+  const STAGE_ORDER = { format: 0, ai: 1, lang: 2, gen: 3 } as const;
+  /** Suggestion terminée : Garder / Abandonner remplacent Stop / Annuler. */
+  const aiDone = $derived(ai?.status === "done");
+  /** Sens du dernier changement d'étape (1 : on avance, -1 : retour). */
+  let dir = 1;
+  let prevStage: keyof typeof STAGE_ORDER = untrack(() => stage);
+  /** Largeur de la pilule juste avant le changement de contenu (départ du morph). */
+  let fromW: number | null = null;
+  /** Premier rendu passé : l'entrée de la pilule (pillIn) suffit, pas de transition de contenu. */
+  let ready = false;
+  $effect.pre(() => {
+    const st = stage;
+    void aiDone;
+    void genLabel;
+    untrack(() => {
+      if (st !== prevStage) dir = STAGE_ORDER[st] >= STAGE_ORDER[prevStage] ? 1 : -1;
+      prevStage = st;
+      // Avant la mise à jour du DOM : largeur affichée (en cours de morph le cas échéant).
+      if (root && ready) fromW = root.offsetWidth;
+    });
+  });
+  function stageIn(_node: Element) {
+    if (!ready || motionReduced()) return { duration: 0 };
+    const d = dir;
+    return {
+      delay: 50,
+      duration: 200,
+      easing: cubicOut,
+      css: (t: number) => `opacity: ${t}; transform: translateX(${(1 - t) * 8 * d}px);`,
+    };
+  }
+  function stageOut(node: Element) {
+    if (motionReduced()) return { duration: 0 };
+    // Retiré du flux à sa place : la pilule prend la largeur du nouveau contenu
+    // (morph) pendant que l'ancien s'efface.
+    const el = node as HTMLElement;
+    const { offsetLeft, offsetTop } = el;
+    el.style.position = "absolute";
+    el.style.left = `${offsetLeft}px`;
+    el.style.top = `${offsetTop}px`;
+    el.style.pointerEvents = "none";
+    const d = dir;
+    return {
+      duration: 120,
+      easing: cubicIn,
+      css: (t: number) => `opacity: ${t}; transform: translateX(${(t - 1) * 6 * d}px);`,
+    };
+  }
   // Sélecteur de type de bloc (dans « ⋯ ») : liste verticale dépliée au survol (ou
   // au focus clavier), vers l'EXTÉRIEUR de la sélection (vers le haut si la pilule
   // est au-dessus, vers le bas si elle est dessous). La liste ne peut pas être
@@ -193,13 +250,38 @@
   // Premier positionnement sans la transition à rebond de left/top : la mesure
   // (effet, avant l'affichage) peut corriger `left` près d'un bord.
   let placed = $state(false);
+  /** Morph de largeur en cours (Web Animations) : annulé avant toute mesure. */
+  let morph: Animation | null = null;
+  function stopMorph() {
+    const a = morph;
+    morph = null;
+    a?.cancel();
+    if (root) root.style.overflow = "";
+  }
   $effect(() => {
     if (!root) return;
     void current; // le libellé du sélecteur de bloc change la largeur
     void menu; // mode IA, langues, génération : autre contenu, autre largeur
     void genLabel;
     void ai?.status;
-    if (!more) {
+    const st = stage;
+    // Largeur naturelle du nouveau contenu (sans le morph précédent).
+    stopMorph();
+    const from = fromW;
+    fromW = null;
+    ready = true;
+    const to = root.offsetWidth;
+    if (from !== null && Math.abs(from - to) > 1 && untrack(() => placed) && !motionReduced() && typeof root.animate === "function") {
+      // Contenus sortant et entrant rognés aux bords arrondis pendant le morph.
+      root.style.overflow = "hidden";
+      const a = root.animate([{ width: `${from}px` }, { width: `${to}px` }], { duration: 240, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" });
+      morph = a;
+      a.onfinish = () => {
+        if (morph === a) stopMorph();
+      };
+    }
+    // `.more` d'un contenu sortant (encore monté le temps de son effacement) ne compte pas.
+    if (!more || st !== "format" || !more.isConnected) {
       full = root.offsetWidth;
       return;
     }
@@ -256,11 +338,16 @@
   bind:this={root}
   out:pillOut
 >
+  {#key stage}
+  <span class="stage" in:stageIn out:stageOut>
   {#if ai}
   <span class="aig" role="status" data-testid="pill-ai-gen" data-status={ai.status}>
     <span class="orbw"><AiOrb state={ai.phase} size={20} /></span>
     <span class="plab">{genLabel}</span>
     <span class="sep" aria-hidden="true"></span>
+    <!-- Suggestion terminée : les boutons changent en fondu (orbe et état restent). -->
+    {#key aiDone}
+    <span class="aig" in:stageIn out:stageOut>
     {#if ai.status === "done"}
       <button type="button" class="pb txt on" onclick={() => onAiKeep?.()} disabled={readOnly} data-testid="pill-ai-keep">{ai.confirm ? "Garder quand même" : "Garder"}</button>
       <button type="button" class="pb txt" onclick={() => onAiDiscard?.()} data-testid="pill-ai-discard">Abandonner</button>
@@ -268,6 +355,8 @@
       <button type="button" class="pb" aria-label="Arrêter la génération" title="Arrêter (la réponse reçue reste proposée)" onclick={() => onAiStop?.()} data-testid="pill-ai-stop"><span class="stop" aria-hidden="true"></span></button>
       <button type="button" class="pb txt" onclick={() => onAiDiscard?.()} title="Annuler (Échap)" data-testid="pill-ai-cancel">Annuler</button>
     {/if}
+    </span>
+    {/key}
   </span>
   {:else if menu !== "format"}
   <span class="aig" data-testid={menu === "ai" ? "pill-ai-menu" : "pill-ai-langs"}>
@@ -280,7 +369,7 @@
         <span class="sep" aria-hidden="true"></span>
       {/if}
       {#each AI_ITEMS as a (a.id)}
-        <button type="button" class="pb txt" title={a.hint} aria-haspopup={a.needsLanguage ? "true" : undefined} onclick={() => pickAi(a.id as PillAiAction)} data-testid="pill-ai-{a.id}">{a.label}{#if a.needsLanguage}<span class="caret" aria-hidden="true">&nbsp;▸</span>{/if}</button>
+        <button type="button" class="pb txt" title={a.hint} aria-haspopup={a.needsLanguage ? "true" : undefined} onclick={() => pickAi(a.id as PillAiAction)} data-testid="pill-ai-{a.id}">{a.label}{#if a.needsLanguage}<svg class="chev" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2L6.5 5l-3 3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>{/if}</button>
       {/each}
     {:else}
       {#each orderedLanguages() as l (l.code)}
@@ -355,6 +444,8 @@
     <button type="button" class="pb dots" aria-label="Plus d'options de mise en forme" aria-haspopup="true"><Svg name="dots" size={16} color="var(--pill-text)" /></button>
   </span>
   {/if}
+  </span>
+  {/key}
 </span>
 
 <style>
@@ -381,6 +472,9 @@
     background: var(--pill);
     box-shadow: var(--pill-shadow);
     white-space: nowrap;
+    /* Morph de largeur (changement de mode) : largeur posée = boîte entière, contenu centré. */
+    box-sizing: border-box;
+    justify-content: center;
     animation: pillIn 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
     transition:
       left 0.45s cubic-bezier(0.34, 1.45, 0.64, 1),
@@ -525,6 +619,11 @@
     font-size: 9px;
     opacity: 0.7;
   }
+  /* Chevron de « Traduire » (ouvre les langues). */
+  .chev {
+    margin-left: 4px;
+    opacity: 0.7;
+  }
   .blk:hover .bt,
   .blk:focus-within .bt {
     background: var(--pill-hover);
@@ -632,6 +731,13 @@
   .blk:hover .menu.down .opt,
   .blk:focus-within .menu.down .opt {
     transform: none;
+  }
+  /* Contenu d'une étape (mise en forme, IA, langues, génération) : animé en bloc. */
+  .stage {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: 0 0 auto;
   }
   /* Mode IA (lot 9) : libellés texte, orbe, état de la génération. */
   .aig {

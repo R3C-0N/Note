@@ -372,3 +372,61 @@ describe("FormatPill : sélection dans un tableau (lot 6)", () => {
     expect(bullets.disabled).toBe(false);
   });
 });
+
+describe("FormatPill : transitions entre les modes (mise en forme ↔ IA)", () => {
+  it("l'orbe ouvre le mode IA en fondu, la pilule change de largeur en douceur ; Retour fait l'inverse", async () => {
+    // Largeur mesurée (jsdom n'a pas de mise en page) : 30 px par bouton visible, 70 px par libellé.
+    const desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (!this.matches('[data-testid="format-pill"]')) return 0;
+        // Boutons du contenu dans le flux, hors du « ⋯ » replié.
+        const btns = [...this.querySelectorAll(":scope > .stage:not([style*='absolute']) button")].filter((b) => !b.closest(".more, .menu"));
+        return 8 + btns.reduce((w, b) => w + (b.classList.contains("txt") ? 70 : 30), 0);
+      },
+    });
+    cleanup.push(() => desc && Object.defineProperty(HTMLElement.prototype, "offsetWidth", desc));
+    const cmp = mount(FormatPill, {
+      target: document.body,
+      props: { x: 300, y: 200, active: NO_MARKS, onInline: vi.fn(), onLine: vi.fn(), onBlock: vi.fn(), onComment: vi.fn(), onAi: vi.fn() },
+    });
+    cleanup.push(() => unmount(cmp));
+    flushSync();
+    // Position posée (double requestAnimationFrame) : les changements suivants sont animés.
+    await new Promise((r) => setTimeout(r, 60));
+    const pill = document.querySelector<HTMLElement>('[data-testid="format-pill"]')!;
+    const left0 = pill.style.left;
+    frames = [];
+
+    document.querySelector<HTMLButtonElement>('[data-testid="pill-ai"]')!.click();
+    flushSync();
+    // Contenu sortant retiré du flux (absolu) le temps de s'effacer ; nouveau contenu présent.
+    const stages = [...pill.querySelectorAll<HTMLElement>(":scope > .stage")];
+    expect(stages).toHaveLength(2);
+    expect(stages[0].style.position).toBe("absolute");
+    expect(stages[0].querySelector('[data-testid="pill-ai"]')).not.toBeNull();
+    expect(stages[1].querySelector('[data-testid="pill-ai-menu"]')).not.toBeNull();
+    // Morph : largeur de départ (mise en forme) → largeur d'arrivée (actions IA).
+    const morph = frames.find((f) => f.length === 2 && "width" in f[0]);
+    expect(morph).toBeDefined();
+    expect(parseFloat(String(morph![0].width))).toBeLessThan(parseFloat(String(morph![1].width)));
+    // Pas de saut : la pilule reste centrée au même endroit.
+    expect(pill.style.left).toBe(left0);
+    // Fin de l'effacement (animations simulées, terminées à la tâche suivante).
+    await vi.waitFor(() => expect(pill.querySelectorAll(":scope > .stage")).toHaveLength(1));
+    // Fondus (opacité) demandés pour la sortie et l'entrée.
+    expect(frames.some((f) => f.some((k) => "opacity" in k))).toBe(true);
+    expect(pill.querySelectorAll(":scope > .stage")).toHaveLength(1);
+    expect(pill.style.overflow).toBe("");
+
+    frames = [];
+    document.querySelector<HTMLButtonElement>('[data-testid="pill-ai-back"]')!.click();
+    flushSync();
+    const back = frames.find((f) => f.length === 2 && "width" in f[0]);
+    expect(back).toBeDefined();
+    expect(parseFloat(String(back![0].width))).toBeGreaterThan(parseFloat(String(back![1].width)));
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="pill-ai-menu"]')).toBeNull());
+    expect(document.querySelector('[data-testid="pill-ai"]')).not.toBeNull();
+  });
+});
