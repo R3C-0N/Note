@@ -61,7 +61,7 @@
     { c: "--ai-teal", w: 40, l: 52, a: 150, k: -1.3, g: 0.85 },
     { c: "--ai-teal-2", w: 20, l: 50, a: 250, k: 0.8, g: 0.7 },
     { c: "--ai-violet", w: 54, l: 54, a: 300, k: -0.9, g: 0.55 },
-    { c: "--ai-rose-glint", w: 34, l: 44, a: 95, k: 1.15, g: 0.5 },
+    { c: "--ai-violet-2", w: 34, l: 44, a: 95, k: 1.15, g: 0.5 },
     { c: "--ai-teal-deep", w: 48, l: 58, a: 205, k: -1.1, g: 0.75 },
   ] as const;
 
@@ -352,7 +352,7 @@
     background: var(--ai-error);
   }
   /* Verre : reflet spéculaire blanc (haut-gauche) et reflet rose secondaire
-     (bas-droite) : seule place du rose avec le pétale pondéré à 0,4. */
+     (bas-droite) : seule place du rose (aucun pétale rose). */
   .glass {
     position: absolute;
     inset: 0;

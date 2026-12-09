@@ -129,10 +129,10 @@ describe("palette (tokens --ai-*)", () => {
     for (const v of used) expect(appCss, v).toContain(`${v}:`);
   });
 
-  it("le rose n'est qu'un reflet : un seul pétale, pondéré, et le reflet du verre", () => {
-    const rose = ORB_PETALS.filter((p) => p.c === "--ai-rose-glint");
-    expect(rose).toHaveLength(1);
-    expect(rose[0].g).toBeLessThanOrEqual(0.5);
+  it("le rose n'est qu'un reflet : aucun pétale rose, une seule occurrence dans le verre", () => {
+    expect(ORB_PETALS.filter((p) => p.c.includes("rose"))).toHaveLength(0);
+    expect(src.match(/var\(--ai-rose-glint\)/g)).toHaveLength(1);
+    expect(src.slice(src.indexOf("  .glass {"))).toContain("var(--ai-rose-glint)");
     expect(appCss).toMatch(/--ai-rose-glint: rgba\(242, 154, 200, 0\.4\)/);
   });
 });
