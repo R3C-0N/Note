@@ -7,6 +7,7 @@
 // 2. Pilule : une suggestion qui ajoute du code demande « Garder quand même ».
 // 3. S1 : `![alt](http…)` absent du texte d'origine devient un lien.
 // Aucun appel réel à l'IA : service simulé.
+import { isolateHistory, redo, undo } from "@codemirror/commands";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -35,7 +36,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { AI_RUN_MESSAGE, RUN_ARM_MS } from "../markdown/code/toolbar";
 import { RUN_GUARD_MS, aiCodeField, fenceRanges, isAiCode } from "../markdown/code/runGuard";
 import { type EditorOptions, MarkdownEditor } from "../markdown/editor";
-import { type AiSlashHost } from "../markdown/aiSlash";
+import { type AiSlashHost, EMOJI_NOTE_CHARS, emojiNoteText, slashMenu } from "../markdown/aiSlash";
 import { addsCode, aiSession } from "../markdown/aiInline";
 import { answerForInsert, neutralizeRemoteImages } from "../ai/render";
 import type { AiRunHandlers, AiRunRequest } from "../ai/service.svelte";
@@ -293,5 +294,240 @@ describe("provenance des blocs de code", () => {
     runBtn(ed).click();
     expect(dialog()).toBeNull();
     expect(onRunCode).toHaveBeenCalledWith({ language: "python", code: "print(1)" });
+  });
+});
+
+// ------------------------------------------------ relecture des commits 207948b / 7eaf6af
+describe("relecture : provenance des blocs de code", () => {
+  const bar = (ed: MarkdownEditor) => ed.view.dom.querySelector<HTMLElement>(".cm-code-toolbar");
+  const runBtn = (ed: MarkdownEditor) => bar(ed)!.querySelector<HTMLButtonElement>('[data-act="run"]')!;
+  const dialog = () => document.querySelector<HTMLElement>('[data-testid="ai-run-confirm"]');
+  const okBtn = () => dialog()!.querySelector<HTMLButtonElement>('[data-testid="ai-run-ok"]')!;
+  const marked = (ed: MarkdownEditor) => ed.view.state.field(aiCodeField).map((r) => ed.lfText.slice(r.from, r.to));
+
+  async function armed(ed: MarkdownEditor, needle = "print") {
+    ensureSyntaxTree(ed.view.state, ed.view.state.doc.length, 5000);
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(RUN_GUARD_MS + 50);
+    ed.view.focus();
+    ed.view.dispatch({ selection: { anchor: ed.lfText.indexOf(needle) }, userEvent: "select" });
+    await vi.advanceTimersByTimeAsync(RUN_ARM_MS + 10);
+  }
+
+  it("1. clôtures en citation, en liste imbriquée, indentées : reconnues (fenceRanges, addsCode)", () => {
+    const quoted = "> ```py\n> print(1)\n> ```";
+    expect(fenceRanges(quoted)).toEqual([{ from: 0, to: quoted.length }]);
+    // Liste imbriquée : clôture à 4 espaces (contenu de « b »), hors de l'ancien ` {0,3}`.
+    const nested = "- a\n  - b\n\n    ```py\n    print(1)\n    ```";
+    expect(fenceRanges(nested)).toEqual([{ from: nested.indexOf("    ```py"), to: nested.length }]);
+    expect(fenceRanges("1. > ~~~js\n   > x\n   > ~~~")).toHaveLength(1);
+    expect(addsCode("texte", quoted)).toBe(true);
+    expect(addsCode("texte", nested)).toBe(true);
+    expect(addsCode("texte", "pas de ```code``` en bloc")).toBe(false);
+  });
+
+  it("1. bloc de l'assistant en liste imbriquée (ou en citation) : marqué, 1er Exécuter confirmé", async () => {
+    const q = make("x\n", { ai: fakeHost().host });
+    q.view.dispatch({ selection: { anchor: 2 } });
+    q.insertAtCursor("> ```py\n> print(1)\n> ```");
+    expect(marked(q)).toEqual(["> ```py\n> print(1)\n> ```"]);
+    const onRunCode = vi.fn();
+    const ed = make("Avant\n\n", { ai: fakeHost().host, onRunCode });
+    ed.view.dispatch({ selection: { anchor: ed.lfText.length } });
+    ed.insertAtCursor("- a\n  - b\n\n    ```py\n    print(1)\n    ```");
+    expect(marked(ed)).toEqual(["    ```py\n    print(1)\n    ```"]);
+    await armed(ed);
+    runBtn(ed).click();
+    expect(onRunCode).not.toHaveBeenCalled();
+    expect(dialog()?.querySelector("pre")?.textContent).toBe("print(1)");
+  });
+
+  it("2. Annuler puis Rétablir un Garder : la marque revient avec le bloc", () => {
+    const ed = make("Para.\n", { ai: fakeHost().host });
+    ed.view.dispatch({ selection: { anchor: 6 } });
+    ed.insertAtCursor(CODE);
+    expect(undo(ed.view)).toBe(true);
+    expect(ed.lfText).toBe("Para.\n");
+    expect(marked(ed)).toEqual([]);
+    expect(redo(ed.view)).toBe(true);
+    expect(marked(ed)).toEqual([CODE]);
+  });
+
+  it("2. supprimer le bloc de l'assistant puis Annuler : marqué de nouveau ; un bloc tapé ne l'est jamais", () => {
+    const ed = make("Para.\n", { ai: fakeHost().host });
+    ed.view.dispatch({ selection: { anchor: 6 } });
+    ed.insertAtCursor(CODE);
+    const [r] = ed.view.state.field(aiCodeField);
+    ed.view.dispatch({ changes: { from: r.from, to: r.to }, userEvent: "delete", annotations: isolateHistory.of("full") });
+    expect(marked(ed)).toEqual([]);
+    undo(ed.view);
+    expect(marked(ed)).toEqual([CODE]);
+
+    const typed = make("x\n");
+    typed.view.dispatch({ changes: { from: 2, insert: CODE }, userEvent: "input.type" });
+    typed.view.dispatch({ changes: { from: 2, to: 2 + CODE.length }, userEvent: "delete", annotations: isolateHistory.of("full") });
+    undo(typed.view);
+    expect(typed.lfText).toBe("x\n" + CODE);
+    expect(typed.view.state.field(aiCodeField)).toEqual([]);
+  });
+
+  it("3. vue scindée : l'autre colonne de la même note reçoit la marque ; une autre note non", () => {
+    const a = make("Para.\n", { ai: fakeHost().host, noteKey: "W|split-1" });
+    const b = make("Para.\n", { ai: fakeHost().host, noteKey: "W|split-1" });
+    const other = make("Para.\n", { ai: fakeHost().host, noteKey: "W|split-2" });
+    a.view.dispatch({ selection: { anchor: 6 } });
+    a.insertAtCursor(CODE);
+    b.setText(a.text);
+    other.setText(a.text);
+    expect(marked(b)).toEqual([CODE]);
+    expect(other.view.state.field(aiCodeField)).toEqual([]);
+    // Bloc tapé dans la première colonne : rien de plus dans l'autre.
+    const typed = "\n\n```js\nconsole.log(2)\n```";
+    a.view.dispatch({ changes: { from: a.lfText.length, insert: typed }, userEvent: "input.type" });
+    b.setText(a.text);
+    expect(marked(b)).toEqual([CODE]);
+  });
+
+  it("3. vue scindée : la colonne qui reçoit le texte demande la confirmation", async () => {
+    const onRunCode = vi.fn();
+    const a = make("Avant\n\n", { ai: fakeHost().host, noteKey: "W|split-3" });
+    const b = make("Avant\n\n", { ai: fakeHost().host, noteKey: "W|split-3", onRunCode });
+    a.view.dispatch({ selection: { anchor: a.lfText.length } });
+    a.insertAtCursor(CODE);
+    b.setText(a.text);
+    await armed(b);
+    runBtn(b).click();
+    expect(onRunCode).not.toHaveBeenCalled();
+    expect(dialog()).not.toBeNull();
+  });
+
+  it("confirmation : barre détruite (focus parti dans le dialogue) ⇒ Exécuter lance quand même", async () => {
+    const onRunCode = vi.fn();
+    const ed = make("Avant\n\n", { ai: fakeHost().host, onRunCode });
+    ed.view.dispatch({ selection: { anchor: ed.lfText.length } });
+    ed.insertAtCursor(CODE);
+    await armed(ed);
+    runBtn(ed).click();
+    await vi.advanceTimersByTimeAsync(20); // focusout traité : barre retirée
+    expect(bar(ed)).toBeNull();
+    okBtn().click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onRunCode).toHaveBeenCalledWith({ language: "python", code: "print(1)" });
+    expect(ed.view.state.field(aiCodeField)).toEqual([]);
+  });
+
+  it("confirmation : bloc déplacé ⇒ c'est lui qui est lancé ; langage changé ⇒ rien", async () => {
+    const onRunCode = vi.fn();
+    const ed = make("Avant\n\n", { ai: fakeHost().host, onRunCode });
+    ed.view.dispatch({ selection: { anchor: ed.lfText.length } });
+    ed.insertAtCursor(CODE);
+    await armed(ed);
+    runBtn(ed).click();
+    ed.view.dispatch({ changes: { from: 0, insert: "Intro\n\n" }, userEvent: "input.type" });
+    ensureSyntaxTree(ed.view.state, ed.view.state.doc.length, 5000);
+    okBtn().click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onRunCode).toHaveBeenCalledTimes(1);
+    expect(ed.view.state.field(aiCodeField)).toEqual([]);
+
+    const ed2 = make("Avant\n\n", { ai: fakeHost().host, onRunCode });
+    ed2.view.dispatch({ selection: { anchor: ed2.lfText.length } });
+    ed2.insertAtCursor(CODE);
+    await armed(ed2);
+    runBtn(ed2).click();
+    const at = ed2.lfText.indexOf("py");
+    ed2.view.dispatch({ changes: { from: at, to: at + 2, insert: "js" }, userEvent: "input.type" });
+    ensureSyntaxTree(ed2.view.state, ed2.view.state.doc.length, 5000);
+    okBtn().click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onRunCode).toHaveBeenCalledTimes(1);
+    expect(ed2.view.state.field(aiCodeField)).toHaveLength(1);
+  });
+
+  it("confirmation : fermée (Annuler) quand l'éditeur est détruit ; Entrée maintenue n'y active rien", async () => {
+    const onRunCode = vi.fn();
+    const ed = make("Avant\n\n", { ai: fakeHost().host, onRunCode });
+    ed.view.dispatch({ selection: { anchor: ed.lfText.length } });
+    ed.insertAtCursor(CODE);
+    await armed(ed);
+    runBtn(ed).click();
+    const rep = new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true });
+    document.activeElement!.dispatchEvent(rep);
+    expect(rep.defaultPrevented).toBe(true);
+    expect(dialog()).not.toBeNull();
+    editors.splice(editors.indexOf(ed), 1);
+    ed.destroy();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dialog()).toBeNull();
+    expect(onRunCode).not.toHaveBeenCalled();
+  });
+});
+
+describe("relecture : menu « / » et emojis", () => {
+  it("6. Stop pendant la demande de consentement : Abandonner (bloc fermé, rien demandé)", async () => {
+    const f = fakeHost();
+    f.host.ensureConsent = () => new Promise<boolean>(() => {});
+    const ed = make("Titre\n\n", { ai: f.host });
+    ed.aiWriteAtEnd();
+    ed.aiSlash!.model.submit("x");
+    await tick();
+    expect(ed.aiSlash?.status).toBe("pending");
+    ed.aiSlash!.model.stop();
+    expect(ed.aiSlash).toBeNull();
+    expect(f.runs).toHaveLength(0);
+    expect(ed.lfText).toBe("Titre\n\n");
+  });
+
+  it("menu « / » : Entrée, Tab, flèches laissées à l'IME pendant une composition", () => {
+    const ed = make("Titre\n\n", { ai: fakeHost().host });
+    ed.view.dispatch({ selection: { anchor: 7 } });
+    ed.view.dispatch({ changes: { from: 7, insert: "/" }, selection: { anchor: 8 }, userEvent: "input.type" });
+    expect(slashMenu(ed.view.state)).not.toBeNull();
+    const press = (k: string) => ed.view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+    Object.defineProperty(ed.view, "composing", { get: () => true, configurable: true });
+    press("Enter");
+    press("Tab");
+    expect(ed.aiSlash).toBeNull(); // rien choisi (la touche suit son cours : l'IME la reçoit)
+    // Témoin : hors composition, Entrée choisit l'entrée.
+    Object.defineProperty(ed.view, "composing", { get: () => false, configurable: true });
+    ed.view.dispatch({ changes: { from: 0, to: ed.lfText.length, insert: "Titre\n\n" }, selection: { anchor: 7 } });
+    ed.view.dispatch({ changes: { from: 7, insert: "/" }, selection: { anchor: 8 }, userEvent: "input.type" });
+    expect(slashMenu(ed.view.state)).not.toBeNull();
+    press("Enter");
+    expect(ed.aiSlash).not.toBeNull();
+  });
+
+  it("emojis : 2 000 premiers caractères seulement, jamais une moitié de paire", () => {
+    expect(emojiNoteText("court")).toBe("court");
+    const long = "a".repeat(EMOJI_NOTE_CHARS - 1) + "😀" + "b".repeat(5000);
+    const out = emojiNoteText(long);
+    expect(Array.from(out)).toHaveLength(EMOJI_NOTE_CHARS);
+    expect(out.endsWith("😀")).toBe(true);
+  });
+});
+
+describe("relecture : S1, cas limites", () => {
+  it("alt à crochets, référence, HTML brut, entités, file:, code déséquilibré", () => {
+    expect(neutralizeRemoteImages("![a [b] c](https://e.test/x.png)")).toBe("[a [b] c](https://e.test/x.png)");
+    expect(neutralizeRemoteImages("![x][r]\n\n[r]: https://e.test/x.png")).toBe("[x][r]\n\n\\[r]: https://e.test/x.png");
+    expect(neutralizeRemoteImages("![r]\n\n[r]: <https://e.test/x.png>")).toBe("[r]\n\n\\[r]: <https://e.test/x.png>");
+    expect(neutralizeRemoteImages('Voir <img src="https://e.test/x.png"> ici')).toBe('Voir &lt;img src="https://e.test/x.png"> ici');
+    expect(neutralizeRemoteImages('<div>\n<img src="https://e.test/x.png">\n</div>')).toBe('<div>\n&lt;img src="https://e.test/x.png">\n</div>');
+    expect(neutralizeRemoteImages("![x](&#104;ttps://e.test/x.png)")).toBe("[x](&#104;ttps://e.test/x.png)");
+    expect(neutralizeRemoteImages("![x](file:///C:/secret.png)")).toBe("[x](file:///C:/secret.png)");
+    expect(neutralizeRemoteImages("``a` ![x](https://e.test/x.png)")).toBe("``a` [x](https://e.test/x.png)");
+    expect(neutralizeRemoteImages("> - ```md\n>   ![x](https://e.test/x.png)\n>   ```")).toBe("> - ```md\n>   ![x](https://e.test/x.png)\n>   ```");
+    // Lien ordinaire par référence, lien HTML, images locales : laissés.
+    expect(neutralizeRemoteImages("[site][r]\n\n[r]: https://e.test/")).toBe("[site][r]\n\n[r]: https://e.test/");
+    expect(neutralizeRemoteImages('<a href="https://e.test/">site</a>')).toBe('<a href="https://e.test/">site</a>');
+    expect(neutralizeRemoteImages("![x](img/a.png) ![y][l]\n\n[l]: img/b.png")).toBe("![x](img/a.png) ![y][l]\n\n[l]: img/b.png");
+  });
+
+  it("origine : URL entière, pas une sous-chaîne", () => {
+    const origin = "![a](https://e.test/x.png?id=1)";
+    expect(neutralizeRemoteImages("![a](https://e.test/x.png)", origin)).toBe("[a](https://e.test/x.png)");
+    expect(neutralizeRemoteImages("![a](https://e.test/x.png?id=1)", origin)).toBe("![a](https://e.test/x.png?id=1)");
+    expect(neutralizeRemoteImages('<img src="https://e.test/x.png?id=1">', origin)).toBe('<img src="https://e.test/x.png?id=1">');
+    expect(neutralizeRemoteImages("![b][r]", "[r]: https://e.test/x.png?id=1")).toBe("![b][r]");
   });
 });

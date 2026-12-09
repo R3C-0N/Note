@@ -39,7 +39,7 @@
 // - Les rappels de l'hôte (options de l'éditeur) sont lus au moment de
 //   l'action par un accesseur, jamais capturés à la création.
 import { syntaxTree } from "@codemirror/language";
-import { type EditorState, type Extension, Facet, StateEffect, StateField } from "@codemirror/state";
+import { type EditorState, type Extension, Facet, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { EditorView, type Rect, type Tooltip, type TooltipView, ViewPlugin, type ViewUpdate, showTooltip, tooltips } from "@codemirror/view";
 import { lineEl } from "../table/handles";
 import { pageSpace, toolbarAnchor } from "../table/toolbar";
@@ -423,19 +423,42 @@ function createToolbar(view: EditorView): TooltipView {
     // demande une confirmation qui montre le code ; accepté, le bloc n'est
     // plus marqué. Lancé seulement si le code n'a pas changé entre-temps.
     if (isAiCode(state, t.f)) {
-      void confirmAiRun(t.f.lang!.label, code).then((ok) => {
-        if (destroyed || !ok) {
-          if (view.dom.isConnected) view.focus();
+      // Le bloc est suivi (positions recalées) pendant la confirmation : le
+      // code lancé est celui du bloc confirmé, au même endroit, même langage,
+      // même texte. La barre peut être détruite entre-temps (focus parti dans
+      // le dialogue) : rien n'est lu sur elle.
+      const language = t.language;
+      view.dispatch({ effects: setPendingRun.of({ from: t.f.from, to: t.f.to }), annotations: Transaction.addToHistory.of(false) });
+      const signal = viewSignal(view);
+      void confirmAiRun(t.f.lang!.label, code, signal).then((ok) => {
+        const alive = !signal.aborted && view.dom.isConnected;
+        const p = alive ? (view.state.field(pendingRunField, false) ?? null) : null;
+        if (alive && p) view.dispatch({ effects: setPendingRun.of(null), annotations: Transaction.addToHistory.of(false) });
+        if (!alive) return;
+        const s2 = view.state;
+        const f2 = ok && p ? fenceAt(s2, p.from) : null;
+        const run2 = s2.facet(hostFacet)?.().onRunCode;
+        if (
+          !f2 ||
+          !p ||
+          !run2 ||
+          s2.readOnly ||
+          f2.from !== p.from ||
+          f2.to !== p.to ||
+          f2.lang?.run !== language ||
+          !runnableFence(s2, f2) ||
+          fenceCode(s2, f2) !== code
+        ) {
+          view.focus();
           return;
         }
-        const now2 = view.state;
-        const t2 = runTarget(now2);
-        if (!t2 || fenceCode(now2, t2.f) !== code) return view.focus();
-        view.dispatch({ effects: clearAiCode.of({ from: t2.f.from, to: t2.f.to }) });
+        view.dispatch({ effects: clearAiCode.of({ from: f2.from, to: f2.to }), annotations: Transaction.addToHistory.of(false) });
         lastRun.set(view, Date.now());
-        refreshRun(view.state);
+        if (!destroyed) refreshRun(view.state);
+        // Entrée / Espace encore maintenus après la confirmation au clavier : rien d'écrit dans le texte.
+        if (fromKeyboard) swallowRepeats();
         view.focus();
-        t2.run({ language: t2.language, code });
+        run2({ language, code });
       });
       return;
     }
@@ -609,6 +632,36 @@ const codeToolbarFocus = ViewPlugin.fromClass(
 );
 
 /** Barre du bloc de code (mode riche) ; `host` : options courantes de l'éditeur. */
+/** Bloc en attente de confirmation (code de l'assistant), recalé à chaque modification. */
+const setPendingRun = StateEffect.define<{ from: number; to: number } | null>();
+const pendingRunField = StateField.define<{ from: number; to: number } | null>({
+  create: () => null,
+  update(v, tr) {
+    for (const e of tr.effects) if (e.is(setPendingRun)) return e.value;
+    if (!v || !tr.docChanged) return v;
+    const from = tr.changes.mapPos(v.from, 1);
+    const to = tr.changes.mapPos(v.to, -1);
+    return to > from ? { from, to } : null;
+  },
+});
+
+/** Signal coupé à la destruction de la vue : la confirmation ouverte se ferme (Annuler). */
+const viewAborts = new WeakMap<EditorView, AbortController>();
+function viewSignal(view: EditorView): AbortSignal {
+  let c = viewAborts.get(view);
+  if (!c) viewAborts.set(view, (c = new AbortController()));
+  return c.signal;
+}
+const viewLife = ViewPlugin.fromClass(
+  class {
+    constructor(readonly view: EditorView) {}
+    destroy() {
+      viewAborts.get(this.view)?.abort();
+      viewAborts.delete(this.view);
+    }
+  },
+);
+
 /** Texte de la confirmation d'un code écrit par l'assistant. */
 export const AI_RUN_MESSAGE = "Ce code a été écrit par l'assistant. Vérifie-le avant de l'exécuter.";
 
@@ -617,8 +670,9 @@ export const AI_RUN_MESSAGE = "Ce code a été écrit par l'assistant. Vérifie-
  * message, code (texte seul), Exécuter / Annuler. Annuler a le focus ; Échap
  * et clic hors du dialogue annulent ; Exécuter n'agit que sur un geste réel.
  */
-export function confirmAiRun(langLabel: string, code: string): Promise<boolean> {
+export function confirmAiRun(langLabel: string, code: string, signal?: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
     const back = document.createElement("div");
     back.className = "cm-ai-run-confirm-back";
     back.dataset.testid = "ai-run-confirm";
@@ -671,11 +725,17 @@ export function confirmAiRun(langLabel: string, code: string): Promise<boolean> 
       if (done) return;
       done = true;
       document.removeEventListener("keydown", onKey, true);
+      signal?.removeEventListener("abort", onAbort);
       back.remove();
       resolve(v);
     };
+    const onAbort = () => close(false);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.repeat && (e.key === "Enter" || e.key === " ")) {
+        // Touche maintenue depuis le bouton Exécuter de la barre : n'active rien ici.
+        e.preventDefault();
+        e.stopPropagation();
+      } else if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         close(false);
@@ -695,11 +755,12 @@ export function confirmAiRun(langLabel: string, code: string): Promise<boolean> 
       if (e.target === back) close(false);
     });
     document.addEventListener("keydown", onKey, true);
+    signal?.addEventListener("abort", onAbort, { once: true });
     document.body.appendChild(back);
     cancel.focus();
   });
 }
 
 export function codeToolbar(host: () => CodeToolbarHost): Extension {
-  return [hostFacet.of(host), codeToolbarField, codeToolbarFocus, tooltips({ tooltipSpace: pageSpace })];
+  return [hostFacet.of(host), codeToolbarField, codeToolbarFocus, pendingRunField, viewLife, tooltips({ tooltipSpace: pageSpace })];
 }

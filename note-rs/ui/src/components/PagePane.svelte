@@ -15,7 +15,7 @@
   import { MarkdownEditor, type AiSlashHost, type CursorState, type EditorOptions, type SelectionInfo } from "../lib/markdown/editor";
   import { ai } from "../lib/ai/service.svelte";
   import type { AiLangCode } from "../lib/ai/actions";
-  import { parseEmojis } from "../lib/markdown/aiSlash";
+  import { emojiNoteText, parseEmojis } from "../lib/markdown/aiSlash";
   import AiOrb from "./ai/AiOrb.svelte";
   import AiSlashBlock from "./ai/AiSlashBlock.svelte";
   import { editedLabel } from "../lib/time";
@@ -255,6 +255,7 @@
       ...pasteOptions(),
       ...codeOptions(),
       ai: aiHost,
+      noteKey: `${W}|${pageId}`,
     });
     if (draft) adoptDraft(draft, false);
     applyComments();
@@ -306,8 +307,10 @@
   }
 
   /**
-   * Emojis suggérés pour l'icône (lot 10b, sur demande) : titre + début de la
-   * note ; 4 à 8 emojis (Rust en demande 6). Annulé à la fermeture du sélecteur.
+   * Emojis suggérés pour l'icône (lot 10b, sur demande) : titre (lu par le
+   * service) + 2 000 premiers caractères de la note (`emojiNoteText`, rien de
+   * plus n'est envoyé) ; 4 à 8 emojis (Rust en demande 6). Annulé à la
+   * fermeture du sélecteur.
    */
   function suggestEmojis(signal: AbortSignal): Promise<string[]> {
     return new Promise((resolve, reject) => {
@@ -315,7 +318,7 @@
         if (signal.aborted) return reject(new Error("Demande annulée."));
         if (!ok) return reject(new Error("Acceptez l'envoi des données à Anthropic pour utiliser l'assistant."));
         const run = ai.run(
-          { action: "suggestEmoji", pageId, noteText: editor?.lfText ?? page?.content ?? "" },
+          { action: "suggestEmoji", pageId, noteText: emojiNoteText(editor?.lfText ?? page?.content ?? "") },
           {
             onDone: (full) => {
               const list = parseEmojis(full);
@@ -513,6 +516,7 @@
       ...pasteOptions(),
       ...codeOptions(),
       ai: aiHost,
+      noteKey: `${W}|${pageId}`,
     });
   });
 

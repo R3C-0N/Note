@@ -460,6 +460,19 @@ export function hasNumbers(text: string): boolean {
   return (text.match(/\d+(?:[.,]\d+)?/g)?.length ?? 0) >= 2;
 }
 
+/** Caractères de la note envoyés pour les emojis suggérés (le service n'en lit pas plus). */
+export const EMOJI_NOTE_CHARS = 2000;
+
+/**
+ * Texte de la note envoyé pour `suggestEmoji` : ses `EMOJI_NOTE_CHARS`
+ * premiers caractères (points de code, jamais une moitié de paire). Le titre
+ * est lu par le service sur la page.
+ */
+export function emojiNoteText(text: string): string {
+  if (text.length <= EMOJI_NOTE_CHARS) return text;
+  return Array.from(text.slice(0, EMOJI_NOTE_CHARS * 2)).slice(0, EMOJI_NOTE_CHARS).join("");
+}
+
 /**
  * Emojis d'une réponse de `suggestEmoji` (graphèmes pictographiques, sans
  * doublon, au plus `max`).
@@ -530,10 +543,11 @@ export class AiSlashController {
       theme,
       Prec.highest(
         keymap.of([
-          { key: "ArrowDown", run: (v) => this.move(v, 1) },
-          { key: "ArrowUp", run: (v) => this.move(v, -1) },
-          { key: "Enter", run: (v) => this.pickSelected(v) },
-          { key: "Tab", run: (v) => this.pickSelected(v) },
+          // Composition IME en cours : ces touches sont à l'IME (choix d'un candidat).
+          { key: "ArrowDown", run: (v) => !v.composing && this.move(v, 1) },
+          { key: "ArrowUp", run: (v) => !v.composing && this.move(v, -1) },
+          { key: "Enter", run: (v) => !v.composing && this.pickSelected(v) },
+          { key: "Tab", run: (v) => !v.composing && this.pickSelected(v) },
           {
             key: "Escape",
             run: (view) => {
@@ -871,11 +885,18 @@ export class AiSlashController {
     view.focus();
   }
 
-  /** Stop : génération arrêtée, réponse partielle proposée (sinon bloc fermé). */
+  /**
+   * Stop : génération arrêtée, réponse partielle proposée (sinon bloc fermé).
+   * Aucune demande lancée encore (consentement en attente) : Abandonner.
+   */
   stop(): void {
     const s = this.session;
     const run = this.run;
-    if (!s || !run) return;
+    if (!s) return;
+    if (!run) {
+      if (s.status === "pending" || s.status === "streaming") this.discard();
+      return;
+    }
     this.run = null;
     this.token = null;
     run.cancel();

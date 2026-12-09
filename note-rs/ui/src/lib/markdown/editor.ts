@@ -44,7 +44,7 @@ import { codeToolbar } from "./code/toolbar";
 import { codeHighlight } from "./code/highlight";
 import { codeEnter } from "./code/enter";
 import { type RunLanguage, codeLanguages } from "./code/languages";
-import { External, aiCodeField, runGuardField } from "./code/runGuard";
+import { External, aiCodeNote, aiCodeProvenance, runGuardField } from "./code/runGuard";
 import { type AiInlineAction, type AiInlineSession, AiInlineController, aiBlockedReason, aiInlineField, aiSession, explainContext } from "./aiInline";
 import type { AiLangCode } from "../ai/actions";
 import { type AiSlashHost, type AiSlashSession, AiSlashController, hasNumbers, slashSession } from "./aiSlash";
@@ -216,6 +216,13 @@ export interface EditorOptions {
    * `aiStart` refuse. Lu au moment de l'action (options courantes).
    */
   ai?: AiSlashHost | null;
+  /**
+   * Clé de la note (espace + page) : les éditeurs d'une même note (vue
+   * scindée) partagent la provenance des blocs de code écrits par
+   * l'assistant (`code/runGuard.ts`). Absent : pas de partage. Lu à chaque
+   * modification reçue de l'extérieur (options courantes).
+   */
+  noteKey?: string | null;
 }
 
 /**
@@ -386,8 +393,10 @@ export class MarkdownEditor {
       trackedPositions,
       // Exécuter grisé 2 s après une modification externe d'un bloc ``` (code/runGuard.ts).
       runGuardField,
-      // Blocs de code écrits par l'assistant : 1er Exécuter confirmé (code/toolbar.ts).
-      aiCodeField,
+      // Blocs de code écrits par l'assistant : 1er Exécuter confirmé (code/toolbar.ts),
+      // marque suivie par Annuler / Rétablir et partagée entre colonnes d'une même note.
+      aiCodeProvenance,
+      aiCodeNote.of(() => this.opts.noteKey ?? null),
       // Remplacement IA en flux sur la sélection (pilule), dans les deux modes.
       this.aiCtl.extension(),
       // Menu « / » et bloc d'aperçu (le menu ne s'ouvre qu'en mode riche :

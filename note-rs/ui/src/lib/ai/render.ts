@@ -12,6 +12,11 @@
 // Tolérant au flux : un texte coupé au milieu (`**gras` non fermé, bloc de code
 // sans clôture) se rend sans erreur, le marqueur non fermé restant du texte.
 
+import { markdownLanguage } from "@codemirror/lang-markdown";
+import type { SyntaxNode, Tree } from "@lezer/common";
+import type { MarkdownParser } from "@lezer/markdown";
+import { Highlight, WikiLink } from "../markdown/syntax";
+
 /** Source citée par la réponse (table `n → page` fournie par Rust). */
 export interface AiSourceRef {
   n: number;
@@ -367,42 +372,188 @@ export function answerForInsert(text: string, sources: readonly AiSourceRef[] = 
   return neutralizeRemoteImages(answerForInsertRaw(text, sources), origin);
 }
 
-// Image distante : `![alt](http(s)://…)` ou `(//…)`, destination éventuellement entre <>, titre facultatif.
-const REMOTE_IMAGE = /!\[([^\]\n]*)\]\(\s*(<)?((?:https?:)?\/\/[^\s)>]+)>?(\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*\)/gi;
+// Images distantes (relecture R1b, S1) : lues par le même analyseur que la note
+// (lezer, GFM + liens wiki) : alt avec crochets, images par référence, HTML
+// brut, code en ligne déséquilibré, citations et listes y sont vus comme
+// l'éditeur les voit.
+const MD = (markdownLanguage.parser as MarkdownParser).configure([WikiLink, Highlight]);
+
+/** Nœuds dont le contenu n'est jamais lu comme du Markdown (code, commentaires). */
+const SKIP = new Set(["FencedCode", "CodeBlock", "InlineCode", "CommentBlock", "Comment", "ProcessingInstruction", "ProcessingInstructionBlock"]);
+
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", colon: ":", sol: "/", bsol: "\\", period: ".", lpar: "(", rpar: ")",
+  num: "#", quest: "?", equals: "=", percnt: "%", commat: "@", nbsp: " ", tab: "\t", newline: "\n",
+};
+
+/** Destination telle que le navigateur la lirait : `<…>`, échappements `\x` et entités décodés, blancs de bord retirés. */
+function decodeDest(raw: string): string {
+  let s = raw.trim();
+  if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1);
+  s = s.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+  s = s.replace(/&(#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});/g, (m, e: string) => {
+    if (e[0] === "#") {
+      const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "�";
+    }
+    return NAMED_ENTITIES[e.toLowerCase()] ?? m;
+  });
+  return s.replace(/[\t\n\r]/g, "").replace(/^[\u0000- ]+|[\u0000- ]+$/g, "");
+}
+
+/**
+ * Destination sans risque de chargement extérieur : chemin relatif (pièce
+ * jointe), sans schéma (`http:`, `file:`, `data:`, `C:`…), sans `//` ni `\\`
+ * en tête, sans entité inconnue. Vide : rien à charger.
+ */
+function isLocalDest(dest: string): boolean {
+  if (/&[A-Za-z][A-Za-z0-9]*;/.test(dest)) return false;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(dest)) return false;
+  return !/^[\\/]{2}/.test(dest);
+}
+
+const normLabel = (l: string) => l.replace(/^\[|\]$/g, "").trim().replace(/\s+/g, " ").toLowerCase();
+
+/** Balises qui chargent toujours quelque chose (ou exécutent) : neutralisées quoi qu'il arrive. */
+const LOADING_TAGS = /^(?:script|style|iframe|frame|frameset|object|embed|applet|link|meta|base|portal)$/i;
+const URL_ATTRS = /^(?:src|srcset|href|xlink:href|poster|data|background|lowsrc|dynsrc|action|formaction)$/i;
+const TAG = /<\s*([A-Za-z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>?/g;
+const ATTR = /([^\s"'<>/=]+)\s*=\s*("([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+
+/** URL des attributs d'une balise (`srcset` : chaque candidat) ; `href` d'un lien `<a>` / `<area>` ignoré (rien n'est chargé). */
+function tagUrls(name: string, attrs: string): { urls: string[]; css: boolean } {
+  const urls: string[] = [];
+  let css = false;
+  for (const m of attrs.matchAll(ATTR)) {
+    const attr = m[1];
+    const value = m[3] ?? m[4] ?? m[5] ?? "";
+    if (/^style$/i.test(attr) && /url\s*\(|@import|image-set/i.test(decodeDest(value))) css = true;
+    if (!URL_ATTRS.test(attr)) continue;
+    if (/^href$/i.test(attr) && /^(?:a|area)$/i.test(name)) continue;
+    if (/^srcset$/i.test(attr)) for (const c of value.split(",")) urls.push(decodeDest(c.trim().split(/\s+/)[0] ?? ""));
+    else urls.push(decodeDest(value));
+  }
+  return { urls, css };
+}
+
+interface MdFacts {
+  /** URL (décodées) de toutes les destinations : images, liens, définitions, liens automatiques, attributs HTML. */
+  urls: Set<string>;
+  /** Définitions `[ref]: url` (libellé normalisé → URL décodée). */
+  defs: Map<string, string>;
+}
+
+/** Ce que le texte d'origine contient déjà (URL entières, définitions). */
+function mdFacts(text: string): MdFacts {
+  const urls = new Set<string>();
+  const defs = new Map<string, string>();
+  if (!text) return { urls, defs };
+  MD.parse(text).iterate({
+    enter: (n) => {
+      if (n.name === "URL") urls.add(decodeDest(text.slice(n.from, n.to)));
+      else if (n.name === "LinkReference") {
+        const label = n.node.getChild("LinkLabel");
+        const url = n.node.getChild("URL");
+        if (label && url) {
+          const k = normLabel(text.slice(label.from, label.to));
+          if (!defs.has(k)) defs.set(k, decodeDest(text.slice(url.from, url.to)));
+        }
+      } else if (n.name === "HTMLTag" || n.name === "HTMLBlock") {
+        for (const m of text.slice(n.from, n.to).matchAll(TAG)) for (const u of tagUrls(m[1], m[2]).urls) urls.add(u);
+      }
+    },
+  });
+  return { urls, defs };
+}
+
+/** Libellé de référence d'une image sans destination (`![x][ref]`, `![ref][]`, `![ref]`), normalisé. */
+function imageRefLabel(text: string, img: SyntaxNode): string | null {
+  const label = img.getChild("LinkLabel");
+  if (label && label.to - label.from > 2) return normLabel(text.slice(label.from, label.to));
+  const marks = img.getChildren("LinkMark");
+  if (marks.length < 2) return null;
+  return normLabel(text.slice(marks[0].to, marks[1].from));
+}
 
 /**
  * Relecture R1b (S1) : une image distante écrite par l'assistant ferait
- * charger son URL (fuite possible du contenu de la note). `![alt](url)` devient
- * le lien `[alt](url)` quand `url` ne figure pas déjà dans `origin` (texte
- * d'origine : la sélection, la note). Le code (blocs et `code`) est laissé.
+ * charger son URL (fuite possible du contenu de la note). Analyse Markdown
+ * complète (celle de l'éditeur) :
+ * - image (`![alt](url)`, alt à crochets, `![x][ref]` résolue par les
+ *   définitions du texte ou de l'origine) dont la destination décodée
+ *   (entités, échappements) n'est pas un chemin local et ne figure pas,
+ *   URL ENTIÈRE, parmi celles du texte d'origine (`origin` : la sélection, la
+ *   note) : le `!` est retiré, c'est un lien ;
+ * - définition `[ref]: url` distante nouvelle, utilisée par une image (du
+ *   texte ou de l'origine) : `\[ref]: …`, du texte ;
+ * - HTML brut (`<img src>`, `<video poster>`, `style="…url()"`,
+ *   `<iframe>`…) qui chargerait une URL nouvelle : `&lt;…`, affiché tel quel.
+ * Le code (blocs, `code` en ligne au sens CommonMark) n'est jamais touché.
  */
 export function neutralizeRemoteImages(text: string, origin = ""): string {
-  const fix = (s: string) =>
-    s
-      .split(/(`+[^`\n]*`+)/)
-      .map((part, k) =>
-        k % 2
-          ? part
-          : part.replace(REMOTE_IMAGE, (m, alt: string, lt: string | undefined, url: string, title: string | undefined) =>
-              origin.includes(url) ? m : `[${alt}](${lt ? `<${url}>` : url}${title ?? ""})`,
-            ),
-      )
-      .join("");
-  const out: string[] = [];
-  let fence: string | null = null;
-  for (const line of text.split("\n")) {
-    if (fence) {
-      out.push(line);
-      if (closesFence(line, fence)) fence = null;
-      continue;
-    }
-    const f = openFence(line);
-    if (f) {
-      fence = f.marker;
-      out.push(line);
-    } else out.push(fix(line));
-  }
-  return out.join("\n");
+  if (!/!\[|<|\]:/.test(text)) return text;
+  const known = mdFacts(origin);
+  const own = mdFacts(text);
+  const defOf = (k: string) => own.defs.get(k) ?? known.defs.get(k);
+  const fresh = (dest: string) => !isLocalDest(dest) && !known.urls.has(dest);
+  const tree = MD.parse(text);
+  // Libellés utilisés par des images (texte et origine) : leurs définitions comptent.
+  const imageLabels = new Set<string>();
+  const collect = (src: string, t: Tree) =>
+    t.iterate({
+      enter: (n) => {
+        if (SKIP.has(n.name)) return false;
+        if (n.name === "Image" && !n.node.getChild("URL")) {
+          const k = imageRefLabel(src, n.node);
+          if (k) imageLabels.add(k);
+        }
+      },
+    });
+  collect(text, tree);
+  if (origin) collect(origin, MD.parse(origin));
+  const edits: { from: number; to: number; insert: string }[] = [];
+  tree.iterate({
+    enter: (n) => {
+      if (SKIP.has(n.name)) return false;
+      if (n.name === "Image") {
+        const url = n.node.getChild("URL");
+        let dest: string | undefined;
+        if (url) dest = decodeDest(text.slice(url.from, url.to));
+        else {
+          const k = imageRefLabel(text, n.node);
+          // `![[fichier]]` (lien wiki incorporé) : local.
+          if (k !== null && /^\[[^\]]*\]$/.test(text.slice(n.from + 2, n.to - 1))) return;
+          dest = k === null ? undefined : defOf(k);
+        }
+        if (dest === undefined || fresh(dest)) edits.push({ from: n.from, to: n.from + 1, insert: "" });
+        return; // alt : peut contenir d'autres images
+      }
+      if (n.name === "LinkReference") {
+        const label = n.node.getChild("LinkLabel");
+        const url = n.node.getChild("URL");
+        if (label && url && imageLabels.has(normLabel(text.slice(label.from, label.to))) && fresh(decodeDest(text.slice(url.from, url.to)))) {
+          edits.push({ from: label.from, to: label.from, insert: "\\" });
+        }
+        return false;
+      }
+      if (n.name === "HTMLTag" || n.name === "HTMLBlock") {
+        const src = text.slice(n.from, n.to);
+        for (const m of src.matchAll(TAG)) {
+          const { urls, css } = tagUrls(m[1], m[2]);
+          if (LOADING_TAGS.test(m[1]) || css || urls.some(fresh)) {
+            const at = n.from + m.index!;
+            edits.push({ from: at, to: at + 1, insert: "&lt;" });
+          }
+        }
+        return false;
+      }
+    },
+  });
+  if (!edits.length) return text;
+  edits.sort((a, b) => b.from - a.from);
+  let out = text;
+  for (const e of edits) out = out.slice(0, e.from) + e.insert + out.slice(e.to);
+  return out;
 }
 
 function answerForInsertRaw(text: string, sources: readonly AiSourceRef[]): string {
