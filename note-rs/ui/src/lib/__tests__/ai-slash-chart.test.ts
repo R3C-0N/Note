@@ -142,7 +142,7 @@ describe("forme de la réponse (chartAnswer)", () => {
     // Un tableau dans un bloc de code (autre que Markdown) n'en est pas un ; une barre seule non plus.
     expect(extractTable("```text\n| a | b |\n| - | - |\n```")).toBeNull();
     expect(extractTable("a | b\nsuite")).toBeNull();
-    expect(svgSummary(1)).toBe("Image SVG (≈ 1 élément, avant nettoyage)");
+    expect(svgSummary(1)).toBe("Image SVG · 1 élément");
   });
 });
 
@@ -260,7 +260,7 @@ describe("aperçu (AiSlashBlock)", () => {
     flushSync();
     await tick();
     const block = document.querySelector('[data-testid="ai-slash-block"]')!;
-    expect(block.querySelector('[data-testid="ai-slash-svg"]')?.textContent).toBe("Image SVG (≈ 3 éléments, avant nettoyage)");
+    expect(block.querySelector('[data-testid="ai-slash-svg"]')?.textContent).toBe("Image SVG · 3 éléments");
     expect(block.querySelector("svg circle, svg rect")).toBeNull();
     expect(block.querySelector("pre")?.textContent).toBe(SVG);
 

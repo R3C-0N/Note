@@ -9,7 +9,7 @@
 //   directement le « / », si le curseur sort de la saisie, ou à la perte du
 //   focus ; seules ↑ ↓ Entrée Tab sont prises tant qu'il est ouvert ;
 // - entrées : Résumer cette note, Continuer l'écriture, Transformer en plan,
-//   Demander à l'IA d'écrire… (consigne libre), Faire un graphique, Faire un
+//   Écrire avec l'IA… (consigne libre), Faire un graphique, Faire un
 //   tableau (action `chart` avec une consigne qui demande un tableau).
 // - Graphique (lot 10c) : la réponse a UNE forme (`chartAnswer`) : tableau
 //   Markdown ou bloc ```mermaid (insérés tels quels), bloc ```svg (jamais
@@ -67,7 +67,7 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
     needsInstruction: false,
     kind: "plan",
   },
-  { ...ACTIONS.write, label: "Demander à l'IA d'écrire…", keywords: [...ACTIONS.write.keywords, "ecrire", "consigne", "demander"], kind: "write" },
+  { ...ACTIONS.write, label: "Écrire avec l'IA…", keywords: [...ACTIONS.write.keywords, "ecrire", "consigne", "demander"], kind: "write" },
   { ...ACTIONS.chart, kind: "chart" },
   {
     ...ACTIONS.chart,
@@ -454,9 +454,9 @@ function plainBlock(el: HTMLElement, model: SlashModel): () => void {
   });
 }
 
-/** Aperçu d'une image SVG avant assainissement (jamais rendue) : « Image SVG (n éléments) ». */
+/** Aperçu d'une image SVG avant assainissement (jamais rendue) : « Image SVG · n éléments ». */
 export function svgSummary(elements: number): string {
-  return `Image SVG (≈ ${elements} élément${elements > 1 ? "s" : ""}, avant nettoyage)`;
+  return `Image SVG · ${elements} élément${elements > 1 ? "s" : ""}`;
 }
 
 /**
@@ -485,7 +485,8 @@ function sessionDecorations(s: AiSlashSession, anchor: number): DecorationSet {
 }
 
 const theme = EditorView.baseTheme({
-  ".cm-ai-slash-menu": {
+  // `.cm-tooltip` en plus : bat `&light .cm-tooltip` du thème de base (fond clair en mode sombre).
+  ".cm-tooltip.cm-ai-slash-menu": {
     minWidth: "240px",
     maxWidth: "320px",
     padding: "4px",
@@ -495,7 +496,6 @@ const theme = EditorView.baseTheme({
     border: "1px solid var(--border, rgba(0,0,0,.08))",
     font: "13px/1.3 var(--font-ui, system-ui, sans-serif)",
   },
-  ".cm-tooltip.cm-ai-slash-tip": { border: "none", background: "transparent" },
   ".cm-ai-slash-head": { padding: "4px 8px 6px", fontSize: "11px", fontWeight: "600", color: "var(--muted, #888)" },
   ".cm-ai-slash-opt": { display: "flex", flexDirection: "column", gap: "1px", padding: "6px 8px", borderRadius: "7px", cursor: "pointer" },
   ".cm-ai-slash-opt[aria-selected=true]": { background: "var(--hover, rgba(0,0,0,.06))" },

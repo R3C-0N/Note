@@ -558,7 +558,7 @@ describe("FormatPill : mode IA", () => {
     expect(p.q("pill-ai")).not.toBeNull();
     p.click("pill-ai");
     const labels = [...document.querySelectorAll('[data-testid="pill-ai-menu"] button.txt')].map((b) => b.textContent?.trim());
-    expect(labels).toEqual(["Réécrire", "Raccourcir", "Développer", "Traduire ▸", "Expliquer"]);
+    expect(labels).toEqual(["Réécrire", "Raccourcir", "Développer", "Traduire", "Expliquer"]);
     p.click("pill-ai-back");
     expect(p.q("pill-ai-menu")).toBeNull();
     p.click("pill-ai");
