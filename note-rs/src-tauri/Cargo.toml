@@ -28,6 +28,13 @@ name = "export-bindings"
 path = "src/bin/export-bindings.rs"
 required-features = ["export-bindings"]
 
+# Faux `claude.exe` des tests de l'assistant (`tests/ai_process.rs`) : rejoue
+# un scénario NDJSON, aucun appel réseau. Jamais dans le binaire livré.
+[[bin]]
+name = "fake-claude"
+path = "src/bin/fake-claude.rs"
+required-features = ["test-hooks"]
+
 [features]
 # Outil de développement : active le binaire `export-bindings` (aucun code en plus).
 export-bindings = []
@@ -91,7 +98,10 @@ windows-core = "0.62"
 # `CreateProcessW` : console de repli de l'exécution des blocs de code, sans
 # redirection des sorties standard ; registre : dossier de Git for Windows
 # (`src/run.rs`).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
+# Job Object `KILL_ON_JOB_CLOSE` de l'assistant (`src/ai/spawn.rs`) : création
+# (`Win32_Security` pour la signature de `CreateJobObjectW`), rattachement d'un
+# processus créé suspendu, relance de ses fils (`ToolHelp`).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 # La crate elle-même, avec ses crochets de test (tests d'intégration seulement).
