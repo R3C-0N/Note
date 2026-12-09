@@ -167,8 +167,8 @@
           onPick: pickIcon,
           onRemove: () => ((picker = false), app.setIcon(node.id, node.isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)),
           onClose: () => (picker = false),
-          // Pages seulement (le titre et le texte de la note guident l'assistant).
-          suggest: !node.isFolder && ai.enabled ? suggestEmojis : undefined,
+          // Pages seulement, assistant disponible (activé ET Claude Code installé).
+          suggest: !node.isFolder && ai.inlineAvailable ? suggestEmojis : undefined,
         },
       }),
     );

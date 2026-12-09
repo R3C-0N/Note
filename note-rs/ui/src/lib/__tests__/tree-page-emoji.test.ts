@@ -30,7 +30,7 @@ const fake = vi.hoisted(() => ({
     activateAttachment: () => {},
   },
   ai: {
-    enabled: true,
+    inlineAvailable: true,
     ensureConsent: () => Promise.resolve(true),
     run: (_req: unknown, _h: unknown) => ({ requestId: "r", cancel: () => {} }),
   },
@@ -64,7 +64,7 @@ beforeEach(() => {
   document.body.innerHTML = "";
   fake.app.setIcon = vi.fn(() => Promise.resolve(true));
   fake.app.openPage = vi.fn();
-  fake.ai.enabled = true;
+  fake.ai.inlineAvailable = true;
 });
 afterEach(() => {
   if (cmp) unmount(cmp);
@@ -122,14 +122,14 @@ describe("icône d'une page de l'arbre", () => {
     expect(fake.app.setIcon).toHaveBeenCalledWith("P", DEFAULT_PAGE_ICON);
   });
 
-  it("« Suggérer » : présent si l'assistant est activé, absent sinon", () => {
+  it("« Suggérer » : présent si l'assistant est disponible, absent sinon", () => {
     setup();
     icon().click();
     flushSync();
     expect(document.body.querySelector('[data-testid="emoji-suggest"]')).not.toBeNull();
     icon().click();
     flushSync();
-    fake.ai.enabled = false;
+    fake.ai.inlineAvailable = false;
     icon().click();
     flushSync();
     expect(pickers()).toHaveLength(1);
