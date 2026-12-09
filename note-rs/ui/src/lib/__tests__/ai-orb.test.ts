@@ -17,6 +17,7 @@ import AiOrb, {
   type OrbState,
 } from "../../components/ai/AiOrb.svelte";
 import FakeOrbGl from "./FakeOrbGl.svelte";
+import { ORB_HEX, PETALS } from "../ai/orb/palette";
 import src from "../../components/ai/AiOrb.svelte?raw";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -127,6 +128,15 @@ describe("palette (tokens --ai-*)", () => {
     const used = new Set([...src.matchAll(/var\((--ai-[a-z0-9-]+)/g)].map((m) => m[1]));
     for (const p of ORB_PETALS) used.add(p.c);
     for (const v of used) expect(appCss, v).toContain(`${v}:`);
+  });
+
+  it("pétales alignés sur le moteur WebGL (palette.ts PETALS : même ordre, mêmes couleurs)", () => {
+    const hexOf = (token: string) => appCss.match(new RegExp(`${token}: (#[0-9a-f]{6});`))?.[1];
+    expect(ORB_PETALS.map((p) => hexOf(p.c))).toEqual(PETALS.map((p) => ORB_HEX[p.color]));
+  });
+
+  it("délai d'attente d'OrbGl : 6 s", () => {
+    expect(GL_READY_TIMEOUT_MS).toBe(6000);
   });
 
   it("le rose n'est qu'un reflet : aucun pétale rose, une seule occurrence dans le verre", () => {

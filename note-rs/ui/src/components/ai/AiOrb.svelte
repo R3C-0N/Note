@@ -23,8 +23,9 @@
 
   export const ORB_MIN = 14;
   export const ORB_MAX = 148;
-  /** OrbGl monté mais jamais prêt au bout de ce délai ⇒ secours CSS. */
-  export const GL_READY_TIMEOUT_MS = 4000;
+  /** OrbGl monté mais jamais prêt au bout de ce délai ⇒ secours CSS (marge pour les
+   *  machines sans GPU rapide). */
+  export const GL_READY_TIMEOUT_MS = 6000;
 
   /** Libellés lus par les lecteurs d'écran (role="img"). */
   export const ORB_LABELS: Record<OrbState, string> = {
@@ -58,11 +59,10 @@
    */
   export const ORB_PETALS = [
     { c: "--ai-violet-2", w: 46, l: 56, a: 20, k: 1, g: 1 },
-    { c: "--ai-teal", w: 40, l: 52, a: 150, k: -1.3, g: 0.85 },
-    { c: "--ai-teal-2", w: 20, l: 50, a: 250, k: 0.8, g: 0.7 },
-    { c: "--ai-violet", w: 54, l: 54, a: 300, k: -0.9, g: 0.55 },
-    { c: "--ai-violet-2", w: 34, l: 44, a: 95, k: 1.15, g: 0.5 },
-    { c: "--ai-teal-deep", w: 48, l: 58, a: 205, k: -1.1, g: 0.75 },
+    { c: "--ai-teal", w: 40, l: 52, a: 92, k: -1.3, g: 0.85 },
+    { c: "--ai-teal-2", w: 20, l: 50, a: 164, k: 0.8, g: 0.7 },
+    { c: "--ai-violet", w: 54, l: 54, a: 236, k: -0.9, g: 0.55 },
+    { c: "--ai-teal-deep", w: 48, l: 58, a: 308, k: -1.1, g: 0.75 },
   ] as const;
 
   export function clampSize(size: number): number {
