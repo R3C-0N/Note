@@ -89,14 +89,17 @@ pub fn search_pages(src: &dyn ContextSource, question: &str, exclude: Uuid) -> V
             *s += score.max(0.0) * weight;
         }
     };
+    // Aucun mot utile (« ? », « "a », « et ou ») : rien n'est cherché. La
+    // question brute n'est jamais passée à tantivy (syntaxe de requête :
+    // guillemets, `:`, `-`… ⇒ erreur et avertissement « recherche simplifiée ») ;
+    // les mots retenus ne contiennent que des lettres et des chiffres.
     if words.is_empty() {
-        add(src.search(question, SEARCH_HITS + 1), 1.0);
-    } else {
-        add(src.search(&words.join(" "), SEARCH_HITS + 1), ALL_TERMS_WEIGHT);
-        if words.len() > 1 {
-            for w in &words {
-                add(src.search(w, SEARCH_HITS + 1), 1.0);
-            }
+        return Vec::new();
+    }
+    add(src.search(&words.join(" "), SEARCH_HITS + 1), ALL_TERMS_WEIGHT);
+    if words.len() > 1 {
+        for w in &words {
+            add(src.search(w, SEARCH_HITS + 1), 1.0);
         }
     }
     // Tri stable : à score égal, ordre de première apparition.
@@ -192,6 +195,27 @@ mod tests {
         // id(1) contient les deux mots (bonus), id(2) un seul ; la note ouverte est exclue.
         assert_eq!(found, [id(1), id(2)]);
         assert_eq!(f.queries.borrow().as_slice(), ["dates atlas", "dates", "atlas"]);
+    }
+
+    /// Question sans mot utile : rien n'est cherché (la question brute ne part
+    /// jamais à tantivy, dont la syntaxe ferait échouer `"a` ou `?`) ; les
+    /// notes liées restent proposées. Mots retenus : lettres et chiffres seulement.
+    #[test]
+    fn question_without_useful_words_searches_nothing() {
+        let mut f = Fake::default();
+        f.pages.insert(id(1), ("Atlas".into(), "et ou ? \"a".into()));
+        f.pages.insert(id(2), ("Liée".into(), "texte".into()));
+        f.links.insert(id(9), vec![id(2)]);
+        for q in ["?", "\"a", "et ou", "  ", "a:b -c", "(", "\"\""] {
+            assert!(search_pages(&f, q, id(9)).is_empty(), "{q}");
+        }
+        assert!(f.queries.borrow().is_empty(), "{:?}", f.queries.borrow());
+        let notes = gather(&f, id(9), "?");
+        assert_eq!(notes.iter().map(|n| n.page_id).collect::<Vec<_>>(), [id(2)]);
+        search_pages(&f, "projet:\"Atlas\" -(budget) OR 2026*", id(9));
+        for q in f.queries.borrow().iter() {
+            assert!(q.chars().all(|c| c.is_alphanumeric() || c == ' '), "{q}");
+        }
     }
 
     #[test]

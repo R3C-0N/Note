@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use note_app_lib::ai::journal::{Journal, LOG_FILE};
-use note_app_lib::ai::{ScriptedCli, testing};
+use note_app_lib::ai::{Provider, ScriptedCli, locate, run, testing};
 use note_app_lib::dto::{AiAction, AiErrorCode, AiLanguage, AiPhase, AiRequest, AiScope, AiStart};
 use note_app_lib::error::ErrorKind;
 use note_app_lib::events::{AiStreamEvent, AppEvent, CollectingSink};
@@ -156,13 +156,23 @@ fn explain_and_chat_use_the_panel_model() {
 
 #[test]
 fn workspace_scope_sends_numbered_sources_from_search_and_links() {
-    let e = env(testing::SUCCESS);
+    let e = env_with("WS");
+    let cli = ScriptedCli::text(testing::SUCCESS);
+    let sent = cli.sent.clone();
+    e.core.ai().set_provider(Arc::new(cli));
+    // Pièce jointe texte liée (son contenu ne part jamais) et note d'un autre
+    // espace qui parle aussi du zèbre (jamais lue).
+    std::fs::write(e.tmp.path().join("WS").join("zebre.txt"), "PJ-SECRETE zèbre").unwrap();
+    let other_root = e.tmp.path().join("Autre espace");
+    std::fs::create_dir_all(&other_root).unwrap();
+    std::fs::write(other_root.join("Zèbre.md"), "AUTRE-ESPACE-SECRET Le zèbre est rayé.").unwrap();
+    e.core.create_workspace(&s(&other_root), "Autre espace").unwrap();
     let cur = e.core.create_page(e.ws, None, "Courante").unwrap().meta.id;
     let linked = e.core.create_page(e.ws, None, "Liée").unwrap().meta.id;
     let found = e.core.create_page(e.ws, None, "Savane").unwrap().meta.id;
     let back = e.core.create_page(e.ws, None, "Retour").unwrap().meta.id;
     let other = e.core.create_page(e.ws, None, "Autre").unwrap().meta.id;
-    e.core.update_content(e.ws, cur, "Voir [[Liée]] et [plan](<plan.pdf>). Le zèbre aussi.").unwrap();
+    e.core.update_content(e.ws, cur, "Voir [[Liée]], [plan](<plan.pdf>) et [z](<zebre.txt>). Le zèbre aussi.").unwrap();
     e.core.update_content(e.ws, linked, "Sans rapport.").unwrap();
     e.core.update_content(e.ws, found, "Le zèbre vit dans la savane.").unwrap();
     e.core.update_content(e.ws, back, "Renvoi vers [[Courante]].").unwrap();
@@ -180,6 +190,17 @@ fn workspace_scope_sends_numbered_sources_from_search_and_links() {
     // Recherche (Savane), lien sortant (Liée), rétrolien (Retour), alternés ; ni la note courante ni « Autre ».
     assert_eq!(got, [(1, found, "Savane"), (2, linked, "Liée"), (3, back, "Retour")]);
     assert_eq!(events.last(), Some(&AiStreamEvent::Done));
+    // Texte réellement envoyé au CLI (entrée standard) : les trois sources et
+    // la note ouverte ; ni la pièce jointe, ni l'autre espace, ni « Autre ».
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    let stdin = &sent[0];
+    for expected in ["Le zèbre vit dans la savane.", "Sans rapport.", "Renvoi vers [[Courante]].", "Où vit le zèbre ?", "Savane", "Liée", "Retour"] {
+        assert!(stdin.contains(expected), "« {expected} » absent : {stdin}");
+    }
+    for absent in ["PJ-SECRETE", "AUTRE-ESPACE-SECRET", "Rien à voir."] {
+        assert!(!stdin.contains(absent), "« {absent} » envoyé : {stdin}");
+    }
 
     // Portée « note » : aucune source.
     let mut req = request(AiAction::Chat, cur);
@@ -370,4 +391,79 @@ fn api_key_billing_is_stopped_before_any_text() {
     assert_eq!(text(&events), "");
     let log = std::fs::read_to_string(log_dir.join(LOG_FILE)).unwrap();
     assert!(log.contains("\"errorCode\":\"apiKeyBilling"), "{log}");
+}
+
+/// Course : annulation pendant le lancement (le processus n'a pas encore de
+/// poignée) ⇒ arrêt dès qu'il démarre, un seul événement final `cancelled`,
+/// plus rien en vol.
+#[test]
+fn cancel_during_launch_ends_with_a_single_cancelled_event() {
+    let e = env_with("WS");
+    let mut cli = ScriptedCli::text(testing::SILENT_AFTER_INIT);
+    cli.start_delay = Duration::from_millis(300);
+    e.core.ai().set_provider(Arc::new(cli));
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    let core = e.core.clone();
+    let ws = e.ws;
+    let starter = std::thread::spawn(move || core.ai_start(ws, req).unwrap());
+    let until = Instant::now() + Duration::from_secs(5);
+    while e.core.ai().in_flight() == 0 {
+        assert!(Instant::now() < until, "demande jamais en vol");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(e.core.ai_cancel(rid).unwrap(), "annulable pendant le lancement");
+    started(starter.join().unwrap());
+    let events = wait_final(&e.sink, rid);
+    assert_eq!(error_code(&events), Some(AiErrorCode::Cancelled));
+    assert!(e.core.ai().wait_idle(Duration::from_secs(5)));
+    assert_eq!(e.core.ai().in_flight(), 0);
+}
+
+/// Lanceur qui échoue toujours (erreur système « accès refusé »).
+struct FailingLaunch;
+
+impl run::Backend for FailingLaunch {
+    fn start_boxed(
+        &self,
+        _launch: run::Launch,
+        _handler: Box<dyn run::StreamHandler>,
+        _done: run::Done<Box<dyn run::StreamHandler>>,
+    ) -> Result<run::RunHandle, run::StartError> {
+        Err(run::StartError::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))
+    }
+}
+
+struct FailingCli;
+
+impl Provider for FailingCli {
+    fn detect(&self) -> Result<locate::CliInfo, Vec<String>> {
+        ScriptedCli::text(testing::SUCCESS).detect()
+    }
+    fn backend(&self, _info: &locate::CliInfo, _action: AiAction) -> Arc<dyn run::Backend> {
+        Arc::new(FailingLaunch)
+    }
+}
+
+/// Lancement impossible : message fixe en français (jamais « os error 5 ») ;
+/// la cause part au journal, sous forme d'identifiant.
+#[test]
+fn launch_failure_shows_a_fixed_message_and_logs_the_cause() {
+    let e = env_with("WS");
+    e.core.ai().set_provider(Arc::new(FailingCli));
+    let log_dir = e.tmp.path().join("logs");
+    e.core.ai().set_journal(Some(Journal::new(&log_dir)));
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    let AiStart::Refused { error } = e.core.ai_start(e.ws, req).unwrap() else { panic!("lancée") };
+    assert_eq!(error.code, AiErrorCode::ProcessFailed);
+    assert_eq!(error.message, AiErrorCode::ProcessFailed.default_message());
+    assert!(!error.message.contains("error"), "{}", error.message);
+    assert!(stream_of(&e.sink, rid).is_empty());
+    assert_eq!(e.core.ai().in_flight(), 0);
+    let log = std::fs::read_to_string(log_dir.join(LOG_FILE)).unwrap();
+    assert!(log.contains(r#""errorCode":"processFailed-permissiondenied""#), "{log}");
+    assert!(log.contains(&rid.to_string()), "{log}");
 }

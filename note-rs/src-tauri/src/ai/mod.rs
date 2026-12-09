@@ -293,6 +293,11 @@ impl Provider for SystemCli {
 pub struct ScriptedCli {
     pub source: ScriptSource,
     pub limits: run::Limits,
+    /// Entrées standard réellement envoyées (une par lancement), pour vérifier
+    /// en test ce qui part au CLI.
+    pub sent: Arc<Mutex<Vec<String>>>,
+    /// Attente simulée dans le lancement (course annulation / lancement).
+    pub start_delay: std::time::Duration,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -305,11 +310,20 @@ pub enum ScriptSource {
 #[cfg(any(test, feature = "test-hooks"))]
 impl ScriptedCli {
     pub fn text(scenario: &str) -> Self {
-        ScriptedCli { source: ScriptSource::Text(scenario.to_string()), limits: run::Limits::default() }
+        Self::with_source(ScriptSource::Text(scenario.to_string()))
     }
 
     pub fn path(path: impl Into<std::path::PathBuf>) -> Self {
-        ScriptedCli { source: ScriptSource::Path(path.into()), limits: run::Limits::default() }
+        Self::with_source(ScriptSource::Path(path.into()))
+    }
+
+    fn with_source(source: ScriptSource) -> Self {
+        ScriptedCli { source, limits: run::Limits::default(), sent: Arc::default(), start_delay: std::time::Duration::ZERO }
+    }
+
+    /// Entrées standard envoyées jusqu'ici.
+    pub fn sent(&self) -> Vec<String> {
+        lock(&self.sent).clone()
     }
 
     fn scenario(&self, action: AiAction) -> String {
@@ -339,10 +353,38 @@ impl Provider for ScriptedCli {
         })
     }
     fn backend(&self, _info: &locate::CliInfo, action: AiAction) -> Arc<dyn run::Backend> {
-        Arc::new(testing::ScriptedBackend::new(&self.scenario(action)))
+        Arc::new(RecordingBackend {
+            inner: testing::ScriptedBackend::new(&self.scenario(action)),
+            sent: self.sent.clone(),
+            delay: self.start_delay,
+        })
     }
     fn limits(&self) -> run::Limits {
         self.limits
+    }
+}
+
+/// [`testing::ScriptedBackend`] qui garde l'entrée standard de chaque lancement.
+#[cfg(any(test, feature = "test-hooks"))]
+struct RecordingBackend {
+    inner: testing::ScriptedBackend,
+    sent: Arc<Mutex<Vec<String>>>,
+    delay: std::time::Duration,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl run::Backend for RecordingBackend {
+    fn start_boxed(
+        &self,
+        launch: run::Launch,
+        handler: Box<dyn run::StreamHandler>,
+        done: run::Done<Box<dyn run::StreamHandler>>,
+    ) -> Result<run::RunHandle, run::StartError> {
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        lock(&self.sent).push(launch.stdin.clone());
+        self.inner.start(launch, handler, done)
     }
 }
 
@@ -628,8 +670,14 @@ impl AiService {
             }
             Err(e) => {
                 lock(&self.inflight).remove(&rid);
-                let message = format!("{} ({e})", AiErrorCode::ProcessFailed.default_message());
-                Ok(AiStart::Refused { error: AiError::with_message(AiErrorCode::ProcessFailed, message) })
+                // Le détail (erreur système : « os error 5 »…) part au journal
+                // seulement ; l'utilisateur lit le message fixe, en français.
+                if let Some(j) = read_lock(&self.journal).as_deref()
+                    && let Err(err) = j.append(&launch_failed_entry(rid, workspace_id, &log, &e))
+                {
+                    eprintln!("note-app: journal de l'assistant non écrit : {err}");
+                }
+                Ok(AiStart::Refused { error: AiError::new(AiErrorCode::ProcessFailed) })
             }
         }
     }
@@ -671,6 +719,40 @@ impl AiService {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+}
+
+/// Ligne du journal d'un lancement impossible : code `processFailed-<cause>`
+/// (`invalid`, ou le genre de l'erreur système : `permissiondenied`…), sans
+/// aucun texte libre.
+fn launch_failed_entry(request_id: Uuid, workspace_id: Uuid, log: &LogInfo, e: &run::StartError) -> journal::AiLogEntry {
+    let cause = match e {
+        run::StartError::Invalid(_) => "invalid".to_string(),
+        run::StartError::Io(io) => format!("{:?}", io.kind()).to_ascii_lowercase(),
+    };
+    journal::AiLogEntry {
+        at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        request_id,
+        workspace_id,
+        page_id: Some(log.page_id),
+        action: log.action.id().to_string(),
+        scope: match log.scope {
+            AiScope::Note => "note",
+            AiScope::Workspace => "workspace",
+        }
+        .to_string(),
+        model: log.model.to_string(),
+        sent_bytes: 0,
+        received_bytes: 0,
+        answer_chars: 0,
+        duration_ms: 0,
+        first_byte_ms: None,
+        cost_usd: None,
+        input_tokens: None,
+        output_tokens: None,
+        outcome: "error".to_string(),
+        error_code: Some(format!("processFailed-{}", journal::ident(&cause))),
+        exit_code: None,
     }
 }
 
