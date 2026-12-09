@@ -397,6 +397,33 @@ describe("statut, quota, consentement", () => {
     expect(svc.status?.version).toBe("2.1.339");
   });
 
+  it("inlineAvailable : CLI lu par init, faux tant qu'inconnu, faux si absent ou désactivé", async () => {
+    const base: AiStatus = { enabled: true, available: false, cliFound: false, version: null, versionOk: false, loggedIn: null, problem: { code: "cliMissing", message: "Introuvable." }, models: { panel: "sonnet", inline: "haiku" } };
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    // CLI absent : lu au démarrage (init), sans action de l'utilisateur.
+    ipc.status = base;
+    const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+    expect(s.enabled).toBe(true);
+    expect(s.cli).toBe("unknown");
+    expect(s.inlineAvailable).toBe(false); // inconnu : rien d'affiché
+    await s.init();
+    await settle();
+    expect(s.cli).toBe("missing");
+    expect(s.inlineAvailable).toBe(false);
+    // CLI présent (ou présent mais pas connecté) : outils affichés.
+    ipc.status = { ...base, available: true, cliFound: true, version: "2.1.339", versionOk: true, problem: null };
+    const s2 = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+    await s2.init();
+    await settle();
+    expect(s2.cli).toBe("ok");
+    expect(s2.inlineAvailable).toBe(true);
+    // Désactivé : plus rien.
+    await s2.updatePrefs({ enabled: false });
+    expect(s2.inlineAvailable).toBe(false);
+    s.dispose();
+    s2.dispose();
+  });
+
   it("alerte de quota ≥ 90 %, effaçable ; rateLimited ⇒ limite atteinte", async () => {
     const r = svc.run({ action: "rewrite", pageId: PAGE, noteText: "a", selection: "a" });
     await tick();

@@ -306,9 +306,14 @@
     },
   };
 
-  /** Assistant activé (réglage du lot 11, état unique du service). */
+  /**
+   * Outils IA en ligne affichables (état unique du service) : assistant activé
+   * ET CLI présent. CLI absent ou pas encore vérifié : ni bouton IA ni
+   * suggestion dans la pilule, ni menu « / », ni « Écrire avec l'IA », ni
+   * « Suggérer » des emojis (le panneau, lui, explique l'installation).
+   */
   function aiEnabled(): boolean {
-    return ai.enabled;
+    return ai.inlineAvailable;
   }
   const aiOn = $derived(aiEnabled());
 
@@ -1190,7 +1195,7 @@
           onAi={aiOn ? aiAction : undefined}
           ai={sel.ai}
           aiBlocked={sel.aiBlocked}
-          aiSuggestion={sel.aiChart ? { label: "Faire un graphique", run: () => editor?.aiChart() } : null}
+          aiSuggestion={aiOn && sel.aiChart ? { label: "Faire un graphique", run: () => editor?.aiChart() } : null}
           onAiStop={() => editor?.aiStop()}
           onAiKeep={() => editor?.aiKeep()}
           onAiDiscard={() => editor?.aiDiscard()}
@@ -1356,6 +1361,9 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
+    /* Colonne : l'article descend au moins jusqu'au bas de la fenêtre (voir `article::after`). */
+    display: flex;
+    flex-direction: column;
   }
   /* Pleine largeur du panneau (plus de colonne de 640 px héritée de la maquette) :
      seules les marges intérieures, les mêmes pour l'icône, le titre, « Modifié »,
@@ -1389,15 +1397,31 @@
   .midicon:hover {
     background: var(--hover);
   }
+  /* La page occupe au moins la hauteur visible : l'article s'étire (flex 1) mais
+     SES éléments restent en haut (texte, puis encadrés « Dans ce dossier » / « Lié
+     depuis » juste sous le texte) ; le reste est un bouche-trou (`::after`), qui
+     remplace la marge basse (48 px avec l'écart). Un clic dessus vise l'article :
+     relais `blankDown`, curseur en fin de document ; curseur de texte au survol.
+     `.cm-editor` n'est pas étiré. */
   article {
-    padding: 12px 40px 48px;
+    flex: 1 0 auto;
+    padding: 12px 40px 0;
     display: flex;
     flex-direction: column;
     gap: 20px;
   }
+  article::after {
+    content: "";
+    flex: 1 0 auto;
+    min-height: 28px;
+    cursor: text;
+  }
   .pane-stacked article {
-    padding: 40px 36px 48px;
+    padding: 40px 36px 0;
     gap: 18px;
+  }
+  .pane-stacked article::after {
+    min-height: 30px;
   }
   .edited {
     font-size: 13px;
@@ -1440,6 +1464,10 @@
   }
   /* « Écrire avec l'IA » : discret sous la note, plus visible au survol. */
   .aiend {
+    /* Largeur du libellé seulement : étiré (élément flex de l'article), le bouton
+       couvrait toute la ligne sous le texte et un clic à côté lançait l'IA au lieu
+       de placer le curseur. */
+    align-self: flex-start;
     display: inline-flex;
     align-items: center;
     gap: 6px;

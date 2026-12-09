@@ -265,6 +265,15 @@ export class AiService {
    * (activé).
    */
   enabled = $state(false);
+  /**
+   * Outils IA « en ligne » affichables : assistant activé **et** CLI trouvé
+   * (`ok`, ou `notLoggedIn` : le CLI est là, l'erreur dira de se connecter).
+   * Faux tant que l'état du CLI est inconnu (`ai_status` lu au démarrage par
+   * `init`) : bouton IA et suggestion de la pilule, menu « / », orbe « Écrire
+   * avec l'IA » et « Suggérer » des emojis n'apparaissent pas puis
+   * disparaissent. Le panneau, lui, suit `enabled` (il explique l'installation).
+   */
+  inlineAvailable = $derived(this.enabled && (this.cli === "ok" || this.cli === "notLoggedIn"));
   /** Réglages de l'assistant (section « Assistant IA »). */
   prefs = $state<AiPrefs>({ ...AI_PREFS_DEFAULT });
   /** Réglages lus depuis `settings.json` (sinon : défauts en attendant). */
@@ -438,7 +447,12 @@ export class AiService {
 
   /** Écoute `ai-stream` (une seule fois). À appeler au démarrage de l'app. */
   init(): Promise<void> {
-    void this.loadPrefs();
+    // État du CLI connu sans action de l'utilisateur (`inlineAvailable`) :
+    // lecture en cache côté Rust, aucun appel à l'IA. Après les réglages
+    // (désactivé ⇒ rien à chercher).
+    void this.loadPrefs().then(() => {
+      if (this.enabled && this.cli === "unknown") void this.refreshStatus();
+    });
     if (!this.#listening) {
       const gen = ++this.#gen;
       this.#listening = events.aiStream
