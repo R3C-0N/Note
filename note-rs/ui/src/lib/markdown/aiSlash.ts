@@ -31,6 +31,7 @@ import { Decoration, type DecorationSet, EditorView, type Tooltip, type TooltipV
 import type { SyntaxNode } from "@lezer/common";
 import { guardEdit, renderedBlocks } from "./atomicBlocks";
 import { ACTIONS, type AiActionDef, filterSlash } from "../ai/actions";
+import { neutralizeRemoteImages } from "../ai/render";
 import type { AiFrontError, AiRun, AiRunRequest, AiUiPhase } from "../ai/service.svelte";
 import type { AiInlineHost } from "./aiInline";
 import { aiSession } from "./aiInline";
@@ -827,8 +828,10 @@ export class AiSlashController {
     const view = this.view;
     const s = this.session;
     if (!view || !s || s.status !== "done" || view.state.readOnly) return false;
-    const body = slashInsertText(s.kind, s.text);
-    if (!body) return false;
+    const raw = slashInsertText(s.kind, s.text);
+    if (!raw) return false;
+    // Images distantes absentes de la note : liens (relecture R1b, S1).
+    const body = neutralizeRemoteImages(raw, view.state.doc.toString());
     // « Continuer » d'une seule ligne : dans la phrase ; le reste : en bloc.
     const ch = insertionFor(view.state, s.from, s.to, body, s.kind !== "continue");
     const g = guardEdit(view.state.facet(renderedBlocks), ch.from, ch.to, ch.insert, view.state.doc);

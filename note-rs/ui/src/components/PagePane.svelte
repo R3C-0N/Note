@@ -291,14 +291,9 @@
     },
   };
 
-  /**
-   * Assistant activé : réglage du lot 11 (`ai.enabled` si le service l'expose,
-   * sinon `ai.status.enabled` lu par `ai_status`) ; inconnu : activé.
-   */
+  /** Assistant activé (réglage du lot 11, état unique du service). */
   function aiEnabled(): boolean {
-    const svc = ai as unknown as { enabled?: unknown };
-    if (svc.enabled === false) return false;
-    return ai.status?.enabled !== false;
+    return ai.enabled;
   }
   const aiOn = $derived(aiEnabled());
 

@@ -75,7 +75,7 @@
     /** Actions IA (bouton orbe, lot 9) ; absent : pas de bouton. `lang` : Traduire. */
     onAi?: (action: PillAiAction, lang?: AiLangCode) => void;
     /** Action IA en cours sur la sélection : orbe, état, Stop / Annuler, puis Garder / Abandonner. */
-    ai?: Pick<AiInlineSession, "status" | "phase"> | null;
+    ai?: Pick<AiInlineSession, "status" | "phase" | "confirm"> | null;
     onAiStop?: () => void;
     onAiKeep?: () => void;
     onAiDiscard?: () => void;
@@ -95,7 +95,7 @@
   const aiOff = $derived(readOnly || block === "table" || !!aiBlocked);
   const aiTitle = $derived(readOnly ? "Indisponible en lecture seule" : aiBlocked ? aiBlocked : block === "table" ? "Indisponible dans un tableau" : "Actions IA sur la sélection");
   const genLabel = $derived(
-    !ai ? "" : ai.status === "done" ? "Suggestion" : ai.status === "streaming" || ai.phase === "write" ? "Rédaction…" : ai.phase === "search" ? "Lecture…" : "Réflexion…",
+    !ai ? "" : ai.status === "done" ? (ai.confirm ? "La suggestion contient du code" : "Suggestion") : ai.status === "streaming" || ai.phase === "write" ? "Rédaction…" : ai.phase === "search" ? "Lecture…" : "Réflexion…",
   );
   function pickAi(a: PillAiAction) {
     if (a === "translate") {
@@ -262,7 +262,7 @@
     <span class="plab">{genLabel}</span>
     <span class="sep" aria-hidden="true"></span>
     {#if ai.status === "done"}
-      <button type="button" class="pb txt on" onclick={() => onAiKeep?.()} disabled={readOnly} data-testid="pill-ai-keep">Garder</button>
+      <button type="button" class="pb txt on" onclick={() => onAiKeep?.()} disabled={readOnly} data-testid="pill-ai-keep">{ai.confirm ? "Garder quand même" : "Garder"}</button>
       <button type="button" class="pb txt" onclick={() => onAiDiscard?.()} data-testid="pill-ai-discard">Abandonner</button>
     {:else}
       <button type="button" class="pb" aria-label="Arrêter la génération" title="Arrêter (la réponse reçue reste proposée)" onclick={() => onAiStop?.()} data-testid="pill-ai-stop"><span class="stop" aria-hidden="true"></span></button>

@@ -53,6 +53,8 @@ import { Decoration, type DecorationSet, EditorView, WidgetType, keymap } from "
 import type { SyntaxNode } from "@lezer/common";
 import { guardEdit, renderedBlocks, touchesBlock } from "./atomicBlocks";
 import type { AiLangCode } from "../ai/actions";
+import { neutralizeRemoteImages } from "../ai/render";
+import { fenceRanges } from "./code/runGuard";
 import type { AiFrontError, AiRun, AiRunHandlers, AiRunRequest, AiUiPhase } from "../ai/service.svelte";
 
 /** Actions qui remplacent la sélection (pilule). « Expliquer » va au panneau. */
@@ -77,6 +79,11 @@ export interface AiInlineSession {
   status: AiInlineStatus;
   phase: AiUiPhase;
   action: AiInlineAction;
+  /**
+   * Relecture R1b : la suggestion contient un bloc de code absent de la
+   * sélection ; un premier Garder l'a signalé, le suivant l'applique.
+   */
+  confirm?: boolean;
 }
 
 /** Ce que l'hôte (PagePane) fournit : le service IA et la page. */
@@ -91,7 +98,7 @@ export interface AiInlineHost {
 // ------------------------------------------------------------------ état
 
 const startEffect = StateEffect.define<{ from: number; to: number; action: AiInlineAction }>();
-const updateEffect = StateEffect.define<Partial<Pick<AiInlineSession, "text" | "status" | "phase">>>();
+const updateEffect = StateEffect.define<Partial<Pick<AiInlineSession, "text" | "status" | "phase" | "confirm">>>();
 /** Fin voulue de la session (Garder, Abandonner, Échap, erreur) : jamais « perdue ». */
 const endEffect = StateEffect.define<null>();
 
@@ -107,6 +114,19 @@ function touches(s: Pick<AiInlineSession, "from" | "to">, fromA: number, toA: nu
  * tableau garde son saut de ligne, un titre ne se colle pas au paragraphe
  * suivant. Sélection faite de blancs seulement : réponse telle quelle.
  */
+/**
+ * Texte gardé : réponse habillée des blancs de la sélection (`fitToOriginal`),
+ * images distantes absentes de la sélection changées en liens (R1b, S1).
+ */
+export function keptText(original: string, text: string): string {
+  return neutralizeRemoteImages(fitToOriginal(original, text), original);
+}
+
+/** La réponse contient un bloc de code (``` ou ~~~) que la sélection n'avait pas (R1b). */
+export function addsCode(original: string, text: string): boolean {
+  return fenceRanges(text).length > 0 && fenceRanges(original).length === 0;
+}
+
 export function fitToOriginal(original: string, text: string): string {
   const body = text.replace(/\r\n?/g, "\n").trim();
   if (!original.trim() || !body) return body;
@@ -318,7 +338,7 @@ export class AiInlineController {
   private token: object | null = null;
   private run: AiRun | null = null;
   /** Morceau reçu pendant une composition IME, appliqué à sa fin. */
-  private deferred: Partial<Pick<AiInlineSession, "text" | "status" | "phase">> | null = null;
+  private deferred: Partial<Pick<AiInlineSession, "text" | "status" | "phase" | "confirm">> | null = null;
   private flushQueued = false;
   private view: EditorView | null = null;
 
@@ -424,7 +444,7 @@ export class AiInlineController {
         if (live()) this.update({ phase });
       },
       onDelta: (_chunk, full) => {
-        if (live()) this.update({ text: full, status: "streaming", phase: "write" });
+        if (live()) this.update({ text: full, status: "streaming", phase: "write", confirm: false });
       },
       onDone: (full) => {
         if (!live()) return;
@@ -444,7 +464,7 @@ export class AiInlineController {
     });
   }
 
-  private update(v: Partial<Pick<AiInlineSession, "text" | "status" | "phase">>) {
+  private update(v: Partial<Pick<AiInlineSession, "text" | "status" | "phase" | "confirm">>) {
     const view = this.view;
     if (!view || !aiSession(view.state)) return;
     if (view.composing) {
@@ -479,8 +499,14 @@ export class AiInlineController {
     const view = this.view;
     const s = this.session;
     if (!view || !s || s.status !== "done" || view.state.readOnly) return false;
-    const insert = fitToOriginal(s.original, s.text);
+    const insert = keptText(s.original, s.text);
     if (!insert) return false;
+    // Code ajouté par l'assistant : confirmation (« Garder quand même »).
+    if (!s.confirm && addsCode(s.original, s.text)) {
+      view.dispatch({ effects: updateEffect.of({ confirm: true }) });
+      this.getHost()?.onNotice?.("info", "La suggestion contient du code : vérifiez-la, puis Garder quand même.");
+      return false;
+    }
     // Blocs affichés (tableau, diagramme) : même contrôle que la garde, à
     // l'avance ; un refus laisserait la session fermée sans rien appliquer.
     const g = guardEdit(view.state.facet(renderedBlocks), s.from, s.to, insert, view.state.doc);

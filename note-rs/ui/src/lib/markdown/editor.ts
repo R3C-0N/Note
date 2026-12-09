@@ -44,7 +44,7 @@ import { codeToolbar } from "./code/toolbar";
 import { codeHighlight } from "./code/highlight";
 import { codeEnter } from "./code/enter";
 import { type RunLanguage, codeLanguages } from "./code/languages";
-import { External, runGuardField } from "./code/runGuard";
+import { External, aiCodeField, runGuardField } from "./code/runGuard";
 import { type AiInlineAction, type AiInlineSession, AiInlineController, aiBlockedReason, aiInlineField, aiSession, explainContext } from "./aiInline";
 import type { AiLangCode } from "../ai/actions";
 import { type AiSlashHost, type AiSlashSession, AiSlashController, hasNumbers, slashSession } from "./aiSlash";
@@ -386,6 +386,8 @@ export class MarkdownEditor {
       trackedPositions,
       // Exécuter grisé 2 s après une modification externe d'un bloc ``` (code/runGuard.ts).
       runGuardField,
+      // Blocs de code écrits par l'assistant : 1er Exécuter confirmé (code/toolbar.ts).
+      aiCodeField,
       // Remplacement IA en flux sur la sélection (pilule), dans les deux modes.
       this.aiCtl.extension(),
       // Menu « / » et bloc d'aperçu (le menu ne s'ouvre qu'en mode riche :

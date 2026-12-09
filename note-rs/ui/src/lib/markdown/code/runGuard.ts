@@ -17,7 +17,7 @@
 // - `isTrustedEvent` : seul point qui lit `event.isTrusted` (geste réel de
 //   l'utilisateur), isolé pour être remplacé dans les tests (jsdom ne crée
 //   que des événements non fiables).
-import { Annotation, type EditorState, StateField, Transaction } from "@codemirror/state";
+import { Annotation, type EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
 import type { CodeFence } from "./fence";
 
 /** Texte remplacé de l'extérieur (`MarkdownEditor.setText`, écart d'un état repris…). */
@@ -81,4 +81,81 @@ export function runBlockedUntil(state: EditorState, f: Pick<CodeFence, "from" | 
 /** Geste réel de l'utilisateur (clic, ou Entrée / Espace sur le bouton focalisé) ; jamais un événement fabriqué par un script. */
 export function isTrustedEvent(e: Event): boolean {
   return e.isTrusted === true;
+}
+
+// --------------------------------------------- provenance IA (relecture R1b)
+//
+// Blocs de code écrits par l'assistant : Garder de la pilule, du menu « / » et
+// des extras (`input.paste.ai`), « Insérer dans la note » du panneau
+// (`ai.insert`). Leurs plages (clôtures comprises) sont gardées dans l'état,
+// recalées à chaque modification, en mémoire seulement (tant que la note est
+// ouverte). Le PREMIER Exécuter d'un tel bloc demande une confirmation qui
+// montre le code (`code/toolbar.ts`) ; une fois confirmé, la plage n'est plus
+// marquée. Les blocs écrits par l'utilisateur ne demandent rien (D13).
+
+/** Événements d'insertion d'un texte écrit par l'assistant. */
+export const AI_INSERT_EVENTS = ["input.paste.ai", "ai.insert"] as const;
+
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
+
+/** Plages (relatives à `text`) des blocs ``` / ~~~ du texte, clôtures comprises ; un bloc non fermé va jusqu'au bout. */
+export function fenceRanges(text: string): { from: number; to: number }[] {
+  const out: { from: number; to: number }[] = [];
+  let pos = 0;
+  let open: { from: number; marker: string } | null = null;
+  for (const line of text.split(/\n/)) {
+    const end = pos + line.length;
+    if (open) {
+      const t = line.trim();
+      if (t.length >= open.marker.length && t[0] === open.marker[0] && /^(`+|~+)$/.test(t)) {
+        out.push({ from: open.from, to: end });
+        open = null;
+      }
+    } else {
+      const m = FENCE_OPEN.exec(line);
+      if (m && !(m[1][0] === "`" && line.slice(m[0].length).includes("`"))) open = { from: pos, marker: m[1] };
+    }
+    pos = end + 1;
+  }
+  if (open) out.push({ from: open.from, to: text.length });
+  return out;
+}
+
+/** Plage confirmée par l'utilisateur (Exécuter accepté) : n'est plus marquée. */
+export const clearAiCode = StateEffect.define<{ from: number; to: number }>();
+
+export const aiCodeField = StateField.define<readonly { from: number; to: number }[]>({
+  create: () => [],
+  update(list, tr) {
+    let next = list;
+    if (tr.docChanged && list.length) {
+      const mapped: { from: number; to: number }[] = [];
+      for (const r of list) {
+        const from = tr.changes.mapPos(r.from, 1);
+        const to = tr.changes.mapPos(r.to, -1);
+        if (to > from) mapped.push({ from, to });
+      }
+      next = mapped;
+    }
+    if (tr.docChanged && AI_INSERT_EVENTS.some((e) => tr.isUserEvent(e))) {
+      const added: { from: number; to: number }[] = [];
+      tr.changes.iterChanges((_fa, _ta, fromB, _tb, ins) => {
+        for (const r of fenceRanges(ins.toString())) added.push({ from: fromB + r.from, to: fromB + r.to });
+      });
+      if (added.length) next = [...next, ...added];
+    }
+    for (const e of tr.effects) {
+      if (e.is(clearAiCode)) {
+        const c = e.value;
+        next = next.filter((r) => !(r.from <= c.to && r.to >= c.from));
+      }
+    }
+    return next;
+  },
+});
+
+/** Le bloc `f` (clôtures comprises) a-t-il été écrit par l'assistant et pas encore confirmé ? */
+export function isAiCode(state: EditorState, f: { from: number; to: number }): boolean {
+  const list = state.field(aiCodeField, false);
+  return !!list && list.some((r) => r.from <= f.to && r.to >= f.from);
 }

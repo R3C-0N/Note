@@ -363,7 +363,49 @@ export function citedSources(text: string, sources: readonly AiSourceRef[]): AiS
  * texte). Le code (blocs et `code` en ligne) n'est jamais touché : `a[1]` et
  * `<div>` y restent intacts.
  */
-export function answerForInsert(text: string, sources: readonly AiSourceRef[] = []): string {
+export function answerForInsert(text: string, sources: readonly AiSourceRef[] = [], origin = ""): string {
+  return neutralizeRemoteImages(answerForInsertRaw(text, sources), origin);
+}
+
+// Image distante : `![alt](http(s)://…)` ou `(//…)`, destination éventuellement entre <>, titre facultatif.
+const REMOTE_IMAGE = /!\[([^\]\n]*)\]\(\s*(<)?((?:https?:)?\/\/[^\s)>]+)>?(\s+(?:"[^"\n]*"|'[^'\n]*'|\([^)\n]*\)))?\s*\)/gi;
+
+/**
+ * Relecture R1b (S1) : une image distante écrite par l'assistant ferait
+ * charger son URL (fuite possible du contenu de la note). `![alt](url)` devient
+ * le lien `[alt](url)` quand `url` ne figure pas déjà dans `origin` (texte
+ * d'origine : la sélection, la note). Le code (blocs et `code`) est laissé.
+ */
+export function neutralizeRemoteImages(text: string, origin = ""): string {
+  const fix = (s: string) =>
+    s
+      .split(/(`+[^`\n]*`+)/)
+      .map((part, k) =>
+        k % 2
+          ? part
+          : part.replace(REMOTE_IMAGE, (m, alt: string, lt: string | undefined, url: string, title: string | undefined) =>
+              origin.includes(url) ? m : `[${alt}](${lt ? `<${url}>` : url}${title ?? ""})`,
+            ),
+      )
+      .join("");
+  const out: string[] = [];
+  let fence: string | null = null;
+  for (const line of text.split("\n")) {
+    if (fence) {
+      out.push(line);
+      if (closesFence(line, fence)) fence = null;
+      continue;
+    }
+    const f = openFence(line);
+    if (f) {
+      fence = f.marker;
+      out.push(line);
+    } else out.push(fix(line));
+  }
+  return out.join("\n");
+}
+
+function answerForInsertRaw(text: string, sources: readonly AiSourceRef[]): string {
   const known = new Set(sources.map((s) => s.n));
   const strip = (s: string) =>
     s

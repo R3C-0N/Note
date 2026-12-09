@@ -18,7 +18,9 @@
 //   3. Exécuter (lot 7) : visible seulement si l'hôte fournit `onRunCode`,
 //      hors lecture seule, pour un langage exécutable (`lang.run`). N'agit
 //      que sur un geste réel (`isTrustedEvent` : clic, ou Entrée / Espace sur
-//      le bouton) ; aucun raccourci, aucune confirmation (D13). Le code est
+//      le bouton) ; aucun raccourci, aucune confirmation (D13), sauf au
+//      premier lancement d'un bloc écrit par l'assistant (relecture R1b :
+//      `confirmAiRun`, provenance dans `runGuard.ts`). Le code est
 //      lu dans l'état de l'éditeur au moment du clic. Grisé
 //      (`aria-disabled`, reste focalisable) pendant `RUN_GUARD_MS` après une
 //      modification externe du bloc (`runGuard.ts`, D9) et `RUN_COOLDOWN_MS`
@@ -43,7 +45,7 @@ import { lineEl } from "../table/handles";
 import { pageSpace, toolbarAnchor } from "../table/toolbar";
 import { type CodeFence, fenceAt, fenceCode, setFenceLanguage } from "./fence";
 import { CODE_LANGS, type RunLanguage } from "./languages";
-import { isTrustedEvent, runBlockedUntil } from "./runGuard";
+import { clearAiCode, isAiCode, isTrustedEvent, runBlockedUntil } from "./runGuard";
 import { runnableFence } from "./runnable";
 
 /** Rappels de l'hôte (options de l'éditeur), lus à chaque action. */
@@ -416,11 +418,32 @@ function createToolbar(view: EditorView): TooltipView {
     if (now < runBlockedUntil(state, t.f) || now < (lastRun.get(view) ?? 0) + RUN_COOLDOWN_MS) return;
     lastRun.set(view, now);
     refreshRun(state);
+    const code = fenceCode(state, t.f);
+    // Bloc écrit par l'assistant (relecture R1b) : le premier lancement
+    // demande une confirmation qui montre le code ; accepté, le bloc n'est
+    // plus marqué. Lancé seulement si le code n'a pas changé entre-temps.
+    if (isAiCode(state, t.f)) {
+      void confirmAiRun(t.f.lang!.label, code).then((ok) => {
+        if (destroyed || !ok) {
+          if (view.dom.isConnected) view.focus();
+          return;
+        }
+        const now2 = view.state;
+        const t2 = runTarget(now2);
+        if (!t2 || fenceCode(now2, t2.f) !== code) return view.focus();
+        view.dispatch({ effects: clearAiCode.of({ from: t2.f.from, to: t2.f.to }) });
+        lastRun.set(view, Date.now());
+        refreshRun(view.state);
+        view.focus();
+        t2.run({ language: t2.language, code });
+      });
+      return;
+    }
     if (fromKeyboard) {
       swallowRepeats();
       view.focus();
     }
-    t.run({ language: t.language, code: fenceCode(state, t.f) });
+    t.run({ language: t.language, code });
   });
 
   // --- clavier de la barre
@@ -586,6 +609,97 @@ const codeToolbarFocus = ViewPlugin.fromClass(
 );
 
 /** Barre du bloc de code (mode riche) ; `host` : options courantes de l'éditeur. */
+/** Texte de la confirmation d'un code écrit par l'assistant. */
+export const AI_RUN_MESSAGE = "Ce code a été écrit par l'assistant. Vérifie-le avant de l'exécuter.";
+
+/**
+ * Confirmation avant le premier lancement d'un bloc écrit par l'assistant :
+ * message, code (texte seul), Exécuter / Annuler. Annuler a le focus ; Échap
+ * et clic hors du dialogue annulent ; Exécuter n'agit que sur un geste réel.
+ */
+export function confirmAiRun(langLabel: string, code: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "cm-ai-run-confirm-back";
+    back.dataset.testid = "ai-run-confirm";
+    const box = document.createElement("div");
+    box.className = "cm-ai-run-confirm";
+    box.setAttribute("role", "alertdialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-labelledby", "cm-ai-run-confirm-msg");
+    const msg = document.createElement("p");
+    msg.id = "cm-ai-run-confirm-msg";
+    msg.textContent = AI_RUN_MESSAGE;
+    const lang = document.createElement("div");
+    lang.className = "lang";
+    lang.textContent = langLabel;
+    const pre = document.createElement("pre");
+    pre.textContent = code;
+    pre.tabIndex = 0;
+    pre.setAttribute("aria-label", "Code à exécuter");
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Annuler";
+    cancel.dataset.testid = "ai-run-cancel";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.className = "on";
+    ok.textContent = "Exécuter";
+    ok.dataset.testid = "ai-run-ok";
+    bar.append(cancel, ok);
+    box.append(msg, lang, pre, bar);
+    back.append(box);
+    // Hors de l'éditeur (body) : styles posés ici, sur les jetons de l'app.
+    back.style.cssText = "position:fixed;inset:0;z-index:2000;display:grid;place-items:center;background:rgba(0,0,0,.28)";
+    box.style.cssText =
+      "width:min(560px,calc(100vw - 32px));max-height:calc(100vh - 64px);display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:12px;background:var(--surface,#fff);color:var(--text,#222);box-shadow:var(--shadow-pop,0 12px 32px rgba(0,0,0,.25));font:13.5px/1.4 var(--font-ui,system-ui,sans-serif)";
+    msg.style.cssText = "margin:0;font-weight:600";
+    lang.style.cssText = "font-size:12px;color:var(--muted,#777)";
+    pre.style.cssText =
+      "margin:0;padding:10px 12px;border-radius:8px;background:var(--surface-2,#f4f4f4);overflow:auto;max-height:50vh;font:12.5px/1.5 var(--font-mono,ui-monospace,monospace);white-space:pre";
+    bar.style.cssText = "display:flex;justify-content:flex-end;gap:8px";
+    for (const b of [cancel, ok])
+      b.style.cssText =
+        "min-height:30px;padding:0 12px;border-radius:7px;border:1px solid var(--border,rgba(0,0,0,.15));background:var(--surface,#fff);color:inherit;font:inherit;cursor:pointer";
+    ok.style.background = "var(--accent,#2b6cb0)";
+    ok.style.color = "#fff";
+    ok.style.borderColor = "transparent";
+    let done = false;
+    const close = (v: boolean) => {
+      if (done) return;
+      done = true;
+      document.removeEventListener("keydown", onKey, true);
+      back.remove();
+      resolve(v);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close(false);
+      } else if (e.key === "Tab") {
+        // Focus gardé dans le dialogue.
+        const items: HTMLElement[] = [pre, cancel, ok];
+        const i = items.indexOf(document.activeElement as HTMLElement);
+        e.preventDefault();
+        items[(i + (e.shiftKey ? items.length - 1 : 1) + items.length) % items.length].focus();
+      }
+    };
+    cancel.addEventListener("click", () => close(false));
+    ok.addEventListener("click", (e) => {
+      if (isTrustedEvent(e)) close(true);
+    });
+    back.addEventListener("mousedown", (e) => {
+      if (e.target === back) close(false);
+    });
+    document.addEventListener("keydown", onKey, true);
+    document.body.appendChild(back);
+    cancel.focus();
+  });
+}
+
 export function codeToolbar(host: () => CodeToolbarHost): Extension {
   return [hostFacet.of(host), codeToolbarField, codeToolbarFocus, tooltips({ tooltipSpace: pageSpace })];
 }
