@@ -93,6 +93,8 @@ export interface AiEditorApi {
   /** Insère au curseur en UNE étape d'annulation ; `false` si impossible (lecture seule…). */
   insertAtCursor(text: string): boolean;
   isReadOnly?(): boolean;
+  /** Rend le focus à l'éditeur (après « Insérer dans la note », fermeture du panneau…). */
+  focus?(): void;
 }
 
 export interface AiEditorEntry {

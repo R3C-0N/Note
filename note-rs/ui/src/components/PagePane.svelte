@@ -299,6 +299,9 @@
         getCursor: () => ed.selection().to,
         insertAtCursor: (text) => editor === ed && !editorReadOnly(ed) && ed.insertAtCursor(text),
         isReadOnly: () => editorReadOnly(ed),
+        focus: () => {
+          if (editor === ed) ed.focus();
+        },
       },
       W,
     );
@@ -1094,6 +1097,7 @@
           onComment={comment}
           onAi={aiAction}
           ai={sel.ai}
+          aiBlocked={sel.aiBlocked}
           onAiStop={() => editor?.aiStop()}
           onAiKeep={() => editor?.aiKeep()}
           onAiDiscard={() => editor?.aiDiscard()}

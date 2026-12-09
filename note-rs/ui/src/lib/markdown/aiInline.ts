@@ -29,11 +29,29 @@
 // Échap : annule tout (comme Abandonner).
 //
 // IME : pendant une composition, les morceaux reçus sont mis de côté et
-// appliqués à la fin de la composition (aucune décoration ne bouge sous une
-// composition) ; Échap pendant une composition appartient à l'IME.
+// appliqués à la fin de la composition (`compositionend`) ; Échap pendant une
+// composition appartient à l'IME.
+//
+// Après relecture (fix lot 9) :
+// - verrou : dès que la réponse s'affiche (flux ou terminée), les frappes,
+//   Entrée, suppressions, coupes et collages qui touchent la plage sont
+//   ignorés (la session reste) ; Ctrl+C / Ctrl+X sur la plage copient la
+//   suggestion affichée, jamais le texte d'origine masqué. Ctrl+Z, les
+//   modifications externes (autre colonne, disque) ferment toujours la
+//   session (arrêt propre) ;
+// - Garder recopie les blancs de tête et de queue de la sélection autour de la
+//   réponse (Rust la renvoie rognée) et passe par les gardes des blocs
+//   affichés (`atomicBlockGuard`, `tableGuard`…) comme un collage
+//   (`input.paste.ai`) ; refusé si la réponse casserait un tableau ou un
+//   diagramme affiché ;
+// - pas d'action sur plusieurs plages, ni sur une sélection qui touche un bloc
+//   de code, un diagramme ou un tableau (`aiBlockedReason`).
 import { isolateHistory } from "@codemirror/commands";
-import { type EditorState, type Extension, Prec, StateEffect, StateField, type Transaction } from "@codemirror/state";
+import { syntaxTree } from "@codemirror/language";
+import { EditorState, type Extension, Prec, StateEffect, StateField, type Transaction } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, WidgetType, keymap } from "@codemirror/view";
+import type { SyntaxNode } from "@lezer/common";
+import { guardEdit, renderedBlocks, touchesBlock } from "./atomicBlocks";
 import type { AiLangCode } from "../ai/actions";
 import type { AiFrontError, AiRun, AiRunHandlers, AiRunRequest, AiUiPhase } from "../ai/service.svelte";
 
@@ -81,6 +99,87 @@ const endEffect = StateEffect.define<null>();
 function touches(s: Pick<AiInlineSession, "from" | "to">, fromA: number, toA: number): boolean {
   if (fromA === toA) return fromA > s.from && fromA < s.to; // insertion : seulement à l'intérieur
   return fromA < s.to && toA > s.from;
+}
+
+/**
+ * Réponse habillée des blancs de tête et de queue de la sélection d'origine
+ * (Rust renvoie une réponse rognée) : une sélection « Para\n » suivie d'un
+ * tableau garde son saut de ligne, un titre ne se colle pas au paragraphe
+ * suivant. Sélection faite de blancs seulement : réponse telle quelle.
+ */
+export function fitToOriginal(original: string, text: string): string {
+  const body = text.replace(/\r\n?/g, "\n").trim();
+  if (!original.trim() || !body) return body;
+  const lead = /^\s*/.exec(original)![0];
+  const trail = /\s*$/.exec(original)![0];
+  return lead + body + trail;
+}
+
+const CODE_NODES = new Set(["FencedCode", "CodeBlock", "HTMLBlock", "Table"]);
+
+/**
+ * Raison pour laquelle la pilule n'offre pas d'action IA sur la sélection
+ * (info-bulle), ou null : plusieurs plages, ou sélection qui touche un bloc de
+ * code (Mermaid compris), du HTML, un tableau (rendu ou non).
+ */
+export function aiBlockedReason(state: EditorState): string | null {
+  const sel = state.selection;
+  if (sel.ranges.length > 1) return "Une seule sélection à la fois pour l'assistant";
+  const { from, to } = sel.main;
+  if (from >= to) return null;
+  if (touchesBlock(state.facet(renderedBlocks), from, to)) return "Indisponible sur un tableau ou un diagramme";
+  let hit = false;
+  syntaxTree(state).iterate({
+    from,
+    to,
+    enter: (n) => {
+      if (hit) return false;
+      if (CODE_NODES.has(n.name) && n.from < to && n.to > from) hit = true;
+      return !hit;
+    },
+  });
+  // Le haut de la plage peut être DANS un nœud qui commence avant elle.
+  if (!hit) {
+    for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(from, 1); n; n = n.parent) {
+      if (CODE_NODES.has(n.name)) {
+        hit = true;
+        break;
+      }
+    }
+  }
+  return hit ? "Indisponible dans un bloc de code ou un tableau" : null;
+}
+
+/** Événements de l'utilisateur bloqués sur la plage verrouillée (frappe, Entrée, suppression, coupe, collage, dépôt). */
+const LOCKED_EVENTS = ["input", "delete", "move.drop"];
+
+/**
+ * Verrou de la plage (réponse affichée) : une modification de l'utilisateur
+ * qui la touche est ignorée, la session reste. Les fins voulues (Garder) et
+ * les autres origines (annuler, modification externe) passent.
+ */
+const lockFilter = EditorState.transactionFilter.of((tr) => {
+  if (!tr.docChanged) return tr;
+  const s = tr.startState.field(aiInlineField, false);
+  if (!s || s.status === "pending") return tr;
+  if (tr.effects.some((e) => e.is(endEffect))) return tr;
+  if (!LOCKED_EVENTS.some((e) => tr.isUserEvent(e))) return tr;
+  let hit = false;
+  tr.changes.iterChangedRanges((fromA, toA) => {
+    if (!hit && touches(s, fromA, toA)) hit = true;
+  });
+  return hit ? { effects: tr.effects.filter((e) => !e.is(startEffect)) } : tr;
+});
+
+/** Texte copié d'une sélection qui touche la plage : la suggestion affichée à la place de l'original. */
+export function copiedText(state: EditorState): string | null {
+  const s = state.field(aiInlineField, false);
+  const { from, to } = state.selection.main;
+  if (!s || s.status === "pending" || from >= to || to <= s.from || from >= s.to) return null;
+  const doc = state.doc;
+  const before = from < s.from ? doc.sliceString(from, s.from) : "";
+  const after = to > s.to ? doc.sliceString(s.to, to) : "";
+  return before + fitToOriginal(s.original, s.text) + after;
 }
 
 export const aiInlineField = StateField.define<AiInlineSession | null>({
@@ -157,6 +256,10 @@ class AiOutWidget extends WidgetType {
   private fill(el: HTMLElement) {
     el.className = `cm-ai-out ${this.done ? "cm-ai-done" : "cm-ai-gen"}`;
     el.dataset.testid = "ai-inline-out";
+    // Annoncée une fois terminée (aria-busy pendant le flux).
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    el.setAttribute("aria-atomic", "true");
     el.setAttribute("aria-busy", this.done ? "false" : "true");
     el.textContent = this.text;
     if (!this.done) {
@@ -176,7 +279,7 @@ const pendingMark = Decoration.mark({ class: "cm-ai-gen", attributes: { "data-te
 function decorationsOf(s: AiInlineSession | null): DecorationSet {
   if (!s || s.from >= s.to) return Decoration.none;
   if (s.status === "pending") return Decoration.set([pendingMark.range(s.from, s.to)]);
-  return Decoration.set([Decoration.replace({ widget: new AiOutWidget(s.text, s.status === "done") }).range(s.from, s.to)]);
+  return Decoration.set([Decoration.replace({ widget: new AiOutWidget(fitToOriginal(s.original, s.text), s.status === "done") }).range(s.from, s.to)]);
 }
 
 const theme = EditorView.baseTheme({
@@ -225,7 +328,17 @@ export class AiInlineController {
   extension(): Extension {
     return [
       aiInlineField,
+      lockFilter,
       theme,
+      EditorView.domEventHandlers({
+        copy: (e, view) => this.copy(e, view, false),
+        cut: (e, view) => this.copy(e, view, true),
+        compositionend: () => {
+          // CodeMirror termine la composition après cet événement : vidage différé.
+          setTimeout(() => this.queueFlush(), 0);
+          return false;
+        },
+      }),
       Prec.highest(
         keymap.of([
           {
@@ -264,7 +377,8 @@ export class AiInlineController {
 
   /**
    * Lance une action sur la sélection principale. `false` : lecture seule,
-   * sélection vide, pas d'hôte, ou traduction sans langue.
+   * sélection vide, pas d'hôte, traduction sans langue, ou sélection refusée
+   * (`aiBlockedReason` : plusieurs plages, code, tableau, diagramme).
    */
   start(action: AiInlineAction, lang?: AiLangCode | null): boolean {
     const view = this.view;
@@ -272,7 +386,7 @@ export class AiInlineController {
     if (!view || !host || view.state.readOnly) return false;
     if (action === "translate" && !lang) return false;
     const { from, to } = view.state.selection.main;
-    if (from >= to) return false;
+    if (from >= to || aiBlockedReason(view.state)) return false;
     this.abort();
     if (aiSession(view.state)) view.dispatch({ effects: endEffect.of(null) });
     const token = {};
@@ -365,17 +479,37 @@ export class AiInlineController {
     const view = this.view;
     const s = this.session;
     if (!view || !s || s.status !== "done" || view.state.readOnly) return false;
-    const insert = s.text.replace(/\r\n?/g, "\n");
+    const insert = fitToOriginal(s.original, s.text);
+    if (!insert) return false;
+    // Blocs affichés (tableau, diagramme) : même contrôle que la garde, à
+    // l'avance ; un refus laisserait la session fermée sans rien appliquer.
+    const g = guardEdit(view.state.facet(renderedBlocks), s.from, s.to, insert, view.state.doc);
+    if (g.kind === "select" || g.kind === "reject") {
+      this.getHost()?.onNotice?.("error", "Impossible de garder ici : un tableau ou un diagramme serait cassé.");
+      return false;
+    }
     this.token = null;
     this.deferred = null;
+    // `input.paste.ai` : passe par les gardes des blocs (atomicBlockGuard,
+    // tableGuard, editFilter) comme un collage ; « externe » pour runGuard.
     view.dispatch({
       changes: { from: s.from, to: s.to, insert },
       effects: endEffect.of(null),
       selection: { anchor: s.from + insert.length },
       scrollIntoView: true,
-      userEvent: "ai.keep",
+      userEvent: "input.paste.ai",
       annotations: isolateHistory.of("full"),
     });
+    return true;
+  }
+
+  /** Copie / coupe sur la plage : la suggestion affichée, jamais l'original masqué ; rien n'est coupé. */
+  private copy(e: ClipboardEvent, view: EditorView, cut: boolean): boolean {
+    const text = copiedText(view.state);
+    if (text === null) return false;
+    e.preventDefault();
+    e.clipboardData?.setData("text/plain", text);
+    void cut; // coupe : copie seulement, la plage est verrouillée
     return true;
   }
 
@@ -415,6 +549,16 @@ export class AiInlineController {
   /** Ferme la session sans rien garder (demande annulée), sans rendre la sélection. */
   close(): void {
     this.end();
+  }
+
+  /**
+   * Changement d'onglet, de page ou de panneau : session fermée, et message
+   * « Suggestion abandonnée » s'il y en avait une (en cours ou non gardée).
+   */
+  abandon(): void {
+    const had = !!this.session;
+    this.end();
+    if (had) this.getHost()?.onNotice?.("info", "Suggestion abandonnée.");
   }
 
   private end() {

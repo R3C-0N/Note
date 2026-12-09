@@ -43,6 +43,7 @@
     onAiKeep,
     onAiDiscard,
     aiSuggestion = null,
+    aiBlocked = null,
   }: {
     /** Centre horizontal souhaité (px, fenêtre). */
     x: number;
@@ -80,6 +81,8 @@
     onAiDiscard?: () => void;
     /** Suggestion contextuelle du mode IA (lot 10b, ex. « Faire un graphique ») ; null : aucune. */
     aiSuggestion?: { label: string; run: () => void } | null;
+    /** Sélection refusée par l'assistant (plusieurs plages, code, tableau, diagramme) : info-bulle du bouton désactivé. */
+    aiBlocked?: string | null;
   } = $props();
 
   // Mode IA (lot 9, maquette « pilule IA ») : le bouton orbe remplace le contenu
@@ -89,8 +92,8 @@
   let menu = $state<"format" | "ai" | "lang">("format");
   const AI_ITEMS = [ACTIONS.rewrite, ACTIONS.shorten, ACTIONS.expand, ACTIONS.translate, ACTIONS.explain];
   /** Lecture seule, ou sélection dans un tableau (le texte généré casserait la grille). */
-  const aiOff = $derived(readOnly || block === "table");
-  const aiTitle = $derived(readOnly ? "Indisponible en lecture seule" : block === "table" ? "Indisponible dans un tableau" : "Actions IA sur la sélection");
+  const aiOff = $derived(readOnly || block === "table" || !!aiBlocked);
+  const aiTitle = $derived(readOnly ? "Indisponible en lecture seule" : aiBlocked ? aiBlocked : block === "table" ? "Indisponible dans un tableau" : "Actions IA sur la sélection");
   const genLabel = $derived(
     !ai ? "" : ai.status === "done" ? "Suggestion" : ai.status === "streaming" || ai.phase === "write" ? "Rédaction…" : ai.phase === "search" ? "Lecture…" : "Réflexion…",
   );

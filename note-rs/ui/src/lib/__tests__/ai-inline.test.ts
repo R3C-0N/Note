@@ -6,10 +6,11 @@
 // IME, mode Markdown, insertion depuis le panneau. Aucun appel réel à l'IA :
 // service simulé.
 import { undo } from "@codemirror/commands";
+import { EditorSelection, EditorState } from "@codemirror/state";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { type EditorOptions, MarkdownEditor, type SelectionInfo } from "../markdown/editor";
-import { type AiInlineHost, aiSession } from "../markdown/aiInline";
+import { type AiInlineHost, aiBlockedReason, aiSession } from "../markdown/aiInline";
 import type { AiFrontError, AiRunHandlers, AiRunRequest } from "../ai/service.svelte";
 import FormatPill from "../../components/FormatPill.svelte";
 import { rememberLanguage, resetLanguageMemory } from "../ai/actions";
@@ -228,19 +229,163 @@ describe("aiInline : remplacement en flux", () => {
     expect(ed.lfText).toBe(DOC.replace("Fin.", "Termin"));
   });
 
-  it("texte de la plage modifié ailleurs ⇒ demande annulée, session fermée, frappe conservée", async () => {
+  it("texte de la plage modifié en attente du 1er morceau ⇒ demande annulée, session fermée, frappe conservée", async () => {
     const f = fakeHost();
     const { ed } = make(DOC, f.host);
     select(ed, "Trois paris");
     ed.aiStart("rewrite");
     await tick();
-    f.last().h.onDelta?.("Deux", "Deux");
     const at = ed.lfText.indexOf("paris");
     ed.view.dispatch({ changes: { from: at, insert: "Z" }, userEvent: "input.type" });
     expect(aiSession(ed.view.state)).toBeNull();
     expect(f.last().cancel).toHaveBeenCalled();
     expect(f.notices).toEqual([["info", "Génération arrêtée : le texte sélectionné a été modifié."]]);
     expect(ed.lfText).toBe(DOC.replace("paris", "Zparis"));
+  });
+
+  it("plage verrouillée pendant le flux et une fois terminée : frappe, Entrée, coupe, collage ignorés", async () => {
+    const f = fakeHost();
+    const { ed, changes } = make(DOC, f.host);
+    select(ed, "Trois paris");
+    ed.aiStart("rewrite");
+    await tick();
+    f.last().h.onDelta?.("Deux", "Deux");
+    const at = ed.lfText.indexOf("paris");
+    for (const userEvent of ["input.type", "input", "delete.cut", "input.paste", "delete.backward"]) {
+      ed.view.dispatch({ changes: { from: at, to: at + 2, insert: userEvent === "input" ? "\n" : "Z" }, userEvent });
+      expect(aiSession(ed.view.state)?.text).toBe("Deux");
+    }
+    f.last().h.onDone?.("Deux paris");
+    ed.view.dispatch({ changes: { from: 0, to: ed.lfText.length, insert: "" }, userEvent: "delete.selection" });
+    expect(aiSession(ed.view.state)?.status).toBe("done");
+    expect(ed.lfText).toBe(DOC);
+    expect(changes).toEqual([]);
+    expect(f.last().cancel).not.toHaveBeenCalled();
+    // Hors de la plage : accepté, la plage suit.
+    ed.view.dispatch({ changes: { from: 0, insert: "A" }, userEvent: "input.type" });
+    expect(ed.aiKeep()).toBe(true);
+    expect(ed.lfText).toBe("A" + DOC.replace("Trois paris", "Deux paris"));
+  });
+
+  it("Ctrl+C / Ctrl+X sur la plage : la suggestion affichée est copiée, rien n'est coupé", async () => {
+    const f = fakeHost();
+    const { ed } = make(DOC, f.host);
+    select(ed, "Trois paris");
+    ed.aiStart("rewrite");
+    await tick();
+    f.last().h.onDone?.("Deux paris");
+    select(ed, "\n\nTrois paris, chacun");
+    for (const type of ["copy", "cut"]) {
+      const data = new Map<string, string>();
+      const ev = new Event(type, { bubbles: true, cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(ev, "clipboardData", { value: { setData: (k: string, v: string) => data.set(k, v), getData: () => "", clearData() {}, types: [] } });
+      ed.view.contentDOM.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(data.get("text/plain")).toBe("\n\nDeux paris, chacun");
+    }
+    expect(ed.lfText).toBe(DOC);
+  });
+
+  it("Garder : blancs de tête et de queue de la sélection rendus (paragraphe suivi d'un tableau, titre)", async () => {
+    const TABLE = "Para\n| a | b |\n| - | - |\n| 1 | 2 |\n";
+    for (const mode of ["rich", "markdown"] as const) {
+      const f = fakeHost();
+      const { ed } = make(TABLE, f.host, { mode });
+      ed.view.dispatch({ selection: { anchor: 0, head: 5 } }); // « Para\n » (triple-clic)
+      expect(ed.aiStart("rewrite")).toBe(true);
+      await tick();
+      f.last().h.onDone?.("Paragraphe"); // rognée par Rust
+      expect(ed.aiKeep()).toBe(true);
+      // Saut de ligne gardé : le tableau reste intact (en mode riche, la garde
+      // des blocs peut ajouter une ligne vide de séparation).
+      expect(ed.lfText).toMatch(/^Paragraphe\n\n?\| a \| b \|\n\| - \| - \|\n\| 1 \| 2 \|\n$/);
+      undo(ed.view);
+      expect(ed.lfText).toBe(TABLE);
+    }
+    const H = "## Titre\nTexte.\n";
+    const f = fakeHost();
+    const { ed } = make(H, f.host);
+    ed.view.dispatch({ selection: { anchor: 0, head: 9 } });
+    ed.aiStart("rewrite");
+    await tick();
+    f.last().h.onDone?.("\n## Nouveau titre  \n");
+    expect(ed.aiKeep()).toBe(true);
+    expect(ed.lfText).toBe("## Nouveau titre\nTexte.\n");
+  });
+
+  it("refus : plusieurs plages, bloc de code, Mermaid, tableau (raison donnée à la pilule)", () => {
+    const f = fakeHost();
+    const D = "Texte un.\n\n```js\nlet a = 1;\n```\n\n```mermaid\ngraph TD; A-->B\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\nFin.\n";
+    for (const mode of ["rich", "markdown"] as const) {
+      const { ed, sels } = make(D, f.host, { mode });
+      ed.view.coordsAtPos = () => ({ left: 0, right: 1, top: 0, bottom: 10 });
+      Object.defineProperty(ed.view, "hasFocus", { configurable: true, get: () => true });
+      const pick = (needle: string, len = needle.length) => {
+        const at = ed.lfText.indexOf(needle);
+        ed.view.dispatch({ selection: { anchor: at, head: at + len } });
+      };
+      pick("Texte un");
+      expect(sels[sels.length - 1]?.aiBlocked).toBeNull();
+      for (const n of ["let a", "graph TD", "| 1 |"]) {
+        pick(n);
+        expect(ed.aiStart("rewrite")).toBe(false);
+      }
+      pick("un.\n\n```js");
+      expect(ed.aiStart("rewrite")).toBe(false);
+      expect(sels[sels.length - 1]?.aiBlocked).toMatch(/Indisponible/);
+    }
+    // Plusieurs plages (si l'éditeur les permet un jour) : refusé.
+    const multi = EditorState.create({
+      doc: D,
+      extensions: [EditorState.allowMultipleSelections.of(true)],
+      selection: EditorSelection.create([EditorSelection.range(0, 3), EditorSelection.range(5, 8)]),
+    });
+    expect(aiBlockedReason(multi)).toBe("Une seule sélection à la fois pour l'assistant");
+  });
+
+  it("changement d'onglet / page / panneau : « Suggestion abandonnée » s'il y en avait une", async () => {
+    const f = fakeHost();
+    const { ed } = make(DOC, f.host);
+    ed.aiAbort();
+    expect(f.notices).toEqual([]);
+    select(ed, "Fin.");
+    ed.aiStart("rewrite");
+    await tick();
+    f.last().h.onDone?.("Bout.");
+    ed.aiAbort();
+    expect(aiSession(ed.view.state)).toBeNull();
+    expect(ed.lfText).toBe(DOC);
+    expect(f.notices).toEqual([["info", "Suggestion abandonnée."]]);
+  });
+
+  it("IME : compositionend vide les morceaux mis de côté", async () => {
+    const f = fakeHost();
+    const { ed } = make(DOC, f.host);
+    select(ed, "Fin.");
+    ed.aiStart("rewrite");
+    await tick();
+    let composing = true;
+    Object.defineProperty(ed.view, "composing", { configurable: true, get: () => composing });
+    f.last().h.onDelta?.("Bout.", "Bout.");
+    expect(aiSession(ed.view.state)?.text).toBe("");
+    composing = false;
+    ed.view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 5));
+    expect(aiSession(ed.view.state)?.text).toBe("Bout.");
+  });
+
+  it("réponse annoncée à la fin (aria-live, aria-busy)", async () => {
+    const f = fakeHost();
+    const { ed } = make(DOC, f.host);
+    select(ed, "Fin.");
+    ed.aiStart("rewrite");
+    await tick();
+    f.last().h.onDelta?.("Bo", "Bo");
+    const out = () => ed.view.dom.querySelector<HTMLElement>('[data-testid="ai-inline-out"]')!;
+    expect(out().getAttribute("aria-live")).toBe("polite");
+    expect(out().getAttribute("aria-busy")).toBe("true");
+    f.last().h.onDone?.("Bout.");
+    expect(out().getAttribute("aria-busy")).toBe("false");
   });
 
   it("modification ailleurs (autre colonne : setText) ⇒ la plage suit, Garder au bon endroit", async () => {
@@ -326,7 +471,16 @@ describe("aiInline : remplacement en flux", () => {
     select(ed, "Fin.");
     ed.aiStart("rewrite");
     await tick();
+    await new Promise((r) => setTimeout(r, 40));
     f.last().h.onDelta?.("a", "a");
+    await new Promise((r) => setTimeout(r, 40));
+    const n = sels.length;
+    f.last().h.onDelta?.("ab", "ab");
+    f.last().h.onDelta?.("abc", "abc");
+    f.last().h.onDelta?.("abcd", "abcd");
+    // Morceaux du flux : au plus une publication par image.
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sels.length).toBe(n + 1);
     expect(sels[sels.length - 1]?.ai?.status).toBe("streaming");
     const snap = ed.snapshot();
     expect(aiSession(snap.state)).toBeNull();
@@ -414,6 +568,10 @@ describe("FormatPill : mode IA", () => {
     expect(pill({ block: "table" }).q("pill-ai")!.disabled).toBe(true);
     document.body.innerHTML = "";
     expect(pill({ onAi: undefined }).q("pill-ai")).toBeNull();
+    document.body.innerHTML = "";
+    const b = pill({ aiBlocked: "Une seule sélection à la fois pour l'assistant" }).q("pill-ai")!;
+    expect(b.disabled).toBe(true);
+    expect(b.title).toBe("Une seule sélection à la fois pour l'assistant");
   });
 
   it("génération : Stop / Annuler, puis Garder / Abandonner ; Échap annule", () => {

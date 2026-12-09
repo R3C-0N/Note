@@ -45,7 +45,7 @@ import { codeHighlight } from "./code/highlight";
 import { codeEnter } from "./code/enter";
 import { type RunLanguage, codeLanguages } from "./code/languages";
 import { External, runGuardField } from "./code/runGuard";
-import { type AiInlineAction, type AiInlineHost, type AiInlineSession, AiInlineController, aiInlineField, aiSession, explainContext } from "./aiInline";
+import { type AiInlineAction, type AiInlineHost, type AiInlineSession, AiInlineController, aiBlockedReason, aiInlineField, aiSession, explainContext } from "./aiInline";
 import type { AiLangCode } from "../ai/actions";
 
 export type EditorMode = "rich" | "markdown";
@@ -66,6 +66,11 @@ export interface SelectionInfo {
    * (Stop, Garder, Abandonner) au-dessus du texte généré.
    */
   ai: AiInlineSession | null;
+  /**
+   * Raison pour laquelle aucune action IA n'est possible sur la sélection
+   * (plusieurs plages, code, tableau, diagramme : `aiBlockedReason`), ou null.
+   */
+  aiBlocked: string | null;
 }
 
 export interface EditorOptions {
@@ -388,8 +393,11 @@ export class MarkdownEditor {
         // Focus suivi tant que la vue est affichée : à la destruction, le DOM est
         // déjà retiré (Svelte) et `hasFocus` ne dit plus rien.
         if (u.focusChanged && u.view.dom.isConnected) this.focused = u.view.hasFocus;
-        const aiChanged = u.startState.field(aiInlineField, false) !== u.state.field(aiInlineField, false);
-        if (u.selectionSet || u.focusChanged || u.docChanged || u.geometryChanged || aiChanged) this.emitSelection();
+        // Session IA seule (morceaux du flux, et la mise en page qu'ils
+        // changent) : au plus une publication par image.
+        const aiOnly = !u.selectionSet && !u.focusChanged && !u.docChanged && u.startState.field(aiInlineField, false) !== u.state.field(aiInlineField, false);
+        if (aiOnly || (this.selRaf && u.geometryChanged && !u.selectionSet && !u.focusChanged && !u.docChanged)) this.emitSelectionSoon();
+        else if (u.selectionSet || u.focusChanged || u.docChanged || u.geometryChanged) this.emitSelection();
         if (u.transactions.length) this.emitCursor();
       }),
       EditorView.domEventHandlers({
@@ -605,7 +613,22 @@ export class MarkdownEditor {
     this.opts.onCursor(s);
   }
 
+  private selRaf = 0;
+
+  private emitSelectionSoon() {
+    if (this.selRaf) return;
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (f: FrameRequestCallback) => setTimeout(() => f(0), 16) as unknown as number;
+    this.selRaf = raf(() => {
+      this.selRaf = 0;
+      if (this.view.dom.isConnected) this.emitSelection();
+    });
+  }
+
   private emitSelection() {
+    if (this.selRaf) {
+      (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout)(this.selRaf);
+      this.selRaf = 0;
+    }
     const v = this.view;
     const ai = aiSession(v.state);
     const r = ai ?? v.state.selection.main;
@@ -618,7 +641,7 @@ export class MarkdownEditor {
       ? { left: a.left, right: b.right, top: a.top, bottom: b.bottom }
       : { left: a.left, right: a.left + 1, top: a.top, bottom: a.bottom };
     const active = Object.fromEntries(FORMATS.map((f) => [f, isWrapped(v.state, f)])) as Record<InlineFormat, boolean>;
-    this.opts.onSelection({ from: r.from, to: r.to, rect, active, ai });
+    this.opts.onSelection({ from: r.from, to: r.to, rect, active, ai, aiBlocked: ai ? null : aiBlockedReason(v.state) });
   }
 
   setOptions(opts: EditorOptions) {
@@ -885,9 +908,12 @@ export class MarkdownEditor {
     this.aiCtl.stop();
   }
 
-  /** Ferme la session IA sans rien garder (changement de page, destruction). */
+  /**
+   * Ferme la session IA sans rien garder (changement d'onglet, de page, de
+   * panneau) : message « Suggestion abandonnée » s'il y en avait une.
+   */
   aiAbort(): void {
-    this.aiCtl.close();
+    this.aiCtl.abandon();
   }
 
   /** Session IA de la pilule en cours, ou null. */
@@ -940,6 +966,7 @@ export class MarkdownEditor {
 
   destroy() {
     this.aiCtl.destroy();
+    if (this.selRaf) (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout)(this.selRaf);
     // Fenêtres Mermaid ouvertes par cet éditeur : fermées d'abord (frappes en
     // attente poussées dans le document tant que la vue vit encore).
     closeMermaidWindows(this.view);
