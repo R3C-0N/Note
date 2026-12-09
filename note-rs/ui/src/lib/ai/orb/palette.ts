@@ -41,10 +41,15 @@ export const ORB_HEX = {
 /** Poids du rose : jamais plus qu'un reflet (même 0,4 que --ai-rose-glint). */
 export const ROSE_WEIGHT = 0.4;
 
-/** Variantes par thème : liseré (rim) et erreur, comme --ai-rim / --ai-error. */
+/**
+ * Variantes par thème : liseré (rim) et erreur, comme --ai-rim-light / --ai-error. En
+ * sombre, le liseré n'est plus lumineux que par sa teinte (#8ff0e8) : un gain de 1,45 le
+ * faisait passer au-dessus du seuil du bloom et la lueur voilait toute la sphère en lavande
+ * pâle (+14 à +23 niveaux sRGB près du bord, mesuré sur la démo de l'orbe).
+ */
 export const ORB_THEME_HEX: Record<OrbTheme, { rim: string; rimGain: number; error: string }> = {
   light: { rim: "#6fd6d0", rimGain: 1, error: "#c2413b" },
-  dark: { rim: "#8ff0e8", rimGain: 1.45, error: "#ef6b64" },
+  dark: { rim: "#8ff0e8", rimGain: 1, error: "#ef6b64" },
 };
 
 /**

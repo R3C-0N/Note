@@ -53,6 +53,17 @@ describe("palette", () => {
     expect(cssToken("ai-error", true)).toBe(ORB_THEME_HEX.dark.error);
     // Liseré du thème sombre : rgba(111, 214, 208, …) = #6fd6d0, éclairci dans le moteur.
     expect(cssToken("ai-rim", true)).toMatch(/^rgba\(111, 214, 208/);
+    expect(cssToken("ai-rim-light")).toBe(ORB_THEME_HEX.light.rim);
+    expect(cssToken("ai-rim-light", true)).toBe(ORB_THEME_HEX.dark.rim);
+  });
+
+  it("thème sombre : liseré plus lumineux par sa teinte seule, sans gain qui voile la sphère", () => {
+    // Un gain > 1 faisait passer le liseré au-dessus du seuil du bloom (0,72) : la lueur
+    // éclaircissait tout le corps (+14 à +23 niveaux sRGB mesurés près du bord à 1,45).
+    expect(ORB_THEME_HEX.dark.rimGain).toBeLessThanOrEqual(1);
+    const lum = (v: number[]) => 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    expect(lum(orbColors("dark").rim)).toBeGreaterThan(lum(orbColors("light").rim));
+    expect(lum(orbColors("dark").rim) * 0.8).toBeLessThan(0.72);
   });
 
   it("pétales teal + violet seulement ; le rose n'existe qu'en reflet du verre", () => {
