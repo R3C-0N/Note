@@ -46,6 +46,11 @@ describe("balisage de l'infobulle", () => {
     expect(full).toMatch(/anchor: \(\) => emoBtn,/);
   });
 
+  it("TreeItem : icône d'une page = bouton du sélecteur, à part du nom ; menu « Changer l'icône… » (pages)", () => {
+    expect(tree).toMatch(/class="u pic picbtn"[\s\S]*?aria-label="Changer l'icône de \{node\.title\}"/);
+    expect(src("Sidebar.svelte")).toMatch(/n\.isFolder \? \[\] : \[\{ label: "Changer l'icône…", action: \(\) => openIconPicker\(n\.id\) \}\]/);
+  });
+
   it("PagePane : sélecteur d'icône monté dans body, ancré à l'icône (au-dessus de la barre d'outils)", () => {
     const full = src("PagePane.svelte");
     expect(markup(full)).not.toMatch(/<EmojiPicker/);

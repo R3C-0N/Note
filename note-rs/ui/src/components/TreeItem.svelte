@@ -1,13 +1,25 @@
+<script module lang="ts">
+  // « Changer l'icône… » du menu contextuel (Sidebar) : la ligne visée ouvre son sélecteur.
+  let iconRequest = $state<string | null>(null);
+  /** Ouvre le sélecteur d'icône de la ligne `id` (page ou dossier visible dans l'arbre). */
+  export function openIconPicker(id: string) {
+    iconRequest = id;
+  }
+</script>
+
 <script lang="ts">
   // Ligne de l'arbre : dossier (icône modifiable + nom + compteur + chevron, maquette), page
-  // ou pièce jointe (icône selon l'extension, nom complet ; ni icône modifiable ni chevron).
+  // (icône modifiable + nom) ou pièce jointe (icône selon l'extension, nom complet ; ni
+  // icône modifiable ni chevron). Clic sur l'icône : sélecteur ; clic sur le nom : ouvrir.
   // Nom tronqué : infobulle maison de la barre latérale (`data-tip-host` / `data-trunc`,
   // voir `lib/tooltip.svelte.ts`), pas de `title` natif.
   // Glisser-déposer : `drag` (contrôleur partagé, transmis récursivement) ; dépliage animé.
   import { mount, onMount, unmount, untrack } from "svelte";
   import { app, motionReduced } from "../lib/app.svelte";
   import { saveThenFly } from "../lib/fly";
-  import { DEFAULT_FOLDER_ICON, type TreeNode } from "../lib/api";
+  import { call, commands, DEFAULT_FOLDER_ICON, DEFAULT_PAGE_ICON, type TreeNode } from "../lib/api";
+  import { ai } from "../lib/ai/service.svelte";
+  import { emojiNoteText, parseEmojis } from "../lib/markdown/aiSlash";
   import { fileIcon } from "../lib/fileIcon";
   import { dismissTips } from "../lib/tooltip.svelte";
   import type { TreeDrag } from "../lib/treeDrag.svelte";
@@ -96,7 +108,48 @@
     saveThenFly(save, { text: e, kind: "emoji", from, target: () => emoBtn, anchor: "c", fs0: 19, fs1: 16, hideTarget: true, done: (saved) => saved && changed && kickBounce() });
   }
 
-  // Sélecteur d'icône du dossier : racine Svelte à part dans `document.body`
+  // Emojis suggérés pour une page de l'arbre (sans l'ouvrir) : même demande que depuis
+  // l'en-tête de la page (PagePane), sur le texte enregistré de la note (2 000 premiers
+  // caractères, `emojiNoteText`). Annulé à la fermeture du sélecteur.
+  function suggestEmojis(signal: AbortSignal): Promise<string[]> {
+    const id = node.id;
+    const W = app.W;
+    return new Promise((resolve, reject) => {
+      const stop = () => reject(new Error("Demande annulée."));
+      void ai.ensureConsent().then(async (ok) => {
+        if (signal.aborted) return stop();
+        if (!ok) return reject(new Error("Acceptez l'envoi des données à Anthropic pour utiliser l'assistant."));
+        let text = "";
+        try {
+          text = W ? ((await call(commands.getPage(W, id))).content ?? "") : "";
+        } catch {
+          // note illisible : suggestion d'après le titre seul
+        }
+        if (signal.aborted) return stop();
+        const run = ai.run(
+          { action: "suggestEmoji", pageId: id, noteText: emojiNoteText(text) },
+          {
+            onDone: (full) => {
+              const list = parseEmojis(full);
+              if (list.length) resolve(list);
+              else reject(new Error("L'assistant n'a proposé aucun emoji."));
+            },
+            onError: (e) => reject(new Error(e.message)),
+          },
+        );
+        signal.addEventListener("abort", () => run.cancel(), { once: true });
+      });
+    });
+  }
+
+  // Menu contextuel « Changer l'icône… » (Sidebar → `openIconPicker`).
+  $effect(() => {
+    if (iconRequest !== node.id || node.attachment) return;
+    iconRequest = null;
+    picker = true;
+  });
+
+  // Sélecteur d'icône (dossier ou page) : racine Svelte à part dans `document.body`
   // (`mount`, qui pose sa propre délégation d'événements, contrairement à un simple
   // déplacement du nœud), flottant et ancré à l'icône : ni rogné par le défilement
   // de l'arbre, ni par une barre latérale étroite. Démonté avec la ligne (repli du
@@ -112,8 +165,10 @@
         props: {
           anchor: () => emoBtn,
           onPick: pickIcon,
-          onRemove: () => ((picker = false), app.setIcon(node.id, DEFAULT_FOLDER_ICON)),
+          onRemove: () => ((picker = false), app.setIcon(node.id, node.isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)),
           onClose: () => (picker = false),
+          // Pages seulement (le titre et le texte de la note guident l'assistant).
+          suggest: !node.isFolder && ai.enabled ? suggestEmojis : undefined,
         },
       }),
     );
@@ -215,8 +270,18 @@
     data-id={node.id}
     data-drop={hint}
   >
+    <button
+      type="button"
+      class="u pic picbtn"
+      class:wide={depth === 0}
+      class:bounce={bouncing}
+      bind:this={emoBtn}
+      onclick={() => (picker = !picker)}
+      aria-label="Changer l'icône de {node.title}"
+      aria-haspopup="dialog"
+      aria-expanded={picker}><PageIcon icon={node.icon} size={depth === 0 ? 16 : 15} /></button
+    >
     <button type="button" class="u name pagebtn" class:root={depth === 0} data-tip-host onclick={openClick}>
-      <span class="pic" class:wide={depth === 0}><PageIcon icon={node.icon} size={depth === 0 ? 16 : 15} /></span>
       <span class="ell" data-trunc>{node.title}</span>
     </button>
     <button type="button" class="u more" aria-label="Actions pour {node.title}" onclick={(e) => onMenu(e, node)}>⋯</button>
@@ -400,6 +465,19 @@
   }
   .pic.wide {
     width: 28px;
+  }
+  /* Icône d'une page, bouton à part : même place qu'avant (écart icône-nom de 8 px,
+     4 px à la racine = écart de la ligne), survol comme l'icône d'un dossier. */
+  .picbtn {
+    height: 26px;
+    margin-right: 4px;
+    border-radius: 6px;
+  }
+  .picbtn.wide {
+    margin-right: 0;
+  }
+  .picbtn:hover {
+    background: var(--tile-hover);
   }
   .root {
     gap: 4px;

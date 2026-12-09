@@ -18,7 +18,7 @@
   import SearchBox from "./SearchBox.svelte";
   import Svg from "./Svg.svelte";
   import Tooltip from "./Tooltip.svelte";
-  import TreeItem from "./TreeItem.svelte";
+  import TreeItem, { openIconPicker } from "./TreeItem.svelte";
   import WorkspaceMenu from "./WorkspaceMenu.svelte";
   import WsAvatar from "./WsAvatar.svelte";
 
@@ -128,6 +128,8 @@
     }
     items.push(
       { label: "Renommer…", action: () => app.renamePrompt(n.id) },
+      // Page : même sélecteur que le clic sur son icône dans l'arbre (sans l'ouvrir).
+      ...(n.isFolder ? [] : [{ label: "Changer l'icône…", action: () => openIconPicker(n.id) }]),
       { label: n.isFavorite ? "Retirer des épinglées" : "Épingler", action: () => app.toggleFavorite(n.id) },
       { label: "Déplacer vers", submenu: moveSubmenu(n) },
       { separator: true, label: "" },
