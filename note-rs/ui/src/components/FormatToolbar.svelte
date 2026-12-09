@@ -17,13 +17,15 @@
 <script lang="ts">
   // Barre d'outils de mise en forme fixe de la maquette, sous l'en-tête de la page
   // principale : style de bloc | B I U S | lien, surlignage, couleur | listes |
-  // citation, code, séparateur. État (boutons enfoncés, libellé du menu) : celui du
+  // citation, code en ligne, séparateur | bloc de code, diagramme, tableau. État (boutons enfoncés, libellé du menu) : celui du
   // curseur (`CursorState`, publié par l'éditeur). Les boutons ne prennent pas le
   // focus à la souris (la sélection de l'éditeur reste) ; au clavier, Tab entre
   // dans la barre puis les flèches passent d'un contrôle à l'autre (roving tabindex),
   // Échap rend le focus à l'éditeur.
-  // Image de la maquette : omise (pas d'API d'insertion). Tableau : entrée
-  // « Tableau… » du menu de style (grille de taille, lot 8), pas de bouton.
+  // Image de la maquette : omise (pas d'API d'insertion). Bloc de code, Diagramme
+  // et Tableau : boutons dédiés (dernier groupe) qui reprennent les actions du menu
+  // de style (`onBlock("code")`, galerie de modèles, grille de taille) ; les deux
+  // derniers n'existent que si leur rappel est branché, comme les entrées du menu.
   //
   // Menu de style : bouton + liste (`listbox`) plutôt qu'un `<select>` natif. Dans
   // WebView2, ↑/↓ sur un `<select>` fermé changent sa valeur et déclenchent `change`
@@ -105,8 +107,10 @@
     run: () => void;
     /** Outil de type de bloc : désactivé dans un tableau. */
     block?: boolean;
+    /** Outil d'insertion (diagramme, tableau) : désactivé en lecture seule et dans un bloc de code ou HTML. */
+    insert?: boolean;
   };
-  const TOOLS: Tool[] = [
+  const ALL_TOOLS: Tool[] = [
     { id: "bold", group: 0, label: "Gras (Ctrl+B)", style: "font-weight: 700", pressed: () => on("bold"), run: () => onFormat("bold") },
     { id: "italic", group: 0, label: "Italique (Ctrl+I)", style: "font-style: italic; font-family: Georgia, serif", pressed: () => on("italic"), run: () => onFormat("italic") },
     { id: "underline", group: 0, label: "Souligné", style: "text-decoration: underline; text-underline-offset: 2px", pressed: () => on("underline"), run: () => onFormat("underline") },
@@ -118,9 +122,19 @@
     { id: "ordered", block: true, group: 2, label: "Liste numérotée", pressed: () => list === "ordered", run: () => onLine("ordered") },
     { id: "task", block: true, group: 2, label: "Liste de tâches", pressed: () => list === "task", run: () => onLine("task") },
     { id: "quote", block: true, group: 3, label: "Citation", style: "font-size: 18px; font-weight: 700", pressed: () => block === "quote", run: () => onBlock(block === "quote" ? "paragraph" : "quote") },
-    { id: "code", group: 3, label: "Code", style: "font-family: var(--mono); font-size: 12px", pressed: () => on("code"), run: () => onFormat("code") },
+    { id: "code", group: 3, label: "Code en ligne (Ctrl+E)", style: "font-family: var(--mono); font-size: 12px", pressed: () => on("code"), run: () => onFormat("code") },
     { id: "rule", block: true, group: 3, label: "Séparateur", run: () => onRule() },
+    // Comme Citation : un second appui rend un paragraphe.
+    { id: "codeblock", block: true, group: 4, label: "Bloc de code", pressed: () => block === "code", run: () => onBlock(block === "code" ? "paragraph" : "code") },
+    { id: "diagram", insert: true, group: 4, label: "Diagramme", run: () => onDiagram?.() },
+    { id: "table", insert: true, group: 4, label: "Tableau", run: () => onTable?.() },
   ];
+  /** Outils de la barre : « Diagramme » et « Tableau » seulement si leur rappel est branché. */
+  const TOOLS = $derived(ALL_TOOLS.filter((t) => (t.id !== "diagram" || !!onDiagram) && (t.id !== "table" || !!onTable)));
+  /** Outil désactivé par la position du curseur (tableau) ou par l'insertion impossible. */
+  const toolOff = (t: Tool) => (inTable && !!t.block) || (!!t.insert && insertOff);
+  /** Info-bulle : le libellé, et pourquoi un outil d'insertion est désactivé. */
+  const toolTitle = (t: Tool) => (t.insert && insertOff ? `${plain(t.label)} : ${readOnly ? "lecture seule" : "pas d'insertion dans un bloc de code"}` : t.label);
   /** Un séparateur précède l'outil `i` (premier outil, ou changement de groupe). */
   const sepBefore = (i: number) => i === 0 || TOOLS[i - 1].group !== TOOLS[i].group;
   /** Libellé dans le menu « … » : sans le raccourci entre parenthèses. */
@@ -141,7 +155,7 @@
   let more = $state(false);
   let active = $state(0);
   /** Nombre d'outils visibles dans la barre (les suivants sont dans « … »). */
-  let shown = $state(TOOLS.length);
+  let shown = $state(ALL_TOOLS.length); // recalculé par `fit`
   /** Éditeur d'une autre colonne qui a le focus (null : aucun). */
   let foreignCm = $state<Element | null>(null);
   const foreign = $derived(foreignCm !== null);
@@ -196,7 +210,8 @@
     while (n > 0 && need(n) > avail) n--;
     if (n !== shown) setShown(n);
   }
-  const COLOR_AT = TOOLS.findIndex((t) => t.id === "color");
+  // Couleur avant les outils facultatifs : même indice dans TOOLS.
+  const COLOR_AT = ALL_TOOLS.findIndex((t) => t.id === "color");
   /** Change le nombre d'outils visibles. Ne ferme une fenêtre ouverte que si son
    *  ancre change de place : « … » qui apparaît/disparaît (menu, palette ancrée
    *  dessus), bouton Couleur replié ou déplié (palette ancrée dessus). Un simple
@@ -564,6 +579,12 @@
   {:else if id === "code"}&lt;/&gt;
   {:else if id === "rule"}
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
+  {:else if id === "codeblock"}
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M6.2 6.2L4.4 8l1.8 1.8M9.8 6.2L11.6 8 9.8 9.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg>
+  {:else if id === "diagram"}
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="1.75" width="5" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" /><rect x="9.25" y="10.25" width="5" height="4" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M4.25 5.75v3.5a1 1 0 001 1h4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg>
+  {:else if id === "table"}
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M1.75 6h12.5M1.75 9.75h12.5M6 6v7.75M10 6v7.75" fill="none" stroke="currentColor" stroke-width="1.1" /></svg>
   {/if}
 {/snippet}
 
@@ -665,7 +686,7 @@
         </span>
       {:else}
         {@const p = t.pressed?.()}
-        <button type="button" class="tb" data-tb data-tool={t.id} tabindex="-1" disabled={off || (inTable && t.block)} class:on={p} aria-pressed={p} aria-label={t.label} title={t.label} style={t.style} onmousedown={keep} onclick={t.run}>{@render glyph(t.id)}</button>
+        <button type="button" class="tb" data-tb data-tool={t.id} tabindex="-1" disabled={off || toolOff(t)} class:on={p} aria-pressed={p} aria-label={t.label} title={toolTitle(t)} style={t.style} onmousedown={keep} onclick={t.run}>{@render glyph(t.id)}</button>
       {/if}
     {/if}
   {/each}
@@ -701,11 +722,11 @@
                   <span class="mico" aria-hidden="true">{@render glyph(t.id)}</span>{t.label}
                 </button>
               {:else if t.pressed}
-                <button type="button" class="mi" role="menuitemcheckbox" tabindex="-1" aria-checked={t.pressed()} disabled={inTable && t.block} onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
+                <button type="button" class="mi" role="menuitemcheckbox" tabindex="-1" aria-checked={t.pressed()} disabled={toolOff(t)} onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
                   <span class="mico" aria-hidden="true" style={t.style}>{@render glyph(t.id)}</span>{plain(t.label)}
                 </button>
               {:else}
-                <button type="button" class="mi" role="menuitem" tabindex="-1" disabled={inTable && t.block} onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
+                <button type="button" class="mi" role="menuitem" tabindex="-1" disabled={toolOff(t)} title={t.insert && insertOff ? toolTitle(t) : undefined} onmousedown={keep} onclick={(e) => runFromMore(t, e)}>
                   <span class="mico" aria-hidden="true" style={t.style}>{@render glyph(t.id)}</span>{plain(t.label)}
                 </button>
               {/if}

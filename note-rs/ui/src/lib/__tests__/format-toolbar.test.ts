@@ -471,7 +471,7 @@ describe("FormatToolbar : barre étroite, outils repliés dans « … »", () =>
     flushSync();
   }
   const visibleTools = (pane: HTMLElement) => [...pane.querySelectorAll<HTMLElement>('[data-testid="format-toolbar"] > [data-tool], [data-testid="format-toolbar"] > .colorwrap')].map((e) => e.dataset.tool);
-  const ALL = ["bold", "italic", "underline", "strike", "link", "highlight", "color", "bullet", "ordered", "task", "quote", "code", "rule"];
+  const ALL = ["bold", "italic", "underline", "strike", "link", "highlight", "color", "bullet", "ordered", "task", "quote", "code", "rule", "codeblock"];
 
   it("large : tout tient, pas de « … » ; étroite : repli de la fin vers le début, menu de style toujours là", () => {
     const { pane, q } = setup({ cursor: state() });
@@ -522,7 +522,7 @@ describe("FormatToolbar : barre étroite, outils repliés dans « … »", () =>
     expect(menu.getAttribute("role")).toBe("menu");
     const items = [...menu.querySelectorAll<HTMLElement>('[role^="menuitem"]')];
     expect(items.length).toBe(hidden.length);
-    expect(items.at(-1)!.textContent!.trim()).toBe("Séparateur");
+    expect(items.at(-1)!.textContent!.trim()).toBe("Bloc de code");
     const task = items.find((i) => i.textContent!.includes("Liste de tâches"));
     if (task) expect(task.getAttribute("aria-checked")).toBe("true");
   });
@@ -809,5 +809,82 @@ describe("FormatToolbar : sélection dans un tableau (lot 6)", () => {
     expect(q<HTMLButtonElement>('[data-tool="quote"]')!.disabled).toBe(false);
     // Le tabindex 0 revient au menu de style (point d'entrée habituel de la barre).
     expect([...document.querySelectorAll<HTMLButtonElement>("[data-tb]")].filter((b) => b.tabIndex === 0)).toEqual([sel]);
+  });
+});
+
+describe("FormatToolbar : boutons Bloc de code, Diagramme, Tableau", () => {
+  const tool = (q: (s: string) => HTMLElement | null, id: string) => q(`[data-tool="${id}"]`) as HTMLButtonElement | null;
+
+  it("dernier groupe, après un séparateur : icônes SVG, libellé accessible et info-bulle", () => {
+    const { q, pane } = setup({ cursor: state() }, { onDiagram: vi.fn(), onTable: vi.fn() });
+    const bar = q('[data-testid="format-toolbar"]')!;
+    const kids = [...bar.children].filter((e) => !e.classList.contains("measure"));
+    const at = kids.indexOf(tool(q, "codeblock")!);
+    expect(kids[at - 1].classList.contains("tbsep")).toBe(true);
+    expect([kids[at + 1], kids[at + 2]]).toEqual([tool(q, "diagram"), tool(q, "table")]);
+    for (const [id, label] of [["codeblock", "Bloc de code"], ["diagram", "Diagramme"], ["table", "Tableau"]] as const) {
+      const b = tool(q, id)!;
+      expect(b.getAttribute("aria-label"), id).toBe(label);
+      expect(b.title, id).toBe(label);
+      expect(b.querySelector("svg[aria-hidden='true']"), id).not.toBeNull();
+      expect(b.disabled, id).toBe(false);
+    }
+    // Code en ligne : libellé distinct du bloc.
+    expect(tool(q, "code")!.getAttribute("aria-label")).toBe("Code en ligne (Ctrl+E)");
+    expect(pane.querySelectorAll('[aria-label="Bloc de code"]')).toHaveLength(1);
+  });
+
+  it("actions existantes : bloc de code (onBlock), galerie (onDiagram), grille de taille (onTable)", () => {
+    const onDiagram = vi.fn();
+    const onTable = vi.fn();
+    const { q, props, spies } = setup({ cursor: state() }, { onDiagram, onTable });
+    const down = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    tool(q, "codeblock")!.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true); // ne vole pas le focus de l'éditeur
+    click(tool(q, "codeblock")!);
+    expect(spies.onBlock).toHaveBeenLastCalledWith("code");
+    click(tool(q, "diagram")!);
+    expect(onDiagram).toHaveBeenCalledTimes(1);
+    click(tool(q, "table")!);
+    expect(onTable).toHaveBeenCalledTimes(1);
+    // Dans un bloc de code : enfoncé, un second appui rend un paragraphe.
+    props.cursor = state({ block: "code", insertBlocked: true });
+    flushSync();
+    expect(tool(q, "codeblock")!.getAttribute("aria-pressed")).toBe("true");
+    expect(tool(q, "codeblock")!.disabled).toBe(false);
+    click(tool(q, "codeblock")!);
+    expect(spies.onBlock).toHaveBeenLastCalledWith("paragraph");
+  });
+
+  it("désactivés : lecture seule, barre grisée ; Diagramme et Tableau dans un bloc de code ; Bloc de code dans un tableau", () => {
+    const onDiagram = vi.fn();
+    const onTable = vi.fn();
+    const { q, props } = setup({ cursor: state() }, { onDiagram, onTable, readOnly: true });
+    expect(tool(q, "diagram")!.disabled).toBe(true);
+    expect(tool(q, "table")!.disabled).toBe(true);
+    expect(tool(q, "table")!.title).toBe("Tableau : lecture seule");
+    props.disabled = true;
+    flushSync();
+    for (const id of ["codeblock", "diagram", "table"]) expect(tool(q, id)!.disabled, id).toBe(true);
+    cleanup.forEach((f) => f());
+    cleanup = [];
+    document.body.innerHTML = "";
+
+    const s2 = setup({ cursor: state({ block: "code", insertBlocked: true }) }, { onDiagram, onTable });
+    expect(tool(s2.q, "diagram")!.disabled).toBe(true);
+    expect(tool(s2.q, "table")!.disabled).toBe(true);
+    expect(tool(s2.q, "codeblock")!.disabled).toBe(false);
+    s2.props.cursor = state({ block: "table" });
+    flushSync();
+    expect(tool(s2.q, "codeblock")!.disabled).toBe(true);
+    expect(onDiagram).not.toHaveBeenCalled();
+    expect(onTable).not.toHaveBeenCalled();
+  });
+
+  it("sans onDiagram / onTable : pas de bouton (comme les entrées du menu)", () => {
+    const { q } = setup({ cursor: state() });
+    expect(tool(q, "codeblock")).not.toBeNull();
+    expect(tool(q, "diagram")).toBeNull();
+    expect(tool(q, "table")).toBeNull();
   });
 });

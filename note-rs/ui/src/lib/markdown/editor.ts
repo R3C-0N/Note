@@ -750,7 +750,7 @@ export class MarkdownEditor {
 
   /** Type du bloc des lignes sélectionnées (voir `setBlock`). */
   block(kind: BlockKind): boolean {
-    return this.run(setBlock(this.view.state, kind));
+    return this.run(codeBlockCaret(this.view.state, kind, setBlock(this.view.state, kind)));
   }
 
   /** Couleur du texte de la sélection, ou en attente (voir `setColor`) ; `null` : retirée. */
@@ -1089,6 +1089,24 @@ function imageRangeAt(view: EditorView, img: HTMLElement): { from: number; to: n
     if (n.name === "Image") return { from: n.from, to: n.to };
   }
   return null;
+}
+
+/**
+ * Bloc de code créé sur une ligne vide (curseur seul) : `setBlock` entoure la
+ * ligne de clôtures ``` mais le curseur, à l'endroit de l'insertion, finirait
+ * après la clôture fermante ; il est placé sur la ligne vide DANS le bloc (la
+ * barre de langage du bloc apparaît, la frappe va dans le code). Autres cas
+ * (ligne avec du texte, sélection, autre type) : `spec` inchangé.
+ */
+export function codeBlockCaret(state: EditorState, kind: BlockKind, spec: TransactionSpec): TransactionSpec {
+  const sel = state.selection.main;
+  if (kind !== "code" || !spec.changes || !sel.empty || state.selection.ranges.length > 1) return spec;
+  const line = state.doc.lineAt(sel.head);
+  if (line.text.trim() !== "") return spec;
+  const next = state.update(spec).state.doc;
+  // Ouverture insérée au début de la ligne : la ligne vide devient la suivante.
+  if (line.number + 1 > next.lines || !next.line(line.number).text.startsWith("```")) return spec;
+  return { ...spec, selection: { anchor: next.line(line.number + 1).to } };
 }
 
 // ------------------------------------------------------- dépôt de fichiers
