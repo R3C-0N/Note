@@ -564,7 +564,13 @@ impl AiService {
 
     /// Consentement de 1re utilisation (réglages). Retiré : les demandes en
     /// vol continuent (elles avaient été acceptées), les suivantes sont refusées.
+    ///
+    /// Écrit sous le verrou de `inflight`, comme [`Self::set_enabled`] : un
+    /// retrait est ordonné avec l'insertion d'une demande ([`Self::start`]
+    /// revérifie [`Self::gate`] sous ce verrou) ; une demande insérée avant
+    /// est « en vol », une demande insérée après est refusée.
     pub fn set_consented(&self, consented: bool) {
+        let _map = lock(&self.inflight);
         self.consented.store(consented, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -581,10 +587,17 @@ impl AiService {
 
     /// Active ou désactive l'assistant (réglages). Désactiver annule les
     /// demandes en vol (`disabled`).
+    ///
+    /// Bascule et annulation sous le verrou de `inflight` : une demande en
+    /// cours d'insertion ([`Self::start`], qui revérifie [`Self::gate`] sous
+    /// ce verrou) est soit refusée, soit annulée ici, jamais laissée partir.
     pub fn set_enabled(&self, enabled: bool) {
+        let map = lock(&self.inflight);
         let was = self.enabled.swap(enabled, std::sync::atomic::Ordering::SeqCst);
         if was && !enabled {
-            self.cancel_all(AiErrorCode::Disabled);
+            for entry in map.values() {
+                Self::cancel_entry(entry, AiErrorCode::Disabled);
+            }
         }
     }
 
@@ -697,6 +710,11 @@ impl AiService {
             }
             if map.len() >= MAX_CONCURRENT {
                 return busy();
+            }
+            // Revérifié sous le verrou : désactivation ou retrait du
+            // consentement pendant la préparation (lecture des notes…).
+            if let Some(error) = self.gate() {
+                return Ok(AiStart::Refused { error });
             }
             map.insert(rid, Inflight { reason: reason.clone(), handle: None });
         }
@@ -976,5 +994,58 @@ mod tests {
         r.selection = None;
         let e = prepare(Uuid::nil(), &r, "T", &[], AiModels::default()).unwrap_err();
         assert!(matches!(e, PrepareError::Invalid(_)) && e.as_ai_error().is_none());
+    }
+
+    /// Service prêt (activé, consentement donné), sans CLI réel : si la
+    /// demande atteint le lancement, elle est refusée en `processFailed`
+    /// ([`NoCli`]), jamais lancée.
+    fn service() -> AiService {
+        let svc = AiService::new(Arc::new(crate::events::NoopSink));
+        svc.set_consented(true);
+        svc
+    }
+
+    fn fake_cli() -> Result<locate::CliInfo, Vec<String>> {
+        Ok(locate::CliInfo { path: "claude.exe".into(), version: None, version_ok: false })
+    }
+
+    fn refused_code(r: AppResult<AiStart>) -> AiErrorCode {
+        match r.unwrap() {
+            AiStart::Refused { error } => error.code,
+            other => panic!("refus attendu : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disabling_during_preparation_refuses_the_request() {
+        let svc = service();
+        // La lecture des notes (portée « Tout l'espace ») tombe entre la
+        // vérification initiale et l'insertion.
+        let r = svc.start(Uuid::nil(), &request(AiAction::Chat), "T", fake_cli(), || {
+            svc.set_enabled(false);
+            Vec::new()
+        });
+        assert_eq!(refused_code(r), AiErrorCode::Disabled);
+        assert_eq!(svc.in_flight(), 0);
+    }
+
+    #[test]
+    fn consent_withdrawn_during_preparation_refuses_the_request() {
+        let svc = service();
+        let r = svc.start(Uuid::nil(), &request(AiAction::Chat), "T", fake_cli(), || {
+            svc.set_consented(false);
+            Vec::new()
+        });
+        assert_eq!(refused_code(r), AiErrorCode::ConsentRequired);
+        assert_eq!(svc.in_flight(), 0);
+    }
+
+    #[test]
+    fn untouched_gate_reaches_the_launcher() {
+        // Témoin : sans changement de réglage, la demande va jusqu'au
+        // lancement (refusé par la doublure sans CLI).
+        let svc = service();
+        let r = svc.start(Uuid::nil(), &request(AiAction::Chat), "T", fake_cli(), Vec::new);
+        assert_eq!(refused_code(r), AiErrorCode::ProcessFailed);
     }
 }

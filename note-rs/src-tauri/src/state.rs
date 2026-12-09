@@ -234,6 +234,9 @@ pub struct AppCore {
     policy: PathPolicy,
     /// Sérialise ouverture / bascule / retrait / fermeture.
     open_lock: Mutex<()>,
+    /// Sérialise `set_settings` : écriture du fichier **et** application au
+    /// service de l'assistant, pour que le service suive le dernier fichier écrit.
+    settings_edit: Mutex<()>,
     active: RwLock<Option<ActiveWorkspace>>,
     registry_edit: Mutex<()>,
     /// Feuille.
@@ -382,6 +385,7 @@ impl AppCore {
             watch_options,
             policy: PathPolicy::from_env(),
             open_lock: Mutex::new(()),
+            settings_edit: Mutex::new(()),
             active: RwLock::new(None),
             registry_edit: Mutex::new(()),
             registry: Mutex::new(registry),
@@ -1741,6 +1745,9 @@ impl AppCore {
 
     pub fn set_settings(&self, settings: Settings) -> AppResult<Settings> {
         self.ensure_running()?;
+        // Deux appels simultanés : sans ce verrou, le second fichier écrit
+        // pourrait être appliqué avant le premier (service ≠ fichier).
+        let _guard = lock(&self.settings_edit);
         let saved = self.config.save_settings(settings)?;
         self.apply_ai_settings(&saved);
         Ok(saved)
