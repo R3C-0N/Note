@@ -745,8 +745,10 @@ export function quotaText(q: AiQuota | null): string | null {
   const win = WINDOW_LABEL[q.window] ? ` ${WINDOW_LABEL[q.window]}` : "";
   const when = q.resetsAt ? ` (remise à zéro à ${new Date(q.resetsAt * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })})` : "";
   if (q.blocked) return `Limite d'utilisation de votre abonnement Claude atteinte${win}${when}.`;
-  const u = q.utilization;
-  if (u === null || u < QUOTA_ALERT) return null;
+  // `number` dans le contrat final (dto.rs) ; le test `typeof` reste juste si
+  // les bindings le typent encore `number | null`.
+  const u: unknown = q.utilization;
+  if (typeof u !== "number" || u < QUOTA_ALERT) return null;
   return `Vous avez utilisé ${Math.round(u * 100)} % de votre limite d'utilisation${win}${when}.`;
 }
 
