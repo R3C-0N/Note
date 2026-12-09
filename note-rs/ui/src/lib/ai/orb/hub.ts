@@ -4,16 +4,19 @@
 // partagent un seul rendu (fait à la plus grande taille visible, réduit pour les autres) ;
 // des états différents sont rendus l'un après l'autre dans le même contexte.
 //
-// Rendu continu seulement tant qu'une instance visible est dans un état actif
-// (listen/search/write) ou qu'une transition n'est pas posée ; sinon une image fixe.
-// Aucun rendu hors écran (IntersectionObserver côté OrbGl) ni onglet caché. Mouvement
-// réduit : jamais de boucle, une image par changement. Perte de contexte ou moteur
+// Toute orbe visible reste animée : pleine cadence en listen/search/write et pendant une
+// transition, « respiration lente » au repos (idle, done posé, error) à ~20 i/s et
+// mouvement ralenti (sim.ts). Aucun rendu hors écran (IntersectionObserver côté OrbGl)
+// ni onglet caché. Mouvement réduit : jamais de boucle, une image par changement. Perte de contexte ou moteur
 // indisponible ⇒ toutes les instances passent en CSS (`fail`), pour toute la session.
 // Ce module n'importe pas three (seulement engine.ts, dynamiquement).
 
 import type { OrbTheme } from "./palette";
 import type { OrbBackend } from "./engine";
 import { isActive, newSim, settled, stepSim, type OrbSim, type OrbState } from "./sim";
+
+/** Intervalle entre deux images d'un état au repos (ms) : ~20 i/s. */
+export const REST_FRAME_MS = 50;
 
 /** Taille (px CSS) jusqu'à laquelle une orbe est « mini » : pas de bloom. */
 export const MINI_MAX = 32;
@@ -63,7 +66,8 @@ export class OrbHub {
   private status: "off" | "loading" | "ready" | "failed" = "off";
   private error: unknown = null;
   private raf = 0;
-  private last = 0;
+  /** Dernière avance de la simulation de chaque état (horloge rAF). */
+  private simAt = new Map<OrbState, number>();
   private releaseTimer: ReturnType<typeof setTimeout> | null = null;
   private watching: (() => void) | null = null;
   /** Nombre d'images rendues (tests, mesures). */
@@ -144,7 +148,11 @@ export class OrbHub {
   private gcSims() {
     const used = new Set<OrbState>();
     for (const c of this.clients.keys()) used.add(c.state);
-    for (const s of [...this.sims.keys()]) if (!used.has(s)) this.sims.delete(s);
+    for (const s of [...this.sims.keys()])
+      if (!used.has(s)) {
+        this.sims.delete(s);
+        this.simAt.delete(s);
+      }
   }
 
   private load() {
@@ -191,7 +199,6 @@ export class OrbHub {
 
   private request() {
     if (this.raf || this.status !== "ready" || this.clients.size === 0 || !this.docVisible()) return;
-    this.last = this.deps.now();
     this.raf = this.deps.raf(this.frame);
   }
 
@@ -200,8 +207,6 @@ export class OrbHub {
     const b = this.backend;
     if (this.status !== "ready" || !b) return;
     const now = Number.isFinite(t) ? t : this.deps.now();
-    const dt = Math.min(Math.max(now - this.last, 0), 100);
-    this.last = now;
     const reduced = this.deps.reduced();
     const dpr = this.deps.dpr();
     this.frames++;
@@ -222,13 +227,28 @@ export class OrbHub {
     for (const [state, list] of groups) {
       let sim = this.sims.get(state);
       if (!sim) this.sims.set(state, (sim = newSim(state)));
-      stepSim(sim, state, dt, reduced);
-      const moving = !reduced && (isActive(state) || !settled(sim, state));
       const shown = list.filter((c) => c.visible);
-      if (shown.length === 0) continue;
-      if (moving) again = true;
-      const targets = moving ? shown : shown.filter((c) => this.clients.get(c)?.dirty);
-      if (targets.length === 0) continue;
+      const prev = this.simAt.get(state);
+      if (shown.length === 0) {
+        // Rien à l'écran : la simulation attend (pas de saut au retour).
+        this.simAt.delete(state);
+        continue;
+      }
+      const dirty = shown.some((c) => this.clients.get(c)?.dirty);
+      if (reduced) {
+        // Image fixe : valeurs cibles, rendue seulement après un changement.
+        stepSim(sim, state, 0, true);
+        if (!dirty) continue;
+      } else {
+        again = true;
+        const fast = isActive(state) || !settled(sim, state);
+        const elapsed = prev === undefined ? 0 : now - prev;
+        // Tolérance d'une demi-image à 60 Hz : 3 vsyncs (~50 ms) suffisent.
+        if (!fast && !dirty && elapsed < REST_FRAME_MS - 8) continue;
+        stepSim(sim, state, Math.min(Math.max(elapsed, 0), 100), false);
+      }
+      this.simAt.set(state, now);
+      const targets = shown;
       // Un seul rendu pour l'état ; bloom seulement s'il y a une orbe plus grande que « mini ».
       const maxCss = Math.max(...shown.map((c) => c.size));
       let src: CanvasImageSource;

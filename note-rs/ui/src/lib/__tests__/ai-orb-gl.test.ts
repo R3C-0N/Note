@@ -253,27 +253,43 @@ describe("moteur partagé (un seul contexte)", () => {
     expect(backend().calls.map((c) => c.bloom).sort()).toEqual([false, true]);
   });
 
-  it("repos : image fixe puis arrêt ; actif : rendu continu de l'état actif seulement", async () => {
+  it("repos : respiration lente (~20 i/s) ; actif : pleine cadence ; jamais figé", async () => {
     const { hub, tick, pending, backend } = setup();
     const tab = client("idle", 24);
     hub.attach(tab);
     await flush();
     tick();
-    expect(pending()).toBe(false);
+    // Au repos l'orbe continue de bouger, à cadence réduite : ~1 image / 50 ms.
+    for (let i = 0; i < 60; i++) tick(16); // ~1 s
+    expect(pending()).toBe(true);
+    expect(tab.blits.length).toBeGreaterThanOrEqual(17);
+    expect(tab.blits.length).toBeLessThanOrEqual(23);
+    const flow = hub.simOf("idle")!.flow;
+    for (let i = 0; i < 60; i++) tick(16);
+    const restSpeed = hub.simOf("idle")!.flow - flow;
+    expect(restSpeed).toBeGreaterThan(0);
+    // Activité : l'état actif est rendu à chaque image, l'onglet au repos reste à ~20 i/s.
     const pill = client("write", 20);
     hub.attach(pill);
-    tick();
-    const n = backend().calls.length;
-    for (let i = 0; i < 5; i++) tick();
-    expect(pending()).toBe(true);
-    expect(backend().calls.length - n).toBe(5); // l'onglet au repos n'est pas re-rendu
-    expect(tab.blits).toHaveLength(1);
-    // Fin de l'écriture : transition posée puis plus aucune image.
-    const prev = pill.state;
+    const tab0 = tab.blits.length;
+    for (let i = 0; i < 60; i++) tick(16);
+    expect(pill.blits.length).toBeGreaterThanOrEqual(60);
+    expect(tab.blits.length - tab0).toBeLessThanOrEqual(23);
+    // Mouvement lent au repos : bien plus lent qu'en écriture sur la même durée.
+    const wf = hub.simOf("write")!.flow;
+    for (let i = 0; i < 60; i++) tick(16);
+    expect(hub.simOf("write")!.flow - wf).toBeGreaterThan(restSpeed * 3);
+    // Fin de l'écriture : transition, puis respiration lente — la boucle ne s'arrête pas.
     pill.state = "done";
-    hub.update(pill, prev);
-    for (let i = 0; i < 400 && pending(); i++) tick(50);
-    expect(pending()).toBe(false);
+    hub.update(pill, "write");
+    for (let i = 0; i < 300; i++) tick(16);
+    expect(pending()).toBe(true);
+    expect(settled(hub.simOf("done")!, "done")).toBe(true);
+    const n = backend().calls.length;
+    for (let i = 0; i < 60; i++) tick(16);
+    // Deux états au repos (idle, done) à ~20 i/s chacun.
+    expect(backend().calls.length - n).toBeLessThanOrEqual(46);
+    expect(backend().calls.length - n).toBeGreaterThanOrEqual(34);
   });
 
   it("transition continue : le nouvel état part de l'énergie de l'ancien", async () => {

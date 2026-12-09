@@ -18,7 +18,7 @@ export const STATE_TARGETS: Record<OrbState, { energy: number; dim: number }> = 
   error: { energy: 0, dim: 1 },
 };
 
-/** États animés en continu ; les autres se figent en une image fixe une fois posés. */
+/** États animés à pleine vitesse ; les autres « respirent » lentement (REST_PACE). */
 export function isActive(state: OrbState): boolean {
   return state === "listen" || state === "search" || state === "write";
 }
@@ -26,6 +26,9 @@ export function isActive(state: OrbState): boolean {
 export function normState(s: unknown): OrbState {
   return (ORB_STATES as readonly unknown[]).includes(s) ? (s as OrbState) : "idle";
 }
+
+/** Vitesse relative de l'animation au repos (idle, done, error). */
+export const REST_PACE = 0.4;
 
 /** Valeurs de `flow` et de rotation figées sous mouvement réduit (moteur d'origine : flow = 20). */
 export const REDUCED_FLOW = 20;
@@ -66,11 +69,13 @@ export function stepSim(sim: OrbSim, state: OrbState, dtMs: number, reduced: boo
   sim.dim += (t.dim - sim.dim) * (1 - Math.exp(-dt / 500));
   sim.flash *= Math.exp(-dt / 600);
   if (sim.flash < 0.002) sim.flash = 0;
-  sim.flow += (dt / 1000) * (1 + 1.6 * sim.energy) * (1 - 0.7 * sim.dim);
-  sim.spin += dt * 5e-5;
+  // Repos : « respiration lente », pétales et rotation au ralenti.
+  const pace = isActive(state) ? 1 : REST_PACE;
+  sim.flow += (dt / 1000) * (1 + 1.6 * sim.energy) * (1 - 0.7 * sim.dim) * pace;
+  sim.spin += dt * 5e-5 * pace;
 }
 
-/** Plus rien ne bouge visiblement : on peut s'arrêter sur une image fixe. */
+/** Transition terminée : un état au repos peut passer à la cadence lente. */
 export function settled(sim: OrbSim, state: OrbState): boolean {
   const t = STATE_TARGETS[state];
   return Math.abs(sim.energy - t.energy) < 0.004 && Math.abs(sim.dim - t.dim) < 0.004 && sim.flash === 0;
