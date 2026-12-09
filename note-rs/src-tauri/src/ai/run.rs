@@ -57,15 +57,17 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-    /// Plan 1.2 : premier octet 90 s, silence 60 s, total 5 min ; ligne 1 Mo,
-    /// sortie 2 Mo ; 4 Kio de fin de stderr.
+    /// Plan 1.2 : premier octet 90 s, silence 60 s, total 5 min ; ligne 1 Mo
+    /// (`protocol::MAX_LINE_BYTES`) ; sortie 16 Mo (`protocol::MAX_OUTPUT_BYTES` :
+    /// une ligne de flux pèse ≈ 330 octets pour quelques caractères, 2 Mo
+    /// couperaient une réponse vers 30 000 caractères) ; 4 Kio de fin de stderr.
     fn default() -> Self {
         Limits {
             first_byte: Duration::from_secs(90),
             silence: Duration::from_secs(60),
             total: Duration::from_secs(5 * 60),
-            max_line_bytes: 1024 * 1024,
-            max_output_bytes: 2 * 1024 * 1024,
+            max_line_bytes: super::protocol::MAX_LINE_BYTES,
+            max_output_bytes: super::protocol::MAX_OUTPUT_BYTES,
             stderr_tail_bytes: 4 * 1024,
             exit_grace: Duration::from_secs(5),
         }
