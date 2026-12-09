@@ -17,6 +17,8 @@ import AiPanel, {
   shellWidthBeside,
 } from "../../components/ai/AiPanel.svelte";
 import AiConsent from "../../components/ai/AiConsent.svelte";
+import tabBarSrc from "../../components/TabBar.svelte?raw";
+import appSrc from "../../App.svelte?raw";
 import { ai } from "../ai/service.svelte";
 import { MIN_ZONE_PX, ZONE_GAP } from "../layout";
 import { SIDEBAR_SPINE } from "../sidebarResize.svelte";
@@ -44,6 +46,18 @@ const ipc = vi.hoisted(() => ({
   starts: [] as { W: string; request: Record<string, unknown> }[],
   cancels: [] as string[],
   status: null as unknown,
+}));
+
+// Écrivain des réglages : le service passe par `app.updateSettings` (import
+// dynamique) ; remplacé ici par un faux qui note les écritures.
+const settingsWrites = vi.hoisted(() => [] as Record<string, unknown>[]);
+vi.mock("../app.svelte", () => ({
+  app: {
+    updateSettings: (patch: Record<string, unknown>) => {
+      settingsWrites.push(patch);
+      return Promise.resolve();
+    },
+  },
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -138,6 +152,7 @@ beforeEach(async () => {
   ipc.status = null;
   localStorage.clear();
   ai.dispose();
+  await ai.updatePrefs({ enabled: true });
   await ai.init();
   ai.setWorkspace(null);
   ai.setWorkspace(W);
@@ -148,6 +163,7 @@ beforeEach(async () => {
   ai.cliMessage = null;
   ai.phase = "idle";
   ai.acceptConsent();
+  settingsWrites.length = 0;
   panelFocus.next = false;
 });
 
@@ -543,6 +559,7 @@ describe("consentement de première utilisation", () => {
     click(byTest("ai-consent-accept"));
     await tick();
     expect(ai.consented).toBe(true);
+    expect(settingsWrites).toContainEqual({ aiConsent: true });
     expect(ipc.starts).toHaveLength(1);
     expect(ipc.starts[0].request.question).toBe("Q");
   });
@@ -619,9 +636,28 @@ describe("Ctrl+J", () => {
 
   it("focus demandé seulement si le panneau devient visible", () => {
     panelFocus.next = false;
-    const stuck = { open: false, consentPending: false, togglePanel() {} };
+    const stuck = { open: false, consentPending: false, enabled: true, togglePanel() {} };
     expect(aiShortcut(key({ key: "j", ctrlKey: true }), false, stuck)).toBe(true);
     expect(panelFocus.next).toBe(false);
+  });
+
+  it("assistant désactivé (réglages) : Ctrl+J neutralisé sans effet, panneau fermé", async () => {
+    ai.open = true;
+    await ai.updatePrefs({ enabled: false });
+    expect(ai.enabled).toBe(false);
+    expect(ai.open).toBe(false);
+    expect(settingsWrites).toContainEqual({ aiEnabled: false });
+    const e = key({ key: "j", ctrlKey: true });
+    expect(aiShortcut(e, false)).toBe(true);
+    expect(e.defaultPrevented).toBe(true);
+    expect(ai.open).toBe(false);
+    expect(panelFocus.next).toBe(false);
+  });
+
+  it("points d'entrée conditionnés par ai.enabled (barre d'onglets, panneau, consentement)", () => {
+    expect(tabBarSrc).toMatch(/\{#if lastZone && ai\.enabled\}/);
+    expect(appSrc).toMatch(/ai\.enabled && ai\.open && !!app\.ws/);
+    expect(appSrc).toMatch(/\{#if ai\.enabled && ai\.consentPending\}<AiConsent/);
   });
 
   it("libellé du bouton de la barre d'onglets selon l'état", () => {

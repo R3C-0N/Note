@@ -62,11 +62,12 @@
    * l'ouverture). `blocked` : un dialogue est ouvert (la touche est seulement
    * neutralisée). Renvoie `true` si la touche est prise.
    */
-  export function aiShortcut(e: KeyboardEvent, blocked: boolean, svc: Pick<AiService, "open" | "consentPending" | "togglePanel"> = ai): boolean {
+  export function aiShortcut(e: KeyboardEvent, blocked: boolean, svc: Pick<AiService, "open" | "consentPending" | "togglePanel" | "enabled"> = ai): boolean {
     if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.key.toLowerCase() !== "j") return false;
     // Ctrl+J = téléchargements dans WebView2 : toujours neutralisé.
     e.preventDefault();
-    if (blocked || svc.consentPending) return true;
+    // Assistant désactivé (réglages) : touche neutralisée, sans effet.
+    if (blocked || svc.consentPending || !svc.enabled) return true;
     svc.togglePanel();
     // Focus demandé seulement si le panneau devient visible.
     panelFocus.next = svc.open;

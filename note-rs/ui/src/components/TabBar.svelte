@@ -377,7 +377,7 @@
     <button type="button" aria-label="Nouvel onglet (nouvelle note)" title="Nouvelle note (Ctrl+N)" class="u plus" onclick={() => app.newNote(null, group.id)}>+</button>
   </div>
   <div class="drag" aria-hidden="true"></div>
-  {#if lastZone}
+  {#if lastZone && ai.enabled}
     <button
       type="button"
       class="u aib"

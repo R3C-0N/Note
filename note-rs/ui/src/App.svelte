@@ -48,7 +48,8 @@
   // Panneau Assistant (global, à droite des zones) : sa largeur est retirée de
   // celle de la fenêtre pour la navigation et les zones.
   const aiWidth = $derived(aiPanelWidth(shellWidth));
-  const aiOpen = $derived(ai.open && !!app.ws);
+  // Assistant désactivé dans les réglages : aucun point d'entrée (`ai.enabled`).
+  const aiOpen = $derived(ai.enabled && ai.open && !!app.ws);
   const layoutWidth = $derived(aiOpen && shellWidth > 0 ? shellWidthBeside(shellWidth, aiWidth) : shellWidth);
   /** Largeur maximale du panneau latéral pour que les zones tiennent (Infinity : une zone). */
   const fitMax = $derived(navFitMax(layoutWidth, groups.length));
@@ -284,7 +285,7 @@
 {/if}
 
 {#if app.settingsOpen}<SettingsDialog />{/if}
-{#if ai.consentPending}<AiConsent />{/if}
+{#if ai.enabled && ai.consentPending}<AiConsent />{/if}
 <Dialogs />
 
 <style>
