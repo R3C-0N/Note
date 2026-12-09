@@ -351,3 +351,23 @@ fn tool_use_timeout_and_too_long_answers_stop_the_request() {
     let n = text(&events).chars().count();
     assert!(n > 0 && n <= 200_000, "{n}");
 }
+
+/// Décision Q1 : abonnement seulement. CLI authentifié par une clé API
+/// (`apiKeySource` ≠ `none`) ⇒ arrêt `apiKeyBilling` avant tout texte.
+#[test]
+fn api_key_billing_is_stopped_before_any_text() {
+    let scenario = testing::SUCCESS.replacen("\"apiKeySource\":\"none\"", "\"apiKeySource\":\"ANTHROPIC_API_KEY\"", 1);
+    assert_ne!(scenario, testing::SUCCESS);
+    let e = env(&scenario);
+    let log_dir = e.tmp.path().join("logs");
+    e.core.ai().set_journal(Some(Journal::new(&log_dir)));
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    let events = wait_final(&e.sink, rid);
+    assert_eq!(error_code(&events), Some(AiErrorCode::ApiKeyBilling));
+    assert_eq!(text(&events), "");
+    let log = std::fs::read_to_string(log_dir.join(LOG_FILE)).unwrap();
+    assert!(log.contains("\"errorCode\":\"apiKeyBilling"), "{log}");
+}

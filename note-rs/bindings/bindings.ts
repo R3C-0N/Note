@@ -282,7 +282,12 @@ export type AiErrorCode =
 /**  Trop de demandes en cours. */
 "busy" | 
 /**  Assistant désactivé dans les réglages. */
-"disabled";
+"disabled" | 
+/**
+ *  Claude Code est authentifié par une clé API (facturation à l'usage) :
+ *  l'assistant n'utilise que l'abonnement (décision Q1), demande arrêtée.
+ */
+"apiKeyBilling";
 
 /**  Langue cible de « Traduire » (liste fermée). */
 export type AiLanguage = "fr" | "en" | "es" | "de" | "it";

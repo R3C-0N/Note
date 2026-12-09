@@ -92,7 +92,7 @@ impl AiAction {
 }
 
 impl AiErrorCode {
-    pub const ALL: [AiErrorCode; 12] = [
+    pub const ALL: [AiErrorCode; 13] = [
         Self::CliMissing,
         Self::CliVersion,
         Self::NotLoggedIn,
@@ -105,6 +105,7 @@ impl AiErrorCode {
         Self::WorkspaceChanged,
         Self::Busy,
         Self::Disabled,
+        Self::ApiKeyBilling,
     ];
 
     /// Nom camelCase (= sérialisation, = code du journal).
@@ -122,6 +123,7 @@ impl AiErrorCode {
             Self::WorkspaceChanged => "workspaceChanged",
             Self::Busy => "busy",
             Self::Disabled => "disabled",
+            Self::ApiKeyBilling => "apiKeyBilling",
         }
     }
 }

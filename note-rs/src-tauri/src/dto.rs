@@ -849,6 +849,9 @@ pub enum AiErrorCode {
     Busy,
     /// Assistant désactivé dans les réglages.
     Disabled,
+    /// Claude Code est authentifié par une clé API (facturation à l'usage) :
+    /// l'assistant n'utilise que l'abonnement (décision Q1), demande arrêtée.
+    ApiKeyBilling,
 }
 
 /// Erreur de l'assistant.
@@ -878,6 +881,9 @@ impl AiErrorCode {
             Self::WorkspaceChanged => "L'espace de travail a changé : demande arrêtée.",
             Self::Busy => "Trop de demandes en cours : attendez la fin de l'une d'elles.",
             Self::Disabled => "L'assistant est désactivé dans les réglages.",
+            Self::ApiKeyBilling => {
+                "Claude Code est connecté avec une clé API (facturation à l'usage) : l'assistant n'utilise que l'abonnement."
+            }
         }
     }
 }

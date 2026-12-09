@@ -7,7 +7,9 @@
 //! ligne illisible (JSON invalide, tronquée) ou type inconnu ignorés et
 //! comptés. Messages utiles :
 //!
-//! - `system/init` : modèle (journal) ;
+//! - `system/init` : modèle (journal) et source d'authentification :
+//!   `apiKeySource` présent et différent de `none` (clé API, facturation à
+//!   l'usage) ⇒ arrêt `apiKeyBilling` (décision Q1 : abonnement seulement) ;
 //! - `stream_event` / `content_block_delta` / `text_delta` : texte en flux
 //!   (les `thinking_delta` sont ignorés) ;
 //! - `assistant` : texte complet, **de secours** si aucun delta n'est venu ;
@@ -66,7 +68,7 @@ pub struct RateWindow {
 /// Message utile d'une ligne.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMessage {
-    Init { model: Option<String> },
+    Init { model: Option<String>, api_key_source: Option<String> },
     TextDelta(String),
     AssistantText(String),
     ToolUse { name: String },
@@ -96,7 +98,10 @@ pub fn parse_line(line: &str) -> Result<CliMessage, LineError> {
     }
     let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
     Ok(match kind {
-        "system" if str_at(&v, &["subtype"]) == Some("init") => CliMessage::Init { model: str_at(&v, &["model"]).map(str::to_string) },
+        "system" if str_at(&v, &["subtype"]) == Some("init") => CliMessage::Init {
+            model: str_at(&v, &["model"]).map(str::to_string),
+            api_key_source: str_at(&v, &["apiKeySource"]).map(str::to_string),
+        },
         "stream_event" => parse_stream_event(&v["event"]),
         "assistant" => parse_assistant(&v["message"]),
         "user" => {
@@ -278,7 +283,7 @@ impl Decoder {
         self.summary.outcome.is_some()
     }
 
-    /// Arrêt demandé par le protocole (`toolRefused`, `tooLarge`) : le
+    /// Arrêt demandé par le protocole (`toolRefused`, `tooLarge`, `apiKeyBilling`) : le
     /// superviseur doit tuer le processus. L'événement `error` est déjà émis.
     pub fn stop_requested(&self) -> Option<AiErrorCode> {
         self.stop
@@ -341,7 +346,12 @@ impl Decoder {
             }
         };
         match message {
-            CliMessage::Init { model } => self.summary.model = model.or(self.summary.model.take()),
+            CliMessage::Init { model, api_key_source } => {
+                self.summary.model = model.or(self.summary.model.take());
+                if api_key_source.as_deref().is_some_and(|s| !s.eq_ignore_ascii_case("none")) {
+                    self.fail_and_stop(&mut out, AiErrorCode::ApiKeyBilling);
+                }
+            }
             CliMessage::TextDelta(t) => {
                 self.saw_delta = true;
                 self.push_text(&mut out, &t);
@@ -503,6 +513,24 @@ mod tests {
         assert_eq!(finals(&events).len(), 1);
         assert_eq!(d.stop_requested(), Some(AiErrorCode::ToolRefused));
         assert_eq!(d.summary().refused_tool.as_deref(), Some("Bash"));
+    }
+
+    #[test]
+    fn api_key_billing_stops_before_any_text() {
+        let init = |src: &str| format!(r#"{{"type":"system","subtype":"init","model":"m","apiKeySource":"{src}"}}"#);
+        for src in ["ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key"] {
+            let mut d = Decoder::new();
+            let events = d.on_line(&init(src));
+            assert_eq!(error_code(&events), Some(AiErrorCode::ApiKeyBilling), "{src}");
+            assert_eq!(d.stop_requested(), Some(AiErrorCode::ApiKeyBilling));
+            assert!(d.on_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}}"#).is_empty());
+        }
+        // Abonnement (`none`) ou champ absent : accepté.
+        for line in [init("none"), r#"{"type":"system","subtype":"init","model":"m"}"#.to_string()] {
+            let mut d = Decoder::new();
+            assert!(d.on_line(&line).is_empty());
+            assert!(d.stop_requested().is_none());
+        }
     }
 
     #[test]
