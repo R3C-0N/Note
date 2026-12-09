@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    AiError, AiErrorCode, AiModels, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
+    AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -670,55 +670,36 @@ pub async fn set_session(
 
 // ------------------------------------------------------------- assistant IA
 //
-// Contrat (lot 1) : commandes **en bouchon** — `ai_status` signale le CLI
-// absent, `ai_start` vérifie le workspace, la page et la demande (champs
-// requis, plafonds : lot 2) puis refuse
-// (`cliMissing`) ; aucun processus n'est lancé. Le branchement réel (CLI
-// Claude Code, événement `ai-stream`) vient au lot 4.
+// Le CLI Claude Code (`claude.exe`, abonnement) est lancé par Rust, un
+// processus par demande, sans aucun outil ; la suite d'une demande arrive par
+// l'événement `ai-stream` (`crate::ai::AiService`).
 
 /// État de l'assistant sur ce poste (CLI trouvé, version, modèles) ; n'appelle
-/// jamais l'IA.
+/// jamais l'IA (la première fois : `claude.exe --version`, 5 s au plus).
 #[tauri::command]
 #[specta::specta]
-pub async fn ai_status() -> AppResult<AiStatus> {
-    Ok(AiStatus {
-        available: false,
-        cli_found: false,
-        version: None,
-        version_ok: false,
-        problem: Some(AiError::new(AiErrorCode::CliMissing)),
-        models: AiModels::default(),
-    })
+pub async fn ai_status(state: State<'_, AppState>) -> AppResult<AiStatus> {
+    blocking(&state, |c| c.ai_status()).await
 }
 
 /// Lance une demande à l'assistant. Le front choisit `request.requestId` et
 /// écoute `ai-stream` **avant** l'appel. `started` : la suite (étapes, texte,
-/// fin) arrive par `ai-stream` ; `refused` : rien n'est lancé, aucun
-/// événement. Erreurs de commande : `workspaceChanged`, `notFound` (page
-/// inconnue ou pièce jointe), `invalidInput` (champ requis absent, id déjà en cours).
+/// un seul événement final `done` ou `error`) arrive par `ai-stream` ;
+/// `refused` : rien n'est lancé, aucun événement (`cliMissing`, `busy`,
+/// `tooLarge`, `processFailed`). Erreurs de commande : `workspaceChanged`,
+/// `notFound` (page inconnue ou pièce jointe), `invalidInput` (champ requis
+/// absent, id déjà en cours).
 #[tauri::command]
 #[specta::specta]
 pub async fn ai_start(state: State<'_, AppState>, expected_workspace_id: Uuid, request: AiRequest) -> AppResult<AiStart> {
-    blocking(&state, move |c| {
-        let page = c.get_page(expected_workspace_id, request.page_id)?;
-        // Champs requis et plafonds (lot 2) : mêmes refus que la version branchée.
-        if let Err(e) = crate::ai::prepare(expected_workspace_id, &request, &page.meta.title, &[], AiModels::default()) {
-            return match e.as_ai_error() {
-                Some(error) => Ok(AiStart::Refused { error }),
-                None => Err(AppError::new(ErrorKind::InvalidInput, format!("demande à l'assistant invalide : {e}"))),
-            };
-        }
-        Ok(AiStart::Refused { error: AiError::new(AiErrorCode::CliMissing) })
-    })
-    .await
+    blocking(&state, move |c| c.ai_start(expected_workspace_id, request)).await
 }
 
 /// Annule la demande `requestId` (Stop, Échap, fermeture du panneau…) : elle
 /// se termine par `ai-stream` `error` / `cancelled`. `true` si elle était en
-/// cours. Sans vérification du workspace (comme une annulation d'import).
+/// cours. Sans vérification ni verrou du workspace (comme une annulation d'import).
 #[tauri::command]
 #[specta::specta]
-pub async fn ai_cancel(request_id: Uuid) -> AppResult<bool> {
-    let _ = request_id;
-    Ok(false)
+pub async fn ai_cancel(state: State<'_, AppState>, request_id: Uuid) -> AppResult<bool> {
+    state.core.ai_cancel(request_id)
 }

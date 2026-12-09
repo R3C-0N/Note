@@ -178,21 +178,23 @@ export const commands = {
 	setSession: (workspaceId: string, session: SessionState, options?: InvokeOptions) => typedError<SessionState, AppError>(__TAURI_INVOKE("set_session", { workspaceId, session }, options)),
 	/**
 	 *  État de l'assistant sur ce poste (CLI trouvé, version, modèles) ; n'appelle
-	 *  jamais l'IA.
+	 *  jamais l'IA (la première fois : `claude.exe --version`, 5 s au plus).
 	 */
 	aiStatus: (options?: InvokeOptions) => typedError<AiStatus, AppError>(__TAURI_INVOKE("ai_status", undefined, options)),
 	/**
 	 *  Lance une demande à l'assistant. Le front choisit `request.requestId` et
 	 *  écoute `ai-stream` **avant** l'appel. `started` : la suite (étapes, texte,
-	 *  fin) arrive par `ai-stream` ; `refused` : rien n'est lancé, aucun
-	 *  événement. Erreurs de commande : `workspaceChanged`, `notFound` (page
-	 *  inconnue ou pièce jointe), `invalidInput` (champ requis absent, id déjà en cours).
+	 *  un seul événement final `done` ou `error`) arrive par `ai-stream` ;
+	 *  `refused` : rien n'est lancé, aucun événement (`cliMissing`, `busy`,
+	 *  `tooLarge`, `processFailed`). Erreurs de commande : `workspaceChanged`,
+	 *  `notFound` (page inconnue ou pièce jointe), `invalidInput` (champ requis
+	 *  absent, id déjà en cours).
 	 */
 	aiStart: (expectedWorkspaceId: string, request: AiRequest, options?: InvokeOptions) => typedError<AiStart, AppError>(__TAURI_INVOKE("ai_start", { expectedWorkspaceId, request }, options)),
 	/**
 	 *  Annule la demande `requestId` (Stop, Échap, fermeture du panneau…) : elle
 	 *  se termine par `ai-stream` `error` / `cancelled`. `true` si elle était en
-	 *  cours. Sans vérification du workspace (comme une annulation d'import).
+	 *  cours. Sans vérification ni verrou du workspace (comme une annulation d'import).
 	 */
 	aiCancel: (requestId: string, options?: InvokeOptions) => typedError<boolean, AppError>(__TAURI_INVOKE("ai_cancel", { requestId }, options)),
 };

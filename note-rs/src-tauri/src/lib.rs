@@ -164,6 +164,28 @@ fn code_runner(log_dir: &Path) -> run::Runner {
     runner
 }
 
+/// Fournisseur du CLI de l'assistant en production : le vrai `claude.exe`.
+/// **Tests de bout en bout seulement** (feature `test-hooks`, absente du
+/// binaire livré) : `NOTEAPP_FAKE_AI=<dossier ou fichier>` rejoue des
+/// scénarios sans aucun processus (`ai::ScriptedCli` : `<action>.jsonl`,
+/// `default.jsonl`, fichier `cliMissing`) ; `NOTEAPP_CLAUDE_PATH=<exe>`
+/// (lu par `ai::locate`) lance un faux CLI à la place de `claude.exe`, les
+/// variables `FAKE_CLAUDE_*` lui étant transmises.
+fn ai_provider() -> Arc<dyn ai::Provider> {
+    #[cfg(feature = "test-hooks")]
+    {
+        if let Some(path) = std::env::var_os("NOTEAPP_FAKE_AI") {
+            return Arc::new(ai::ScriptedCli::path(std::path::PathBuf::from(path)));
+        }
+        if std::env::var_os("NOTEAPP_CLAUDE_PATH").is_some() {
+            let mut cli = ai::SystemCli::new();
+            cli.extra_env = std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("FAKE_CLAUDE_")).collect();
+            return Arc::new(cli);
+        }
+    }
+    Arc::new(ai::SystemCli::new())
+}
+
 /// Point d'entrée de l'application.
 pub fn run() {
     let builder = specta_builder::<tauri::Wry>();
@@ -210,7 +232,11 @@ pub fn run() {
             // appelé côté Rust seulement (plugin non enregistré, aucune permission front).
             // Exécution des blocs de code : interpréteurs et terminal du système ;
             // journal `run-log.jsonl` dans le dossier de données local.
-            let runner = Arc::new(code_runner(&app.path().app_local_data_dir()?));
+            let local_data = app.path().app_local_data_dir()?;
+            let runner = Arc::new(code_runner(&local_data));
+            // Assistant : CLI Claude Code, journal `ai-log.jsonl` (sans texte).
+            core.ai().set_provider(ai_provider());
+            core.ai().set_journal(Some(ai::journal::Journal::new(&local_data)));
             let temp_root = runner.temp_root.clone();
             app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(attachments::SystemOpener), runner));
             // Dossiers temporaires d'exécution de plus de 24 h : purgés au démarrage (au mieux).

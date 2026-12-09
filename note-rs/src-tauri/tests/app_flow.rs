@@ -85,6 +85,7 @@ fn event_workspace(ev: &AppEvent) -> Option<Uuid> {
         AppEvent::PagesRewritten(p) => Some(p.workspace_id),
         AppEvent::StoreWarning(w) => w.workspace_id,
         AppEvent::ImportProgress(p) => Some(p.workspace_id),
+        AppEvent::AiStream(a) => Some(a.workspace_id),
     }
 }
 

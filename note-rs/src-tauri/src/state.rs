@@ -44,12 +44,13 @@ use note_core::{
 };
 use uuid::Uuid;
 
+use crate::ai::{AiService, context::ContextSource};
 use crate::attachments::{Opener, PathRefusal, Preview, checked_canonical, display_path, parse_preview_path, read_preview};
 use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntry};
 use crate::download::{self, DownloadPolicy, MAX_DOWNLOAD_URLS, download_permit, fetch_with, run_bounded};
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
-    AttachReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
+    AiErrorCode, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, LinkKind, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
     DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
@@ -65,6 +66,8 @@ use crate::paths::{PathPolicy, is_within, normalize};
 
 /// Nombre de résultats de recherche par défaut / maximal.
 pub const DEFAULT_SEARCH_LIMIT: u32 = 50;
+/// Attente des demandes à l'assistant à la fermeture (après annulation).
+const AI_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 pub const MAX_SEARCH_LIMIT: u32 = 500;
 /// Nombre de pages récentes par défaut.
 pub const DEFAULT_RECENT_LIMIT: u32 = 10;
@@ -256,6 +259,10 @@ pub struct AppCore {
     /// Feuille : réglages des téléchargements d'images web (production ;
     /// remplaçables en test).
     download_policy: Mutex<DownloadPolicy>,
+    /// Assistant IA : demandes en vol (annulées à la bascule, au retrait de
+    /// l'actif et à la fermeture), CLI, journal. Ne prend aucun verrou
+    /// d'`AppCore`.
+    ai: AiService,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -370,7 +377,7 @@ impl AppCore {
         let registry = config.load_registry();
         Self {
             config,
-            sink,
+            sink: Arc::clone(&sink),
             watch_options,
             policy: PathPolicy::from_env(),
             open_lock: Mutex::new(()),
@@ -385,6 +392,7 @@ impl AppCore {
             closing: AtomicBool::new(false),
             discard: Mutex::new(default_discard()),
             download_policy: Mutex::new(DownloadPolicy::default()),
+            ai: AiService::new(Arc::clone(&sink)),
         }
     }
 
@@ -599,6 +607,7 @@ impl AppCore {
         let mut slot = write(&self.active);
         drop(closing);
         let closed = if slot.as_ref().is_some_and(|a| a.id == id) {
+            self.ai.cancel_all(AiErrorCode::WorkspaceChanged);
             *lock(&self.active_id) = None;
             drop(slot.take());
             true
@@ -749,6 +758,9 @@ impl AppCore {
         let closing = self.cancel_imports();
         let mut slot = write(&self.active);
         drop(closing);
+        // Sous le verrou en écriture : aucune demande ne peut plus partir pour
+        // l'ancien workspace ; celles en vol finissent en `workspaceChanged`.
+        self.ai.cancel_all(AiErrorCode::WorkspaceChanged);
         let previous = slot.take().map(|old| old.id);
         *lock(&self.active_id) = None;
         *lock(&self.last_search_warning) = None;
@@ -862,8 +874,15 @@ impl AppCore {
         let closing = self.cancel_imports();
         let mut slot = write(&self.active);
         drop(closing);
+        self.ai.cancel_all(AiErrorCode::Cancelled);
         *lock(&self.active_id) = None;
         drop(slot.take());
+        drop(slot);
+        // Processus tués par l'annulation (et par le Job Object en dernier
+        // recours) : courte attente pour que le journal soit écrit.
+        if !self.ai.wait_idle(AI_SHUTDOWN_WAIT) {
+            eprintln!("note-app: demandes à l'assistant encore en cours à la fermeture");
+        }
     }
 
     // ---------------------------------------------------------------- imports
@@ -1513,26 +1532,29 @@ impl AppCore {
     /// lorsqu'il change, pas à chaque frappe.
     pub fn search(&self, ws: Uuid, query: &str, limit: Option<u32>) -> AppResult<Vec<SearchHit>> {
         let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT) as usize;
-        self.with_active(ws, |a| {
-            let Some(ix) = &a.indexer else {
-                // Store ouvert sans indexer : `PageStore::search` est la recherche de repli du coeur.
-                return Ok(a.store.search(query, limit)?.into_iter().map(Into::into).collect());
-            };
-            match ix.search_hits(query, limit) {
-                Ok(hits) => {
-                    *lock(&self.last_search_warning) = None;
-                    Ok(hits.into_iter().map(Into::into).collect())
-                }
-                Err(message) => {
-                    let message = format!("recherche simplifiée (index indisponible : {message})");
-                    let new = lock(&self.last_search_warning).replace(message.clone()).as_ref() != Some(&message);
-                    if new {
-                        self.warn(Some(a.id), vec![message]);
-                    }
-                    Ok(substring_search(&a.store.index_docs()?, query, limit))
-                }
+        self.with_active(ws, |a| self.search_in(a, query, limit))
+    }
+
+    /// Corps de [`Self::search`] sur le workspace déjà verrouillé.
+    fn search_in(&self, a: &ActiveWorkspace, query: &str, limit: usize) -> AppResult<Vec<SearchHit>> {
+        let Some(ix) = &a.indexer else {
+            // Store ouvert sans indexer : `PageStore::search` est la recherche de repli du coeur.
+            return Ok(a.store.search(query, limit)?.into_iter().map(Into::into).collect());
+        };
+        match ix.search_hits(query, limit) {
+            Ok(hits) => {
+                *lock(&self.last_search_warning) = None;
+                Ok(hits.into_iter().map(Into::into).collect())
             }
-        })
+            Err(message) => {
+                let message = format!("recherche simplifiée (index indisponible : {message})");
+                let new = lock(&self.last_search_warning).replace(message.clone()).as_ref() != Some(&message);
+                if new {
+                    self.warn(Some(a.id), vec![message]);
+                }
+                Ok(substring_search(&a.store.index_docs()?, query, limit))
+            }
+        }
     }
 
     // ------------------------------------------------- liens, récents, navigation
@@ -1606,6 +1628,43 @@ impl AppCore {
         self.mutate(ws, false, |s| s.delete_thread(page, thread))
     }
 
+    // ------------------------------------------------------------ assistant IA
+
+    /// Assistant (doublure en test : `ai().set_provider(...)`).
+    pub fn ai(&self) -> &AiService {
+        &self.ai
+    }
+
+    /// État de l'assistant (CLI trouvé, version, modèles) ; aucun appel à l'IA.
+    pub fn ai_status(&self) -> AppResult<AiStatus> {
+        self.ensure_running()?;
+        Ok(self.ai.status())
+    }
+
+    /// Lance une demande à l'assistant pour la page `request.pageId` du
+    /// workspace `ws` (l'actif). Page inconnue ou pièce jointe : `notFound`.
+    /// Titre et, en portée « Tout l'espace », notes de l'espace lus ici sous
+    /// le verrou de lecture ; le processus part aussi sous ce verrou, de sorte
+    /// qu'une bascule (qui prend le verrou en écriture puis annule tout)
+    /// l'arrête toujours.
+    pub fn ai_start(&self, ws: Uuid, request: AiRequest) -> AppResult<AiStart> {
+        self.ensure_running()?;
+        // Détection hors verrou : la première fois, `claude.exe --version` (5 s au plus).
+        let cli = self.ai.detect();
+        self.with_active(ws, |a| {
+            let page = a.store.get_page(request.page_id)?;
+            let question = request.question.clone().unwrap_or_default();
+            let src = WsContext { core: self, ws: a };
+            self.ai.start(a.id, &request, &page.meta.title, cli, || crate::ai::context::gather(&src, page.meta.id, &question))
+        })
+    }
+
+    /// Annule la demande `request_id` (`cancelled`) ; `true` si elle était en
+    /// vol. Ne prend **aucun** verrou du workspace.
+    pub fn ai_cancel(&self, request_id: Uuid) -> AppResult<bool> {
+        Ok(self.ai.cancel(request_id, AiErrorCode::Cancelled))
+    }
+
     // ------------------------------------------------------ réglages / session
 
     pub fn get_settings(&self) -> AppResult<Settings> {
@@ -1633,6 +1692,32 @@ impl AppCore {
         self.ensure_running()?;
         self.entry(ws)?;
         self.config.save_session(ws, session)
+    }
+}
+
+/// Lecture de l'espace pour le contexte de l'assistant (workspace déjà
+/// verrouillé en lecture). Toute erreur : liste vide / note ignorée.
+struct WsContext<'a> {
+    core: &'a AppCore,
+    ws: &'a ActiveWorkspace,
+}
+
+impl ContextSource for WsContext<'_> {
+    fn search(&self, query: &str, limit: usize) -> Vec<(Uuid, f32)> {
+        self.core.search_in(self.ws, query, limit).map(|hits| hits.into_iter().map(|h| (h.id, h.score)).collect()).unwrap_or_default()
+    }
+
+    fn outgoing(&self, page: Uuid) -> Vec<Uuid> {
+        let links = self.ws.store.outgoing_links(page).unwrap_or_default();
+        links.into_iter().map(PageLink::from).filter(|l| l.kind != LinkKind::Attachment).filter_map(|l| l.target).collect()
+    }
+
+    fn backlinks(&self, page: Uuid) -> Vec<Uuid> {
+        self.ws.store.backlinks(page).unwrap_or_default().into_iter().map(|b| b.source.id).collect()
+    }
+
+    fn read(&self, page: Uuid) -> Option<(String, String)> {
+        self.ws.store.get_page(page).ok().map(|p| (p.meta.title, p.content))
     }
 }
 

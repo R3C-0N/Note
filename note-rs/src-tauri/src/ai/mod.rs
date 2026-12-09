@@ -8,11 +8,16 @@
 //!   traduction en événements `ai-stream` ;
 //! - `locate`, `spawn`, `run`, `journal`, `testing` : recherche du CLI,
 //!   lancement (arguments constants, environnement filtré, Job Object),
-//!   supervision (délais, plafonds, annulation), journal sans texte, doublures.
+//!   supervision (délais, plafonds, annulation), journal sans texte, doublures ;
+//! - [`context`] : notes de l'espace lues pour la portée « Tout l'espace » ;
+//! - [`AiService`] : requêtes en vol (au plus [`MAX_CONCURRENT`]), protocole
+//!   branché sur le superviseur, événements `ai-stream`, annulation (une,
+//!   toutes : bascule de workspace, fermeture), journal.
 //!
 //! Le front n'envoie qu'une [`AiAction`] et des paramètres bornés
 //! ([`AiRequest`]) : il ne peut jamais fabriquer de consigne.
 
+pub mod context;
 pub mod journal;
 pub mod locate;
 pub mod prompt;
@@ -22,7 +27,14 @@ pub mod spawn;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod testing;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
 use uuid::Uuid;
+
+use crate::dto::{AiStart, AiStatus};
+use crate::error::{AppError, AppResult, ErrorKind};
+use crate::events::{AppEvent, EventSink};
 
 pub use crate::dto::{
     AiAction, AiError, AiErrorCode, AiLanguage, AiModel, AiModels, AiPhase, AiQuota, AiQuotaWindow, AiRequest, AiRole, AiScope, AiSource, AiTurn,
@@ -194,6 +206,531 @@ pub fn prepare(workspace_id: Uuid, request: &AiRequest, title: &str, context: &[
         user_prompt: built.text,
         sources: built.sources,
     })
+}
+
+// ------------------------------------------------------------------ service
+
+/// Demandes simultanées au plus (au-delà : refus `busy`).
+pub const MAX_CONCURRENT: usize = 2;
+
+/// Fournisseur du CLI : détection (sans appel à l'IA) et lanceur.
+pub trait Provider: Send + Sync {
+    /// CLI trouvé (et sa version), ou emplacements essayés.
+    fn detect(&self) -> Result<locate::CliInfo, Vec<String>>;
+    /// Lanceur d'une demande (`action` : choix du scénario des doublures).
+    fn backend(&self, info: &locate::CliInfo, action: AiAction) -> Arc<dyn run::Backend>;
+    /// Délais et plafonds.
+    fn limits(&self) -> run::Limits {
+        run::Limits::default()
+    }
+}
+
+/// Aucun CLI (défaut d'[`AiService::new`] : rien ne se lance tant que
+/// l'application n'a pas installé [`SystemCli`]).
+#[derive(Debug, Default)]
+pub struct NoCli;
+
+struct Unavailable;
+
+impl run::Backend for Unavailable {
+    fn start_boxed(
+        &self,
+        _launch: run::Launch,
+        _handler: Box<dyn run::StreamHandler>,
+        _done: run::Done<Box<dyn run::StreamHandler>>,
+    ) -> Result<run::RunHandle, run::StartError> {
+        Err(run::StartError::Io(std::io::Error::other("Claude Code introuvable")))
+    }
+}
+
+impl Provider for NoCli {
+    fn detect(&self) -> Result<locate::CliInfo, Vec<String>> {
+        Err(Vec::new())
+    }
+    fn backend(&self, _info: &locate::CliInfo, _action: AiAction) -> Arc<dyn run::Backend> {
+        Arc::new(Unavailable)
+    }
+}
+
+/// Le vrai `claude.exe` (`locate`), version en cache.
+#[derive(Debug, Default)]
+pub struct SystemCli {
+    cache: locate::CliCache,
+    /// Variables ajoutées à l'environnement du CLI (faux CLI des tests de
+    /// bout en bout : `FAKE_CLAUDE_*`). **Tests seulement.**
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub extra_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl SystemCli {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Provider for SystemCli {
+    fn detect(&self) -> Result<locate::CliInfo, Vec<String>> {
+        self.cache.detect()
+    }
+    fn backend(&self, info: &locate::CliInfo, _action: AiAction) -> Arc<dyn run::Backend> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !self.extra_env.is_empty() {
+            return Arc::new(run::CliBackend::for_tests(info.path.clone(), run::default_temp_root(), None, self.extra_env.clone()));
+        }
+        Arc::new(run::CliBackend::new(info.path.clone()))
+    }
+}
+
+/// Doublure **sans processus** ([`testing::ScriptedBackend`]) : scénario fixe,
+/// ou lu à chaque demande dans un fichier ou un dossier (`NOTEAPP_FAKE_AI`) :
+/// dossier ⇒ `<action>.jsonl` (ex. `rewrite.jsonl`), sinon `default.jsonl`,
+/// sinon [`testing::SUCCESS`] ; un fichier `cliMissing` dans le dossier
+/// simule un CLI absent.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone)]
+pub struct ScriptedCli {
+    pub source: ScriptSource,
+    pub limits: run::Limits,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone)]
+pub enum ScriptSource {
+    Text(String),
+    Path(std::path::PathBuf),
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl ScriptedCli {
+    pub fn text(scenario: &str) -> Self {
+        ScriptedCli { source: ScriptSource::Text(scenario.to_string()), limits: run::Limits::default() }
+    }
+
+    pub fn path(path: impl Into<std::path::PathBuf>) -> Self {
+        ScriptedCli { source: ScriptSource::Path(path.into()), limits: run::Limits::default() }
+    }
+
+    fn scenario(&self, action: AiAction) -> String {
+        match &self.source {
+            ScriptSource::Text(t) => t.clone(),
+            ScriptSource::Path(p) if p.is_dir() => [format!("{}.jsonl", action.id()), "default.jsonl".to_string()]
+                .iter()
+                .find_map(|f| std::fs::read_to_string(p.join(f)).ok())
+                .unwrap_or_else(|| testing::SUCCESS.to_string()),
+            ScriptSource::Path(p) => std::fs::read_to_string(p).unwrap_or_else(|_| testing::SUCCESS.to_string()),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Provider for ScriptedCli {
+    fn detect(&self) -> Result<locate::CliInfo, Vec<String>> {
+        if let ScriptSource::Path(p) = &self.source
+            && p.join("cliMissing").exists()
+        {
+            return Err(vec!["cliMissing (scénario)".into()]);
+        }
+        Ok(locate::CliInfo {
+            path: "fake-claude.exe".into(),
+            version: Some(locate::EXPECTED_CLAUDE_VERSION.into()),
+            version_ok: true,
+        })
+    }
+    fn backend(&self, _info: &locate::CliInfo, action: AiAction) -> Arc<dyn run::Backend> {
+        Arc::new(testing::ScriptedBackend::new(&self.scenario(action)))
+    }
+    fn limits(&self) -> run::Limits {
+        self.limits
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_lock<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_lock<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Motif d'annulation (le premier gagne) : `cancelled`, `workspaceChanged`.
+type CancelReason = Arc<Mutex<Option<AiErrorCode>>>;
+
+struct Inflight {
+    reason: CancelReason,
+    /// `None` le temps du lancement.
+    handle: Option<run::RunHandle>,
+}
+
+type InflightMap = Arc<Mutex<HashMap<Uuid, Inflight>>>;
+
+/// Flux d'une demande : protocole + regroupement des deltas + émission.
+struct Stream {
+    sink: Arc<dyn EventSink>,
+    workspace_id: Uuid,
+    request_id: Uuid,
+    decoder: protocol::Decoder,
+    batcher: run::DeltaBatcher,
+    /// Premiers événements (`status`, `sources`), émis au premier signe du
+    /// superviseur : jamais pour une demande refusée au lancement.
+    prelude: Option<Vec<AiStreamEvent>>,
+    /// Événement final, retenu jusqu'à la fin du superviseur (la demande
+    /// quitte la table des demandes en vol **avant** qu'il parte).
+    final_event: Option<AiStreamEvent>,
+}
+
+impl Stream {
+    fn emit(&self, event: AiStreamEvent) {
+        self.sink.emit(AppEvent::AiStream(AiStream { workspace_id: self.workspace_id, request_id: self.request_id, event }));
+    }
+
+    fn send_prelude(&mut self) {
+        for e in self.prelude.take().unwrap_or_default() {
+            self.emit(e);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(text) = self.batcher.flush() {
+            self.emit(AiStreamEvent::Delta { text });
+        }
+    }
+
+    fn push(&mut self, events: Vec<AiStreamEvent>) {
+        for e in events {
+            match e {
+                AiStreamEvent::Delta { text } => {
+                    if let Some(text) = self.batcher.push(&text) {
+                        self.emit(AiStreamEvent::Delta { text });
+                    }
+                }
+                AiStreamEvent::Done | AiStreamEvent::Error { .. } => {
+                    self.flush();
+                    self.final_event.get_or_insert(e);
+                }
+                other => {
+                    self.flush();
+                    self.emit(other);
+                }
+            }
+        }
+    }
+}
+
+/// [`run::StreamHandler`] branché sur le superviseur (état partagé avec la
+/// fonction de fin, le superviseur ne rendant qu'une boîte opaque).
+struct Handler(Arc<Mutex<Stream>>);
+
+impl run::StreamHandler for Handler {
+    fn on_line(&mut self, line: &str) -> run::Flow {
+        let mut s = lock(&self.0);
+        s.send_prelude();
+        let events = s.decoder.on_line(line);
+        s.push(events);
+        match s.decoder.stop_requested() {
+            None => run::Flow::Continue,
+            Some(AiErrorCode::ToolRefused) => run::Flow::Stop(run::StopReason::ToolRefused),
+            Some(AiErrorCode::TooLarge) => run::Flow::Stop(run::StopReason::TooLarge(run::TooLargeKind::Text)),
+            Some(code) => run::Flow::Stop(run::StopReason::Protocol(code.id())),
+        }
+    }
+
+    fn on_tick(&mut self) {
+        let mut s = lock(&self.0);
+        s.send_prelude();
+        if let Some(text) = s.batcher.tick() {
+            s.emit(AiStreamEvent::Delta { text });
+        }
+    }
+}
+
+/// Assistant : requêtes en vol, lancement, annulation, journal.
+pub struct AiService {
+    sink: Arc<dyn EventSink>,
+    provider: RwLock<Arc<dyn Provider>>,
+    journal: RwLock<Option<Arc<journal::Journal>>>,
+    models: Mutex<AiModels>,
+    inflight: InflightMap,
+}
+
+/// Ce qui part au journal en plus du bilan du superviseur.
+#[derive(Clone, Copy)]
+struct LogInfo {
+    page_id: Uuid,
+    action: AiAction,
+    scope: AiScope,
+    model: &'static str,
+}
+
+impl AiService {
+    /// Service sans CLI ([`NoCli`]) ni journal : l'application installe
+    /// [`SystemCli`] et le journal au démarrage (`lib.rs`) ; les tests, une doublure.
+    pub fn new(sink: Arc<dyn EventSink>) -> Self {
+        AiService {
+            sink,
+            provider: RwLock::new(Arc::new(NoCli)),
+            journal: RwLock::new(None),
+            models: Mutex::new(AiModels::default()),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn set_provider(&self, provider: Arc<dyn Provider>) {
+        *write_lock(&self.provider) = provider;
+    }
+
+    pub fn set_journal(&self, journal: Option<journal::Journal>) {
+        *write_lock(&self.journal) = journal.map(Arc::new);
+    }
+
+    pub fn models(&self) -> AiModels {
+        *lock(&self.models)
+    }
+
+    pub fn set_models(&self, models: AiModels) {
+        *lock(&self.models) = models;
+    }
+
+    fn provider(&self) -> Arc<dyn Provider> {
+        read_lock(&self.provider).clone()
+    }
+
+    /// Recherche du CLI (en cache ; la première fois, `claude.exe --version`,
+    /// 5 s au plus) : à appeler **hors** de tout verrou du workspace.
+    pub fn detect(&self) -> Result<locate::CliInfo, Vec<String>> {
+        self.provider().detect()
+    }
+
+    /// État sur ce poste (aucun appel à l'IA).
+    pub fn status(&self) -> AiStatus {
+        let models = self.models();
+        match self.detect() {
+            Ok(info) => AiStatus {
+                available: true,
+                cli_found: true,
+                problem: (!info.version_ok).then(|| AiError::new(AiErrorCode::CliVersion)),
+                version: info.version,
+                version_ok: info.version_ok,
+                models,
+            },
+            Err(_) => AiStatus {
+                available: false,
+                cli_found: false,
+                version: None,
+                version_ok: false,
+                problem: Some(AiError::new(AiErrorCode::CliMissing)),
+                models,
+            },
+        }
+    }
+
+    /// Nombre de demandes en vol.
+    pub fn in_flight(&self) -> usize {
+        lock(&self.inflight).len()
+    }
+
+    /// Lance une demande. `cli` : résultat de [`Self::detect`] ; `context` :
+    /// lecture des notes de l'espace, appelée seulement pour une question en
+    /// portée « Tout l'espace » une fois la demande validée. Refus (aucun
+    /// événement) : texte trop long, CLI absent, trop de demandes, lancement
+    /// impossible. Erreur `invalidInput` : champ requis absent, id déjà en vol.
+    pub fn start(
+        &self,
+        workspace_id: Uuid,
+        request: &AiRequest,
+        title: &str,
+        cli: Result<locate::CliInfo, Vec<String>>,
+        context: impl FnOnce() -> Vec<ContextNote>,
+    ) -> AppResult<AiStart> {
+        let rid = request.request_id;
+        let invalid = |m: String| AppError::new(ErrorKind::InvalidInput, m);
+        let duplicate = || invalid(format!("demande à l'assistant déjà en cours : {rid}"));
+        if lock(&self.inflight).contains_key(&rid) {
+            return Err(duplicate());
+        }
+        let models = self.models();
+        let refuse = |e: PrepareError| match e.as_ai_error() {
+            Some(error) => Ok(AiStart::Refused { error }),
+            None => Err(invalid(format!("demande à l'assistant invalide : {e}"))),
+        };
+        if let Err(e) = prepare(workspace_id, request, title, &[], models) {
+            return refuse(e);
+        }
+        let Ok(info) = cli else {
+            return Ok(AiStart::Refused { error: AiError::new(AiErrorCode::CliMissing) });
+        };
+        let busy = || Ok(AiStart::Refused { error: AiError::new(AiErrorCode::Busy) });
+        if lock(&self.inflight).len() >= MAX_CONCURRENT {
+            return busy();
+        }
+        let notes = if request.action == AiAction::Chat && request.scope == AiScope::Workspace { context() } else { Vec::new() };
+        let prepared = match prepare(workspace_id, request, title, &notes, models) {
+            Ok(p) => p,
+            Err(e) => return refuse(e),
+        };
+        let provider = self.provider();
+        let backend = provider.backend(&info, request.action);
+
+        let reason: CancelReason = Arc::new(Mutex::new(None));
+        {
+            let mut map = lock(&self.inflight);
+            if map.contains_key(&rid) {
+                return Err(duplicate());
+            }
+            if map.len() >= MAX_CONCURRENT {
+                return busy();
+            }
+            map.insert(rid, Inflight { reason: reason.clone(), handle: None });
+        }
+
+        let mut prelude = vec![AiStreamEvent::Status { phase: AiPhase::Thinking }];
+        if prepared.scope == AiScope::Workspace {
+            prelude.push(AiStreamEvent::Sources { sources: prepared.sources.clone() });
+        }
+        let stream = Arc::new(Mutex::new(Stream {
+            sink: self.sink.clone(),
+            workspace_id,
+            request_id: rid,
+            decoder: protocol::Decoder::new(),
+            batcher: run::DeltaBatcher::new(run::TICK),
+            prelude: Some(prelude),
+            final_event: None,
+        }));
+        let log = LogInfo { page_id: prepared.page_id, action: prepared.action, scope: prepared.scope, model: prepared.model.cli_alias() };
+        let launch = run::Launch {
+            model: log.model,
+            system_prompt: prepared.system_prompt,
+            stdin: prepared.user_prompt,
+            limits: provider.limits(),
+        };
+        let done: run::Done<Box<dyn run::StreamHandler>> = {
+            let stream = stream.clone();
+            let reason = reason.clone();
+            let inflight = self.inflight.clone();
+            let journal = read_lock(&self.journal).clone();
+            Box::new(move |_handler, report| finish(&stream, &reason, &inflight, journal.as_deref(), report, log))
+        };
+        match backend.start_boxed(launch, Box::new(Handler(stream)), done) {
+            Ok(handle) => {
+                let mut map = lock(&self.inflight);
+                if let Some(entry) = map.get_mut(&rid) {
+                    if lock(&reason).is_some() {
+                        handle.cancel();
+                    }
+                    entry.handle = Some(handle);
+                }
+                Ok(AiStart::Started)
+            }
+            Err(e) => {
+                lock(&self.inflight).remove(&rid);
+                let message = format!("{} ({e})", AiErrorCode::ProcessFailed.default_message());
+                Ok(AiStart::Refused { error: AiError::with_message(AiErrorCode::ProcessFailed, message) })
+            }
+        }
+    }
+
+    /// Annule la demande `request_id` (motif `code`) ; `true` si elle était en vol.
+    pub fn cancel(&self, request_id: Uuid, code: AiErrorCode) -> bool {
+        let map = lock(&self.inflight);
+        let Some(entry) = map.get(&request_id) else { return false };
+        Self::cancel_entry(entry, code);
+        true
+    }
+
+    /// Annule toutes les demandes (bascule de workspace : `workspaceChanged` ;
+    /// fermeture : `cancelled`), sans attendre ; renvoie leur nombre.
+    pub fn cancel_all(&self, code: AiErrorCode) -> usize {
+        let map = lock(&self.inflight);
+        for entry in map.values() {
+            Self::cancel_entry(entry, code);
+        }
+        map.len()
+    }
+
+    fn cancel_entry(entry: &Inflight, code: AiErrorCode) {
+        lock(&entry.reason).get_or_insert(code);
+        if let Some(h) = &entry.handle {
+            h.cancel();
+        }
+    }
+
+    /// Attend que plus aucune demande ne soit en vol (au plus `timeout`).
+    pub fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + timeout;
+        loop {
+            if self.in_flight() == 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// Fin d'une demande (fil du superviseur) : événement final décidé, journal,
+/// retrait de la table, **puis** émission de l'événement final.
+fn finish(
+    stream: &Mutex<Stream>,
+    reason: &CancelReason,
+    inflight: &InflightMap,
+    journal: Option<&journal::Journal>,
+    report: run::RunReport,
+    log: LogInfo,
+) {
+    let mut s = lock(stream);
+    s.send_prelude();
+    let events = match &report.outcome {
+        // `result` reçu (décodeur déjà fini) ou flux fermé sans `result` : la
+        // fin de stderr ne sert qu'à classer l'erreur, jamais affichée.
+        run::Outcome::Completed { code } | run::Outcome::Exited { code } => s.decoder.on_exit(*code, &report.stderr_tail),
+        run::Outcome::Stopped(r) => {
+            let code = match r {
+                run::StopReason::Cancelled => lock(reason).unwrap_or(AiErrorCode::Cancelled),
+                run::StopReason::Timeout(_) => AiErrorCode::Timeout,
+                run::StopReason::TooLarge(_) => AiErrorCode::TooLarge,
+                run::StopReason::ToolRefused => AiErrorCode::ToolRefused,
+                run::StopReason::Protocol(_) => s.decoder.stop_requested().unwrap_or(AiErrorCode::ProcessFailed),
+            };
+            s.decoder.on_stopped(code)
+        }
+    };
+    s.push(events);
+    s.flush();
+    let final_event = s.final_event.take().unwrap_or(AiStreamEvent::Error { error: AiError::new(AiErrorCode::ProcessFailed) });
+    if let Some(j) = journal {
+        let summary = s.decoder.summary();
+        let info = journal::RequestInfo {
+            request_id: s.request_id,
+            workspace_id: s.workspace_id,
+            page_id: Some(log.page_id),
+            action: log.action.id(),
+            scope: match log.scope {
+                AiScope::Note => "note",
+                AiScope::Workspace => "workspace",
+            },
+            model: log.model,
+        };
+        let usage = journal::Usage {
+            answer_chars: summary.response_chars,
+            cost_usd: summary.cost_usd,
+            input_tokens: summary.input_tokens,
+            output_tokens: summary.output_tokens,
+        };
+        let code = match &final_event {
+            AiStreamEvent::Error { error } => Some(error.code.id()),
+            _ => None,
+        };
+        if let Err(e) = j.append(&journal::AiLogEntry::from_report(&info, &report, usage, code)) {
+            eprintln!("note-app: journal de l'assistant non écrit : {e}");
+        }
+    }
+    lock(inflight).remove(&s.request_id);
+    s.emit(final_event);
 }
 
 #[cfg(test)]

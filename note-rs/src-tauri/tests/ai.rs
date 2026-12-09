@@ -1,0 +1,353 @@
+//! Assistant IA branché (lot 4), sans fenêtre et **sans aucun processus** :
+//! `AppCore` + `ai::ScriptedCli` (scénarios NDJSON rejoués par le même
+//! superviseur que le vrai CLI). Jamais de `claude.exe`, jamais d'appel à une IA.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use note_app_lib::ai::journal::{Journal, LOG_FILE};
+use note_app_lib::ai::{ScriptedCli, testing};
+use note_app_lib::dto::{AiAction, AiErrorCode, AiLanguage, AiPhase, AiRequest, AiScope, AiStart};
+use note_app_lib::error::ErrorKind;
+use note_app_lib::events::{AiStreamEvent, AppEvent, CollectingSink};
+use note_app_lib::state::AppCore;
+use uuid::Uuid;
+
+struct Env {
+    tmp: tempfile::TempDir,
+    sink: Arc<CollectingSink>,
+    core: Arc<AppCore>,
+    ws: Uuid,
+}
+
+fn s(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn env_with(name: &str) -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    let sink = Arc::new(CollectingSink::default());
+    let core = Arc::new(AppCore::new(tmp.path().join("config"), sink.clone()));
+    let root = tmp.path().join(name);
+    // Pièces jointes présentes dès l'ouverture (jamais envoyées à l'assistant).
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("rapport.pdf"), [1u8]).unwrap();
+    std::fs::write(root.join("plan.pdf"), [1u8]).unwrap();
+    let ws = core.create_workspace(&s(&root), name).unwrap().id;
+    core.set_active_workspace(ws).unwrap();
+    Env { tmp, sink, core, ws }
+}
+
+fn env(scenario: &str) -> Env {
+    let e = env_with("WS");
+    e.core.ai().set_provider(Arc::new(ScriptedCli::text(scenario)));
+    e
+}
+
+fn request(action: AiAction, page: Uuid) -> AiRequest {
+    AiRequest {
+        request_id: Uuid::new_v4(),
+        action,
+        page_id: page,
+        scope: AiScope::Note,
+        note_text: "Le chat dort.".into(),
+        cursor: None,
+        selection: Some("Le chat dort.".into()),
+        before: None,
+        after: None,
+        question: Some("De quoi parle la note ?".into()),
+        instruction: None,
+        target_lang: Some(AiLanguage::En),
+        history: vec![],
+    }
+}
+
+/// Événements `ai-stream` de la demande `rid`.
+fn stream_of(sink: &CollectingSink, rid: Uuid) -> Vec<AiStreamEvent> {
+    sink.snapshot()
+        .into_iter()
+        .filter_map(|e| match e {
+            AppEvent::AiStream(a) if a.request_id == rid => Some(a.event),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_final(e: &AiStreamEvent) -> bool {
+    matches!(e, AiStreamEvent::Done | AiStreamEvent::Error { .. })
+}
+
+/// Attend l'événement final de `rid`, puis un court délai (aucun autre ne doit suivre).
+fn wait_final(sink: &CollectingSink, rid: Uuid) -> Vec<AiStreamEvent> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        if stream_of(sink, rid).iter().any(is_final) {
+            std::thread::sleep(Duration::from_millis(100));
+            let events = stream_of(sink, rid);
+            assert_eq!(events.iter().filter(|e| is_final(e)).count(), 1, "{events:?}");
+            assert!(is_final(events.last().unwrap()), "{events:?}");
+            return events;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("pas d'événement final : {:?}", stream_of(sink, rid));
+}
+
+fn text(events: &[AiStreamEvent]) -> String {
+    events.iter().filter_map(|e| if let AiStreamEvent::Delta { text } = e { Some(text.as_str()) } else { None }).collect()
+}
+
+fn error_code(events: &[AiStreamEvent]) -> Option<AiErrorCode> {
+    events.iter().find_map(|e| if let AiStreamEvent::Error { error } = e { Some(error.code) } else { None })
+}
+
+fn started(r: AiStart) {
+    assert_eq!(r, AiStart::Started);
+}
+
+fn refused(r: AiStart) -> AiErrorCode {
+    match r {
+        AiStart::Refused { error } => error.code,
+        AiStart::Started => panic!("demande lancée"),
+    }
+}
+
+#[test]
+fn rewrite_streams_status_deltas_then_done_and_logs_without_text() {
+    let e = env(testing::SUCCESS);
+    let log_dir = e.tmp.path().join("logs");
+    e.core.ai().set_journal(Some(Journal::new(&log_dir)));
+    let page = e.core.create_page(e.ws, None, "Chat").unwrap().meta.id;
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    let events = wait_final(&e.sink, rid);
+    assert_eq!(events[0], AiStreamEvent::Status { phase: AiPhase::Thinking });
+    assert_eq!(events[1], AiStreamEvent::Status { phase: AiPhase::Writing });
+    assert!(!events.iter().any(|e| matches!(e, AiStreamEvent::Sources { .. })), "portée note : pas de sources");
+    assert_eq!(text(&events), "Le chat dort sur le canapé.");
+    assert_eq!(events.last(), Some(&AiStreamEvent::Done));
+    // Tous les événements portent le workspace.
+    assert!(e.sink.snapshot().iter().all(|ev| !matches!(ev, AppEvent::AiStream(a) if a.workspace_id != e.ws)));
+    assert_eq!(e.core.ai().in_flight(), 0);
+    // Journal : une ligne, aucun texte de la note ni de la réponse.
+    let log = std::fs::read_to_string(log_dir.join(LOG_FILE)).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    assert!(!log.contains("chat") && !log.contains("canap"), "{log}");
+    assert!(log.contains("\"action\":\"rewrite\"") && log.contains("\"model\":\"haiku\"") && log.contains("\"outcome\":\"ok\""), "{log}");
+}
+
+#[test]
+fn explain_and_chat_use_the_panel_model() {
+    let e = env(testing::SUCCESS);
+    let log_dir = e.tmp.path().join("logs");
+    e.core.ai().set_journal(Some(Journal::new(&log_dir)));
+    let page = e.core.create_page(e.ws, None, "Chat").unwrap().meta.id;
+    for action in [AiAction::Explain, AiAction::Chat] {
+        let req = request(action, page);
+        let rid = req.request_id;
+        started(e.core.ai_start(e.ws, req).unwrap());
+        wait_final(&e.sink, rid);
+    }
+    let log = std::fs::read_to_string(log_dir.join(LOG_FILE)).unwrap();
+    assert_eq!(log.matches("\"model\":\"sonnet\"").count(), 2, "{log}");
+}
+
+#[test]
+fn workspace_scope_sends_numbered_sources_from_search_and_links() {
+    let e = env(testing::SUCCESS);
+    let cur = e.core.create_page(e.ws, None, "Courante").unwrap().meta.id;
+    let linked = e.core.create_page(e.ws, None, "Liée").unwrap().meta.id;
+    let found = e.core.create_page(e.ws, None, "Savane").unwrap().meta.id;
+    let back = e.core.create_page(e.ws, None, "Retour").unwrap().meta.id;
+    let other = e.core.create_page(e.ws, None, "Autre").unwrap().meta.id;
+    e.core.update_content(e.ws, cur, "Voir [[Liée]] et [plan](<plan.pdf>). Le zèbre aussi.").unwrap();
+    e.core.update_content(e.ws, linked, "Sans rapport.").unwrap();
+    e.core.update_content(e.ws, found, "Le zèbre vit dans la savane.").unwrap();
+    e.core.update_content(e.ws, back, "Renvoi vers [[Courante]].").unwrap();
+    e.core.update_content(e.ws, other, "Rien à voir.").unwrap();
+
+    let mut req = request(AiAction::Chat, cur);
+    req.scope = AiScope::Workspace;
+    req.question = Some("Où vit le zèbre ?".into());
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    let events = wait_final(&e.sink, rid);
+    assert_eq!(events[0], AiStreamEvent::Status { phase: AiPhase::Thinking });
+    let AiStreamEvent::Sources { sources } = &events[1] else { panic!("{events:?}") };
+    let got: Vec<(u32, Uuid, &str)> = sources.iter().map(|s| (s.n, s.page_id, s.title.as_str())).collect();
+    // Recherche (Savane), lien sortant (Liée), rétrolien (Retour), alternés ; ni la note courante ni « Autre ».
+    assert_eq!(got, [(1, found, "Savane"), (2, linked, "Liée"), (3, back, "Retour")]);
+    assert_eq!(events.last(), Some(&AiStreamEvent::Done));
+
+    // Portée « note » : aucune source.
+    let mut req = request(AiAction::Chat, cur);
+    req.scope = AiScope::Note;
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    assert!(!wait_final(&e.sink, rid).iter().any(|e| matches!(e, AiStreamEvent::Sources { .. })));
+}
+
+#[test]
+fn refusals_happen_before_any_event() {
+    let e = env(testing::SUCCESS);
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let before = e.sink.snapshot().len();
+
+    // Workspace attendu différent, page inconnue, pièce jointe : erreurs de commande.
+    assert_eq!(e.core.ai_start(Uuid::new_v4(), request(AiAction::Rewrite, page)).unwrap_err().kind, ErrorKind::WorkspaceChanged);
+    assert_eq!(e.core.ai_start(e.ws, request(AiAction::Rewrite, Uuid::new_v4())).unwrap_err().kind, ErrorKind::NotFound);
+    let att = e.core.create_page(e.ws, None, "Lien").unwrap().meta.id;
+    e.core.update_content(e.ws, att, "[r](<rapport.pdf>)").unwrap();
+    let att = e.core.resolve_link(e.ws, att, "rapport.pdf").unwrap().expect("pièce jointe");
+    assert_eq!(e.core.ai_start(e.ws, request(AiAction::Rewrite, att)).unwrap_err().kind, ErrorKind::NotFound);
+
+    // Champ requis absent : `invalidInput` ; texte trop long : refus `tooLarge`.
+    let mut bad = request(AiAction::Translate, page);
+    bad.target_lang = None;
+    assert_eq!(e.core.ai_start(e.ws, bad).unwrap_err().kind, ErrorKind::InvalidInput);
+    let mut big = request(AiAction::Rewrite, page);
+    big.selection = Some("a".repeat(8_001));
+    assert_eq!(refused(e.core.ai_start(e.ws, big).unwrap()), AiErrorCode::TooLarge);
+
+    assert!(e.sink.snapshot()[before..].iter().all(|ev| !matches!(ev, AppEvent::AiStream(_))));
+    assert_eq!(e.core.ai().in_flight(), 0);
+}
+
+#[test]
+fn missing_cli_is_refused_and_reported_by_status() {
+    // Défaut d'`AppCore::new` : aucun CLI (rien ne se lance en test).
+    let e = env_with("WS");
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let st = e.core.ai_status().unwrap();
+    assert!(!st.available && !st.cli_found);
+    assert_eq!(st.problem.unwrap().code, AiErrorCode::CliMissing);
+    assert_eq!(refused(e.core.ai_start(e.ws, request(AiAction::Rewrite, page)).unwrap()), AiErrorCode::CliMissing);
+
+    // Doublure par dossier (`NOTEAPP_FAKE_AI`) : marqueur `cliMissing`.
+    let dir = e.tmp.path().join("fake-ai");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cliMissing"), "").unwrap();
+    e.core.ai().set_provider(Arc::new(ScriptedCli::path(&dir)));
+    assert_eq!(e.core.ai_status().unwrap().problem.unwrap().code, AiErrorCode::CliMissing);
+    std::fs::remove_file(dir.join("cliMissing")).unwrap();
+    let st = e.core.ai_status().unwrap();
+    assert!(st.available && st.version_ok && st.problem.is_none(), "{st:?}");
+}
+
+#[test]
+fn scenario_folder_picks_the_file_of_the_action() {
+    let e = env_with("WS");
+    let dir: PathBuf = e.tmp.path().join("fake-ai");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shorten.jsonl"), format!("{}\n{}\n", testing::text_delta("Court."), r#"{"type":"result","subtype":"success","is_error":false}"#)).unwrap();
+    std::fs::write(dir.join("default.jsonl"), testing::ERROR).unwrap();
+    e.core.ai().set_provider(Arc::new(ScriptedCli::path(&dir)));
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Shorten, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    assert_eq!(text(&wait_final(&e.sink, rid)), "Court.");
+    let req = request(AiAction::Expand, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    // Scénario par défaut : résultat en erreur 401 ⇒ « non connecté », texte du CLI jamais montré.
+    let events = wait_final(&e.sink, rid);
+    assert_eq!(error_code(&events), Some(AiErrorCode::NotLoggedIn));
+    assert_eq!(text(&events), "");
+}
+
+#[test]
+fn cancel_ends_with_a_single_cancelled_event() {
+    let e = env(testing::SILENT_AFTER_INIT);
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req.clone()).unwrap());
+    // Même id déjà en vol : `invalidInput`.
+    assert_eq!(e.core.ai_start(e.ws, req).unwrap_err().kind, ErrorKind::InvalidInput);
+    assert!(e.core.ai_cancel(rid).unwrap());
+    let events = wait_final(&e.sink, rid);
+    assert_eq!(error_code(&events), Some(AiErrorCode::Cancelled));
+    assert!(!e.core.ai_cancel(rid).unwrap());
+    assert!(!e.core.ai_cancel(Uuid::new_v4()).unwrap());
+}
+
+#[test]
+fn at_most_two_requests_in_flight() {
+    let e = env(testing::SILENT_AFTER_INIT);
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let a = request(AiAction::Rewrite, page);
+    let b = request(AiAction::Shorten, page);
+    started(e.core.ai_start(e.ws, a.clone()).unwrap());
+    started(e.core.ai_start(e.ws, b.clone()).unwrap());
+    let c = request(AiAction::Expand, page);
+    let crid = c.request_id;
+    assert_eq!(refused(e.core.ai_start(e.ws, c).unwrap()), AiErrorCode::Busy);
+    assert!(stream_of(&e.sink, crid).is_empty());
+    e.core.ai_cancel(a.request_id).unwrap();
+    wait_final(&e.sink, a.request_id);
+    // Une place libre dès l'événement final.
+    started(e.core.ai_start(e.ws, request(AiAction::Expand, page)).unwrap());
+    assert_eq!(e.core.ai().cancel_all(AiErrorCode::Cancelled), 2);
+    assert!(e.core.ai().wait_idle(Duration::from_secs(10)));
+}
+
+#[test]
+fn workspace_switch_stops_generation_with_workspace_changed() {
+    let e = env(testing::SILENT_AFTER_INIT);
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Chat, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    let other = e.core.create_workspace(&s(&e.tmp.path().join("Autre")), "Autre").unwrap().id;
+    e.core.set_active_workspace(other).unwrap();
+    let events = wait_final(&e.sink, rid);
+    assert_eq!(error_code(&events), Some(AiErrorCode::WorkspaceChanged));
+    // Les événements portent l'ancien workspace (le front les ignore).
+    assert!(e.sink.snapshot().iter().any(|ev| matches!(ev, AppEvent::AiStream(a) if a.request_id == rid && a.workspace_id == e.ws)));
+    // Plus rien ne part pour l'ancien workspace.
+    assert_eq!(e.core.ai_start(e.ws, request(AiAction::Chat, page)).unwrap_err().kind, ErrorKind::WorkspaceChanged);
+}
+
+#[test]
+fn shutdown_cancels_requests_in_flight() {
+    let e = env(testing::SILENT_AFTER_INIT);
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    e.core.shutdown();
+    assert_eq!(e.core.ai().in_flight(), 0, "shutdown attend la fin des demandes");
+    assert_eq!(error_code(&wait_final(&e.sink, rid)), Some(AiErrorCode::Cancelled));
+    assert_eq!(e.core.ai_start(e.ws, request(AiAction::Rewrite, page)).unwrap_err().kind, ErrorKind::ShuttingDown);
+}
+
+#[test]
+fn tool_use_timeout_and_too_long_answers_stop_the_request() {
+    let e = env(testing::TOOL_USE);
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    assert_eq!(error_code(&wait_final(&e.sink, rid)), Some(AiErrorCode::ToolRefused));
+
+    let mut fast = ScriptedCli::text(testing::HANG);
+    fast.limits.first_byte = Duration::from_millis(200);
+    e.core.ai().set_provider(Arc::new(fast));
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    assert_eq!(error_code(&wait_final(&e.sink, rid)), Some(AiErrorCode::Timeout));
+
+    // Réponse au-delà de 200 000 caractères : arrêt `tooLarge`, texte partiel transmis.
+    e.core.ai().set_provider(Arc::new(ScriptedCli::text("#flood 400000\n#hang\n")));
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    let events = wait_final(&e.sink, rid);
+    assert_eq!(error_code(&events), Some(AiErrorCode::TooLarge));
+    let n = text(&events).chars().count();
+    assert!(n > 0 && n <= 200_000, "{n}");
+}

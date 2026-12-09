@@ -388,3 +388,50 @@ fn ai_stream_payload_shape() {
         json!({ "type": "error", "error": { "code": "cancelled", "message": "Demande annulée." } })
     );
 }
+
+/// Lot 4 : `ai_start` réel par l'IPC simulé, doublure sans processus
+/// (`ScriptedCli`) ; la suite arrive par l'événement `ai-stream` émis par `TauriSink`.
+#[test]
+fn ai_start_streams_ai_stream_events_through_ipc() {
+    use note_app_lib::ai::{ScriptedCli, testing};
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tmp.path().join("WS");
+    let builder = note_app_lib::specta_builder::<MockRuntime>();
+    let app = mock_builder().invoke_handler(builder.invoke_handler()).build(mock_context(noop_assets())).unwrap();
+    builder.mount_events(&app);
+    let core = Arc::new(AppCore::new(tmp.path().join("config"), Arc::new(TauriSink::new(app.handle().clone()))));
+    core.ai().set_provider(Arc::new(ScriptedCli::text(testing::SUCCESS)));
+    let picker: FolderPicker = Arc::new(|| None);
+    let (runner, _) = recording_runner(&tmp.path().join("exec"));
+    app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(RecordingOpener::default()), Arc::new(runner)));
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    app.listen_any("ai-stream", move |event| {
+        let _ = tx.send(serde_json::from_str(event.payload()).unwrap());
+    });
+
+    let ws = core.create_workspace(&ws_dir.to_string_lossy(), "WS").unwrap().id;
+    core.set_active_workspace(ws).unwrap();
+    let page = core.create_page(ws, None, "Chat").unwrap().meta.id;
+    let status = invoke(&webview, "ai_status", json!({})).unwrap();
+    assert_eq!((status["available"].clone(), status["problem"].clone()), (json!(true), Value::Null), "{status}");
+    let rid = "11111111-2222-4333-8444-555555555555";
+    let request = json!({ "requestId": rid, "action": "rewrite", "pageId": page, "noteText": "Le chat.", "selection": "Le chat." });
+    let start = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": ws, "request": request })).unwrap();
+    assert_eq!(start, json!({ "status": "started" }));
+    let mut events = Vec::new();
+    while let Ok(v) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+        assert_eq!((v["workspaceId"].clone(), v["requestId"].clone()), (json!(ws), json!(rid)), "{v}");
+        let kind = v["event"]["type"].as_str().unwrap().to_string();
+        events.push(v["event"].clone());
+        if kind == "done" || kind == "error" {
+            break;
+        }
+    }
+    assert_eq!(events.first(), Some(&json!({ "type": "status", "phase": "thinking" })));
+    assert_eq!(events.last(), Some(&json!({ "type": "done" })), "{events:?}");
+    let text: String = events.iter().filter_map(|e| e["text"].as_str()).collect();
+    assert_eq!(text, "Le chat dort sur le canapé.");
+    assert_eq!(invoke(&webview, "ai_cancel", json!({ "requestId": rid })).unwrap(), false);
+    core.shutdown();
+}

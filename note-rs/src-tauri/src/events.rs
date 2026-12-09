@@ -130,6 +130,7 @@ pub enum AppEvent {
     PagesRewritten(PagesRewritten),
     StoreWarning(StoreWarning),
     ImportProgress(ImportProgress),
+    AiStream(AiStream),
 }
 
 /// Destination des événements (Tauri en production, collecteur en test).
@@ -189,6 +190,7 @@ impl<R: tauri::Runtime> EventSink for TauriSink<R> {
             AppEvent::PagesRewritten(e) => e.emit(&self.app),
             AppEvent::StoreWarning(e) => e.emit(&self.app),
             AppEvent::ImportProgress(e) => e.emit(&self.app),
+            AppEvent::AiStream(e) => e.emit(&self.app),
         };
         if let Err(e) = res {
             eprintln!("note-app: émission d'événement impossible : {e}");
