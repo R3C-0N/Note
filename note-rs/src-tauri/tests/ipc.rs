@@ -236,6 +236,15 @@ print(1)
     let unknown = json!("00000000-0000-0000-0000-000000000000");
     let err = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": request(&unknown) })).unwrap_err();
     assert_eq!(err["kind"], "notFound", "{err}");
+    // Champ requis absent : `invalidInput` ; sélection trop longue : refus `tooLarge`.
+    let mut bad = request(&pid);
+    bad["targetLang"] = Value::Null;
+    let err = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": bad })).unwrap_err();
+    assert_eq!(err["kind"], "invalidInput", "{err}");
+    let mut big = request(&pid);
+    big["selection"] = json!("a".repeat(8_001));
+    let start = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": big })).unwrap();
+    assert_eq!(start["error"]["code"], "tooLarge", "{start}");
     // Action ou langue hors liste : refus de Tauri (désérialisation).
     let mut bad = request(&pid);
     bad["action"] = json!("hack");

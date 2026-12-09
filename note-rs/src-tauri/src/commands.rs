@@ -671,7 +671,8 @@ pub async fn set_session(
 // ------------------------------------------------------------- assistant IA
 //
 // Contrat (lot 1) : commandes **en bouchon** — `ai_status` signale le CLI
-// absent, `ai_start` vérifie le workspace et la page puis refuse
+// absent, `ai_start` vérifie le workspace, la page et la demande (champs
+// requis, plafonds : lot 2) puis refuse
 // (`cliMissing`) ; aucun processus n'est lancé. Le branchement réel (CLI
 // Claude Code, événement `ai-stream`) vient au lot 4.
 
@@ -699,7 +700,14 @@ pub async fn ai_status() -> AppResult<AiStatus> {
 #[specta::specta]
 pub async fn ai_start(state: State<'_, AppState>, expected_workspace_id: Uuid, request: AiRequest) -> AppResult<AiStart> {
     blocking(&state, move |c| {
-        c.get_page(expected_workspace_id, request.page_id)?;
+        let page = c.get_page(expected_workspace_id, request.page_id)?;
+        // Champs requis et plafonds (lot 2) : mêmes refus que la version branchée.
+        if let Err(e) = crate::ai::prepare(expected_workspace_id, &request, &page.meta.title, &[], AiModels::default()) {
+            return match e.as_ai_error() {
+                Some(error) => Ok(AiStart::Refused { error }),
+                None => Err(AppError::new(ErrorKind::InvalidInput, format!("demande à l'assistant invalide : {e}"))),
+            };
+        }
         Ok(AiStart::Refused { error: AiError::new(AiErrorCode::CliMissing) })
     })
     .await

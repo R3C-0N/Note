@@ -7,6 +7,7 @@
 //! - contrat TypeScript généré par tauri-specta dans `note-rs/bindings/bindings.ts`
 //!   (`cargo run -p note-app --features export-bindings --bin export-bindings`).
 
+pub mod ai;
 pub mod attachments;
 pub mod commands;
 pub mod config;
