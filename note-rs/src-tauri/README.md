@@ -57,7 +57,8 @@ npm run tauri build      # front + note-app en release + installateurs (~7 min �
 node note-rs/build-installer.mjs --version 1.2.3
 ```
 
-Version courante : **1.0.0** (`a305539`). `build-installer.mjs` vérifie le
+Version courante : voir `version` dans `src-tauri/tauri.conf.json` (repris
+par `build-installer.mjs` dans les autres fichiers). `build-installer.mjs` vérifie le
 numéro (`X.Y.Z`, contraintes du MSI : X et Y ≤ 255, Z ≤ 65535), l'écrit dans
 `src-tauri/tauri.conf.json`, `Cargo.toml` (`[workspace.package]`, donc tous les
 crates), `ui/package.json` et `ui/package-lock.json` (`Cargo.lock` suit au
@@ -917,8 +918,10 @@ autres affichés.
 
 - **CSP** (`tauri.conf.json` → `app.security.csp`, inchangée pour le front) : `default-src 'self' ipc:
   http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline';
-  img-src 'self' data: asset: http://asset.localhost; font-src 'self' data:;
-  connect-src 'self' ipc: http://ipc.localhost`. Tauri ajoute lui-même les
+  img-src 'self' data: asset: http://asset.localhost http://noteatt.localhost;
+  font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost`
+  (inchangée par l'assistant IA : il est appelé par Rust, et three.js n'exige
+  ni `unsafe-eval` ni `blob:`). Tauri ajoute lui-même les
   empreintes des scripts embarqués. `devCsp` autorise en plus Vite
   (`http://localhost:5173`, `ws://localhost:5173` pour le HMR). Vérifié par
   les deux E2E : le front embarqué s'exécute sous la CSP et l'IPC répond.
@@ -935,7 +938,87 @@ autres affichés.
   n'est appelé que depuis Rust. Les commandes de l'app ne passent pas par l'ACL.
 - **Instance unique** (`tauri-plugin-single-instance`) : un second lancement
   ramène la fenêtre existante au premier plan (l'index tantivy n'a qu'un écrivain).
+- **Assistant IA** (détail : « Assistant IA » ci-dessous) : `claude.exe`
+  cherché à des emplacements fixes (`claude.exe` seulement, jamais un script ni
+  un partage UNC) ; arguments **constants** (aucun outil, ni MCP, ni réglages
+  de l'utilisateur, ni session gardée, jamais `bypassPermissions`), aucune
+  donnée de l'utilisateur sur la ligne de commande (texte par l'entrée
+  standard) ; environnement en liste blanche, sans `ANTHROPIC_*` ; dossier de
+  travail temporaire vide ; Job Object `KILL_ON_JOB_CLOSE`. Abonnement
+  seulement (clé API détectée ⇒ arrêt). Réponse rendue sans HTML ; rien n'entre
+  dans la note sans geste (Garder, Insérer) ; premier Exécuter d'un bloc écrit
+  par l'IA confirmé ; images distantes écrites par l'IA réécrites en liens ;
+  SVG de graphique réécrit depuis une liste blanche. Journal sans texte.
 - Identifiant : `com.noteapp.desktop`.
+
+## Assistant IA
+
+Assistant d'écriture branché sur le **CLI Claude Code** (`claude.exe`) déjà
+connecté à l'abonnement de l'utilisateur (décisions : `docs/decisions-2026-11-27.md`,
+section 11). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/components/ai/`,
+`ui/src/lib/markdown/{aiInline,aiSlash}.ts`, `ui/src/lib/markdown/code/runGuard.ts`.
+
+- **Recherche** (`ai/locate.rs`) : `%USERPROFILE%\.local\bin\claude.exe`, puis
+  les dossiers locaux et absolus du `PATH` ; version par `claude.exe --version`
+  (5 s, sans fenêtre, en cache tant que le fichier ne change pas). Version
+  attendue `2.1.339` (`EXPECTED_CLAUDE_VERSION`) : une autre donne
+  l'avertissement `cliVersion`, sans bloquer.
+- **Ligne de commande** (`ai/spawn.rs`, `build_args`) : `-p --output-format
+  stream-json --verbose --include-partial-messages --input-format text
+  --model <haiku|sonnet|opus> --system-prompt <constante> --tools ""
+  --setting-sources "" --strict-mcp-config --no-session-persistence
+  --disable-slash-commands --safe-mode --permission-mode dontAsk`. Le prompt
+  système est une constante par action (`ai/prompt.rs`, 16 Kio au plus) ; le
+  message (note, sélection, question…) est écrit sur l'entrée standard, puis
+  celle-ci est fermée.
+- **Environnement** (`ENV_ALLOW`) : système, dossiers de l'utilisateur,
+  `CLAUDE_CONFIG_DIR`, `HTTP(S)_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS` ;
+  préfixe `ANTHROPIC_` toujours retiré ; `DISABLE_AUTOUPDATER`,
+  `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING` = 1.
+- **Processus** (`ai/run.rs`) : un par demande, 2 demandes au plus en même
+  temps (`busy`) ; dossier de travail `%TEMP%\NoteApp-ai\<uuid>` supprimé à la
+  fin ; créé suspendu, rattaché au Job Object, relancé. Délais : premier octet
+  90 s, silence 60 s, total 5 min ; plafonds : ligne 1 Mo, sortie 16 Mo,
+  réponse 200 000 caractères. Deltas regroupés toutes les 30 ms.
+- **Protocole** (`ai/protocol.rs`) : lecture tolérante du NDJSON ;
+  `apiKeySource` ≠ `none` ⇒ `apiKeyBilling` ; demande d'outil ⇒ `toolRefused` ;
+  `rate_limit_event` ⇒ événement `quota` (≥ 90 % ou limite atteinte) ; un seul
+  événement final (`done` ou `error`).
+- **Message** (`ai/prompt.rs`) : textes entre balises (`<note>`, `<selection>`,
+  `<source n=…>`…), balises réservées imitées neutralisées. Plafonds :
+  sélection 8 000 car. (au-delà : `tooLarge`), contexte 1 000 de chaque côté,
+  slash 20 000 avant / 4 000 après, note 60 000 (sinon fenêtre autour du
+  curseur + plan), historique 6 tours / 16 000, question 8 000, consigne 2 000.
+- **Portée « Tout l'espace »** (`ai/context.rs`) : recherche tantivy sur les mots
+  utiles de la question (6 notes) et notes liées (liens sortants puis
+  rétroliens), alternées, 10 notes au plus, 6 000 car. chacune, 40 000 au total.
+  Jamais envoyés : chemins, nom de l'espace, pièces jointes, `.note/`.
+- **Réglages** (`settings.json`) : `aiEnabled` (défaut oui), `aiPanelModel`
+  (Sonnet), `aiInlineModel` (Haiku : pilule, slash, extras), `aiConsent`
+  (avertissement de première utilisation), `aiDefaultScope` (`note`).
+- **Journal** : `ai-log.jsonl` dans `%LOCALAPPDATA%\com.noteapp.desktop`
+  (1 Mo puis `ai-log.1.jsonl`) : identifiants, action, portée, modèle,
+  tailles, durée, coût indicatif, issue ; jamais de texte.
+- **Annulation** : `ai_cancel` (Stop, Échap, fermeture du panneau…) ; une
+  bascule d'espace annule tout (`workspaceChanged`), la fermeture de l'app aussi
+  (`cancelled`). Le Job Object garantit qu'aucun `claude.exe` ne survit.
+- **Front** : panneau global à droite (Ctrl+J, bouton orbe de la barre
+  d'onglets) ; pilule (Réécrire, Raccourcir, Développer, Traduire, Expliquer :
+  remplacement en flux, Garder / Abandonner, document inchangé avant Garder) ;
+  menu « / » (mode riche) et « Écrire avec l'IA » en fin de note ; « Faire un
+  graphique » (tableau, Mermaid ou SVG enregistré par `ai_save_chart_svg`) ;
+  « Suggérer » des emojis dans le sélecteur d'icône. Rendu de la réponse sans
+  HTML (`lib/ai/render.ts`). Orbe WebGL (three, chunk dynamique, un seul
+  contexte partagé) avec secours CSS.
+- **Tests** : faux CLI `src/bin/fake-claude.rs` (`required-features =
+  ["test-hooks"]`) et scénarios rejoués sans processus. Sous `test-hooks`
+  seulement (interdit en release par `compile_error!`) :
+  `NOTEAPP_FAKE_AI=<dossier ou fichier>` (`<action>.jsonl`, `default.jsonl`,
+  fichier `cliMissing`) et `NOTEAPP_CLAUDE_PATH=<exe>` (variables
+  `FAKE_CLAUDE_*` transmises). Aucun vrai appel IA en test.
+- **Limites connues** : voir la section 11 des décisions (dépendance à Claude
+  Code et à sa version, démarrage ~5 s par demande, injection de prompt par
+  une note, marque « écrit par l'IA » perdue à la réouverture, Windows seulement…).
 
 ## Contrat TypeScript
 
@@ -996,6 +1079,7 @@ await events.pageChanged.listen((e) => {
 | Favoris / recherche | `list_favorites(W)`, `toggle_favorite(W, id)`, `search(W, query, limit)` |
 | Navigation | `outgoing_links(W, id)`, `backlinks(W, id)`, `resolve_link(W, fromId, raw)`, `mark_opened(W, id)`, `recent(W, limit)`, `breadcrumb(W, id)` |
 | Commentaires | `list_comments(W, pageId)`, `add_comment_thread(W, pageId, anchor, body, author)`, `reply_comment(W, pageId, threadId, body, author)`, `edit_comment(W, pageId, threadId, messageId, body)`, `set_thread_resolved(W, pageId, threadId, resolved)`, `delete_comment(W, pageId, threadId, messageId)`, `delete_thread(W, pageId, threadId)` |
+| Assistant IA | `ai_status` (CLI trouvé, version, `loggedIn` appris à la dernière demande, modèles ; n'appelle jamais l'IA), `ai_start(W, request)` (`request.requestId` choisi par le front, qui écoute `ai-stream` **avant** l'appel ; renvoie `started` ou `refused` : `cliMissing`, `busy`, `tooLarge`, `processFailed`, `disabled`, `consentRequired`, sans aucun événement ; page inconnue ou pièce jointe : `notFound`), `ai_cancel(requestId)` (sans verrou du workspace ; `true` si la demande était en cours), `ai_save_chart_svg(W, pageId, svg)` (SVG assaini écrit à côté de la note ; renvoie `markdownLink` et un jeton `undoPaste` ; SVG refusé : `invalidInput`) |
 | Réglages / session | `get_settings`, `set_settings(settings)`, `get_session(workspaceId)` (doit être l'actif), `set_session(workspaceId, session)` (tout workspace enregistré : sauver la session de l'ancien pendant une bascule est permis) |
 
 Toutes les commandes sont `async` ; le travail disque tourne dans
@@ -1024,6 +1108,7 @@ sans préfixe `\\?\`). Ré-ajouter un dossier déjà enregistré renvoie son ent
 | `pages-rewritten` | `{ workspaceId, ids }` | liens réécrits par un renommage/déplacement : recharger ces pages |
 | `store-warning` | `{ workspaceId, messages: string[] }` | avertissements non bloquants (store, index de recherche, workspace actif non mémorisé) |
 | `import-progress` | `{ workspaceId, dropId, file, done, total }` (octets ; `done`/`total` en `f64`) | progression d'un fichier importé (`import_files` / `attach_files`) : ~10 par seconde, plus une fin de fichier (`done == total`). Le front filtre par `workspaceId` et `dropId`. |
+| `ai-stream` | `{ workspaceId, requestId, event }`, `event.type` : `status` (`phase` : `reading` \| `thinking` \| `writing`), `sources` (`[{ n, pageId, title }]`, portée « Tout l'espace »), `delta` (`text`), `quota` (`{ window, utilization, resetsAt, blocked }`), `done`, `error` (`{ code, message }`) | suite d'une demande `ai_start` partie (`started`) : `status` (et `sources`), des `delta` regroupés, `quota` à tout moment, puis **toujours un seul** événement final `done` ou `error` (`cancelled` compris). Le front filtre par `workspaceId` et `requestId`. Codes d'erreur : `cliMissing`, `cliVersion`, `notLoggedIn`, `rateLimited`, `timeout`, `cancelled`, `processFailed`, `tooLarge`, `toolRefused`, `workspaceChanged`, `busy`, `disabled`, `apiKeyBilling`, `consentRequired` (message français à afficher tel quel). |
 
 Aucun événement n'est émis pour un workspace fermé, mais un événement déjà en
 route peut arriver juste après une bascule : **le front filtre par
@@ -1108,7 +1193,14 @@ n'est émis qu'une fois ; l'échec de recherche aussi (remis à zéro à chaque 
 
 - Configuration machine (`%APPDATA%\com.noteapp.desktop\`) : `workspaces.json`
   (`{ workspaces: [{id, name, icon, root}], activeId }`), `settings.json`
-  (`theme`, `spellcheckEnabled`, `spellcheckLanguage`, `sidebarCollapsed`),
-  `sessions/<workspaceId>.json`.
+  (`theme`, `spellcheckEnabled`, `spellcheckLanguage`, `sidebarCollapsed`, et,
+  facultatifs, `aiEnabled`, `aiPanelModel`, `aiInlineModel`, `aiConsent`,
+  `aiDefaultScope`), `sessions/<workspaceId>.json`.
+- Données locales (`%LOCALAPPDATA%\com.noteapp.desktop\`) : `run-log.jsonl`
+  (exécutions de code) et `ai-log.jsonl` (demandes à l'assistant, sans texte),
+  1 Mo chacun puis une archive `.1.jsonl`.
+- Temporaires : `%TEMP%\NoteApp-run\<uuid>\` (exécution de code, purgés après
+  24 h) et `%TEMP%\NoteApp-ai\<uuid>\` (dossier de travail vide de `claude.exe`,
+  supprimé à la fin de la demande, sinon purgé après 24 h).
 - Dans chaque workspace : `.note/search-index/` (tantivy ; ignoré par le scanner
   et le watcher, reconstruit à chaque ouverture).
