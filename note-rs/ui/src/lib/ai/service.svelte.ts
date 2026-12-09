@@ -1,0 +1,703 @@
+// Service front de l'assistant IA (lot 7).
+//
+// - État réactif (runes) partagé par le panneau (🩵), la pilule et le slash (🟨) :
+//   ouverture du panneau, statut du CLI, conversation de l'espace courant,
+//   phase de la demande du panneau, alerte de quota, consentement.
+// - Une demande = un `requestId` choisi ICI avant `ai_start` (contrat) : le flux
+//   `ai-stream` est écouté une fois pour toutes (`init`) et filtré par
+//   `workspaceId` (espace courant) + `requestId` (demande connue et en vol).
+// - Les `delta` sont regroupés et appliqués une fois par image
+//   (`requestAnimationFrame`) ; `done` / `error` vident d'abord le tampon.
+// - Annulation : locale et immédiate (les événements suivants de la demande sont
+//   ignorés), puis `ai_cancel` en arrière-plan.
+// - Conversations : en mémoire, par espace, pendant la session (Q7) ; rien sur disque.
+// - Insertion « au curseur du dernier éditeur actif » (Q5, plan §3.4) : les
+//   éditeurs s'enregistrent par `registerEditor(groupId, pageId, api)`, le
+//   panneau appelle `insertAtCursor(text)`.
+import { ApiError, call, commands, errorText, events } from "../api";
+import type {
+  AiAction,
+  AiError,
+  AiErrorCode,
+  AiPhase,
+  AiQuota,
+  AiRequest,
+  AiScope,
+  AiSource,
+  AiStatus,
+  AiStream,
+  AiTurn,
+} from "../api";
+import { rememberLanguage } from "./actions";
+
+// ------------------------------------------------------------------ types
+
+/** État visuel (orbe) : dérivé des événements. */
+export type AiUiPhase = "idle" | "listen" | "search" | "write" | "done" | "error";
+
+/** Codes d'erreur vus par l'interface : ceux du contrat + refus locaux. */
+export type AiFrontErrorCode = AiErrorCode | "consentRequired" | "noWorkspace" | "noEditor" | "failed";
+
+export interface AiFrontError {
+  code: AiFrontErrorCode;
+  /** En français, à afficher tel quel. */
+  message: string;
+}
+
+/** État du CLI Claude Code pour l'interface. */
+export type AiCliState = "unknown" | "ok" | "missing" | "notLoggedIn" | "disabled";
+
+export interface AiChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  action: AiAction;
+  scope: AiScope;
+  /** Notes lues (portée « Tout l'espace ») : cibles des `[n]`. */
+  sources: AiSource[];
+  state: "streaming" | "done" | "error" | "cancelled";
+  error: AiFrontError | null;
+  requestId: string | null;
+  /** Page de l'éditeur au moment de la demande. */
+  pageId: string | null;
+}
+
+/** Rappels d'une demande lancée par `run` (pilule, slash, extras). */
+export interface AiRunHandlers {
+  onPhase?(phase: AiUiPhase): void;
+  onSources?(sources: AiSource[]): void;
+  /** `chunk` : texte ajouté depuis le dernier appel ; `full` : réponse jusqu'ici. */
+  onDelta?(chunk: string, full: string): void;
+  onDone?(full: string): void;
+  /** Fin en erreur (annulation comprise : `code === "cancelled"`) ; `partial` : texte déjà reçu. */
+  onError?(error: AiFrontError, partial: string): void;
+}
+
+/** Demande sans identifiant (choisi par le service). */
+export type AiRunRequest = Omit<AiRequest, "requestId" | "history" | "scope"> & {
+  scope?: AiScope;
+  history?: AiTurn[];
+};
+
+export interface AiRun {
+  requestId: string;
+  cancel(): void;
+}
+
+/** Éditeur enregistré (PagePane) : contexte de la note et insertion au curseur. */
+export interface AiEditorApi {
+  /** Texte courant de l'éditeur (modifications non enregistrées comprises). */
+  getText(): string;
+  /** Position du curseur en unités UTF-16 (indice JS) ; facultative. */
+  getCursor?(): number | null;
+  /** Insère au curseur en UNE étape d'annulation ; `false` si impossible (lecture seule…). */
+  insertAtCursor(text: string): boolean;
+  isReadOnly?(): boolean;
+}
+
+export interface AiEditorEntry {
+  groupId: string;
+  pageId: string;
+  api: AiEditorApi;
+}
+
+/** Stockage du consentement de 1re utilisation (remplaçable : réglages au lot 11). */
+export interface ConsentStore {
+  get(): boolean;
+  set(v: boolean): void;
+}
+
+// --------------------------------------------------------------- constantes
+
+/** Bornes de l'historique renvoyé (plan §1.5 ; Rust borne aussi). */
+export const HISTORY_MAX_TURNS = 6;
+export const HISTORY_MAX_CHARS = 16_000;
+/** Seuil d'alerte de quota (plan §8). */
+export const QUOTA_ALERT = 0.9;
+
+const CONSENT_KEY = "note.ai.consent";
+
+const LOCAL_MESSAGES: Record<"consentRequired" | "noWorkspace" | "noEditor", string> = {
+  consentRequired: "Acceptez l'envoi des données à Anthropic pour utiliser l'assistant.",
+  noWorkspace: "Aucun espace de travail ouvert.",
+  noEditor: "Ouvrez une note pour interroger l'assistant.",
+};
+
+const CANCELLED: AiFrontError = { code: "cancelled", message: "Demande annulée." };
+
+const PHASES: Record<AiPhase, AiUiPhase> = { reading: "search", thinking: "listen", writing: "write" };
+
+export const localStorageConsent: ConsentStore = {
+  get() {
+    try {
+      return globalThis.localStorage?.getItem(CONSENT_KEY) === "1";
+    } catch {
+      return false;
+    }
+  },
+  set(v) {
+    try {
+      if (v) globalThis.localStorage?.setItem(CONSENT_KEY, "1");
+      else globalThis.localStorage?.removeItem(CONSENT_KEY);
+    } catch {
+      /* stockage indisponible : consentement pour la session seulement */
+    }
+  },
+};
+
+function uuid(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") return c.randomUUID();
+  const b = new Uint8Array(16);
+  if (c && typeof c.getRandomValues === "function") c.getRandomValues(b);
+  else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** Ordonnanceur des vidages de deltas (remplaçable en test). */
+export type FrameScheduler = (fn: () => void) => void;
+
+const defaultScheduler: FrameScheduler = (fn) => {
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => fn());
+  else setTimeout(fn, 16);
+};
+
+interface Inflight {
+  id: string;
+  W: string;
+  action: AiAction;
+  /** Texte appliqué (visible). */
+  text: string;
+  /** Deltas reçus pas encore appliqués. */
+  pending: string;
+  handlers: AiRunHandlers;
+  /** Message assistant du panneau (sinon : demande « en ligne »). */
+  message: AiChatMessage | null;
+  /** Dernière phase signalée (rappel seulement à chaque changement). */
+  phase: AiUiPhase | null;
+}
+
+// ----------------------------------------------------------------- service
+
+export class AiService {
+  /** Panneau ouvert. */
+  open = $state(false);
+  /** Dernier `ai_status` lu (null : pas encore lu). */
+  status = $state<AiStatus | null>(null);
+  /** État du CLI pour l'interface (message « introuvable », « non connecté »…). */
+  cli = $state<AiCliState>("unknown");
+  /** Message à afficher pour `cli` (null si `ok` / `unknown`). */
+  cliMessage = $state<string | null>(null);
+  /** Phase de la demande du panneau (orbe du panneau). */
+  phase = $state<AiUiPhase>("idle");
+  /** Portée du segment « Peut lire ». */
+  scope = $state<AiScope>("note");
+  /** Dernière alerte de quota (≥ 90 % ou limite atteinte), effaçable. */
+  quota = $state<AiQuota | null>(null);
+  /** Une demande de consentement attend la réponse de l'utilisateur (dialogue à afficher). */
+  consentPending = $state(false);
+  /** Consentement de 1re utilisation donné. */
+  consented = $state(false);
+  /** Conversations par espace (mémoire de session). */
+  conversations = $state<Record<string, AiChatMessage[]>>({});
+  /** Id de la demande en cours du panneau. */
+  panelRequestId = $state<string | null>(null);
+
+  #W: string | null = null;
+  #inflight = new Map<string, Inflight>();
+  #editors = new Map<string, AiEditorEntry>();
+  /** Ordre d'activité des éditeurs (dernier = le plus récent). */
+  #editorOrder: string[] = [];
+  #flushQueued = false;
+  #schedule: FrameScheduler;
+  #consent: ConsentStore;
+  #consentWaiters: ((ok: boolean) => void)[] = [];
+  #unlisten: (() => void) | null = null;
+  #listening: Promise<void> | null = null;
+
+  constructor(opts: { schedule?: FrameScheduler; consent?: ConsentStore } = {}) {
+    this.#schedule = opts.schedule ?? defaultScheduler;
+    this.#consent = opts.consent ?? localStorageConsent;
+    this.consented = this.#consent.get();
+  }
+
+  // ------------------------------------------------------------ cycle de vie
+
+  /** Écoute `ai-stream` (une seule fois). À appeler au démarrage de l'app. */
+  init(): Promise<void> {
+    this.#listening ??= events.aiStream
+      .listen(({ payload }) => this.onStream(payload))
+      .then((un) => {
+        this.#unlisten = un;
+      });
+    return this.#listening;
+  }
+
+  /** Arrête l'écoute et annule tout (tests, fermeture). */
+  dispose(): void {
+    this.cancelAll();
+    this.#unlisten?.();
+    this.#unlisten = null;
+    this.#listening = null;
+  }
+
+  /** Espace courant. Changer d'espace annule toutes les demandes en vol. */
+  get workspaceId(): string | null {
+    return this.#W;
+  }
+
+  setWorkspace(W: string | null): void {
+    if (W === this.#W) return;
+    this.cancelAll();
+    this.#W = W;
+    this.phase = "idle";
+    this.quota = null;
+  }
+
+  /** Relit l'état du CLI (aucun appel à l'IA). */
+  async refreshStatus(): Promise<AiStatus | null> {
+    try {
+      const s = await call(commands.aiStatus());
+      this.status = s;
+      const p = s.problem;
+      if (p?.code === "cliMissing") this.setCli("missing", p.message);
+      else if (p?.code === "disabled") this.setCli("disabled", p.message);
+      else if (this.cli !== "notLoggedIn") this.setCli(s.available ? "ok" : "unknown", s.available ? null : (p?.message ?? null));
+      return s;
+    } catch {
+      return null;
+    }
+  }
+
+  private setCli(state: AiCliState, message: string | null) {
+    this.cli = state;
+    this.cliMessage = message;
+  }
+
+  // ------------------------------------------------------------- panneau
+
+  openPanel(): void {
+    this.open = true;
+    void this.refreshStatus();
+  }
+
+  /** Ferme le panneau : la demande du panneau en cours est annulée. */
+  closePanel(): void {
+    this.open = false;
+    this.stop();
+  }
+
+  togglePanel(): void {
+    if (this.open) this.closePanel();
+    else this.openPanel();
+  }
+
+  /** Messages de la conversation de l'espace courant. */
+  get messages(): AiChatMessage[] {
+    return (this.#W && this.conversations[this.#W]) || [];
+  }
+
+  /** Une demande du panneau est en cours. */
+  get busy(): boolean {
+    return this.panelRequestId !== null;
+  }
+
+  /** Message d'alerte de quota, ou null. */
+  get quotaMessage(): string | null {
+    return quotaText(this.quota);
+  }
+
+  dismissQuota(): void {
+    this.quota = null;
+  }
+
+  /** Efface la conversation de l'espace courant (la demande en cours est annulée). */
+  newConversation(): void {
+    this.stop();
+    if (this.#W) this.conversations[this.#W] = [];
+    this.phase = "idle";
+  }
+
+  /** Stop / Échap : annule la demande du panneau. */
+  stop(): void {
+    if (this.panelRequestId) this.cancel(this.panelRequestId);
+  }
+
+  /**
+   * Question du panneau, sur la note de l'éditeur actif (et l'espace si
+   * `scope === "workspace"`). Renvoie l'erreur locale éventuelle (rien n'est parti).
+   */
+  ask(question: string, opts: { scope?: AiScope } = {}): AiFrontError | null {
+    const q = question.trim();
+    if (!q) return null;
+    const ed = this.activeEditor();
+    const scope = opts.scope ?? this.scope;
+    const history = this.history();
+    return this.panelRequest(
+      { role: "user", text: q, action: "chat", scope },
+      ed && {
+        action: "chat",
+        pageId: ed.pageId,
+        scope,
+        noteText: ed.api.getText(),
+        cursor: ed.api.getCursor?.() ?? null,
+        question: q,
+        history,
+      },
+    );
+  }
+
+  /** Pilule « Expliquer » : la réponse arrive dans le panneau (ouvert au besoin). */
+  explain(ctx: { pageId: string; noteText: string; selection: string; before?: string | null; after?: string | null; cursor?: number | null }): AiFrontError | null {
+    this.openPanel();
+    const shown = ctx.selection.length > 160 ? `${ctx.selection.slice(0, 160).trimEnd()}…` : ctx.selection;
+    return this.panelRequest(
+      { role: "user", text: `Expliquer : « ${shown} »`, action: "explain", scope: "note" },
+      {
+        action: "explain",
+        pageId: ctx.pageId,
+        scope: "note",
+        noteText: ctx.noteText,
+        cursor: ctx.cursor ?? null,
+        selection: ctx.selection,
+        before: ctx.before ?? null,
+        after: ctx.after ?? null,
+        history: [],
+      },
+    );
+  }
+
+  private panelRequest(user: Pick<AiChatMessage, "role" | "text" | "action" | "scope">, req: AiRunRequest | null): AiFrontError | null {
+    const W = this.#W;
+    if (!W) return this.localError("noWorkspace");
+    if (!req) return this.localError("noEditor");
+    if (!this.consented) {
+      this.requestConsent();
+      return this.localError("consentRequired");
+    }
+    this.stop();
+    // Relire depuis l'état : `??=` rendrait le tableau brut, pas le proxy réactif.
+    if (!this.conversations[W]) this.conversations[W] = [];
+    const list = this.conversations[W];
+    list.push(this.newMessage({ ...user, pageId: req.pageId, state: "done" }));
+    list.push(this.newMessage({ role: "assistant", text: "", action: user.action, scope: user.scope, pageId: req.pageId, state: "streaming" }));
+    // Lire l'élément depuis le tableau : c'est le proxy réactif.
+    const message = list[list.length - 1];
+    const run = this.launch(W, req, {}, message);
+    message.requestId = run.requestId;
+    this.panelRequestId = run.requestId;
+    return null;
+  }
+
+  private newMessage(m: Pick<AiChatMessage, "role" | "text" | "action" | "scope" | "pageId" | "state">): AiChatMessage {
+    return { id: uuid(), sources: [], error: null, requestId: null, ...m };
+  }
+
+  /** Tours précédents (terminés sans erreur), bornés en nombre et en taille. */
+  history(): AiTurn[] {
+    // Paires question → réponse terminée (les réponses annulées ou en erreur,
+    // et les explications de la pilule, ne font pas partie de l'échange).
+    const msgs = this.messages;
+    const pairs: [string, string][] = [];
+    for (let i = 0; i + 1 < msgs.length; i++) {
+      const q = msgs[i];
+      const a = msgs[i + 1];
+      if (q.role === "user" && a.role === "assistant" && a.action === "chat" && a.state === "done" && a.text.trim()) {
+        pairs.push([q.text, a.text]);
+        i++;
+      }
+    }
+    const turns: AiTurn[] = [];
+    let chars = 0;
+    for (let k = pairs.length - 1; k >= 0 && turns.length < HISTORY_MAX_TURNS * 2; k--) {
+      const [q, a] = pairs[k];
+      if (chars + q.length + a.length > HISTORY_MAX_CHARS) break;
+      chars += q.length + a.length;
+      turns.unshift({ role: "user", text: q }, { role: "assistant", text: a });
+    }
+    return turns;
+  }
+
+  private localError(code: "consentRequired" | "noWorkspace" | "noEditor"): AiFrontError {
+    return { code, message: LOCAL_MESSAGES[code] };
+  }
+
+  // ------------------------------------------------- demandes « en ligne »
+
+  /**
+   * Lance une demande de la pilule, du slash ou des extras. Les résultats
+   * arrivent par `handlers` (refus compris, via `onError`). Le consentement
+   * doit avoir été donné (`ensureConsent`) : sinon refus `consentRequired`.
+   */
+  run(req: AiRunRequest, handlers: AiRunHandlers = {}): AiRun {
+    const W = this.#W;
+    const refuse = (e: AiFrontError): AiRun => {
+      queueMicrotask(() => handlers.onError?.(e, ""));
+      return { requestId: "", cancel: () => {} };
+    };
+    if (!W) return refuse(this.localError("noWorkspace"));
+    if (!this.consented) {
+      this.requestConsent();
+      return refuse(this.localError("consentRequired"));
+    }
+    return this.launch(W, req, handlers, null);
+  }
+
+  private launch(W: string, req: AiRunRequest, handlers: AiRunHandlers, message: AiChatMessage | null): AiRun {
+    const id = uuid();
+    const request: AiRequest = {
+      ...req,
+      requestId: id,
+      scope: req.scope ?? "note",
+      history: req.history ?? [],
+      cursor: req.cursor ?? null,
+      selection: req.selection ?? null,
+      before: req.before ?? null,
+      after: req.after ?? null,
+      question: req.question ?? null,
+      instruction: req.instruction ?? null,
+      targetLang: req.targetLang ?? null,
+    };
+    if (request.action === "translate" && request.targetLang) rememberLanguage(request.targetLang);
+    const f: Inflight = { id, W, action: request.action, text: "", pending: "", handlers, message, phase: null };
+    this.#inflight.set(id, f);
+    this.setPhase(f, "listen");
+    void this.start(f, W, request);
+    return { requestId: id, cancel: () => this.cancel(id) };
+  }
+
+  private async start(f: Inflight, W: string, request: AiRequest): Promise<void> {
+    try {
+      await this.init();
+      const r = await call(commands.aiStart(W, request));
+      if (r.status === "refused") this.finish(f, r.error);
+      // Annulée pendant l'appel : le premier `ai_cancel` a pu passer avant que
+      // Rust n'enregistre la demande ; on le renvoie maintenant qu'elle existe.
+      else if (!this.#inflight.has(f.id)) void commands.aiCancel(f.id).catch(() => {});
+    } catch (e) {
+      this.finish(f, startError(e));
+    }
+  }
+
+  /** Annule une demande : effet local immédiat, `ai_cancel` en arrière-plan. */
+  cancel(requestId: string): void {
+    const f = this.#inflight.get(requestId);
+    if (!f) return;
+    this.finish(f, CANCELLED);
+    void commands.aiCancel(requestId).catch(() => {});
+  }
+
+  /** Annule toutes les demandes en vol (bascule d'espace, fermeture). */
+  cancelAll(): void {
+    for (const id of [...this.#inflight.keys()]) this.cancel(id);
+  }
+
+  /** Nombre de demandes en vol (tests, diagnostic). */
+  get inflightCount(): number {
+    return this.#inflight.size;
+  }
+
+  // ---------------------------------------------------------- flux ai-stream
+
+  /** Événement `ai-stream` : filtré par espace courant et demande en vol. */
+  onStream(p: AiStream): void {
+    if (p.workspaceId !== this.#W) return;
+    const f = this.#inflight.get(p.requestId);
+    if (!f || f.W !== p.workspaceId) return;
+    const ev = p.event;
+    switch (ev.type) {
+      case "status":
+        this.setPhase(f, PHASES[ev.phase] ?? "listen");
+        break;
+      case "sources":
+        if (f.message) f.message.sources = ev.sources;
+        f.handlers.onSources?.(ev.sources);
+        break;
+      case "delta":
+        if (!ev.text) break;
+        f.pending += ev.text;
+        this.setPhase(f, "write");
+        this.queueFlush();
+        break;
+      case "quota":
+        this.quota = ev.quota;
+        break;
+      case "done":
+        this.finish(f, null);
+        break;
+      case "error":
+        this.finish(f, ev.error);
+        break;
+    }
+  }
+
+  private queueFlush() {
+    if (this.#flushQueued) return;
+    this.#flushQueued = true;
+    this.#schedule(() => this.flush());
+  }
+
+  /** Applique les deltas en attente (une fois par image ; appelable en test). */
+  flush(): void {
+    this.#flushQueued = false;
+    for (const f of this.#inflight.values()) this.apply(f);
+  }
+
+  private apply(f: Inflight) {
+    if (!f.pending) return;
+    const chunk = f.pending;
+    f.pending = "";
+    f.text += chunk;
+    if (f.message) f.message.text = f.text;
+    f.handlers.onDelta?.(chunk, f.text);
+  }
+
+  private setPhase(f: Inflight, phase: AiUiPhase) {
+    if (f.phase === phase) return;
+    f.phase = phase;
+    if (f.message && (this.panelRequestId === null || this.panelRequestId === f.id)) this.phase = phase;
+    f.handlers.onPhase?.(phase);
+  }
+
+  /** Fin d'une demande : `error === null` ⇒ succès. */
+  private finish(f: Inflight, error: AiError | AiFrontError | null) {
+    if (!this.#inflight.has(f.id)) return;
+    this.apply(f);
+    this.#inflight.delete(f.id);
+    const cancelled = error?.code === "cancelled";
+    if (error && !cancelled) this.noteCliError(error);
+    if (!error && this.cli === "notLoggedIn") this.setCli("ok", null);
+    if (error?.code === "rateLimited" && !this.quota) {
+      this.quota = { window: "other", utilization: 1, resetsAt: null, blocked: true };
+    }
+    if (f.message) {
+      f.message.state = error ? (cancelled ? "cancelled" : "error") : "done";
+      f.message.error = error && !cancelled ? { code: error.code, message: error.message } : null;
+      if (this.panelRequestId === f.id) {
+        this.panelRequestId = null;
+        this.phase = error ? (cancelled ? "idle" : "error") : "done";
+      }
+    }
+    if (!f.message) this.setPhase(f, error ? (cancelled ? "idle" : "error") : "done");
+    if (error) f.handlers.onError?.({ code: error.code, message: error.message }, f.text);
+    else f.handlers.onDone?.(f.text);
+  }
+
+  private noteCliError(e: AiError | AiFrontError) {
+    if (e.code === "cliMissing") this.setCli("missing", e.message);
+    else if (e.code === "notLoggedIn") this.setCli("notLoggedIn", e.message);
+    else if (e.code === "disabled") this.setCli("disabled", e.message);
+  }
+
+  // ------------------------------------------------------- consentement (Q15)
+
+  /** Consentement donné ? Sinon ouvre la demande (`consentPending`) et attend la réponse. */
+  ensureConsent(): Promise<boolean> {
+    if (this.consented) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      this.#consentWaiters.push(resolve);
+      this.consentPending = true;
+    });
+  }
+
+  /** Affiche la demande de consentement sans attendre. */
+  requestConsent(): void {
+    if (!this.consented) this.consentPending = true;
+  }
+
+  acceptConsent(): void {
+    this.#consent.set(true);
+    this.consented = true;
+    this.settleConsent(true);
+  }
+
+  declineConsent(): void {
+    this.settleConsent(false);
+  }
+
+  /** Retire le consentement (réglages). */
+  revokeConsent(): void {
+    this.#consent.set(false);
+    this.consented = false;
+  }
+
+  private settleConsent(ok: boolean) {
+    this.consentPending = false;
+    const w = this.#consentWaiters;
+    this.#consentWaiters = [];
+    for (const r of w) r(ok);
+  }
+
+  // ----------------------------------------------- éditeurs (insertion, §3.4)
+
+  /**
+   * Enregistre l'éditeur d'un groupe (PagePane). Un nouvel enregistrement du
+   * même groupe remplace le précédent (changement de page). Renvoie la
+   * fonction de désinscription (sans effet si un autre éditeur a pris la place).
+   */
+  registerEditor(groupId: string, pageId: string, api: AiEditorApi): () => void {
+    const entry: AiEditorEntry = { groupId, pageId, api };
+    this.#editors.set(groupId, entry);
+    this.touchEditor(groupId);
+    return () => {
+      if (this.#editors.get(groupId) !== entry) return;
+      this.#editors.delete(groupId);
+      this.#editorOrder = this.#editorOrder.filter((g) => g !== groupId);
+    };
+  }
+
+  /** L'éditeur du groupe devient le « dernier actif » (focus, clic). */
+  touchEditor(groupId: string): void {
+    if (!this.#editors.has(groupId)) return;
+    this.#editorOrder = [...this.#editorOrder.filter((g) => g !== groupId), groupId];
+  }
+
+  /** Dernier éditeur actif, ou null. */
+  activeEditor(): AiEditorEntry | null {
+    const g = this.#editorOrder[this.#editorOrder.length - 1];
+    return (g && this.#editors.get(g)) || null;
+  }
+
+  /**
+   * « Insérer dans la note » : au curseur du dernier éditeur actif, en une
+   * étape d'annulation (assurée par l'éditeur). `false` : aucun éditeur, ou
+   * éditeur en lecture seule / insertion refusée.
+   */
+  insertAtCursor(text: string): boolean {
+    const ed = this.activeEditor();
+    if (!ed || !text) return false;
+    if (ed.api.isReadOnly?.()) return false;
+    return ed.api.insertAtCursor(text);
+  }
+}
+
+// -------------------------------------------------------------- utilitaires
+
+/** Erreur de commande de `ai_start` ⇒ erreur d'assistant. */
+function startError(e: unknown): AiFrontError {
+  if (e instanceof ApiError && e.kind === "workspaceChanged") return { code: "workspaceChanged", message: "L'espace de travail a changé : demande arrêtée." };
+  return { code: "failed", message: errorText(e) };
+}
+
+const WINDOW_LABEL: Record<AiQuota["window"], string> = {
+  fiveHour: "sur 5 heures",
+  sevenDay: "sur 7 jours",
+  other: "",
+};
+
+/** Texte de l'alerte de quota (null sous le seuil). */
+export function quotaText(q: AiQuota | null): string | null {
+  if (!q) return null;
+  const win = WINDOW_LABEL[q.window] ? ` ${WINDOW_LABEL[q.window]}` : "";
+  const when = q.resetsAt ? ` (remise à zéro à ${new Date(q.resetsAt * 1000).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })})` : "";
+  if (q.blocked) return `Limite d'utilisation de votre abonnement Claude atteinte${win}${when}.`;
+  const u = q.utilization;
+  if (u === null || u < QUOTA_ALERT) return null;
+  return `Vous avez utilisé ${Math.round(u * 100)} % de votre limite d'utilisation${win}${when}.`;
+}
+
+/** Instance partagée. */
+export const ai = new AiService();
