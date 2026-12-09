@@ -761,6 +761,33 @@
     saveThenFly(save, { text: e, kind: "emoji", from, target: () => iconBtn, anchor: "c", fs0: 19, hideTarget: true, done: (saved) => saved && changed && kickBounce() });
   }
 
+  // Sélecteur d'icône de la page : racine Svelte à part dans `document.body`, flottant
+  // (`position: fixed`) et ancré à l'icône, comme celui de l'arbre (TreeItem) :
+  // au-dessus de la barre d'outils de mise en forme et des autres calques de la
+  // colonne, jamais rogné par la colonne, toujours dans la fenêtre (`placeFloating`).
+  // Démonté avec le panneau ; refermé si la page défile (l'icône file).
+  $effect(() => {
+    if (!picker) return;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const cmp = untrack(() =>
+      mount(EmojiPicker, {
+        target: host,
+        props: {
+          anchor: () => iconBtn,
+          onPick: setIcon,
+          onRemove: () => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON),
+          onClose: () => (picker = false),
+          suggest: aiOn ? suggestEmojis : undefined,
+        },
+      }),
+    );
+    return () => {
+      void unmount(cmp);
+      host.remove();
+    };
+  });
+
   // Maquette : le texte d'un lien suivi vole jusqu'au titre du panneau qu'il ouvre
   // (taille et couleur du titre, 380 ms), titre masqué pendant le vol. Seulement si
   // un nouveau panneau s'est ouvert à droite de cette colonne, dans le même onglet.
@@ -1077,13 +1104,10 @@
     {:else}
       {#if variant === "main"}
         <div class="iconrow {enterCls}">
-          <button type="button" class="u bigicon" bind:this={iconBtn} class:empty={isDefaultIcon(icon)} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" title="Changer l'icône">
+          <button type="button" class="u bigicon" bind:this={iconBtn} class:empty={isDefaultIcon(icon)} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" aria-haspopup="dialog" aria-expanded={picker} title="Changer l'icône">
             {#key bounce}{#if isDefaultIcon(icon)}<span class:bounce={bounce > 0}>＋</span>{:else}<span class="ico" class:bounce={bounce > 0}>{icon}</span>{/if}{/key}
           </button>
           {@render titleH1()}
-          {#if picker}
-            <EmojiPicker style="top: calc(100% + 6px); left: 40px" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} suggest={aiOn ? suggestEmojis : undefined} />
-          {/if}
         </div>
       {/if}
       <article class={enterCls} bind:this={article}>
@@ -1092,12 +1116,9 @@
         </div>
         {#if variant === "stacked"}
           <div class="relative">
-            <button type="button" class="u midicon" bind:this={iconBtn} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note">
+            <button type="button" class="u midicon" bind:this={iconBtn} onclick={() => (picker = !picker)} aria-label="Changer l'icône de la note" aria-haspopup="dialog" aria-expanded={picker}>
               {#key bounce}{#if isDefaultIcon(icon)}<span class="plus" class:bounce={bounce > 0}>＋</span>{:else}<span class="ico" class:bounce={bounce > 0}>{icon}</span>{/if}{/key}
             </button>
-            {#if picker}
-              <EmojiPicker style="top: 48px; left: 0" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} suggest={aiOn ? suggestEmojis : undefined} />
-            {/if}
           </div>
           {@render titleH1()}
         {/if}

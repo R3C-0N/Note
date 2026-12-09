@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const src = (name: string) => readFileSync(fileURLToPath(new URL(`../../components/${name}`, import.meta.url)), "utf8");
-const markup = (s: string) => s.slice(s.indexOf("</script>"), s.indexOf("<style>"));
+const markup = (s: string) => s.slice(s.lastIndexOf("</script>"), s.indexOf("<style>")); // après le dernier script (module compris)
 
 describe("balisage de l'infobulle", () => {
   const sidebar = markup(src("Sidebar.svelte"));
@@ -44,6 +44,12 @@ describe("balisage de l'infobulle", () => {
     expect(tree).not.toMatch(/<EmojiPicker/);
     expect(full).toMatch(/mount\(EmojiPicker, \{\s*target: host,/);
     expect(full).toMatch(/anchor: \(\) => emoBtn,/);
+  });
+
+  it("PagePane : sélecteur d'icône monté dans body, ancré à l'icône (au-dessus de la barre d'outils)", () => {
+    const full = src("PagePane.svelte");
+    expect(markup(full)).not.toMatch(/<EmojiPicker/);
+    expect(full).toMatch(/mount\(EmojiPicker, \{\s*target: host,\s*props: \{\s*anchor: \(\) => iconBtn,/);
   });
 
   it("Sidebar : infobulle bloquée tant qu'un sélecteur flottant est ouvert", () => {
