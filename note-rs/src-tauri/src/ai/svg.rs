@@ -35,6 +35,19 @@ pub const MAX_DEPTH: usize = 64;
 /// Nombre maximal d'éléments lus (gardés ou non).
 pub const MAX_ELEMENTS: usize = 20_000;
 
+/// Borne de toute valeur numérique d'un attribut de géométrie ou d'une CSS
+/// (coordonnées, tailles, épaisseurs) : au-delà, attribut ou CSS retiré.
+pub const MAX_COORD: f64 = 100_000.0;
+/// Borne de `stdDeviation` (flou) : au-delà, attribut retiré.
+pub const MAX_STD_DEVIATION: f64 = 100.0;
+
+/// Attributs dont chaque nombre est borné par [`MAX_COORD`].
+const GEOMETRY: &[&str] = &[
+    "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "fx", "fy", "fr", "width", "height", "d", "points",
+    "pathLength", "transform", "viewBox", "dx", "dy", "stroke-width", "stroke-dasharray", "stroke-dashoffset",
+    "font-size", "letter-spacing", "word-spacing", "textLength", "startOffset", "markerWidth", "markerHeight", "refX", "refY",
+];
+
 /// Espace de noms SVG (seul accepté à la racine).
 pub const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
@@ -220,6 +233,9 @@ const FORBIDDEN_TOKENS: &[&str] = &[
     "src(",
 ];
 
+/// Jetons interdits en plus dans une CSS (flous coûteux au rendu).
+const FORBIDDEN_CSS_TOKENS: &[&str] = &["blur(", "drop-shadow("];
+
 /// SVG assaini, prêt à écrire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedSvg {
@@ -278,7 +294,47 @@ pub fn sanitize_svg(input: &str) -> Result<SanitizedSvg, SvgError> {
     if body.is_empty() {
         return Err(SvgError::Empty);
     }
-    Sanitizer::default().run(body)
+    let shared_use = ids_containing_use(body);
+    Sanitizer { shared_use, ..Sanitizer::default() }.run(body)
+}
+
+/// Pré-lecture : `id` des éléments qui sont, ou contiennent, un `<use>`.
+/// Un `<use>` qui vise l'un d'eux perd son `href` : sans `use` imbriqué
+/// dans une cible, le rendu reste proportionnel au document (pas
+/// d'explosion « milliard de rires » par `use` en cascade). Prudent : tout
+/// le document compte, même ce qui sera retiré ; une erreur d'analyse arrête
+/// la pré-lecture (la passe principale la signale).
+fn ids_containing_use(body: &str) -> std::collections::HashSet<String> {
+    let mut reader = Reader::from_str(body);
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut marked = std::collections::HashSet::new();
+    let id_of = |e: &BytesStart<'_>| {
+        e.attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == "id")
+            .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(|v| v.trim().to_string()))
+    };
+    loop {
+        let (e, empty) = match reader.read_event() {
+            Ok(Event::Start(e)) => (e, false),
+            Ok(Event::Empty(e)) => (e, true),
+            Ok(Event::End(_)) => {
+                stack.pop();
+                continue;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => continue,
+        };
+        let id = id_of(&e);
+        if e.name().as_ref() == "use" {
+            marked.extend(stack.iter().flatten().cloned());
+            marked.extend(id.clone());
+        }
+        if !empty {
+            stack.push(id);
+        }
+    }
+    marked
 }
 
 /// Élément ouvert dans le document lu.
@@ -299,6 +355,8 @@ struct Sanitizer {
     root_closed: bool,
     /// Contenu d'un `<style>` gardé, émis (ou retiré) à sa fermeture.
     style: Option<String>,
+    /// Cibles interdites à un `<use>` ([`ids_containing_use`]).
+    shared_use: std::collections::HashSet<String>,
 }
 
 fn malformed(e: impl std::fmt::Display) -> SvgError {
@@ -428,6 +486,8 @@ impl Sanitizer {
     /// Attributs gardés de `e` (nom émis, valeur décodée).
     fn attributes(&mut self, e: &BytesStart<'_>, element: &str, is_root: bool) -> Result<Vec<(&'static str, String)>, SvgError> {
         let mut kept = Vec::new();
+        // `href` gardé : (`true` s'il vient de `href`, valeur `#id`).
+        let mut href: Option<(bool, String)> = None;
         for attr in e.attributes() {
             let attr = attr.map_err(malformed)?;
             let key = attr.key.as_ref().to_string();
@@ -446,13 +506,22 @@ impl Sanitizer {
                 continue;
             }
             if key.starts_with("xmlns:") {
+                self.removed += 1;
                 continue;
             }
             if key == "href" || key == "xlink:href" {
-                if HREF_ELEMENTS.contains(&element) && is_local_ref(value.trim()) {
-                    kept.push(("href", value.trim().to_string()));
-                } else {
-                    self.removed += 1;
+                let target = value.trim();
+                let ok = HREF_ELEMENTS.contains(&element)
+                    && is_local_ref(target)
+                    && !(element == "use" && self.shared_use.contains(&target[1..]));
+                // Un seul `href` émis : priorité à `href` sur `xlink:href`.
+                match (ok, &href) {
+                    (true, None) => href = Some((key == "href", target.to_string())),
+                    (true, Some((false, _))) if key == "href" => {
+                        href = Some((true, target.to_string()));
+                        self.removed += 1;
+                    }
+                    _ => self.removed += 1,
                 }
                 continue;
             }
@@ -460,11 +529,23 @@ impl Sanitizer {
                 self.removed += 1;
                 continue;
             };
-            let clean = if name == "style" { sanitize_css(&value) } else { safe_value(&value).then(|| value.into_owned()) };
+            let clean = if name == "style" {
+                sanitize_css(&value)
+            } else {
+                let bounded = match name {
+                    "stdDeviation" => max_abs_number(&value) <= MAX_STD_DEVIATION,
+                    n if GEOMETRY.contains(&n) => max_abs_number(&value) <= MAX_COORD,
+                    _ => true,
+                };
+                (bounded && safe_value(&value)).then(|| value.into_owned())
+            };
             match clean {
                 Some(v) => kept.push((name, v)),
                 None => self.removed += 1,
             }
+        }
+        if let Some((_, v)) = href {
+            kept.push(("href", v));
         }
         Ok(kept)
     }
@@ -564,10 +645,47 @@ pub fn sanitize_css(css: &str) -> Option<String> {
     }
     out.push_str(rest);
     let s = squeeze(&out);
-    if s.contains('@') || FORBIDDEN_TOKENS.iter().any(|t| s.contains(t)) || !urls_are_local(&s) {
+    if s.contains('@')
+        || FORBIDDEN_TOKENS.iter().chain(FORBIDDEN_CSS_TOKENS).any(|t| s.contains(t))
+        || !urls_are_local(&s)
+        || max_abs_number(&without_hashes(&s)) > MAX_COORD
+    {
         return None;
     }
     Some(out)
+}
+
+/// Plus grande valeur absolue des nombres de `v` (`1e9`, `-3.5`, `12px`…) ;
+/// un nombre qui déborde (`1e400`) compte comme infini. 0 sans nombre.
+fn max_abs_number(v: &str) -> f64 {
+    v.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-')))
+        .filter(|t| t.bytes().any(|b| b.is_ascii_digit()))
+        .map(|t| match t.parse::<f64>() {
+            Ok(n) => n.abs(),
+            // Jetons collés (`10-5`, `1.5.5`, `e5`) : parties prises une à une.
+            Err(_) => t
+                .split(['+', '-'])
+                .filter_map(|p| p.trim_matches(['e', 'E', '.']).parse::<f64>().ok())
+                .fold(0.0, |m: f64, n| m.max(n.abs())),
+        })
+        .map(|n| if n.is_finite() { n } else { f64::INFINITY })
+        .fold(0.0, f64::max)
+}
+
+/// `v` sans les `#xxxx` (couleurs hexadécimales, ancres), avant la recherche
+/// des nombres d'une CSS.
+fn without_hashes(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut skipping = false;
+    for c in v.chars() {
+        if c == '#' {
+            skipping = true;
+        } else if !(skipping && (c.is_alphanumeric() || c == '_' || c == '-')) {
+            skipping = false;
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Échappe `s` pour un texte (`attr = false`) ou une valeur entre guillemets ;
@@ -579,7 +697,12 @@ fn escape_into(out: &mut String, s: &str, attr: bool) {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' if attr => out.push_str("&quot;"),
-            '\t' | '\n' | '\r' => out.push(c),
+            // Références numériques, relues telles quelles (une valeur
+            // d'attribut normalise les blancs, un texte les fins de ligne).
+            '\t' if attr => out.push_str("&#9;"),
+            '\n' if attr => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' => out.push(c),
             c if (c as u32) < 0x20 || c == '\u{fffe}' || c == '\u{ffff}' => {}
             c => out.push(c),
         }
@@ -590,8 +713,14 @@ fn escape_into(out: &mut String, s: &str, attr: bool) {
 mod tests {
     use super::*;
 
+    /// Assaini sans erreur, et **idempotent** : une seconde passe redonne
+    /// exactement le même SVG, sans rien retirer.
     fn ok(s: &str) -> SanitizedSvg {
-        sanitize_svg(s).unwrap_or_else(|e| panic!("{s} : {e}"))
+        let r = sanitize_svg(s).unwrap_or_else(|e| panic!("{s} : {e}"));
+        let again = sanitize_svg(&r.svg).unwrap_or_else(|e| panic!("seconde passe de {} : {e}", r.svg));
+        assert_eq!(again.svg, r.svg, "seconde passe différente pour {s}");
+        assert_eq!(again.removed, 0, "seconde passe : {}", r.svg);
+        r
     }
 
     fn svg(inner: &str) -> String {
@@ -709,7 +838,7 @@ mod tests {
             r##"<defs><linearGradient id="g1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient><path id="p" d="M0 0 L10 10"/></defs><rect fill="url(#g1)" style="stroke: url('#g1'); fill-opacity: .5" width="10" height="10"/><use xlink:href="#p" xmlns:xlink="http://www.w3.org/1999/xlink"/><text><textPath href="#p">abc</textPath></text>"##,
         );
         let r = ok(&input);
-        assert_eq!(r.removed, 0, "{}", r.svg);
+        assert_eq!(r.removed, 1, "xmlns:xlink seul : {}", r.svg);
         assert!(r.svg.contains(r##"fill="url(#g1)""##));
         assert!(r.svg.contains(r##"<use href="#p"/>"##), "{}", r.svg);
         assert!(r.svg.contains(r##"<textPath href="#p">abc</textPath>"##));
@@ -780,5 +909,93 @@ mod tests {
         let r = ok(&svg(r#"<rect id='a" onload="alert(1)' width="1"/>"#));
         assert!(r.svg.contains(r#"id="a&quot; onload=&quot;alert(1)""#), "{}", r.svg);
         assert_eq!(ok(&r.svg).svg, r.svg);
+    }
+
+    #[test]
+    fn href_and_xlink_href_give_a_single_href() {
+        let x = r#"xmlns:xlink="http://www.w3.org/1999/xlink""#;
+        for (attrs, want) in [
+            (format!(r##"href="#a" xlink:href="#b" {x}"##), "#a"),
+            (format!(r##"xlink:href="#b" href="#a" {x}"##), "#a"),
+            (format!(r##"href="https://evil.example" xlink:href="#b" {x}"##), "#b"),
+            (format!(r##"href="#a" xlink:href="javascript:alert(1)" {x}"##), "#a"),
+        ] {
+            let r = ok(&svg(&format!(r##"<path id="a" d="M0 0"/><path id="b" d="M0 0"/><use {attrs}/>"##)));
+            assert_eq!(r.svg.matches("href=").count(), 1, "{attrs} → {}", r.svg);
+            assert!(r.svg.contains(&format!(r#"<use href="{want}"/>"#)), "{attrs} → {}", r.svg);
+        }
+    }
+
+    #[test]
+    fn character_references_cannot_hide_a_scheme() {
+        for a in [
+            r#"<use href="&#106;avascript:alert(1)"/>"#,
+            r#"<use xlink:href="&#x6A;&#x61;vascript:alert(1)" xmlns:xlink="http://www.w3.org/1999/xlink"/>"#,
+            r#"<rect fill="&#106;avascript:alert(1)" width="1" height="1"/>"#,
+            r#"<rect fill="url(&#104;ttps://evil.example/x)" width="1" height="1"/>"#,
+            r#"<rect style="fill: url(&#104;ttps://evil.example/x)" width="1" height="1"/>"#,
+            r#"<style>.a { fill: url(&#104;ttps://evil.example/x) }</style>"#,
+        ] {
+            let r = ok(&svg(a));
+            assert_clean(&r.svg);
+            assert!(!r.svg.contains("alert") && !r.svg.contains("evil"), "{a} → {}", r.svg);
+            assert!(r.removed >= 1, "{a}");
+        }
+    }
+
+    #[test]
+    fn nested_use_cannot_multiply_rendering() {
+        // « Milliard de rires » : chaque niveau instancie dix fois le précédent.
+        let mut inner = String::from(r#"<rect id="l0" width="1" height="1"/>"#);
+        for i in 1..=9 {
+            inner.push_str(&format!(r#"<g id="l{i}">"#));
+            for _ in 0..10 {
+                inner.push_str(&format!(r##"<use href="#l{}"/>"##, i - 1));
+            }
+            inner.push_str("</g>");
+        }
+        let r = ok(&svg(&inner));
+        // Seuls les `use` du premier niveau (qui visent un `rect`) gardent leur cible.
+        assert_eq!(r.svg.matches(r##"href="#l0""##).count(), 10, "{}", r.svg);
+        for i in 1..=8 {
+            assert!(!r.svg.contains(&format!(r##"href="#l{i}""##)), "niveau {i} : {}", r.svg);
+        }
+        // Auto-référence et `use` qui vise un `use`.
+        let r = ok(&svg(r##"<g id="a"><use href="#a"/></g><use id="u" href="#p"/><use href="#u"/><path id="p" d="M0 0"/>"##));
+        assert!(!r.svg.contains(r##"href="#a""##) && !r.svg.contains(r##"href="#u""##), "{}", r.svg);
+        assert!(r.svg.contains(r##"<use id="u" href="#p"/>"##), "{}", r.svg);
+    }
+
+    #[test]
+    fn huge_blur_and_dimensions_are_removed() {
+        for (a, gone) in [
+            (r#"<filter id="f"><feGaussianBlur stdDeviation="100000"/></filter>"#, "stdDeviation"),
+            (r#"<filter id="f"><feDropShadow stdDeviation="5 1e6"/></filter>"#, "stdDeviation"),
+            (r#"<rect width="1e9" height="10"/>"#, "1e9"),
+            (r#"<rect width="1e400" height="10"/>"#, "1e400"),
+            (r#"<circle r="200000"/>"#, "200000"),
+            (r#"<rect x="-999999" width="1" height="1"/>"#, "999999"),
+            (r#"<g transform="scale(1000000)"/>"#, "scale"),
+            (r#"<text font-size="5000000">x</text>"#, "font-size"),
+            (r#"<rect style="stroke-width: 9999999px" width="1" height="1"/>"#, "style"),
+            (r#"<rect style="filter: blur(50px)" width="1" height="1"/>"#, "blur"),
+            (r#"<style>.a { font-size: 1e7px }</style>"#, "font-size"),
+        ] {
+            let r = ok(&svg(a));
+            assert!(!r.svg.contains(gone), "{a} → {}", r.svg);
+            assert!(r.removed >= 1, "{a}");
+        }
+        // Valeurs ordinaires gardées, couleurs hexadécimales comprises.
+        let fine = svg(
+            r##"<filter id="f"><feGaussianBlur stdDeviation="2.5"/></filter><rect x="-50" width="99999" height="1e3" style="fill: #999999; stroke: #123456" transform="translate(10,-5) scale(2)"/>"##,
+        );
+        assert_eq!(ok(&fine).removed, 0, "{}", ok(&fine).svg);
+    }
+
+    #[test]
+    fn whitespace_references_survive_a_second_pass() {
+        let r = ok(&svg("<text id=\"a&#9;b&#10;c&#13;d\">l1&#13;&#10;l2&#9;x</text>"));
+        assert!(r.svg.contains(r#"id="a&#9;b&#10;c&#13;d""#), "{}", r.svg);
+        assert!(r.svg.contains("l1&#13;\nl2\tx"), "{}", r.svg);
     }
 }
