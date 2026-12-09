@@ -11,6 +11,9 @@
   import WindowControls from "./components/WindowControls.svelte";
   import WorkspacePicker from "./components/WorkspacePicker.svelte";
   import WsAvatar from "./components/WsAvatar.svelte";
+  import AiPanel, { aiPanelWidth, aiShortcut, commentsFit, shellWidthBeside } from "./components/ai/AiPanel.svelte";
+  import AiConsent from "./components/ai/AiConsent.svelte";
+  import { ai } from "./lib/ai/service.svelte";
 
   onMount(() => void app.init());
 
@@ -42,16 +45,46 @@
     shellWidth = el.clientWidth;
     return () => ro.disconnect();
   });
+  // Panneau Assistant (global, à droite des zones) : sa largeur est retirée de
+  // celle de la fenêtre pour la navigation et les zones.
+  const aiWidth = $derived(aiPanelWidth(shellWidth));
+  const aiOpen = $derived(ai.open && !!app.ws);
+  const layoutWidth = $derived(aiOpen ? shellWidthBeside(shellWidth, aiWidth) : shellWidth);
   /** Largeur maximale du panneau latéral pour que les zones tiennent (Infinity : une zone). */
-  const fitMax = $derived(navFitMax(shellWidth, groups.length));
-  const squeezed = $derived(isSqueezed(shellWidth, sidebarWidthOf(app.sidebarWidth), groups.length));
+  const fitMax = $derived(navFitMax(layoutWidth, groups.length));
+  const squeezed = $derived(isSqueezed(layoutWidth, sidebarWidthOf(app.sidebarWidth), groups.length));
   // Les zones tiennent de nouveau : la demande d'ouverture est oubliée (le repli automatique reviendra).
   $effect(() => {
-    if (!squeezed) untrack(() => app.navForced && (app.navForced = false));
+    if (!squeezed && !aiOpen) untrack(() => app.navForced && (app.navForced = false));
   });
 
-  // Repli automatique vers le dos dès qu'une zone a des panneaux empilés.
-  const navOpen = $derived(navOpenFor({ anyStacked: app.anyStacked, collapsed: app.sidebarCollapsed, squeezed, forced: app.navForced }));
+  // Repli automatique vers le dos dès qu'une zone a des panneaux empilés, et
+  // pendant que l'Assistant est ouvert (le dos le redéplie : demande explicite).
+  const navOpen = $derived(navOpenFor({ anyStacked: app.anyStacked, collapsed: app.sidebarCollapsed, squeezed: squeezed || aiOpen, forced: app.navForced }));
+
+  // Commentaires et Assistant ensemble si la largeur le permet (décision Q17) :
+  // sinon, l'Assistant qui s'ouvre (ou la fenêtre qui rétrécit) ferme les
+  // commentaires ; des commentaires ouverts ensuite masquent l'Assistant (sa
+  // réponse en cours continue, Ctrl+J le rouvre).
+  let prevAiOpen = false;
+  let prevComments: string | null = null;
+  $effect(() => {
+    const open = aiOpen;
+    const page = app.commentsPage;
+    const w = shellWidth;
+    const n = groups.length;
+    untrack(() => {
+      const opened = open && !prevAiOpen;
+      const commentsOpened = page !== null && page !== prevComments;
+      prevAiOpen = open;
+      prevComments = page;
+      // L'Assistant replie la navigation : une ancienne demande de dépliage est oubliée.
+      if (opened) app.navForced = false;
+      if (!open || page === null || commentsFit(w, n)) return;
+      if (commentsOpened && !opened) ai.open = false;
+      else app.commentsPage = null;
+    });
+  });
   const showPicker = $derived(app.booted && (!app.ws || app.pickerOpen));
 
   // ---------------------------------------------------------------- animations
@@ -157,6 +190,7 @@
     // Ctrl+Alt+→ / Ctrl+\ (touche physique) / Ctrl+1…8 ; rien sous un dialogue modal.
     if (app.zoneKey(e)) return;
     const k = e.key.toLowerCase();
+    if (aiShortcut(e, !!(app.settingsOpen || app.confirmReq || app.promptReq))) return;
     if (e.ctrlKey && k === "k") {
       e.preventDefault();
       // Toujours accès à la recherche : panneau rouvert s'il le faut (panneaux
@@ -233,9 +267,12 @@
     <div class="work" class:multi={groups.length > 1} bind:this={workEl}>
       {#each groups as g, i (g.id)}
         {#if i > 0}<Splitter sep={i - 1} total={zonesWidth} />{/if}
-        <EditorGroup group={g} index={i} caps={i === groups.length - 1} multi={groups.length > 1} />
+        <EditorGroup group={g} index={i} caps={!aiOpen && i === groups.length - 1} multi={groups.length > 1} />
       {/each}
     </div>
+    {#if aiOpen}
+      <AiPanel width={aiWidth} onOpenPage={(id) => app.openPage(id)} />
+    {/if}
     <!-- Boutons de fenêtre : coin haut-droit de la fenêtre, hors de la rangée de zones
          qui défile (toujours visibles) ; la barre d'onglets de droite leur garde la place. -->
     <div class="caps"><WindowControls /></div>
@@ -243,6 +280,7 @@
 {/if}
 
 {#if app.settingsOpen}<SettingsDialog />{/if}
+{#if ai.consentPending}<AiConsent />{/if}
 <Dialogs />
 
 <style>

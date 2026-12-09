@@ -14,6 +14,7 @@ import { type Draft, DraftKeeper, afterRetry, withoutDrafts } from "./drafts";
 import * as L from "./layout";
 import * as T from "./tabs";
 import { viewStates } from "./viewStates";
+import { ai } from "./ai/service.svelte";
 import { SIDEBAR_SPINE } from "./sidebarResize.svelte";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
 import type { DropSlot, WsDropPlan } from "./dnd";
@@ -556,6 +557,12 @@ class AppState {
       /* pas de matchMedia */
     }
     await this.listen();
+    // Assistant IA : écoute de `ai-stream` (échec sans effet sur le reste de l'app).
+    try {
+      void ai.init().catch(() => {});
+    } catch {
+      /* événement absent (tests) */
+    }
     // Dossier personnel (permission core:path:default) : seulement pour abréger
     // l'affichage des chemins ; en cas d'échec, les chemins s'affichent en entier.
     homeDir()
@@ -659,6 +666,7 @@ class AppState {
   // ================================================================ workspace
   private unloadWorkspace() {
     this.ws = null; // d'abord : les jetons des états jetés ci-dessous ne sont pas relâchés (Rust purge à la fermeture)
+    ai.setWorkspace(null); // demandes de l'assistant annulées ; conversations gardées par espace
     viewStates.clear(); // curseurs, défilements, historiques : propres aux onglets de cet espace
     this.focusTabOnMount = null;
     this.tree = [];
@@ -685,6 +693,7 @@ class AppState {
   async loadWorkspace(ws: WorkspaceInfo, restoreSession: boolean) {
     this.unloadWorkspace();
     this.ws = ws;
+    ai.setWorkspace(ws.id);
     this.pickerOpen = false;
     await this.refreshTree();
     if (restoreSession) {

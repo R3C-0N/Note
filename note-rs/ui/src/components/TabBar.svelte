@@ -28,12 +28,24 @@
   import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
   import PageIcon from "./PageIcon.svelte";
   import Svg from "./Svg.svelte";
+  import AiOrb from "./ai/AiOrb.svelte";
+  import { panelFocus } from "./ai/AiPanel.svelte";
+  import { ai } from "../lib/ai/service.svelte";
 
   // Une barre par zone de la vue scindée : elle montre et agit sur `group`. Les
   // boutons de fenêtre sont posés par App au coin haut-droit de la fenêtre
   // (toujours visibles) ; la barre de la zone la plus à droite (`caps`) leur
   // garde la place. Chaque barre reste déplaçable par son espace vide.
   let { group, caps = true }: { group: Group; caps?: boolean } = $props();
+
+  // Bouton « Assistant » (orbe 24 px) : barre de la zone la plus à droite,
+  // juste avant la place des boutons de fenêtre (aussi quand le panneau est
+  // ouvert : la place des boutons passe alors dans l'en-tête du panneau).
+  const lastZone = $derived(app.layout.groups[app.layout.groups.length - 1]?.id === group.id);
+  function toggleAi() {
+    if (!ai.open) panelFocus.next = true;
+    ai.togglePanel();
+  }
 
   const OUT_MS = 190; // durée de tabOut (180 ms) + marge
   const IN_MS = 300; // durée de tabIn (240 ms) + marge
@@ -364,6 +376,20 @@
     <button type="button" aria-label="Nouvel onglet (nouvelle note)" title="Nouvelle note (Ctrl+N)" class="u plus" onclick={() => app.newNote(null, group.id)}>+</button>
   </div>
   <div class="drag" aria-hidden="true"></div>
+  {#if lastZone}
+    <button
+      type="button"
+      class="u aib"
+      class:on={ai.open}
+      aria-pressed={ai.open}
+      aria-label="Assistant"
+      title="Assistant (Ctrl+J)"
+      onclick={toggleAi}
+      data-testid="ai-toggle"
+    >
+      <AiOrb state={ai.phase} size={24} label="Assistant" />
+    </button>
+  {/if}
   {#if caps}<div class="capspace" aria-hidden="true"></div>{/if}
 </header>
 
@@ -417,6 +443,30 @@
     flex: 1;
     align-self: stretch;
     min-width: 24px;
+  }
+  /* Bouton de l'assistant (maquette : 36 px, orbe 24 px). */
+  .aib {
+    flex: 0 0 auto;
+    display: grid;
+    place-content: center;
+    width: 36px;
+    height: 36px;
+    margin-right: 6px;
+    border-radius: 999px;
+    transition:
+      background 0.15s,
+      box-shadow 0.15s,
+      transform 0.12s;
+  }
+  .aib:hover {
+    background: var(--hover);
+  }
+  .aib.on {
+    background: var(--surface);
+    box-shadow: var(--shadow-tab);
+  }
+  .aib:active {
+    transform: scale(0.92);
   }
   /* Place des boutons de fenêtre (3 × 46 px, posés par App au coin de la fenêtre,
      8 px de marge de fenêtre déduits) : déplaçable comme l'espace vide. */
