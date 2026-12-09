@@ -2,20 +2,21 @@
 //!
 //! Ordre : (`test-hooks` seulement) `NOTEAPP_CLAUDE_PATH`, puis
 //! `%USERPROFILE%\.local\bin\claude.exe` (installation officielle), puis les
-//! dossiers **absolus** du `PATH`, en cherchant **`claude.exe` seulement** :
-//! jamais `claude.cmd`, `.bat` ou `.ps1` (un script trouvé dans le `PATH`
-//! lancerait un interpréteur).
+//! dossiers **absolus et locaux** du `PATH` (jamais un partage réseau UNC),
+//! en cherchant **`claude.exe` seulement** : jamais `claude.cmd`, `.bat` ou
+//! `.ps1` (un script trouvé dans le `PATH` lancerait un interpréteur).
 //!
 //! Version : `claude.exe --version` (sans fenêtre, environnement en liste
-//! blanche, délai 5 s), mise en cache tant que le chemin ne change pas.
+//! blanche, dossier de travail temporaire vide dédié, délai 5 s), mise en
+//! cache tant que le fichier ne change pas (chemin, taille, date).
 
 use std::ffi::OsString;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use super::spawn;
+use super::{run, spawn};
 
 /// Version de `claude.exe` validée au lot 0. Une autre version donne un
 /// avertissement (format NDJSON susceptible d'avoir changé), sans bloquer.
@@ -26,6 +27,22 @@ pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Nom de l'exécutable cherché.
 pub const EXE_NAME: &str = "claude.exe";
+
+/// Chemin UNC (`\\serveur\partage\…` ou `\\?\UNC\…`) : partage réseau.
+pub fn is_unc(p: &Path) -> bool {
+    let prefix_unc = matches!(
+        p.components().next(),
+        Some(Component::Prefix(pre)) if matches!(pre.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    );
+    let s = p.as_os_str().to_string_lossy();
+    prefix_unc || ((s.starts_with(r"\\") || s.starts_with("//")) && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\"))
+        || s.to_ascii_uppercase().starts_with(r"\\?\UNC\")
+}
+
+/// Dossier de recherche acceptable : absolu et local.
+fn usable_dir(p: &Path) -> bool {
+    p.is_absolute() && !is_unc(p)
+}
 
 /// Fichier ordinaire (ou lien vers un fichier) d'extension `.exe`.
 fn is_exe_file(p: &Path) -> bool {
@@ -41,14 +58,14 @@ pub fn locate_with(var: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, Ve
     {
         if let Some(p) = var("NOTEAPP_CLAUDE_PATH") {
             let p = PathBuf::from(p);
-            if p.is_absolute() && is_exe_file(&p) {
+            if usable_dir(&p) && is_exe_file(&p) {
                 return Ok(p);
             }
             tried.push(format!("NOTEAPP_CLAUDE_PATH={}", p.display()));
         }
     }
 
-    if let Some(home) = var("USERPROFILE").map(PathBuf::from).filter(|h| h.is_absolute()) {
+    if let Some(home) = var("USERPROFILE").map(PathBuf::from).filter(|h| usable_dir(h)) {
         let p = home.join(".local").join("bin").join(EXE_NAME);
         if is_exe_file(&p) {
             return Ok(p);
@@ -57,8 +74,9 @@ pub fn locate_with(var: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, Ve
     }
 
     if let Some(path) = var("PATH") {
-        // Dossiers relatifs ignorés (ils seraient résolus contre le dossier courant).
-        for dir in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
+        // Dossiers relatifs (résolus contre le dossier courant) et partages
+        // réseau ignorés.
+        for dir in std::env::split_paths(&path).filter(|d| usable_dir(d)) {
             let p = dir.join(EXE_NAME);
             if is_exe_file(&p) {
                 return Ok(p);
@@ -86,12 +104,19 @@ pub fn parse_version(out: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Lance `exe --version` (dossier courant : dossier temporaire du système,
-/// environnement filtré, dans un Job) ; `None` si échec ou délai dépassé.
+/// Lance `exe --version` (dossier courant : dossier temporaire vide dédié
+/// `%TEMP%\NoteApp-ai\<uuid>`, supprimé après ; environnement filtré ; dans
+/// un Job) ; `None` si échec ou délai dépassé.
 pub fn read_version(exe: &Path, timeout: Duration) -> Option<String> {
+    let cwd = run::make_work_dir(&run::default_temp_root()).ok()?;
+    let version = probe_version(exe, &cwd, timeout);
+    run::remove_work_dir(&cwd);
+    version
+}
+
+fn probe_version(exe: &Path, cwd: &Path, timeout: Duration) -> Option<String> {
     let env = spawn::child_env(std::env::vars_os(), &[]);
-    let cwd = std::env::temp_dir();
-    let mut s = spawn::spawn_in_job(exe, &["--version".to_string()], &cwd, &env, false).ok()?;
+    let mut s = spawn::spawn_in_job(exe, &["--version".to_string()], cwd, &env, false).ok()?;
     let mut out = s.child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -129,11 +154,21 @@ pub struct CliInfo {
     pub version_ok: bool,
 }
 
-/// Cache de la détection : la version n'est relue que si le chemin change.
+/// Taille et date de modification d'un fichier.
+pub type FileStamp = (u64, SystemTime);
+
+/// Empreinte d'un fichier pour le cache : taille et date de modification.
+pub fn file_stamp(p: &Path) -> Option<FileStamp> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Cache de la détection : la version n'est relue que si le fichier change
+/// (chemin, taille ou date de modification : mise à jour du CLI en place).
 /// Un CLI absent n'est pas mis en cache (l'utilisateur peut l'installer).
 #[derive(Debug, Default)]
 pub struct CliCache {
-    info: Mutex<Option<CliInfo>>,
+    info: Mutex<Option<(CliInfo, Option<FileStamp>)>>,
 }
 
 impl CliCache {
@@ -155,13 +190,14 @@ impl CliCache {
                 return Err(tried);
             }
         };
+        let stamp = file_stamp(&path);
         let mut guard = self.info.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(info) = guard.as_ref().filter(|i| i.path == path) {
+        if let Some((info, _)) = guard.as_ref().filter(|(i, s)| i.path == path && *s == stamp) {
             return Ok(info.clone());
         }
         let v = version(&path);
         let info = CliInfo { version_ok: v.as_deref() == Some(EXPECTED_CLAUDE_VERSION), version: v, path };
-        *guard = Some(info.clone());
+        *guard = Some((info.clone(), stamp));
         Ok(info)
     }
 
@@ -213,6 +249,39 @@ mod tests {
         let none = env(&[("PATH", std::env::join_paths([p1]).unwrap())]);
         let tried = locate_with(&none).unwrap_err();
         assert_eq!(tried, vec!["PATH (claude.exe)".to_string()]);
+    }
+
+    #[test]
+    fn network_shares_are_never_searched() {
+        assert!(is_unc(Path::new(r"\\srv\share\bin")));
+        assert!(is_unc(Path::new(r"\\?\UNC\srv\share\bin")));
+        assert!(is_unc(Path::new("//srv/share/bin")));
+        assert!(!is_unc(Path::new(r"C:\Users\x\.local\bin")));
+        assert!(!is_unc(Path::new(r"\\?\C:\Users\x")));
+        let unc = env(&[
+            ("USERPROFILE", OsString::from(r"\\srv\home\x")),
+            ("PATH", OsString::from(r"\\srv\bin;\\?\UNC\srv\bin")),
+            ("NOTEAPP_CLAUDE_PATH", OsString::from(r"\\srv\bin\claude.exe")),
+        ]);
+        let tried = locate_with(&unc).unwrap_err();
+        // Profil UNC non essayé ; surcharge UNC refusée ; PATH sans dossier utilisable.
+        assert_eq!(tried, vec![r"NOTEAPP_CLAUDE_PATH=\\srv\bin\claude.exe".to_string(), "PATH (claude.exe)".to_string()]);
+    }
+
+    #[test]
+    fn cache_reprobes_when_the_file_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("claude.exe");
+        std::fs::write(&exe, "v1").unwrap();
+        let c = CliCache::default();
+        let a = c.detect_with(|| Ok(exe.clone()), |_| Some(EXPECTED_CLAUDE_VERSION.into())).unwrap();
+        assert!(a.version_ok);
+        assert!(c.detect_with(|| Ok(exe.clone()), |_| panic!("fichier inchangé : pas de sonde")).is_ok());
+        // Mise à jour en place : autre taille (et date).
+        std::fs::write(&exe, "version 2").unwrap();
+        let b = c.detect_with(|| Ok(exe.clone()), |_| Some("2.2.0".into())).unwrap();
+        assert_eq!(b.version.as_deref(), Some("2.2.0"));
+        assert!(!b.version_ok);
     }
 
     #[test]

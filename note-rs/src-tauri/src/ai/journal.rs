@@ -80,7 +80,7 @@ pub fn ident(s: &str) -> String {
 /// contrat, en camelCase), `None` pour une fin naturelle.
 pub fn stop_code(outcome: &Outcome) -> Option<&'static str> {
     match outcome {
-        Outcome::Exited { .. } => None,
+        Outcome::Completed { .. } | Outcome::Exited { .. } => None,
         Outcome::Stopped(r) => Some(match r {
             StopReason::Cancelled => "cancelled",
             StopReason::Timeout(_) => "timeout",
@@ -123,15 +123,18 @@ pub struct RequestInfo<'a> {
 impl AiLogEntry {
     /// Ligne d'une requête terminée. `error_code` : code décidé par
     /// l'appelant (protocole : `notLoggedIn`, `rateLimited`…) ; à défaut, celui
-    /// de l'arrêt ; à défaut, `processFailed` si le code de sortie n'est pas 0.
+    /// de l'arrêt ; à défaut, `processFailed` si le flux s'est fermé sans
+    /// `result` avec un code de sortie autre que 0. Une réponse complète
+    /// (`Completed`, processus éventuellement tué après le délai de grâce)
+    /// n'est pas une erreur.
     pub fn from_report(info: &RequestInfo<'_>, report: &RunReport, usage: Usage, error_code: Option<&str>) -> Self {
         let exit_code = match report.outcome {
-            Outcome::Exited { code } => code,
+            Outcome::Completed { code } | Outcome::Exited { code } => code,
             Outcome::Stopped(_) => None,
         };
         let error_code = error_code.map(str::to_string).or_else(|| stop_code(&report.outcome).map(str::to_string)).or_else(
             || match report.outcome {
-                Outcome::Exited { code: Some(0) } => None,
+                Outcome::Completed { .. } | Outcome::Exited { code: Some(0) } => None,
                 _ => Some("processFailed".to_string()),
             },
         );
@@ -249,6 +252,8 @@ mod tests {
         assert_eq!(nl.error_code.as_deref(), Some("notLoggedIn"));
         let c = AiLogEntry::from_report(&info(), &report(Outcome::Stopped(StopReason::Cancelled)), Usage::default(), None);
         assert_eq!((c.outcome.as_str(), c.error_code.as_deref()), ("cancelled", Some("cancelled")));
+        let done = AiLogEntry::from_report(&info(), &report(Outcome::Completed { code: None }), Usage::default(), None);
+        assert_eq!((done.outcome.as_str(), done.error_code.as_deref()), ("ok", None));
         let t = AiLogEntry::from_report(&info(), &report(Outcome::Stopped(StopReason::Timeout(TimeoutKind::Silence))), Usage::default(), None);
         assert_eq!(t.error_code.as_deref(), Some("timeout-silence"));
     }

@@ -17,9 +17,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::time::Instant;
 use std::time::Duration;
 
-use super::run::{Backend, Done, Launch, Msg, Proc, RunHandle, RunReport, StartError, StreamHandler, supervise};
+use super::run::{Backend, Done, Launch, Msg, Proc, RunHandle, RunReport, StartError, StreamHandler, channel, supervise};
 use super::spawn;
 
 /// Une étape de scénario.
@@ -134,8 +135,8 @@ impl ScriptedBackend {
         mut handler: H,
         done: impl FnOnce(H, RunReport) + Send + 'static,
     ) -> Result<RunHandle, StartError> {
-        spawn::build_args(launch.model, &launch.system_prompt).map_err(StartError::Invalid)?;
-        let (tx, rx) = mpsc::channel();
+        spawn::build_args(launch.model, launch.system_prompt).map_err(StartError::Invalid)?;
+        let (tx, rx, cancel) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(std::sync::Mutex::new(ScriptState::default()));
         {
@@ -148,14 +149,15 @@ impl ScriptedBackend {
         let mut proc_ = ScriptProc { stop, shared };
         let stdin_bytes = launch.stdin.len();
         let limits = launch.limits;
+        let flag = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("ai-script".into())
             .spawn(move || {
-                let report = supervise(rx, &mut proc_, &mut handler, limits, stdin_bytes);
+                let report = supervise(rx, &flag, &mut proc_, &mut handler, limits, stdin_bytes);
                 done(handler, report);
             })
             .map_err(StartError::Io)?;
-        Ok(RunHandle::new(tx, thread))
+        Ok(RunHandle::new(tx, cancel, thread))
     }
 }
 
@@ -191,7 +193,7 @@ fn sleep_unless(stop: &AtomicBool, d: Duration) -> bool {
     !stop.load(Ordering::SeqCst)
 }
 
-fn play(steps: Vec<Step>, tx: mpsc::Sender<Msg>, stop: Arc<AtomicBool>, shared: Arc<std::sync::Mutex<ScriptState>>) {
+fn play(steps: Vec<Step>, tx: mpsc::SyncSender<Msg>, stop: Arc<AtomicBool>, shared: Arc<std::sync::Mutex<ScriptState>>) {
     let send = |bytes: Vec<u8>| tx.send(Msg::Out(bytes)).is_ok();
     let mut code = 0;
     for step in steps {
@@ -251,9 +253,22 @@ impl Proc for ScriptProc {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    fn wait(&mut self, _grace: Duration) -> Option<Option<i32>> {
-        let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        Some(if self.stop.load(Ordering::SeqCst) { None } else { st.exit })
+    /// Fin du scénario (`#exit` ou dernière étape) attendue au plus `grace` ;
+    /// arrêté : fini sans code.
+    fn wait(&mut self, grace: Duration) -> Option<Option<i32>> {
+        let until = Instant::now() + grace;
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return Some(None);
+            }
+            if let Some(code) = self.shared.lock().unwrap_or_else(|e| e.into_inner()).exit {
+                return Some(Some(code));
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn stderr_tail(&self) -> String {
@@ -300,7 +315,7 @@ mod tests {
     use super::*;
 
     fn launch(limits: Limits) -> Launch {
-        Launch { model: "haiku", system_prompt: "Réécris.".into(), stdin: "Le chat".into(), limits }
+        Launch { model: "haiku", system_prompt: "Réécris.", stdin: "Le chat".into(), limits }
     }
 
     fn run(text: &str, limits: Limits, rec: Recorder) -> (Recorder, RunReport) {
@@ -345,7 +360,7 @@ mod tests {
     #[test]
     fn success_streams_lines() {
         let (rec, r) = run(SUCCESS, Limits::default(), Recorder::default());
-        assert_eq!(r.outcome, Outcome::Exited { code: Some(0) });
+        assert_eq!(r.outcome, Outcome::Completed { code: Some(0) });
         assert_eq!(rec.text, "Le chat dort sur le canapé.");
         assert_eq!(rec.lines.len(), 12);
         assert_eq!(r.stdin_bytes, "Le chat".len());
@@ -363,7 +378,7 @@ mod tests {
     #[test]
     fn error_keeps_exit_code_and_stderr() {
         let (_, r) = run(ERROR, fast(), Recorder::default());
-        assert_eq!(r.outcome, Outcome::Exited { code: Some(1) });
+        assert_eq!(r.outcome, Outcome::Completed { code: Some(1) });
         assert_eq!(r.stderr_tail, "Erreur : non connecté");
     }
 
@@ -407,8 +422,49 @@ mod tests {
     }
 
     #[test]
-    fn bad_model_is_refused_before_running() {
-        let l = Launch { model: "haiku", system_prompt: "-x".into(), stdin: String::new(), limits: Limits::default() };
+    fn invalid_model_or_system_prompt_is_refused_before_running() {
+        let l = Launch { model: "haiku", system_prompt: "-x", stdin: String::new(), limits: Limits::default() };
         assert!(matches!(ScriptedBackend::new(SUCCESS).start(l, Recorder::default(), |_, _| {}), Err(StartError::Invalid(_))));
+        let l = Launch { model: "Haiku", system_prompt: "Réécris.", stdin: String::new(), limits: Limits::default() };
+        assert!(matches!(ScriptedBackend::new(SUCCESS).start(l, Recorder::default(), |_, _| {}), Err(StartError::Invalid(_))));
+    }
+
+    #[test]
+    fn result_then_hang_completes_without_error() {
+        // `result` reçu puis plus rien : pas de délai de silence, arrêt sans
+        // erreur après `exit_grace`.
+        let text = format!("{SUCCESS}#hang
+");
+        let limits = Limits { silence: Duration::from_secs(30), exit_grace: Duration::from_millis(200), ..Limits::default() };
+        let (rec, r) = run(&text, limits, Recorder::default());
+        assert_eq!(r.outcome, Outcome::Completed { code: None });
+        assert_eq!(rec.text, "Le chat dort sur le canapé.");
+        assert!(r.duration < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cancel_never_blocks_on_a_full_channel() {
+        // Le superviseur traite lentement ; le lecteur remplit le canal borné.
+        struct Slow;
+        impl StreamHandler for Slow {
+            fn on_line(&mut self, _: &str) -> super::super::run::Flow {
+                std::thread::sleep(Duration::from_millis(20));
+                super::super::run::Flow::Continue
+            }
+        }
+        let (tx, rx) = channel();
+        let h = ScriptedBackend::new("#flood 10000000
+")
+            .start(launch(Limits::default()), Slow, move |_, r| {
+                let _ = tx.send(r);
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        h.cancel();
+        assert!(t.elapsed() < Duration::from_millis(50), "cancel() a bloqué");
+        let r = rx.recv_timeout(Duration::from_secs(10)).expect("fin");
+        assert_eq!(r.outcome, Outcome::Stopped(StopReason::Cancelled));
+        h.join();
     }
 }

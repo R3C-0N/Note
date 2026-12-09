@@ -13,6 +13,13 @@
 //! commande : le texte (notes, question, sélection) passe par l'entrée
 //! standard (`--input-format text`), que l'appelant écrit puis ferme.
 
+// Les crochets de test (surcharge du chemin du CLI, environnement injecté,
+// faux CLI) ne doivent jamais entrer dans un binaire optimisé : l'E2E les
+// compile en debug (`e2e/lib.mjs` : `cargo build` sans `--release`) et
+// l'installeur ne les active pas.
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!("la feature `test-hooks` est réservée aux builds de test (debug) : jamais en release");
+
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -62,6 +69,12 @@ pub const ENV_ALLOW: &[&str] = &[
     "NO_PROXY",
     "NODE_EXTRA_CA_CERTS",
 ];
+
+/// Variables fixées pour `claude.exe` (après le filtrage) : ni mise à jour
+/// automatique lancée par l'application, ni télémétrie, ni rapport d'erreur.
+/// Noms présents dans `claude.exe` 2.1.339 (recherche des chaînes du binaire,
+/// sans l'exécuter) ; une version qui les ignorerait n'en souffre pas.
+pub const FIXED_ENV: &[(&str, &str)] = &[("DISABLE_AUTOUPDATER", "1"), ("DISABLE_TELEMETRY", "1"), ("DISABLE_ERROR_REPORTING", "1")];
 
 /// Préfixes jamais transmis, même si la liste blanche changeait (ceinture et
 /// bretelles pour `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`…).
@@ -158,17 +171,24 @@ pub fn env_allowed(name: &str) -> bool {
 }
 
 /// Environnement du processus : variables de `parent` qui passent
-/// [`env_allowed`], puis `extra` (crochets de test seulement ; vide en
-/// production). Une variable `extra` interdite est écartée elle aussi.
+/// [`env_allowed`], puis [`FIXED_ENV`], puis `extra` (crochets de test
+/// seulement ; vide en production). Une variable `extra` interdite est
+/// écartée elle aussi ; `extra` ne remplace jamais une variable fixe.
 pub fn child_env<I>(parent: I, extra: &[(OsString, OsString)]) -> Vec<(OsString, OsString)>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
     let mut out: Vec<(OsString, OsString)> =
         parent.into_iter().filter(|(k, _)| k.to_str().is_some_and(env_allowed)).collect();
+    for (k, v) in FIXED_ENV {
+        out.retain(|(o, _)| !o.eq_ignore_ascii_case(k));
+        out.push((OsString::from(k), OsString::from(v)));
+    }
     for (k, v) in extra {
         let name = k.to_string_lossy();
-        if ENV_DENY_PREFIXES.iter().any(|p| name.to_ascii_uppercase().starts_with(p)) {
+        if ENV_DENY_PREFIXES.iter().any(|p| name.to_ascii_uppercase().starts_with(p))
+            || FIXED_ENV.iter().any(|(f, _)| f.eq_ignore_ascii_case(&name))
+        {
             continue;
         }
         out.retain(|(o, _)| !o.eq_ignore_ascii_case(k));
@@ -440,10 +460,27 @@ mod tests {
             os("NOTEAPP_CLAUDE_PATH", "x"),
             os("SSH_AUTH_SOCK", "s"),
             os("https_proxy", "http://proxy:8080"),
+            os("DISABLE_TELEMETRY", "0"),
         ];
-        let env = child_env(parent, &[os("FAKE_CLAUDE_SCENARIO", "s.txt"), os("ANTHROPIC_API_KEY", "k")]);
+        let env = child_env(
+            parent,
+            &[os("FAKE_CLAUDE_SCENARIO", "s.txt"), os("ANTHROPIC_API_KEY", "k"), os("disable_autoupdater", "0")],
+        );
         let names: Vec<String> = env.iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
-        assert_eq!(names, ["Path", "SYSTEMROOT", "USERPROFILE", "https_proxy", "FAKE_CLAUDE_SCENARIO"]);
+        assert_eq!(
+            names,
+            [
+                "Path",
+                "SYSTEMROOT",
+                "USERPROFILE",
+                "https_proxy",
+                "DISABLE_AUTOUPDATER",
+                "DISABLE_TELEMETRY",
+                "DISABLE_ERROR_REPORTING",
+                "FAKE_CLAUDE_SCENARIO"
+            ]
+        );
+        assert!(FIXED_ENV.iter().all(|(k, v)| env.iter().any(|(ek, ev)| ek == k && ev == v)));
         assert!(!env_allowed("ANTHROPIC_BASE_URL"));
         assert!(env_allowed("localappdata"));
     }

@@ -37,21 +37,26 @@ impl Fixture {
         Fixture { root, report, scenario: scenario_path, _dir: dir }
     }
 
+    fn extra_env(&self) -> Vec<(OsString, OsString)> {
+        vec![
+            ("FAKE_CLAUDE_SCENARIO".into(), self.scenario.clone().into()),
+            ("FAKE_CLAUDE_REPORT".into(), self.report.clone().into()),
+        ]
+    }
+
+    /// Environnement de départ fabriqué : celui du test, plus des secrets.
     fn backend(&self) -> CliBackend {
-        let mut b = CliBackend::new(PathBuf::from(FAKE));
-        b.temp_root = self.root.clone();
         let mut parent: Vec<(OsString, OsString)> = std::env::vars_os()
             .filter(|(k, _)| !k.to_string_lossy().to_ascii_uppercase().starts_with("ANTHROPIC_"))
             .collect();
         parent.push(("ANTHROPIC_API_KEY".into(), "sk-ant-secret".into()));
         parent.push(("GH_TOKEN".into(), "ghp_secret".into()));
         parent.push(("NOTEAPP_SECRET".into(), "x".into()));
-        b.parent_env = Some(parent);
-        b.extra_env = vec![
-            ("FAKE_CLAUDE_SCENARIO".into(), self.scenario.clone().into()),
-            ("FAKE_CLAUDE_REPORT".into(), self.report.clone().into()),
-        ];
-        b
+        CliBackend::for_tests(PathBuf::from(FAKE), self.root.clone(), Some(parent), self.extra_env())
+    }
+
+    fn launch(limits: Limits) -> Launch {
+        Launch { model: "haiku", system_prompt: SYSTEM, stdin: SECRET_NOTE.into(), limits }
     }
 
     fn run(&self, limits: Limits) -> (Recorder, RunReport) {
@@ -59,10 +64,18 @@ impl Fixture {
     }
 
     fn run_with(&self, limits: Limits, rec: Recorder, cancel_after: Option<Duration>) -> (Recorder, RunReport) {
+        self.run_launch(&self.backend(), Self::launch(limits), rec, cancel_after)
+    }
+
+    fn run_launch(
+        &self,
+        backend: &CliBackend,
+        launch: Launch,
+        rec: Recorder,
+        cancel_after: Option<Duration>,
+    ) -> (Recorder, RunReport) {
         let (tx, rx) = mpsc::channel();
-        let launch = Launch { model: "haiku", system_prompt: SYSTEM.into(), stdin: SECRET_NOTE.into(), limits };
-        let h = self
-            .backend()
+        let h = backend
             .start(launch, rec, move |h, r| {
                 let _ = tx.send((h, r));
             })
@@ -100,7 +113,7 @@ fn fast() -> Limits {
 fn success_args_stdin_env_and_cwd() {
     let f = Fixture::new(testing::SUCCESS);
     let (rec, r) = f.run(fast());
-    assert_eq!(r.outcome, Outcome::Exited { code: Some(0) }, "{r:?}");
+    assert_eq!(r.outcome, Outcome::Completed { code: Some(0) }, "{r:?}");
     assert_eq!(rec.text, "Le chat dort sur le canapé.");
     assert_eq!(r.stdin_bytes, SECRET_NOTE.len());
 
@@ -112,11 +125,9 @@ fn success_args_stdin_env_and_cwd() {
     assert!(args.iter().all(|a| !a.contains("privée") && !a.contains("coffre")));
     // Texte reçu intact par l'entrée standard.
     assert_eq!(rep["stdin"].as_str().unwrap(), SECRET_NOTE);
-    // Environnement : liste blanche + variables du faux CLI, rien d'autre.
+    // Environnement : liste blanche + variables fixes + variables du faux CLI.
     let env = rep["env"].as_object().unwrap();
-    for k in env.keys() {
-        assert!(spawn::env_allowed(k) || k.starts_with("FAKE_CLAUDE_"), "variable transmise : {k}");
-    }
+    assert_env_filtered(env);
     assert!(env.keys().all(|k| !k.to_ascii_uppercase().starts_with("ANTHROPIC_")));
     assert!(!env.contains_key("GH_TOKEN") && !env.contains_key("NOTEAPP_SECRET"));
     assert!(env.keys().any(|k| k.eq_ignore_ascii_case("PATH")));
@@ -127,11 +138,107 @@ fn success_args_stdin_env_and_cwd() {
     f.assert_cwd_removed();
 }
 
+/// Chaque variable reçue par le CLI est dans la liste blanche, fixe
+/// (`DISABLE_*` = 1) ou propre au faux CLI ; aucune `ANTHROPIC_*`.
+fn assert_env_filtered(env: &serde_json::Map<String, serde_json::Value>) {
+    for k in env.keys() {
+        let fixed = spawn::FIXED_ENV.iter().any(|(f, _)| f.eq_ignore_ascii_case(k));
+        assert!(spawn::env_allowed(k) || fixed || k.starts_with("FAKE_CLAUDE_"), "variable transmise : {k}");
+        assert!(!k.to_ascii_uppercase().starts_with("ANTHROPIC_"), "{k}");
+    }
+    for (k, v) in spawn::FIXED_ENV {
+        assert_eq!(env.get(*k).and_then(|x| x.as_str()), Some(*v), "{k}");
+    }
+}
+
+#[test]
+fn real_environment_is_filtered_too() {
+    // `parent_env` absent : environnement réel du processus de test.
+    let f = Fixture::new(testing::SUCCESS);
+    let b = CliBackend::for_tests(PathBuf::from(FAKE), f.root.clone(), None, f.extra_env());
+    let (_, r) = f.run_launch(&b, Fixture::launch(fast()), Recorder::default(), None);
+    assert_eq!(r.outcome, Outcome::Completed { code: Some(0) });
+    let rep = f.report_json();
+    let env = rep["env"].as_object().unwrap();
+    assert_env_filtered(env);
+    assert!(env.keys().any(|k| k.eq_ignore_ascii_case("SystemRoot")));
+}
+
+#[test]
+fn real_system_prompt_and_large_stdin_end_to_end() {
+    // Vraie consigne (guillemets, accents graves, chevrons, retours de ligne
+    // éventuels) passée telle quelle ; ~1 Mo de texte par l'entrée standard.
+    use note_app_lib::ai::prompt::SYSTEM_CHART;
+    assert!(SYSTEM_CHART.contains('`') && SYSTEM_CHART.contains('<'));
+    let big: String = format!("{SECRET_NOTE}\n").repeat(1_000_000 / (SECRET_NOTE.len() + 1) + 1);
+    assert!(big.len() > 1_000_000);
+    let f = Fixture::new(testing::SUCCESS);
+    let launch = Launch { model: "sonnet", system_prompt: SYSTEM_CHART, stdin: big.clone(), limits: fast() };
+    let (_, r) = f.run_launch(&f.backend(), launch, Recorder::default(), None);
+    assert_eq!(r.outcome, Outcome::Completed { code: Some(0) });
+    assert_eq!(r.stdin_bytes, big.len());
+    let rep = f.report_json();
+    let args: Vec<String> = rep["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+    assert_eq!(args, spawn::build_args("sonnet", SYSTEM_CHART).unwrap());
+    assert_eq!(args[10], SYSTEM_CHART);
+    assert_eq!(rep["stdin"].as_str().unwrap(), big);
+    f.assert_cwd_removed();
+}
+
+#[test]
+fn result_then_silence_completes_without_error() {
+    // `result` reçu, puis le CLI ne rend pas la main : arrêt après
+    // `exit_grace`, sans délai de silence ni erreur au journal.
+    let f = Fixture::new(&format!("{}#hang\n", testing::SUCCESS));
+    let limits = Limits { silence: Duration::from_secs(20), exit_grace: Duration::from_millis(500), ..fast() };
+    let (_, r) = f.run(limits);
+    assert_eq!(r.outcome, Outcome::Completed { code: None });
+    assert!(r.duration < Duration::from_secs(8));
+    let info = RequestInfo {
+        request_id: uuid::Uuid::nil(),
+        workspace_id: uuid::Uuid::nil(),
+        page_id: None,
+        action: "rewrite",
+        scope: "note",
+        model: "haiku",
+    };
+    let e = AiLogEntry::from_report(&info, &r, Usage::default(), None);
+    assert_eq!((e.outcome.as_str(), e.error_code.as_deref()), ("ok", None));
+    #[cfg(windows)]
+    {
+        let pid = f.report_json()["pid"].as_u64().unwrap() as u32;
+        assert!(process_gone(pid, Duration::from_secs(5)));
+    }
+    f.assert_cwd_removed();
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_temp_root_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let target = d.path().join("ailleurs");
+    std::fs::create_dir(&target).unwrap();
+    let link = d.path().join("NoteApp-ai");
+    let st = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success(), "mklink /J");
+    let b = CliBackend::for_tests(PathBuf::from(FAKE), link.clone(), None, vec![]);
+    let launch = Fixture::launch(fast());
+    let err = b.start(launch, Recorder::default(), |_, _| {}).err().expect("racine en jonction refusée");
+    assert!(err.to_string().contains("jonction"), "{err}");
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0, "rien créé à travers la jonction");
+}
+
 #[test]
 fn error_exit_code_and_stderr_tail() {
     let f = Fixture::new(testing::ERROR);
     let (_, r) = f.run(fast());
-    assert_eq!(r.outcome, Outcome::Exited { code: Some(1) });
+    assert_eq!(r.outcome, Outcome::Completed { code: Some(1) });
     assert!(r.stderr_tail.contains("non connecté"), "{:?}", r.stderr_tail);
     f.assert_cwd_removed();
 }
@@ -234,6 +341,11 @@ fn tool_use_is_refused_and_process_killed() {
     assert_eq!(r.outcome, Outcome::Stopped(StopReason::ToolRefused));
     assert_eq!(rec.lines.len(), 1, "la demande d'outil n'atteint pas le protocole");
     assert!(r.duration < Duration::from_secs(8), "arrêté sans attendre le délai");
+    #[cfg(windows)]
+    {
+        let pid = f.report_json()["pid"].as_u64().unwrap() as u32;
+        assert!(process_gone(pid, Duration::from_secs(5)), "faux CLI encore vivant après tool_use");
+    }
     f.assert_cwd_removed();
 }
 

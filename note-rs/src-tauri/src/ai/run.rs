@@ -22,7 +22,8 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -36,6 +37,11 @@ pub const TEMP_DIR_NAME: &str = "NoteApp-ai";
 
 /// Intervalle de [`StreamHandler::on_tick`] (regroupement des deltas).
 pub const TICK: Duration = Duration::from_millis(30);
+
+/// Morceaux de sortie en attente entre le lecteur et le superviseur (64 Kio
+/// chacun au plus) : la mémoire reste bornée même si le superviseur prend du
+/// retard, le lecteur attend.
+pub(crate) const CHANNEL_BOUND: usize = 8;
 
 /// Délais et plafonds d'une requête.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +115,12 @@ pub enum StopReason {
 /// Issue d'une requête.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Sortie standard fermée puis processus terminé (`code` : code de sortie,
-    /// `None` s'il a fallu le tuer).
+    /// Ligne `result` reçue : la réponse est complète. Le processus a fini
+    /// (`code`) ou a été tué après [`Limits::exit_grace`] (`None`) ; ce n'est
+    /// pas une erreur.
+    Completed { code: Option<i32> },
+    /// Sortie standard fermée **sans** ligne `result`, puis processus terminé
+    /// (`code` : code de sortie, `None` s'il a fallu le tuer).
     Exited { code: Option<i32> },
     /// Arrêté par le superviseur (arbre tué).
     Stopped(StopReason),
@@ -149,29 +159,40 @@ pub trait StreamHandler: Send + 'static {
     fn on_tick(&mut self) {}
 }
 
-/// Commande envoyée au superviseur.
+/// Message envoyé au superviseur.
 pub(crate) enum Msg {
     Out(Vec<u8>),
     OutEof,
+    /// Réveil après une demande d'annulation (le drapeau fait foi).
     Cancel,
+}
+
+/// Canal borné lecteur → superviseur et drapeau d'annulation.
+pub(crate) fn channel() -> (SyncSender<Msg>, Receiver<Msg>, Arc<AtomicBool>) {
+    let (tx, rx) = mpsc::sync_channel(CHANNEL_BOUND);
+    (tx, rx, Arc::new(AtomicBool::new(false)))
 }
 
 /// Requête en cours : annulable depuis n'importe quel fil.
 pub struct RunHandle {
-    tx: Sender<Msg>,
+    tx: SyncSender<Msg>,
+    cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl RunHandle {
-    pub(crate) fn new(tx: Sender<Msg>, thread: JoinHandle<()>) -> Self {
-        RunHandle { tx, thread: Some(thread) }
+    pub(crate) fn new(tx: SyncSender<Msg>, cancel: Arc<AtomicBool>, thread: JoinHandle<()>) -> Self {
+        RunHandle { tx, cancel, thread: Some(thread) }
     }
 
-    /// Demande l'arrêt (sans attendre) : l'arbre de processus est tué et la
-    /// fonction de fin reçoit [`StopReason::Cancelled`] (sauf si la requête
-    /// était déjà finie).
+    /// Demande l'arrêt (sans attendre, sans jamais bloquer) : l'arbre de
+    /// processus est tué et la fonction de fin reçoit
+    /// [`StopReason::Cancelled`] (sauf si la requête était déjà finie).
     pub fn cancel(&self) {
-        let _ = self.tx.send(Msg::Cancel);
+        self.cancel.store(true, Ordering::SeqCst);
+        // Réveil immédiat si le canal a de la place ; sinon le superviseur
+        // voit le drapeau au prochain message ou après TICK.
+        let _ = self.tx.try_send(Msg::Cancel);
     }
 
     /// Le superviseur a fini (fonction de fin appelée).
@@ -269,25 +290,40 @@ impl LineSplitter {
     }
 }
 
-/// La ligne NDJSON demande un outil : bloc `tool_use` / `server_tool_use`
-/// (message `assistant` complet ou début de bloc en flux). Lecture tolérante :
-/// une ligne illisible n'est pas une demande d'outil.
-pub fn is_tool_request(line: &str) -> bool {
-    if !line.contains("tool_use") {
-        return false;
-    }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+/// Nature d'une ligne pour le superviseur.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// Demande d'outil : bloc `tool_use` / `server_tool_use` / `mcp_tool_use`
+    /// (message `assistant` complet ou début de bloc en flux).
+    ToolRequest,
+    /// Ligne `result` : fin de la réponse.
+    Result,
+    Other,
+}
+
+/// Classe une ligne NDJSON. Le JSON est **toujours décodé** (aucun filtre
+/// préalable sur la sous-chaîne brute : un `tool\u005fuse` échappé est
+/// reconnu). Lecture tolérante : une ligne illisible est `Other`.
+pub fn classify(line: &str) -> LineKind {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return LineKind::Other };
     let is_tool = |b: &serde_json::Value| {
         matches!(b.get("type").and_then(|t| t.as_str()), Some("tool_use" | "server_tool_use" | "mcp_tool_use"))
     };
     match v.get("type").and_then(|t| t.as_str()) {
-        Some("assistant") => v
-            .pointer("/message/content")
-            .and_then(|c| c.as_array())
-            .is_some_and(|blocks| blocks.iter().any(is_tool)),
-        Some("stream_event") => v.pointer("/event/content_block").is_some_and(is_tool),
-        _ => false,
+        Some("assistant")
+            if v.pointer("/message/content").and_then(|c| c.as_array()).is_some_and(|b| b.iter().any(is_tool)) =>
+        {
+            LineKind::ToolRequest
+        }
+        Some("stream_event") if v.pointer("/event/content_block").is_some_and(is_tool) => LineKind::ToolRequest,
+        Some("result") => LineKind::Result,
+        _ => LineKind::Other,
     }
+}
+
+/// La ligne demande un outil ([`classify`]).
+pub fn is_tool_request(line: &str) -> bool {
+    classify(line) == LineKind::ToolRequest
 }
 
 /// Fin de stderr : contrôles (hors saut de ligne) et séquences ANSI retirés.
@@ -347,6 +383,7 @@ impl Tail {
 /// Boucle du superviseur, commune au vrai processus et au scénario.
 pub(crate) fn supervise<H: StreamHandler>(
     rx: Receiver<Msg>,
+    cancel: &AtomicBool,
     proc_: &mut dyn Proc,
     handler: &mut H,
     limits: Limits,
@@ -360,17 +397,22 @@ pub(crate) fn supervise<H: StreamHandler>(
     let mut lines = VecDeque::new();
     let mut next_tick = start + TICK;
 
-    let handle_lines = |lines: &mut VecDeque<RawLine>, handler: &mut H| -> Option<StopReason> {
+    // `Some(Ok(()))` : ligne `result` reçue ; `Some(Err(r))` : arrêt.
+    let handle_lines = |lines: &mut VecDeque<RawLine>, handler: &mut H| -> Option<Result<(), StopReason>> {
         while let Some(l) = lines.pop_front() {
             match l {
-                RawLine::TooLong => return Some(StopReason::TooLarge(TooLargeKind::Line)),
+                RawLine::TooLong => return Some(Err(StopReason::TooLarge(TooLargeKind::Line))),
                 RawLine::Line(s) if s.trim().is_empty() => {}
                 RawLine::Line(s) => {
-                    if is_tool_request(&s) {
-                        return Some(StopReason::ToolRefused);
+                    let kind = classify(&s);
+                    if kind == LineKind::ToolRequest {
+                        return Some(Err(StopReason::ToolRefused));
                     }
                     if let Flow::Stop(r) = handler.on_line(&s) {
-                        return Some(r);
+                        return Some(Err(r));
+                    }
+                    if kind == LineKind::Result {
+                        return Some(Ok(()));
                     }
                 }
             }
@@ -378,19 +420,23 @@ pub(crate) fn supervise<H: StreamHandler>(
         None
     };
 
-    let stop: Option<StopReason> = loop {
+    // `None` : fin du flux sans `result`.
+    let end: Option<Result<(), StopReason>> = loop {
+        if cancel.load(Ordering::SeqCst) {
+            break Some(Err(StopReason::Cancelled));
+        }
         let now = Instant::now();
         let total_at = start + limits.total;
         let idle_at = if first_byte.is_none() { start + limits.first_byte } else { last + limits.silence };
         let deadline = total_at.min(idle_at);
         if now >= deadline {
-            break Some(StopReason::Timeout(if now >= total_at {
+            break Some(Err(StopReason::Timeout(if now >= total_at {
                 TimeoutKind::Total
             } else if first_byte.is_none() {
                 TimeoutKind::FirstByte
             } else {
                 TimeoutKind::Silence
-            }));
+            })));
         }
         if now >= next_tick {
             handler.on_tick();
@@ -404,39 +450,40 @@ pub(crate) fn supervise<H: StreamHandler>(
                 last = now;
                 stdout_bytes += chunk.len();
                 if stdout_bytes > limits.max_output_bytes {
-                    break Some(StopReason::TooLarge(TooLargeKind::Output));
+                    break Some(Err(StopReason::TooLarge(TooLargeKind::Output)));
                 }
                 splitter.feed(&chunk, &mut lines);
-                if let Some(r) = handle_lines(&mut lines, handler) {
-                    break Some(r);
+                if let Some(end) = handle_lines(&mut lines, handler) {
+                    break Some(end);
                 }
             }
             Ok(Msg::OutEof) | Err(RecvTimeoutError::Disconnected) => {
                 lines.extend(splitter.finish());
                 break handle_lines(&mut lines, handler);
             }
-            Ok(Msg::Cancel) => break Some(StopReason::Cancelled),
-            Err(RecvTimeoutError::Timeout) => {}
+            // Le drapeau d'annulation est relu en tête de boucle.
+            Ok(Msg::Cancel) | Err(RecvTimeoutError::Timeout) => {}
         }
     };
 
-    let outcome = match stop {
-        Some(reason) => {
+    // Fin normale : attendre la sortie au plus `exit_grace`, puis tuer l'arbre
+    // sans erreur (réponse complète ou flux fermé).
+    let finish = |proc_: &mut dyn Proc| match proc_.wait(limits.exit_grace) {
+        Some(code) => code,
+        None => {
+            proc_.kill();
+            let _ = proc_.wait(limits.exit_grace);
+            None
+        }
+    };
+    let outcome = match end {
+        Some(Err(reason)) => {
             proc_.kill();
             let _ = proc_.wait(limits.exit_grace);
             Outcome::Stopped(reason)
         }
-        None => {
-            let code = match proc_.wait(limits.exit_grace) {
-                Some(code) => code,
-                None => {
-                    proc_.kill();
-                    let _ = proc_.wait(limits.exit_grace);
-                    None
-                }
-            };
-            Outcome::Exited { code }
-        }
+        Some(Ok(())) => Outcome::Completed { code: finish(proc_) },
+        None => Outcome::Exited { code: finish(proc_) },
     };
     handler.on_tick();
     let report = RunReport {
@@ -459,8 +506,10 @@ pub(crate) fn supervise<H: StreamHandler>(
 pub struct Launch {
     /// Alias de modèle (`spawn::MODEL_ALIASES`).
     pub model: &'static str,
-    /// Prompt système (constante du code).
-    pub system_prompt: String,
+    /// Prompt système : **constante** du code (`ai/prompt.rs`), jamais une
+    /// chaîne construite : aucune donnée de l'utilisateur ne peut atteindre
+    /// la ligne de commande.
+    pub system_prompt: &'static str,
     /// Texte envoyé sur l'entrée standard (notes, question…).
     pub stdin: String,
     pub limits: Limits,
@@ -510,18 +559,20 @@ impl StreamHandler for Box<dyn StreamHandler> {
 }
 
 /// `claude.exe` réel.
+///
+/// En production, seul le chemin de l'exécutable se règle ([`CliBackend::new`]) :
+/// la racine des dossiers de travail est `%TEMP%\NoteApp-ai` et
+/// l'environnement est celui de l'application, filtré. Le constructeur
+/// [`CliBackend::for_tests`] (racine, environnement de départ, variables du
+/// faux CLI) n'existe que sous `cfg(test)` ou la feature `test-hooks`.
 #[derive(Clone, Debug)]
 pub struct CliBackend {
-    /// Chemin de `claude.exe` (`ai/locate.rs`).
-    pub exe: PathBuf,
-    /// Racine des dossiers de travail (`%TEMP%\NoteApp-ai`).
-    pub temp_root: PathBuf,
-    /// Environnement de départ, filtré par `spawn::child_env` (par défaut
-    /// celui de l'application, lu à chaque lancement).
-    pub parent_env: Option<Vec<(OsString, OsString)>>,
-    /// Variables ajoutées (faux CLI : `FAKE_CLAUDE_*`). **Tests seulement.**
+    exe: PathBuf,
+    temp_root: PathBuf,
     #[cfg(any(test, feature = "test-hooks"))]
-    pub extra_env: Vec<(OsString, OsString)>,
+    parent_env: Option<Vec<(OsString, OsString)>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    extra_env: Vec<(OsString, OsString)>,
 }
 
 /// `%TEMP%\NoteApp-ai`.
@@ -529,60 +580,94 @@ pub fn default_temp_root() -> PathBuf {
     std::env::temp_dir().join(TEMP_DIR_NAME)
 }
 
+/// Crée un dossier de travail vide `<root>\<uuid>` (après purge des dossiers
+/// de plus de 24 h). Refus si la racine n'est pas un dossier ordinaire (lien
+/// symbolique, jonction). Sert aux requêtes et à la sonde `--version`.
+pub fn make_work_dir(root: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    if !crate::run::is_plain_dir(root) {
+        return Err(std::io::Error::other("dossier temporaire de l'assistant refusé (lien ou jonction)"));
+    }
+    crate::run::purge_old(root, SystemTime::now());
+    let dir = root.join(Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Supprime un dossier de travail ; quelques essais (un processus tué peut
+/// tenir le dossier quelques millisecondes). Sinon : purge à 24 h.
+pub fn remove_work_dir(dir: &Path) {
+    for _ in 0..10 {
+        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 impl CliBackend {
+    /// Lanceur de production : `exe` vient de `ai/locate.rs`.
     pub fn new(exe: PathBuf) -> Self {
         CliBackend {
             exe,
             temp_root: default_temp_root(),
+            #[cfg(any(test, feature = "test-hooks"))]
             parent_env: None,
             #[cfg(any(test, feature = "test-hooks"))]
             extra_env: Vec::new(),
         }
     }
 
-    fn env(&self) -> Vec<(OsString, OsString)> {
-        let parent = self.parent_env.clone().unwrap_or_else(|| std::env::vars_os().collect());
-        #[cfg(any(test, feature = "test-hooks"))]
-        let extra = self.extra_env.as_slice();
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let extra: &[(OsString, OsString)] = &[];
-        spawn::child_env(parent, extra)
+    /// Lanceur de test : racine des dossiers de travail, environnement de
+    /// départ (`None` : celui de l'application) et variables ajoutées (faux
+    /// CLI : `FAKE_CLAUDE_*`). **Tests seulement.**
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn for_tests(
+        exe: PathBuf,
+        temp_root: PathBuf,
+        parent_env: Option<Vec<(OsString, OsString)>>,
+        extra_env: Vec<(OsString, OsString)>,
+    ) -> Self {
+        CliBackend { exe, temp_root, parent_env, extra_env }
     }
 
-    /// Crée le dossier de travail vide `<temp_root>\<uuid>` (après purge des
-    /// dossiers de plus de 24 h). Refus si la racine n'est pas un dossier
-    /// ordinaire (lien, jonction).
-    pub fn make_cwd(&self) -> std::io::Result<PathBuf> {
-        std::fs::create_dir_all(&self.temp_root)?;
-        if !crate::run::is_plain_dir(&self.temp_root) {
-            return Err(std::io::Error::other("dossier temporaire de l'assistant refusé (lien ou jonction)"));
+    /// Chemin de l'exécutable lancé.
+    pub fn exe(&self) -> &Path {
+        &self.exe
+    }
+
+    fn env(&self) -> Vec<(OsString, OsString)> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let parent = self.parent_env.clone().unwrap_or_else(|| std::env::vars_os().collect());
+            spawn::child_env(parent, &self.extra_env)
         }
-        crate::run::purge_old(&self.temp_root, SystemTime::now());
-        let dir = self.temp_root.join(Uuid::new_v4().to_string());
-        std::fs::create_dir(&dir)?;
-        Ok(dir)
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        {
+            spawn::child_env(std::env::vars_os(), &[])
+        }
     }
 
     /// Lance la requête ; `done` est appelée sur le fil superviseur à la fin
-    /// (fin naturelle, annulation, délai, plafond ou refus).
+    /// (réponse complète, fin du flux, annulation, délai, plafond ou refus).
     pub fn start<H: StreamHandler>(
         &self,
         launch: Launch,
         mut handler: H,
         done: impl FnOnce(H, RunReport) + Send + 'static,
     ) -> Result<RunHandle, StartError> {
-        let args = spawn::build_args(launch.model, &launch.system_prompt).map_err(StartError::Invalid)?;
-        let cwd = self.make_cwd().map_err(StartError::Io)?;
+        let args = spawn::build_args(launch.model, launch.system_prompt).map_err(StartError::Invalid)?;
+        let cwd = make_work_dir(&self.temp_root).map_err(StartError::Io)?;
         let env = self.env();
         let spawned = match spawn::spawn_in_job(&self.exe, &args, &cwd, &env, true) {
             Ok(s) => s,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&cwd);
+                remove_work_dir(&cwd);
                 return Err(StartError::Io(e));
             }
         };
         let mut child = spawned.child;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx, cancel) = channel();
 
         // Entrée standard : écrite puis fermée sur un fil à part.
         let stdin_bytes = launch.stdin.len();
@@ -593,7 +678,7 @@ impl CliBackend {
                 // `stdin` fermé ici (drop).
             });
         }
-        // Sortie standard.
+        // Sortie standard (canal borné : le lecteur attend le superviseur).
         if let Some(mut out) = child.stdout.take() {
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -613,7 +698,7 @@ impl CliBackend {
         }
         // Fin de la sortie d'erreur.
         let tail = Arc::new(Mutex::new(Tail::new(launch.limits.stderr_tail_bytes)));
-        if let Some(mut err) = child.stderr.take() {
+        let stderr_thread = child.stderr.take().map(|mut err| {
             let tail = tail.clone();
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 8 * 1024];
@@ -623,19 +708,23 @@ impl CliBackend {
                     }
                     tail.lock().unwrap_or_else(|e| e.into_inner()).push(&buf[..n]);
                 }
-            });
-        }
+            })
+        });
 
-        let mut proc_ = ChildProc { child, job: Some(spawned.job), tail, cwd };
+        // `ChildProc` tue l'arbre et supprime le dossier à sa destruction :
+        // aussi si le fil superviseur ne peut pas démarrer.
+        let mut proc_ = ChildProc { child, job: Some(spawned.job), tail, stderr_thread, cwd, cleaned: false };
         let limits = launch.limits;
+        let flag = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("ai-run".into())
             .spawn(move || {
-                let report = supervise(rx, &mut proc_, &mut handler, limits, stdin_bytes);
+                let report = supervise(rx, &flag, &mut proc_, &mut handler, limits, stdin_bytes);
+                drop(proc_);
                 done(handler, report);
             })
             .map_err(StartError::Io)?;
-        Ok(RunHandle::new(tx, thread))
+        Ok(RunHandle::new(tx, cancel, thread))
     }
 }
 
@@ -655,7 +744,9 @@ struct ChildProc {
     child: std::process::Child,
     job: Option<Job>,
     tail: Arc<Mutex<Tail>>,
+    stderr_thread: Option<JoinHandle<()>>,
     cwd: PathBuf,
+    cleaned: bool,
 }
 
 impl Proc for ChildProc {
@@ -679,26 +770,34 @@ impl Proc for ChildProc {
     }
 
     fn stderr_tail(&self) -> String {
-        // Laisse au fil de stderr le temps de lire les derniers octets.
-        std::thread::sleep(Duration::from_millis(20));
+        // Le processus est fini (ou tué) : le fil de stderr lit les derniers
+        // octets puis s'arrête ; on l'attend au plus 500 ms.
+        if let Some(t) = &self.stderr_thread {
+            let until = Instant::now() + Duration::from_millis(500);
+            while !t.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         self.tail.lock().unwrap_or_else(|e| e.into_inner()).text()
     }
 
     fn cleanup(&mut self) {
+        if std::mem::replace(&mut self.cleaned, true) {
+            return;
+        }
         // Fermer le Job tue les processus restants (petits-enfants).
         self.job.take();
-        remove_dir_retry(&self.cwd);
+        remove_work_dir(&self.cwd);
     }
 }
 
-/// Supprime le dossier de travail ; quelques essais (un processus tué peut
-/// tenir le dossier quelques millisecondes). Sinon : purge à 24 h.
-fn remove_dir_retry(dir: &Path) {
-    for _ in 0..10 {
-        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
-            return;
+impl Drop for ChildProc {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            self.kill();
+            let _ = self.wait(Duration::from_secs(2));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        self.cleanup();
     }
 }
 
@@ -778,6 +877,18 @@ mod tests {
         assert!(!is_tool_request(text));
         assert!(!is_tool_request(result));
         assert!(!is_tool_request("tool_use {"));
+        // Échappement JSON : la sous-chaîne brute « tool_use » est absente.
+        // `_` (« _ ») écrit en séquence d'échappement JSON.
+        let u5f: String = ['\\', 'u', '0', '0', '5', 'f'].iter().collect();
+        let escaped = format!(r#"{{"type":"stream_event","event":{{"content_block":{{"type":"tool{u5f}use","name":"Bash"}}}}}}"#);
+        assert!(!escaped.contains("tool_use"), "{escaped}");
+        assert!(is_tool_request(&escaped));
+        let u61: String = ['\\', 'u', '0', '0', '6', '1'].iter().collect();
+        let escaped_type = format!(r#"{{"type":"assist{u61}nt","message":{{"content":[{{"type":"server{u5f}tool{u5f}use"}}]}}}}"#);
+        assert!(!escaped_type.contains("tool_use") && !escaped_type.contains("assistant"));
+        assert!(is_tool_request(&escaped_type));
+        assert_eq!(classify(result), LineKind::Result);
+        assert_eq!(classify(text), LineKind::Other);
     }
 
     #[test]
