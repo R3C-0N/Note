@@ -9,7 +9,13 @@
 //   directement le « / », si le curseur sort de la saisie, ou à la perte du
 //   focus ; seules ↑ ↓ Entrée Tab sont prises tant qu'il est ouvert ;
 // - entrées : Résumer cette note, Continuer l'écriture, Transformer en plan,
-//   Demander à l'IA d'écrire… (consigne libre), Faire un graphique.
+//   Demander à l'IA d'écrire… (consigne libre), Faire un graphique, Faire un
+//   tableau (action `chart` avec une consigne qui demande un tableau).
+// - Graphique (lot 10c) : la réponse a UNE forme (`chartAnswer`) : tableau
+//   Markdown ou bloc ```mermaid (insérés tels quels), bloc ```svg (jamais
+//   rendu ici ; au Garder, Rust l'assainit et l'écrit à côté de la note,
+//   son lien est inséré, rattaché au fichier comme un collage), ou une phrase
+//   (rien à insérer, Garder indisponible).
 //
 // Bloc d'aperçu (session) : la saisie « /… » est MASQUÉE (décoration), un bloc
 // s'affiche sous la ligne (widget) avec l'orbe, la réponse en flux, puis
@@ -30,6 +36,7 @@ import { type EditorState, type Extension, Facet, Prec, StateEffect, StateField,
 import { Decoration, type DecorationSet, EditorView, type Tooltip, type TooltipView, WidgetType, keymap, showTooltip } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { guardEdit, renderedBlocks } from "./atomicBlocks";
+import { pasteCreated } from "./pasteUndo";
 import { ACTIONS, type AiActionDef, filterSlash } from "../ai/actions";
 import { neutralizeRemoteImages } from "../ai/render";
 import type { AiFrontError, AiRun, AiRunRequest, AiUiPhase } from "../ai/service.svelte";
@@ -38,7 +45,7 @@ import { aiSession } from "./aiInline";
 
 // ------------------------------------------------------------------ entrées
 
-export type SlashKind = "summarize" | "continue" | "plan" | "write" | "chart";
+export type SlashKind = "summarize" | "continue" | "plan" | "write" | "chart" | "table";
 
 export interface SlashItem extends AiActionDef {
   kind: SlashKind;
@@ -62,7 +69,17 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
   },
   { ...ACTIONS.write, label: "Demander à l'IA d'écrire…", keywords: [...ACTIONS.write.keywords, "ecrire", "consigne", "demander"], kind: "write" },
   { ...ACTIONS.chart, kind: "chart" },
+  {
+    ...ACTIONS.chart,
+    label: "Faire un tableau",
+    hint: "Tableau Markdown des données de la note",
+    keywords: ["tableau", "table", "colonnes", "lignes"],
+    kind: "table",
+  },
 ];
+
+/** Consigne de « Faire un tableau » (action `chart` du contrat : la consigne demande un tableau). */
+export const TABLE_INSTRUCTION = "Présente les données sous forme de tableau Markdown.";
 
 const KIND_LABEL: Record<SlashKind, string> = {
   summarize: "Résumer cette note",
@@ -70,6 +87,7 @@ const KIND_LABEL: Record<SlashKind, string> = {
   plan: "Transformer en plan",
   write: "Écrire avec l'IA",
   chart: "Faire un graphique",
+  table: "Faire un tableau",
 };
 
 /** Longueur maximale de la saisie après « / » (au-delà : texte ordinaire). */
@@ -86,6 +104,21 @@ export interface AiSlashHostExtras {
   enabled?(): boolean;
   /** Monte le bloc d'aperçu (AiSlashBlock.svelte) ; renvoie son démontage. Absent : rendu texte minimal. */
   mountSlashBlock?(target: HTMLElement, model: SlashBlockModel): () => void;
+  /**
+   * Graphique en image SVG (lot 10c) : assainit et écrit le SVG à côté de la
+   * note (`aiSaveChartSvg`). Rejet : `Error` dont le message s'affiche dans le
+   * bloc. Absent : un SVG ne peut pas être gardé.
+   */
+  saveChartSvg?(svg: string): Promise<ChartSvgSaved>;
+  /** Jetons d'annulation d'images jamais insérées : fichiers relâchés (`releasePastes`). */
+  releasePastes?(tokens: readonly string[]): void;
+}
+
+/** Ce que `saveChartSvg` rend (sous-ensemble de `ChartSvgReport`). */
+export interface ChartSvgSaved {
+  markdownLink: string;
+  undoToken: string | null;
+  removed: number;
 }
 
 export type AiSlashHost = AiInlineHost & AiSlashHostExtras;
@@ -226,11 +259,13 @@ export interface AiSlashSession {
   phase: AiUiPhase;
   text: string;
   error: string | null;
+  /** Image SVG en cours d'enregistrement (Garder d'un graphique SVG). */
+  saving?: boolean;
   /** Bloc d'aperçu (widget) : modèle partagé avec le composant. */
   model: SlashModel;
 }
 
-type SessionPatch = Partial<Pick<AiSlashSession, "status" | "phase" | "text" | "error">>;
+type SessionPatch = Partial<Pick<AiSlashSession, "status" | "phase" | "text" | "error" | "saving">>;
 
 const startSlash = StateEffect.define<AiSlashSession>();
 const updateSlash = StateEffect.define<SessionPatch>();
@@ -300,6 +335,14 @@ export interface SlashBlockView {
   canKeep: boolean;
   /** Pourquoi Garder est indisponible (info-bulle), ou null. */
   keepHint: string | null;
+  /**
+   * Réponse terminée d'un graphique ou d'un tableau : forme reconnue. Une
+   * image SVG n'est jamais rendue avant l'assainissement par Rust : l'aperçu
+   * en donne le nombre d'éléments (et le code, en texte).
+   */
+  chart: ChartAnswer | null;
+  /** Image SVG en cours d'enregistrement. */
+  saving: boolean;
   /** Consigne libre en cours de saisie (survit au remontage du bloc). */
   draft: string;
 }
@@ -401,8 +444,13 @@ function plainBlock(el: HTMLElement, model: SlashModel): () => void {
   out.className = "cm-ai-slash-plain";
   el.appendChild(out);
   return model.subscribe((v) => {
-    out.textContent = v.error ?? v.text;
+    out.textContent = v.error ?? (v.chart?.form === "svg" ? svgSummary(v.chart.elements) : v.text);
   });
+}
+
+/** Aperçu d'une image SVG avant assainissement (jamais rendue) : « Image SVG (n éléments) ». */
+export function svgSummary(elements: number): string {
+  return `Image SVG (${elements} élément${elements > 1 ? "s" : ""})`;
 }
 
 const hideMark = Decoration.replace({});
@@ -448,9 +496,70 @@ export function extractMermaid(text: string): string | null {
   return "```mermaid\n" + m[1].replace(/\s+$/, "") + "\n```";
 }
 
-/** Texte à insérer pour une réponse, ou null s'il n'y a rien d'utilisable. */
+/** Réponse d'un graphique (action `chart`, lot 10c) : une seule forme. */
+export type ChartAnswer =
+  /** Tableau Markdown : inséré tel quel. */
+  | { form: "table"; body: string }
+  /** Bloc ```mermaid : inséré tel quel. */
+  | { form: "mermaid"; body: string }
+  /** Bloc ```svg : contenu (sans clôtures), assaini et écrit par Rust au Garder ; `elements` : balises ouvrantes. */
+  | { form: "svg"; svg: string; elements: number }
+  /** Une phrase (pas de données exploitables) : rien à insérer. */
+  | { form: "sentence"; message: string };
+
+/** Bloc ```svg fermé de la réponse (contenu sans clôtures), ou null. */
+export function extractSvg(text: string): string | null {
+  const m = /```[ \t]*svg[^\n]*\n([\s\S]*?)\n?```/i.exec(text.replace(/\r\n?/g, "\n"));
+  return m && /<svg[\s>]/i.test(m[1]) ? m[1].trim() : null;
+}
+
+const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+
+/**
+ * Premier tableau Markdown (GFM) de la réponse : ligne d'en-tête, ligne de
+ * séparation, lignes qui suivent tant qu'elles contiennent une barre ; null
+ * sans tableau. Hors des blocs de code.
+ */
+export function extractTable(text: string): string | null {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let fence: string | null = null;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const t = lines[i].trim();
+    const f = /^(`{3,}|~{3,})/.exec(t);
+    if (fence) {
+      if (f && t.startsWith(fence)) fence = null;
+      continue;
+    }
+    if (f) {
+      fence = f[1];
+      continue;
+    }
+    if (!t.includes("|") || !TABLE_SEP.test(lines[i + 1]) || !lines[i + 1].includes("-")) continue;
+    const out = [lines[i], lines[i + 1]];
+    for (let j = i + 2; j < lines.length && lines[j].includes("|") && lines[j].trim(); j++) out.push(lines[j]);
+    return out.map((l) => l.replace(/\s+$/, "")).join("\n");
+  }
+  return null;
+}
+
+/** Forme de la réponse d'un graphique ou d'un tableau ; null si vide. */
+export function chartAnswer(text: string): ChartAnswer | null {
+  const mermaid = extractMermaid(text);
+  if (mermaid) return { form: "mermaid", body: mermaid };
+  const svg = extractSvg(text);
+  if (svg) return { form: "svg", svg, elements: (svg.match(/<[A-Za-z]/g) ?? []).length };
+  const table = extractTable(text);
+  if (table) return { form: "table", body: table };
+  const message = text.replace(/\r\n?/g, "\n").trim();
+  return message ? { form: "sentence", message } : null;
+}
+
+/** Texte à insérer pour une réponse, ou null s'il n'y a rien d'utilisable (une image SVG passe par `saveChartSvg`). */
 export function slashInsertText(kind: SlashKind, text: string): string | null {
-  if (kind === "chart") return extractMermaid(text);
+  if (kind === "chart" || kind === "table") {
+    const c = chartAnswer(text);
+    return c && (c.form === "mermaid" || c.form === "table") ? c.body : null;
+  }
   const body = text.replace(/\r\n?/g, "\n").trim();
   return body || null;
 }
@@ -527,6 +636,8 @@ export class AiSlashController {
   private seq = 0;
   /** Consigne de la session (écriture libre, plan). */
   private instruction = "";
+  /** Enregistrement d'une image SVG en cours (Garder) ; remplacé ou annulé : résultat relâché. */
+  private saveToken: object | null = null;
 
   constructor(private readonly getHost: () => AiSlashHost | null | undefined) {}
 
@@ -691,7 +802,7 @@ export class AiSlashController {
     const host = this.getHost();
     if (!view || !host || view.state.readOnly || !(host.enabled?.() ?? true)) return false;
     this.end();
-    this.instruction = spec.kind === "plan" ? PLAN_INSTRUCTION : "";
+    this.instruction = spec.kind === "plan" ? PLAN_INSTRUCTION : spec.kind === "table" ? TABLE_INSTRUCTION : "";
     const status: SlashStatus = spec.kind === "write" ? "prompt" : "pending";
     const base = { id: ++this.seq, from: spec.from, to: spec.to, kind: spec.kind, origin: spec.origin, selection: spec.selection ?? null, status, phase: "idle" as AiUiPhase, text: "", error: null };
     const model = new SlashModel(this, { ...this.viewFields(base, view.state), draft: "" }, host.mountSlashBlock);
@@ -715,6 +826,7 @@ export class AiSlashController {
 
   private launch(host: AiSlashHost) {
     this.abort();
+    if (this.session?.saving) this.patch({ saving: false });
     const token = {};
     this.token = token;
     void this.request(token, host);
@@ -734,7 +846,7 @@ export class AiSlashController {
     const doc = view.state.doc;
     const before = doc.sliceString(Math.max(0, s.from - SLASH_BEFORE_CHARS), s.from);
     const after = doc.sliceString(s.to, Math.min(doc.length, s.to + SLASH_AFTER_CHARS));
-    const action = s.kind === "plan" || s.kind === "write" ? "write" : s.kind;
+    const action = s.kind === "plan" || s.kind === "write" ? "write" : s.kind === "table" ? "chart" : s.kind;
     const req: AiRunRequest = {
       action,
       pageId: host.pageId,
@@ -744,10 +856,10 @@ export class AiSlashController {
       selection: s.selection,
       before,
       after,
-      instruction: action === "write" ? this.instruction : null,
+      instruction: action === "write" || s.kind === "table" ? this.instruction : null,
     };
     const live = () => this.token === token;
-    this.patch({ status: "pending", phase: "listen", text: "", error: null });
+    this.patch({ status: "pending", phase: "listen", text: "", error: null, saving: false });
     this.run = host.run(req, {
       onPhase: (phase) => {
         if (live()) this.update({ phase });
@@ -805,17 +917,27 @@ export class AiSlashController {
   }
 
   private viewFields(s: Omit<AiSlashSession, "model">, state: EditorState): Omit<SlashBlockView, "draft"> {
+    const isChart = s.kind === "chart" || s.kind === "table";
+    const chart = s.status === "done" && isChart ? chartAnswer(s.text) : null;
+    const svgOk = chart?.form === "svg" && !!this.getHost()?.saveChartSvg;
     const body = s.status === "done" ? slashInsertText(s.kind, s.text) : null;
+    const saving = !!s.saving;
     const keepHint =
       s.status !== "done"
         ? null
         : state.readOnly
           ? "Indisponible en lecture seule"
-          : !body
-            ? s.kind === "chart"
-              ? "Pas de graphique à insérer"
-              : "Rien à insérer"
-            : null;
+          : saving
+            ? "Enregistrement de l'image…"
+            : chart?.form === "svg" && !svgOk
+              ? "Image SVG indisponible ici"
+              : !body && !svgOk
+                ? chart?.form === "sentence"
+                  ? "Pas de données à représenter : rien à insérer"
+                  : isChart
+                    ? "Pas de graphique à insérer"
+                    : "Rien à insérer"
+                : null;
     return {
       status: s.status,
       phase: s.phase,
@@ -824,8 +946,10 @@ export class AiSlashController {
       label: KIND_LABEL[s.kind],
       text: s.text,
       error: s.error,
-      canKeep: s.status === "done" && !!body && !state.readOnly,
+      canKeep: s.status === "done" && (!!body || svgOk) && !saving && !state.readOnly,
       keepHint,
+      chart,
+      saving,
     };
   }
 
@@ -841,7 +965,11 @@ export class AiSlashController {
   keep(): boolean {
     const view = this.view;
     const s = this.session;
-    if (!view || !s || s.status !== "done" || view.state.readOnly) return false;
+    if (!view || !s || s.status !== "done" || s.saving || view.state.readOnly) return false;
+    if (s.kind === "chart" || s.kind === "table") {
+      const c = chartAnswer(s.text);
+      if (c?.form === "svg") return this.keepSvg(s, c.svg);
+    }
     const raw = slashInsertText(s.kind, s.text);
     if (!raw) return false;
     // Images distantes absentes de la note : liens (relecture R1b, S1).
@@ -864,6 +992,62 @@ export class AiSlashController {
       annotations: isolateHistory.of("full"),
     });
     view.focus();
+    return true;
+  }
+
+  /**
+   * Garder un graphique SVG (lot 10c) : Rust assainit et écrit l'image à côté
+   * de la note, puis son lien remplace la saisie en UNE étape d'annulation,
+   * rattachée au fichier comme un collage (`pasteCreated` : Ctrl+Z met le
+   * fichier de côté, Ctrl+Y le remet). Session abandonnée, remplacée ou
+   * éditeur en lecture seule entre-temps : lien non inséré, fichier relâché.
+   * Refus (SVG invalide, page disparue…) : message dans le bloc.
+   */
+  private keepSvg(s: AiSlashSession, svg: string): boolean {
+    const host = this.getHost();
+    if (!host?.saveChartSvg) return false;
+    const token = {};
+    this.saveToken = token;
+    this.patch({ saving: true });
+    const release = (t: string | null) => {
+      if (t) host.releasePastes?.([t]);
+    };
+    host.saveChartSvg(svg).then(
+      (rep) => {
+        const view = this.view;
+        const cur = this.session;
+        if (this.saveToken !== token || !view || !cur || cur.id !== s.id || view.state.readOnly) return release(rep.undoToken);
+        this.saveToken = null;
+        const ch = insertionFor(view.state, cur.from, cur.to, rep.markdownLink, true);
+        const g = guardEdit(view.state.facet(renderedBlocks), ch.from, ch.to, ch.insert, view.state.doc);
+        if (g.kind === "select" || g.kind === "reject") {
+          release(rep.undoToken);
+          this.patch({ saving: false });
+          host.onNotice?.("error", "Impossible de garder ici : un tableau ou un diagramme serait cassé.");
+          return;
+        }
+        this.token = null;
+        this.deferred = null;
+        const effects: StateEffect<unknown>[] = [endSlash.of(null)];
+        if (rep.undoToken) effects.push(pasteCreated.of({ tokens: [rep.undoToken], from: ch.from, to: ch.from + ch.insert.length }));
+        view.dispatch({
+          changes: ch,
+          effects,
+          selection: { anchor: ch.from + ch.insert.length },
+          scrollIntoView: true,
+          userEvent: "input.paste.ai",
+          annotations: isolateHistory.of("full"),
+        });
+        if (rep.removed > 0) host.onNotice?.("info", `Image enregistrée : ${rep.removed} élément(s) retiré(s) par sécurité.`);
+        view.focus();
+      },
+      (err: unknown) => {
+        if (this.saveToken !== token) return;
+        this.saveToken = null;
+        const message = err instanceof Error && err.message ? err.message : "Image non enregistrée.";
+        this.patch({ saving: false, status: "error", phase: "error", error: message });
+      },
+    );
     return true;
   }
 
@@ -911,6 +1095,7 @@ export class AiSlashController {
     this.run = null;
     this.token = null;
     this.deferred = null;
+    this.saveToken = null; // image en cours d'enregistrement : relâchée à son arrivée
     run?.cancel();
   }
 

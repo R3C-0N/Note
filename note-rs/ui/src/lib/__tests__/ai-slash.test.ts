@@ -120,7 +120,7 @@ describe("menu « / » : ouverture", () => {
     const { ed } = make("Titre\n\n", fakeHost().host);
     cursorAt(ed, 7);
     type(ed, "/");
-    expect(slashMenu(ed.view.state)?.items.map((i) => i.kind)).toEqual(["summarize", "continue", "plan", "write", "chart"]);
+    expect(slashMenu(ed.view.state)?.items.map((i) => i.kind)).toEqual(["summarize", "continue", "plan", "write", "chart", "table"]);
     type(ed, "rés");
     expect(ed.lfText).toBe("Titre\n\n/rés"); // jamais bloquée
     expect(slashMenu(ed.view.state)?.items.map((i) => i.kind)).toEqual(["summarize"]);

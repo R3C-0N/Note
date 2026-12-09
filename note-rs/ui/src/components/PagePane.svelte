@@ -285,6 +285,19 @@
     run: (req, handlers) => ai.run(req, handlers),
     onNotice: (kind, message) => app.toast(kind, message),
     enabled: () => aiEnabled(),
+    // Graphique en image SVG (lot 10c) : assaini et écrit par Rust à côté de
+    // la note ; jeton d'annulation rattaché au lien comme un collage.
+    saveChartSvg: async (svg) => {
+      try {
+        return await call(commands.aiSaveChartSvg(W, pageId, svg));
+      } catch (e) {
+        if (isKind(e, "invalidInput")) throw new Error(e instanceof Error ? e.message : "Image SVG refusée.");
+        if (isKind(e, "workspaceChanged")) throw new Error("L'espace de travail a changé : image non enregistrée.");
+        if (isKind(e, "notFound")) throw new Error("La note n'existe plus : image non enregistrée.");
+        throw new Error(errorText(e));
+      }
+    },
+    releasePastes: (tokens) => app.releasePasteTokens(W, tokens),
     // Bloc d'aperçu du menu « / » (lot 10) : composant monté dans le widget.
     mountSlashBlock: (target, model) => {
       const c = mount(AiSlashBlock, { target, props: { model } });

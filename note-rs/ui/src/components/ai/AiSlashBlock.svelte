@@ -6,7 +6,7 @@
   // --ai-gen-bg-1/-2, puis Garder / Réessayer / Abandonner ; Stop pendant le
   // flux ; Échap = Abandonner. Réponse annoncée à la fin (aria-live).
   import AiOrb from "./AiOrb.svelte";
-  import type { SlashBlockModel, SlashBlockView } from "../../lib/markdown/aiSlash";
+  import { type SlashBlockModel, type SlashBlockView, svgSummary } from "../../lib/markdown/aiSlash";
 
   let { model }: { model: SlashBlockModel } = $props();
 
@@ -27,7 +27,9 @@
     v.status === "prompt"
       ? ""
       : v.status === "done"
-        ? v.canKeep
+        ? v.saving
+          ? "Enregistrement…"
+          : v.canKeep
           ? "Suggestion prête"
           : (v.keepHint ?? "")
         : v.status === "error"
@@ -111,7 +113,13 @@
       <button type="button" class="b" onclick={() => model.discard()} title="Annuler (Échap)" data-testid="ai-slash-cancel">Annuler</button>
     </form>
   {:else}
-    {#if v.text}
+    {#if v.chart?.form === "svg"}
+      <!-- Image SVG pas encore assainie (Rust, au Garder) : jamais rendue, résumé et code en texte. -->
+      <div class="out" data-testid="ai-slash-out">
+        <span class="svgsum" data-testid="ai-slash-svg">{svgSummary(v.chart.elements)}</span>
+        <details class="code"><summary>Voir le code</summary><pre>{v.chart.svg}</pre></details>
+      </div>
+    {:else if v.text}
       <div class="out" class:gen={busy} aria-busy={busy} data-testid="ai-slash-out">{v.text}{#if busy}<span class="caret" aria-hidden="true"></span>{/if}</div>
     {/if}
     {#if v.error}
@@ -202,6 +210,21 @@
     line-height: 1.55;
     max-height: 360px;
     overflow: auto;
+  }
+  .svgsum {
+    font-weight: 600;
+  }
+  .code summary {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--muted, #777);
+    cursor: pointer;
+  }
+  .code pre {
+    margin: 4px 0 0;
+    white-space: pre-wrap;
+    word-break: break-all;
+    font: 12px/1.5 var(--font-mono, ui-monospace, monospace);
   }
   .caret {
     display: inline-block;

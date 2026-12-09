@@ -59,7 +59,7 @@ export const ACTIONS: Readonly<Record<AiActionId, AiActionDef>> = {
   write: def({ id: "write", label: "Écrire avec l'IA", hint: "Rédiger à partir d'une consigne", output: "block", needsInstruction: true, keywords: ["rediger", "generer", "ia", "ai"] }),
   continue: def({ id: "continue", label: "Continuer l'écriture", hint: "Poursuivre le texte à partir du curseur", output: "block", keywords: ["suite", "poursuivre"] }),
   summarize: def({ id: "summarize", label: "Résumer la note", hint: "Insérer un résumé de la note", output: "block", keywords: ["synthese", "resume", "tldr"] }),
-  chart: def({ id: "chart", label: "Faire un graphique", hint: "Graphique Mermaid à partir des données de la note", output: "block", keywords: ["diagramme", "mermaid", "courbe", "barres", "xychart"] }),
+  chart: def({ id: "chart", label: "Faire un graphique", hint: "Graphique (Mermaid ou image SVG) à partir des données de la note", output: "block", keywords: ["diagramme", "mermaid", "courbe", "barres", "xychart", "svg"] }),
   suggestEmoji: def({ id: "suggestEmoji", label: "Suggérer un emoji", hint: "Proposer une icône pour la page", output: "value", keywords: ["icone"] }),
 };
 

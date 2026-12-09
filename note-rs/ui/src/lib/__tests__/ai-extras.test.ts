@@ -139,7 +139,7 @@ describe("« Faire un graphique »", () => {
     f.last().h.onDone?.("Le texte ne contient pas de données exploitables.");
     const v = ed.aiSlash!.model.get();
     expect(v.canKeep).toBe(false);
-    expect(v.keepHint).toBe("Pas de graphique à insérer");
+    expect(v.keepHint).toBe("Pas de données à représenter : rien à insérer");
     ed.aiSlash!.model.keep();
     expect(ed.lfText).toBe(DATA);
     ed.aiSlash!.model.discard();
