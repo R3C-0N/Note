@@ -659,9 +659,10 @@ impl AiService {
 
     /// Lance une demande. `cli` : résultat de [`Self::detect`] ; `context` :
     /// lecture des notes de l'espace, appelée seulement pour une question en
-    /// portée « Tout l'espace » une fois la demande validée. Refus (aucun
-    /// événement) : texte trop long, CLI absent, trop de demandes, lancement
-    /// impossible. Erreur `invalidInput` : champ requis absent, id déjà en vol.
+    /// portée « Tout l'espace » une fois la demande validée, précédée de
+    /// l'événement `status: reading`. Refus (aucun événement, sauf ce
+    /// `reading` déjà parti) : texte trop long, CLI absent, trop de demandes,
+    /// lancement impossible. Erreur `invalidInput` : champ requis absent, id déjà en vol.
     pub fn start(
         &self,
         workspace_id: Uuid,
@@ -694,7 +695,21 @@ impl AiService {
         if lock(&self.inflight).len() >= MAX_CONCURRENT {
             return busy();
         }
-        let notes = if request.action == AiAction::Chat && request.scope == AiScope::Workspace { context() } else { Vec::new() };
+        let reads_workspace = request.action == AiAction::Chat && request.scope == AiScope::Workspace;
+        let notes = if reads_workspace {
+            // Seul événement avant le lancement : la recherche et la lecture
+            // des notes peuvent durer (orbe « recherche »). Un refus ultérieur
+            // (lancement impossible, trop de demandes…) clôt la demande côté
+            // interface, qui ignore alors ce statut.
+            self.sink.emit(AppEvent::AiStream(AiStream {
+                workspace_id,
+                request_id: rid,
+                event: AiStreamEvent::Status { phase: AiPhase::Reading },
+            }));
+            context()
+        } else {
+            Vec::new()
+        };
         let prepared = match prepare(workspace_id, request, title, &notes, models) {
             Ok(p) => p,
             Err(e) => return refuse(e),
@@ -719,10 +734,13 @@ impl AiService {
             map.insert(rid, Inflight { reason: reason.clone(), handle: None });
         }
 
-        let mut prelude = vec![AiStreamEvent::Status { phase: AiPhase::Thinking }];
+        // Portée « Tout l'espace » : `reading` (déjà émis), `sources`, puis
+        // `thinking` une fois le processus lancé ; portée note : `thinking`.
+        let mut prelude = Vec::new();
         if prepared.scope == AiScope::Workspace {
             prelude.push(AiStreamEvent::Sources { sources: prepared.sources.clone() });
         }
+        prelude.push(AiStreamEvent::Status { phase: AiPhase::Thinking });
         let stream = Arc::new(Mutex::new(Stream {
             sink: self.sink.clone(),
             workspace_id,

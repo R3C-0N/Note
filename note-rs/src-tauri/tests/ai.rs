@@ -187,8 +187,11 @@ fn workspace_scope_sends_numbered_sources_from_search_and_links() {
     let rid = req.request_id;
     started(e.core.ai_start(e.ws, req).unwrap());
     let events = wait_final(&e.sink, rid);
-    assert_eq!(events[0], AiStreamEvent::Status { phase: AiPhase::Thinking });
+    // Lecture des notes (orbe « recherche »), sources, processus lancé, texte.
+    assert_eq!(events[0], AiStreamEvent::Status { phase: AiPhase::Reading });
     let AiStreamEvent::Sources { sources } = &events[1] else { panic!("{events:?}") };
+    assert_eq!(events[2], AiStreamEvent::Status { phase: AiPhase::Thinking });
+    assert_eq!(events[3], AiStreamEvent::Status { phase: AiPhase::Writing });
     let got: Vec<(u32, Uuid, &str)> = sources.iter().map(|s| (s.n, s.page_id, s.title.as_str())).collect();
     // Recherche (Savane), lien sortant (Liée), rétrolien (Retour), alternés ; ni la note courante ni « Autre ».
     assert_eq!(got, [(1, found, "Savane"), (2, linked, "Liée"), (3, back, "Retour")]);
@@ -210,7 +213,11 @@ fn workspace_scope_sends_numbered_sources_from_search_and_links() {
     req.scope = AiScope::Note;
     let rid = req.request_id;
     started(e.core.ai_start(e.ws, req).unwrap());
-    assert!(!wait_final(&e.sink, rid).iter().any(|e| matches!(e, AiStreamEvent::Sources { .. })));
+    let events = wait_final(&e.sink, rid);
+    assert!(!events.iter().any(|e| matches!(e, AiStreamEvent::Sources { .. })));
+    // Ni lecture des notes : `thinking` d'abord, comme avant.
+    assert_eq!(events[0], AiStreamEvent::Status { phase: AiPhase::Thinking });
+    assert!(!events.contains(&AiStreamEvent::Status { phase: AiPhase::Reading }));
 }
 
 #[test]
