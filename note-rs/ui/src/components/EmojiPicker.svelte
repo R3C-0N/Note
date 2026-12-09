@@ -21,6 +21,7 @@
   import { untrack } from "svelte";
   import { placeFloating } from "../lib/floating";
   import Svg from "./Svg.svelte";
+  import AiOrb from "./ai/AiOrb.svelte";
 
   let {
     onPick,
@@ -28,6 +29,7 @@
     onClose,
     style = "",
     anchor,
+    suggest,
   }: {
     onPick: (e: string, from?: DOMRect) => void;
     onRemove: () => void;
@@ -41,7 +43,39 @@
      * `style` dans le parent, comme avant.
      */
     anchor?: () => Element | null;
+    /**
+     * Emojis suggérés par l'assistant (lot 10b) : bouton « Suggérer », sur
+     * demande seulement ; absent : pas de bouton. Annulé à la fermeture.
+     */
+    suggest?: (signal: AbortSignal) => Promise<string[]>;
   } = $props();
+
+  // Suggestions de l'assistant : jamais automatiques (clic sur « Suggérer »).
+  let sugState = $state<"idle" | "busy" | "done" | "error">("idle");
+  let sugList = $state<string[]>([]);
+  let sugError = $state("");
+  let sugCtl: AbortController | null = null;
+  function runSuggest() {
+    if (!suggest || sugState === "busy") return;
+    sugCtl?.abort();
+    const ctl = new AbortController();
+    sugCtl = ctl;
+    sugState = "busy";
+    sugError = "";
+    suggest(ctl.signal).then(
+      (list) => {
+        if (ctl.signal.aborted) return;
+        sugList = list.slice(0, 8);
+        sugState = "done";
+      },
+      (e: unknown) => {
+        if (ctl.signal.aborted) return;
+        sugError = e instanceof Error ? e.message : String(e);
+        sugState = "error";
+      },
+    );
+  }
+  $effect(() => () => sugCtl?.abort());
 
   const COLS = 8;
   /** Hauteur de la zone qui défile (fixe : pas de mesure, rendu identique en test). */
@@ -233,9 +267,34 @@
       title="Teinte de peau"
       onclick={() => (toneOpen = !toneOpen)}>{TONE_SWATCHES[tone]}</button
     >
+    {#if suggest}
+      <button
+        type="button"
+        class="u txt sug"
+        onclick={runSuggest}
+        disabled={sugState === "busy"}
+        aria-label="Suggérer des emojis avec l'assistant"
+        title="Suggérer des emojis d'après le titre de la note"
+        data-testid="emoji-suggest"><AiOrb state={sugState === "busy" ? "write" : "idle"} size={16} label="Assistant" />Suggérer</button
+      >
+    {/if}
     <button type="button" class="u txt" onclick={onRemove}>Retirer</button>
     <button type="button" class="u x" onclick={onClose} aria-label="Fermer"><Svg name="close" size={10} color="var(--muted)" /></button>
   </div>
+  {#if sugState !== "idle"}
+    <div class="sugrow" role="status" aria-live="polite" data-testid="emoji-suggestions">
+      {#if sugState === "busy"}
+        <span class="sugmsg">Recherche d'emojis…</span>
+      {:else if sugState === "error"}
+        <span class="sugmsg">{sugError}</span>
+      {:else}
+        <span class="sr">Emojis suggérés</span>
+        {#each sugList as e (e)}
+          <button type="button" class="u emo ico" aria-label="Choisir {e}" data-emoji={e} onclick={(ev) => onPick(e, ev.currentTarget.getBoundingClientRect())}>{e}</button>
+        {/each}
+      {/if}
+    </div>
+  {/if}
   {#if toneOpen}
     <div class="tones" role="radiogroup" aria-label="Teinte de peau">
       {#each TONE_SWATCHES as sw, i (i)}
@@ -334,6 +393,38 @@
   }
   .tone {
     font-size: 17px;
+  }
+  .sug {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 8px 0 6px;
+  }
+  .sug:disabled {
+    opacity: 0.6;
+  }
+  .sugrow {
+    display: grid;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 2px;
+    padding: 2px;
+    border-radius: 10px;
+    background: linear-gradient(90deg, var(--ai-gen-bg-1, #eef8f8), var(--ai-gen-bg-2, #f3f0ff));
+    min-height: 38px;
+    align-items: center;
+  }
+  .sugmsg {
+    grid-column: 1 / -1;
+    padding: 0 8px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
   }
   .tones {
     display: grid;

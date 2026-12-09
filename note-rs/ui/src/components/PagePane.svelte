@@ -1,6 +1,6 @@
 <script lang="ts">
   // Une colonne : la page de l'onglet (variant « main ») ou un panneau empilé (« stacked »).
-  import { onDestroy, untrack } from "svelte";
+  import { mount, onDestroy, unmount, untrack } from "svelte";
   import { app, motionReduced, PASTE_READ_ONLY, type Draft } from "../lib/app.svelte";
   import { ApiError, call, commands, DEFAULT_FOLDER_ICON, DEFAULT_PAGE_ICON, errorText, isDefaultIcon, isKind } from "../lib/api";
   import type { ErrorKind } from "../lib/api";
@@ -12,9 +12,12 @@
   import { Autosaver, type AutosaveState } from "../lib/autosave";
   import { shouldApplyLive } from "../lib/sync";
   import { needsCheck, shouldKeepDraft } from "../lib/drafts";
-  import { MarkdownEditor, type AiInlineHost, type CursorState, type EditorOptions, type SelectionInfo } from "../lib/markdown/editor";
+  import { MarkdownEditor, type AiSlashHost, type CursorState, type EditorOptions, type SelectionInfo } from "../lib/markdown/editor";
   import { ai } from "../lib/ai/service.svelte";
   import type { AiLangCode } from "../lib/ai/actions";
+  import { parseEmojis } from "../lib/markdown/aiSlash";
+  import AiOrb from "./ai/AiOrb.svelte";
+  import AiSlashBlock from "./ai/AiSlashBlock.svelte";
   import { editedLabel } from "../lib/time";
   import { fly, saveThenFly } from "../lib/fly";
   import { allTabs } from "../lib/layout";
@@ -273,14 +276,64 @@
   // ---------------------------------------------------------- assistant IA (lot 9)
   // Actions de la pilule (`aiInline.ts`) : service partagé, page de ce panneau.
   // Lu au moment de l'action par l'éditeur (options courantes).
-  const aiHost: AiInlineHost = {
+  const aiHost: AiSlashHost = {
     get pageId() {
       return pageId;
     },
     ensureConsent: () => ai.ensureConsent(),
     run: (req, handlers) => ai.run(req, handlers),
     onNotice: (kind, message) => app.toast(kind, message),
+    enabled: () => aiEnabled(),
+    // Bloc d'aperçu du menu « / » (lot 10) : composant monté dans le widget.
+    mountSlashBlock: (target, model) => {
+      const c = mount(AiSlashBlock, { target, props: { model } });
+      return () => void unmount(c);
+    },
   };
+
+  /**
+   * Assistant activé : réglage du lot 11 (`ai.enabled` si le service l'expose,
+   * sinon `ai.status.enabled` lu par `ai_status`) ; inconnu : activé.
+   */
+  function aiEnabled(): boolean {
+    const svc = ai as unknown as { enabled?: unknown };
+    if (svc.enabled === false) return false;
+    return ai.status?.enabled !== false;
+  }
+  const aiOn = $derived(aiEnabled());
+
+  /** « Écrire avec l'IA » (petite orbe en fin de note, lot 10). */
+  function writeAtEnd() {
+    const ed = editor;
+    if (!ed || editorReadOnly(ed)) return;
+    if (!ed.aiWriteAtEnd()) return;
+    ed.view.dispatch({ scrollIntoView: true });
+  }
+
+  /**
+   * Emojis suggérés pour l'icône (lot 10b, sur demande) : titre + début de la
+   * note ; 4 à 8 emojis (Rust en demande 6). Annulé à la fermeture du sélecteur.
+   */
+  function suggestEmojis(signal: AbortSignal): Promise<string[]> {
+    return new Promise((resolve, reject) => {
+      void ai.ensureConsent().then((ok) => {
+        if (signal.aborted) return reject(new Error("Demande annulée."));
+        if (!ok) return reject(new Error("Acceptez l'envoi des données à Anthropic pour utiliser l'assistant."));
+        const run = ai.run(
+          { action: "suggestEmoji", pageId, noteText: editor?.lfText ?? page?.content ?? "" },
+          {
+            onDone: (full) => {
+              const list = parseEmojis(full);
+              if (list.length) resolve(list);
+              else reject(new Error("L'assistant n'a proposé aucun emoji."));
+            },
+            onError: (e) => reject(new Error(e.message)),
+          },
+        );
+        signal.addEventListener("abort", () => run.cancel(), { once: true });
+      });
+    });
+  }
 
   // Éditeur enregistré auprès du service : contexte de la note et « Insérer
   // dans la note » (panneau) au curseur, en une étape d'annulation. Plusieurs
@@ -1016,7 +1069,7 @@
           </button>
           {@render titleH1()}
           {#if picker}
-            <EmojiPicker style="top: calc(100% + 6px); left: 40px" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
+            <EmojiPicker style="top: calc(100% + 6px); left: 40px" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} suggest={aiOn ? suggestEmojis : undefined} />
           {/if}
         </div>
       {/if}
@@ -1030,7 +1083,7 @@
               {#key bounce}{#if isDefaultIcon(icon)}<span class="plus" class:bounce={bounce > 0}>＋</span>{:else}<span class="ico" class:bounce={bounce > 0}>{icon}</span>{/if}{/key}
             </button>
             {#if picker}
-              <EmojiPicker style="top: 48px; left: 0" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} />
+              <EmojiPicker style="top: 48px; left: 0" onPick={setIcon} onRemove={() => setIcon(isFolder ? DEFAULT_FOLDER_ICON : DEFAULT_PAGE_ICON)} onClose={() => (picker = false)} suggest={aiOn ? suggestEmojis : undefined} />
             {/if}
           </div>
           {@render titleH1()}
@@ -1060,6 +1113,11 @@
           ondragover={fileDragOver}
           ondrop={fileDrop}
         ></div>
+        {#if aiOn && app.mode === "rich" && !app.switching && page}
+          <button type="button" class="u aiend" onclick={writeAtEnd} title="Écrire avec l'IA à la fin de la note" data-testid="ai-write-end"
+            ><AiOrb state="idle" size={18} label="Assistant" /><span>Écrire avec l'IA</span></button
+          >
+        {/if}
 
         {#if isFolder && children.length}
           <div class="box">
@@ -1095,9 +1153,10 @@
           readOnly={app.switching}
           insertBlocked={!!cursor?.insertBlocked}
           onComment={comment}
-          onAi={aiAction}
+          onAi={aiOn ? aiAction : undefined}
           ai={sel.ai}
           aiBlocked={sel.aiBlocked}
+          aiSuggestion={sel.aiChart ? { label: "Faire un graphique", run: () => editor?.aiChart() } : null}
           onAiStop={() => editor?.aiStop()}
           onAiKeep={() => editor?.aiKeep()}
           onAiDiscard={() => editor?.aiDiscard()}
@@ -1344,6 +1403,26 @@
   }
   .main .editor {
     margin-top: 22px;
+  }
+  /* « Écrire avec l'IA » : discret sous la note, plus visible au survol. */
+  .aiend {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 10px;
+    padding: 3px 8px 3px 4px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    color: var(--muted);
+    opacity: 0.55;
+    transition:
+      opacity 0.15s,
+      background 0.15s;
+  }
+  .aiend:hover,
+  .aiend:focus-visible {
+    opacity: 1;
+    background: var(--hover);
   }
   .box {
     margin-top: 12px;

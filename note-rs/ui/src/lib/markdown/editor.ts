@@ -45,14 +45,16 @@ import { codeHighlight } from "./code/highlight";
 import { codeEnter } from "./code/enter";
 import { type RunLanguage, codeLanguages } from "./code/languages";
 import { External, runGuardField } from "./code/runGuard";
-import { type AiInlineAction, type AiInlineHost, type AiInlineSession, AiInlineController, aiBlockedReason, aiInlineField, aiSession, explainContext } from "./aiInline";
+import { type AiInlineAction, type AiInlineSession, AiInlineController, aiBlockedReason, aiInlineField, aiSession, explainContext } from "./aiInline";
 import type { AiLangCode } from "../ai/actions";
+import { type AiSlashHost, type AiSlashSession, AiSlashController, hasNumbers, slashSession } from "./aiSlash";
 
 export type EditorMode = "rich" | "markdown";
 export type { BlockKind, CursorState, InlineMark, ListKind } from "./format";
 export type { PasteRec } from "./pasteUndo";
 export type { PastePlan } from "../editorPaste";
 export type { AiInlineAction, AiInlineHost, AiInlineSession } from "./aiInline";
+export type { AiSlashHost, AiSlashSession, SlashBlockModel } from "./aiSlash";
 
 export interface SelectionInfo {
   from: number;
@@ -71,6 +73,11 @@ export interface SelectionInfo {
    * (plusieurs plages, code, tableau, diagramme : `aiBlockedReason`), ou null.
    */
   aiBlocked: string | null;
+  /**
+   * La sélection contient des données chiffrées (au moins deux nombres) et
+   * l'assistant peut la lire : suggestion « Faire un graphique » (lot 10b).
+   */
+  aiChart: boolean;
 }
 
 export interface EditorOptions {
@@ -208,7 +215,7 @@ export interface EditorOptions {
    * Actions IA de la pilule (lot 9, `aiInline.ts`) : service et page. Absent :
    * `aiStart` refuse. Lu au moment de l'action (options courantes).
    */
-  ai?: AiInlineHost | null;
+  ai?: AiSlashHost | null;
 }
 
 /**
@@ -351,6 +358,8 @@ export class MarkdownEditor {
   readonly restoredChanges: ChangeDesc | null = null;
   /** Actions IA de la pilule : session suivie, flux, Garder / Abandonner. */
   private readonly aiCtl = new AiInlineController(() => this.opts.ai);
+  /** Menu « / », « Écrire avec l'IA » et graphique (lots 10, 10b) : bloc d'aperçu, Garder / Réessayer / Abandonner. */
+  private readonly slashCtl = new AiSlashController(() => this.opts.ai);
 
   constructor(parent: HTMLElement, opts: EditorOptions) {
     this.opts = opts;
@@ -379,6 +388,9 @@ export class MarkdownEditor {
       runGuardField,
       // Remplacement IA en flux sur la sélection (pilule), dans les deux modes.
       this.aiCtl.extension(),
+      // Menu « / » et bloc d'aperçu (le menu ne s'ouvre qu'en mode riche :
+      // `richExtension` ; le bloc est déclaré ici pour être fermé au changement de mode).
+      this.slashCtl.extension(),
       // Rappels lus sur les options courantes : un état repris (mémoire
       // d'onglet) prévient cet éditeur-ci, pas celui qui l'a quitté.
       pasteUndo(() => this.opts),
@@ -395,7 +407,11 @@ export class MarkdownEditor {
         if (u.focusChanged && u.view.dom.isConnected) this.focused = u.view.hasFocus;
         // Session IA seule (morceaux du flux, et la mise en page qu'ils
         // changent) : au plus une publication par image.
-        const aiOnly = !u.selectionSet && !u.focusChanged && !u.docChanged && u.startState.field(aiInlineField, false) !== u.state.field(aiInlineField, false);
+        const aiOnly =
+          !u.selectionSet &&
+          !u.focusChanged &&
+          !u.docChanged &&
+          (u.startState.field(aiInlineField, false) !== u.state.field(aiInlineField, false) || slashSession(u.startState) !== slashSession(u.state));
         if (aiOnly || (this.selRaf && u.geometryChanged && !u.selectionSet && !u.focusChanged && !u.docChanged)) this.emitSelectionSoon();
         else if (u.selectionSet || u.focusChanged || u.docChanged || u.geometryChanged) this.emitSelection();
         if (u.transactions.length) this.emitCursor();
@@ -419,6 +435,7 @@ export class MarkdownEditor {
       if (opts.restore) this.restoredChanges = tr.changes.desc;
     }
     this.aiCtl.attach(this.view);
+    this.slashCtl.attach(this.view);
     this.snapOutOfBlocks();
     this.emitCursor();
   }
@@ -458,6 +475,7 @@ export class MarkdownEditor {
           linkBubbleTheme,
           linkOpener.of((raw, kind) => this.opts.onOpenLink(raw, kind, false)),
           EditorView.editorAttributes.of({ class: "cm-mode-rich" }),
+          this.slashCtl.richExtension(),
         ]
       : [EditorView.editorAttributes.of({ class: "cm-mode-markdown" })];
   }
@@ -641,7 +659,9 @@ export class MarkdownEditor {
       ? { left: a.left, right: b.right, top: a.top, bottom: b.bottom }
       : { left: a.left, right: a.left + 1, top: a.top, bottom: a.bottom };
     const active = Object.fromEntries(FORMATS.map((f) => [f, isWrapped(v.state, f)])) as Record<InlineFormat, boolean>;
-    this.opts.onSelection({ from: r.from, to: r.to, rect, active, ai, aiBlocked: ai ? null : aiBlockedReason(v.state) });
+    const aiBlocked = ai ? null : aiBlockedReason(v.state);
+    const aiChart = !ai && !aiBlocked && hasNumbers(v.state.sliceDoc(r.from, r.to));
+    this.opts.onSelection({ from: r.from, to: r.to, rect, active, ai, aiBlocked, aiChart });
   }
 
   setOptions(opts: EditorOptions) {
@@ -654,6 +674,8 @@ export class MarkdownEditor {
     if ((prev.imageUrl ?? null) !== (opts.imageUrl ?? null)) effects.push(this.imgC.reconfigure(imageUrlFacet.of(opts.imageUrl ?? null)));
     if (effects.length) this.view.dispatch({ effects });
     if (prev.mode !== opts.mode) this.snapOutOfBlocks();
+    // Bloc « / » : mode riche seulement.
+    if (prev.mode !== opts.mode && opts.mode !== "rich") this.slashCtl.abandon();
     if (prev.onCursor !== opts.onCursor) {
       this.lastCursor = "";
       this.emitCursor();
@@ -887,6 +909,7 @@ export class MarkdownEditor {
    * lecture seule, sélection vide, ou pas de service (`opts.ai`).
    */
   aiStart(action: AiInlineAction, lang?: AiLangCode | null): boolean {
+    if (this.slashCtl.session) this.slashCtl.abandon();
     return this.aiCtl.start(action, lang);
   }
 
@@ -914,6 +937,41 @@ export class MarkdownEditor {
    */
   aiAbort(): void {
     this.aiCtl.abandon();
+    this.slashCtl.abandon();
+  }
+
+  // ------------------------------------- menu « / » et extras (lots 10, 10b)
+
+  /**
+   * « Écrire avec l'IA » (petite orbe en fin de note) : bloc d'aperçu avec une
+   * consigne, ancré à la fin de la note. `false` : mode Markdown, lecture
+   * seule, assistant absent ou désactivé.
+   */
+  aiWriteAtEnd(): boolean {
+    if (this.opts.mode !== "rich") return false;
+    if (this.aiCtl.session) this.aiCtl.abandon();
+    const end = this.view.state.doc.length;
+    return this.slashCtl.open({ from: end, to: end, kind: "write", origin: "end" });
+  }
+
+  /**
+   * « Faire un graphique » (suggestion de la pilule) : bloc d'aperçu sous la
+   * sélection ; Garder insère le bloc Mermaid après elle (la sélection reste).
+   */
+  aiChart(): boolean {
+    const st = this.view.state;
+    const { from, to } = st.selection.main;
+    if (from >= to || aiBlockedReason(st)) return false;
+    if (this.aiCtl.session) this.aiCtl.abandon();
+    // Sélection finissant en début de ligne : sous la ligne d'avant.
+    const end = to > from && st.doc.lineAt(to).from === to ? to - 1 : to;
+    const at = st.doc.lineAt(end).to;
+    return this.slashCtl.open({ from: at, to: at, kind: "chart", origin: "pill", selection: st.sliceDoc(from, to) });
+  }
+
+  /** Bloc « / » ouvert, ou null. */
+  get aiSlash(): AiSlashSession | null {
+    return slashSession(this.view.state);
   }
 
   /** Session IA de la pilule en cours, ou null. */
@@ -960,12 +1018,14 @@ export class MarkdownEditor {
   snapshot(): EditorSnapshot {
     // Jamais de session IA dans la mémoire d'onglet (sa demande ne survit pas).
     this.aiCtl.close();
+    this.slashCtl.close();
     this.handedOff = this.view.state;
     return { state: this.view.state, focused: this.view.dom.isConnected ? this.view.hasFocus : this.focused };
   }
 
   destroy() {
     this.aiCtl.destroy();
+    this.slashCtl.destroy();
     if (this.selRaf) (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout)(this.selRaf);
     // Fenêtres Mermaid ouvertes par cet éditeur : fermées d'abord (frappes en
     // attente poussées dans le document tant que la vue vit encore).

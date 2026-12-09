@@ -14,6 +14,8 @@ import { type AiInlineHost, aiBlockedReason, aiSession } from "../markdown/aiInl
 import type { AiFrontError, AiRunHandlers, AiRunRequest } from "../ai/service.svelte";
 import FormatPill from "../../components/FormatPill.svelte";
 import { rememberLanguage, resetLanguageMemory } from "../ai/actions";
+import { loadMermaid } from "../markdown/mermaid/render";
+import { codeLanguages } from "../markdown/code/languages";
 
 // Svelte « browser » pour `mount` (comme format-pill.test.ts).
 const { browserEntry } = vi.hoisted(() => ({
@@ -37,6 +39,20 @@ vi.mock("../ai/service.svelte", () => ({}));
 const RangeProto = Range.prototype as Partial<Range>;
 RangeProto.getClientRects ??= () => Object.assign([], { item: () => null }) as unknown as DOMRectList;
 RangeProto.getBoundingClientRect ??= () => ({ x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, toJSON: () => ({}) }) as DOMRect;
+
+// Mermaid (chunk lourd, chargé à la demande au premier diagramme affiché) :
+// chargé ici une fois, sinon son chargement bloque le fil pendant l'attente
+// d'un test suivant (délai de 5 s dépassé sous charge).
+beforeAll(async () => {
+  // Idem pour la coloration ```js (test « refus … bloc de code »).
+  // Le diagramme « graph » charge en plus son propre morceau de Mermaid.
+  await Promise.all([
+    loadMermaid()
+      .then((m) => m.parse("graph TD; A-->B"))
+      .catch(() => {}),
+    codeLanguages("js")?.load().catch(() => {}),
+  ]);
+}, 60_000);
 
 beforeAll(() => {
   Element.prototype.animate ??= function () {
