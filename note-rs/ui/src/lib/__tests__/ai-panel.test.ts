@@ -48,17 +48,11 @@ const ipc = vi.hoisted(() => ({
   status: null as unknown,
 }));
 
-// Écrivain des réglages : le service passe par `app.updateSettings` (import
-// dynamique) ; remplacé ici par un faux qui note les écritures.
-const settingsWrites = vi.hoisted(() => [] as Record<string, unknown>[]);
-vi.mock("../app.svelte", () => ({
-  app: {
-    updateSettings: (patch: Record<string, unknown>) => {
-      settingsWrites.push(patch);
-      return Promise.resolve();
-    },
-  },
-}));
+// Écrivain des réglages (`app.updateSettings`, posé par `app.init` via
+// `ai.setWriter`) : remplacé ici par un faux qui note les écritures et renvoie
+// les réglages « enregistrés ».
+const settingsWrites: Record<string, unknown>[] = [];
+let savedSettings: Record<string, unknown> = {};
 
 vi.mock("../api", async (importOriginal) => {
   const real = await importOriginal<typeof import("../api")>();
@@ -152,6 +146,12 @@ beforeEach(async () => {
   ipc.status = null;
   localStorage.clear();
   ai.dispose();
+  savedSettings = { aiEnabled: true, aiConsent: false };
+  ai.setWriter((patch) => {
+    settingsWrites.push(patch);
+    savedSettings = { ...savedSettings, ...patch };
+    return Promise.resolve({ ...savedSettings });
+  });
   await ai.updatePrefs({ enabled: true });
   await ai.init();
   ai.setWorkspace(null);
@@ -162,7 +162,7 @@ beforeEach(async () => {
   ai.cli = "unknown";
   ai.cliMessage = null;
   ai.phase = "idle";
-  ai.acceptConsent();
+  await ai.acceptConsent();
   settingsWrites.length = 0;
   panelFocus.next = false;
 });

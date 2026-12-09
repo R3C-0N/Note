@@ -130,8 +130,13 @@ export interface AiPrefs {
 /** Champs `ai*` de `Settings` (les autres réglages ne sont jamais écrits ici). */
 export type AiSettingsPatch = Partial<Pick<Settings, "aiEnabled" | "aiPanelModel" | "aiInlineModel" | "aiConsent" | "aiDefaultScope">>;
 
-/** Écriture des réglages (par défaut : `app.updateSettings`, seul écrivain de `settings.json`). */
-export type AiSettingsWriter = (patch: AiSettingsPatch) => Promise<unknown> | void;
+/**
+ * Écriture des réglages : `app.updateSettings`, seul écrivain de
+ * `settings.json`, posé par `app.init` (`ai.setWriter`). Renvoie les réglages
+ * enregistrés (normalisés par Rust), ou `null` si l'écriture a échoué (l'écrivain
+ * signale l'échec lui-même) ; une exception vaut échec.
+ */
+export type AiSettingsWriter = (patch: AiSettingsPatch) => Promise<Partial<Settings> | null>;
 
 /** Défauts (décisions Q2, Q15) : activé, Sonnet pour le panneau, Haiku pour le reste. */
 export const AI_PREFS_DEFAULT: Readonly<AiPrefs> = { enabled: true, panelModel: "sonnet", inlineModel: "haiku", consent: false, defaultScope: "note" };
@@ -152,11 +157,6 @@ export function prefsFromSettings(s: Partial<Settings> | null | undefined): AiPr
   };
 }
 
-const writeThroughApp: AiSettingsWriter = async (patch) => {
-  // Import dynamique : `app.svelte` importe ce module (pas de cycle au chargement).
-  const { app } = await import("../app.svelte");
-  await app.updateSettings(patch);
-};
 
 // --------------------------------------------------------------- constantes
 
@@ -182,15 +182,21 @@ const CANCELLED: AiFrontError = { code: "cancelled", message: "Demande annulée.
 
 const PHASES: Record<AiPhase, AiUiPhase> = { reading: "search", thinking: "listen", writing: "write" };
 
-/** Consentement laissé par une version précédente dans le localStorage (lu puis effacé). */
-function takeLegacyConsent(): boolean {
+/** Consentement laissé par une version précédente dans le localStorage. */
+function readLegacyConsent(): boolean {
   try {
-    const ls = globalThis.localStorage;
-    const v = ls?.getItem(LEGACY_CONSENT_KEY) === "1";
-    ls?.removeItem(LEGACY_CONSENT_KEY);
-    return v;
+    return globalThis.localStorage?.getItem(LEGACY_CONSENT_KEY) === "1";
   } catch {
     return false;
+  }
+}
+
+/** Efface l'ancienne clé (seulement une fois l'accord enregistré dans les réglages). */
+function clearLegacyConsent(): void {
+  try {
+    globalThis.localStorage?.removeItem(LEGACY_CONSENT_KEY);
+  } catch {
+    /* stockage indisponible */
   }
 }
 
@@ -254,8 +260,11 @@ export class AiService {
    * Assistant activé (réglages). **État unique des points d'entrée** : faux ⇒
    * bouton de la barre d'onglets, Ctrl+J, bouton IA de la pilule, slash et
    * extras masqués ; `run` / `ask` / `explain` refusent (`disabled`).
+   * Faux tant que les réglages ne sont pas lus (`prefsLoaded`) : rien ne
+   * s'affiche puis disparaît ; si la lecture échoue, les défauts s'appliquent
+   * (activé).
    */
-  enabled = $state(true);
+  enabled = $state(false);
   /** Réglages de l'assistant (section « Assistant IA »). */
   prefs = $state<AiPrefs>({ ...AI_PREFS_DEFAULT });
   /** Réglages lus depuis `settings.json` (sinon : défauts en attendant). */
@@ -274,8 +283,11 @@ export class AiService {
   #schedule: FrameScheduler;
   /** Consentement injecté (tests) ; `null` : réglages persistés. */
   #consent: ConsentStore | null;
-  #writeSettings: AiSettingsWriter;
+  #writeSettings: AiSettingsWriter | null;
   #loadingPrefs: Promise<void> | null = null;
+  /** Numéro de la dernière écriture (seule sa réponse resynchronise `prefs`). */
+  #writeSeq = 0;
+  #accepting: Promise<boolean> | null = null;
   #consentWaiters: ((ok: boolean) => void)[] = [];
   #unlisten: (() => void) | null = null;
   #listening: Promise<void> | null = null;
@@ -285,21 +297,36 @@ export class AiService {
   constructor(opts: { schedule?: FrameScheduler; consent?: ConsentStore; writeSettings?: AiSettingsWriter } = {}) {
     this.#schedule = opts.schedule ?? defaultScheduler;
     this.#consent = opts.consent ?? null;
-    this.#writeSettings = opts.writeSettings ?? writeThroughApp;
+    this.#writeSettings = opts.writeSettings ?? null;
     this.consented = this.#consent ? this.#consent.get() : false;
+    // Consentement injecté (tests) : aucun réglage à attendre.
+    if (this.#consent) {
+      this.enabled = true;
+      this.prefsLoaded = true;
+    }
+  }
+
+  /** Écrivain des réglages (posé par `app.init` : `app.updateSettings`). */
+  setWriter(w: AiSettingsWriter | null): void {
+    this.#writeSettings = w;
   }
 
   // ---------------------------------------------------------- réglages (lot 11)
 
-  /** Lit les réglages de l'assistant (`get_settings`) ; une seule fois sauf `force`. */
+  /**
+   * Lit les réglages de l'assistant (`get_settings`) ; une seule fois sauf
+   * `force` (resynchronisation après un échec d'écriture). Première lecture
+   * en échec : défauts (activé, sans consentement) pour ne pas masquer
+   * l'assistant pour toujours.
+   */
   loadPrefs(force = false): Promise<void> {
     if (!this.#loadingPrefs || force) {
       this.#loadingPrefs = (async () => {
         try {
           const s = await call(commands.getSettings());
-          this.applySettings(s, { migrate: true });
+          this.applySettings(s);
         } catch {
-          /* réglages illisibles : défauts (activé, sans consentement) */
+          if (!this.prefsLoaded) this.applySettings(null);
         }
       })();
     }
@@ -307,18 +334,20 @@ export class AiService {
   }
 
   /**
-   * Applique des réglages lus ou modifiés ailleurs. `migrate` : reprend une
-   * fois le consentement laissé dans le localStorage par une version
-   * précédente (puis l'efface).
+   * Applique des réglages lus ou enregistrés. `migrate` (appelé par
+   * `app.init` une fois `app.settings` chargé) : reprend le consentement
+   * laissé dans le localStorage par une version précédente ; l'ancienne clé
+   * n'est effacée qu'une fois l'accord enregistré.
    */
   applySettings(s: Partial<Settings> | null | undefined, opts: { migrate?: boolean } = {}): void {
     const prev = this.prefs;
     const next = prefsFromSettings(s);
-    if (opts.migrate && !this.#consent) {
-      if (takeLegacyConsent() && !next.consent) {
-        next.consent = true;
-        void this.write({ aiConsent: true });
-      }
+    if (opts.migrate && !this.#consent && readLegacyConsent()) {
+      if (next.consent) clearLegacyConsent();
+      else
+        void this.write({ aiConsent: true }).then((ok) => {
+          if (ok) clearLegacyConsent();
+        });
     }
     this.prefs = next;
     if (!this.prefsLoaded || next.defaultScope !== prev.defaultScope) this.scope = next.defaultScope;
@@ -327,16 +356,25 @@ export class AiService {
     this.setEnabledState(next.enabled);
   }
 
-  /** Modifie des réglages de l'assistant (dialogue des réglages) : appliqués aussitôt, puis enregistrés. */
-  updatePrefs(patch: Partial<AiPrefs>): Promise<void> {
+  /**
+   * Modifie des réglages de l'assistant (dialogue des réglages) : appliqués
+   * aussitôt, puis enregistrés ; la valeur enregistrée (normalisée) fait foi,
+   * et un échec relit les réglages. Le consentement accordé, lui, ne compte
+   * qu'une fois enregistré (`acceptConsent`) ; retiré, il l'est aussitôt.
+   * Renvoie `true` si l'écriture a réussi.
+   */
+  async updatePrefs(patch: Partial<AiPrefs>): Promise<boolean> {
     const next: AiPrefs = { ...this.prefs, ...patch };
     const scopeChanged = next.defaultScope !== this.prefs.defaultScope;
+    if (patch.consent === true && !this.#consent && this.#writeSettings) next.consent = this.prefs.consent;
     this.prefs = next;
     if (scopeChanged) this.scope = next.defaultScope;
-    if (patch.consent !== undefined) {
-      if (this.#consent) this.#consent.set(patch.consent);
+    if (patch.consent === false) this.consented = false;
+    if (patch.consent !== undefined && this.#consent) {
+      this.#consent.set(patch.consent);
       this.consented = patch.consent;
     }
+    if (patch.consent === true && !this.#consent && !this.#writeSettings) this.consented = true;
     this.setEnabledState(next.enabled);
     const out: AiSettingsPatch = {};
     if (patch.enabled !== undefined) out.aiEnabled = patch.enabled;
@@ -344,21 +382,41 @@ export class AiService {
     if (patch.inlineModel !== undefined) out.aiInlineModel = patch.inlineModel;
     if (patch.consent !== undefined) out.aiConsent = patch.consent;
     if (patch.defaultScope !== undefined) out.aiDefaultScope = patch.defaultScope;
-    const done = this.write(out);
+    const ok = await this.write(out);
+    if (ok && patch.consent === true) {
+      this.consented = true;
+      this.prefs = { ...this.prefs, consent: true };
+    }
     if (patch.enabled !== undefined || patch.panelModel !== undefined || patch.inlineModel !== undefined) {
       // `ai_status` relu après l'enregistrement (activé ⇒ recherche du CLI ; modèles affichés).
-      return done.then(() => void this.refreshStatus());
+      void this.refreshStatus();
     }
-    return done;
+    return ok;
   }
 
-  private async write(patch: AiSettingsPatch): Promise<void> {
-    if (Object.keys(patch).length === 0) return;
+  /**
+   * Enregistre `patch` ; `true` si l'écriture a réussi (sans écrivain : rien
+   * n'est persisté, réussite locale). La réponse de la dernière écriture
+   * resynchronise `prefs` ; un échec relit les réglages.
+   */
+  private async write(patch: AiSettingsPatch): Promise<boolean> {
+    if (Object.keys(patch).length === 0) return true;
+    const w = this.#writeSettings;
+    if (!w) return true;
+    const my = ++this.#writeSeq;
+    let saved: Partial<Settings> | null = null;
     try {
-      await this.#writeSettings(patch);
+      saved = await w(patch);
     } catch {
-      /* l'écrivain signale lui-même l'échec (toast) */
+      saved = null;
     }
+    if (!saved) {
+      // Échec (l'écrivain l'a signalé) : retour à ce qui est enregistré.
+      await this.loadPrefs(true);
+      return false;
+    }
+    if (my === this.#writeSeq) this.applySettings(saved);
+    return true;
   }
 
   /** Activé / désactivé : désactiver ferme le panneau, annule tout et clôt la demande de consentement. */
@@ -795,9 +853,25 @@ export class AiService {
     if (this.enabled && !this.consented) this.consentPending = true;
   }
 
-  acceptConsent(): void {
-    void this.updatePrefs({ consent: true });
-    this.settleConsent(true);
+  /**
+   * Accord donné : il ne compte (`consented`, attentes résolues à `true`)
+   * qu'une fois **enregistré** dans les réglages, sinon `ai_start` le
+   * refuserait (`consentRequired`). Échec d'écriture : attentes à `false`.
+   */
+  acceptConsent(): Promise<boolean> {
+    if (this.#accepting) return this.#accepting;
+    if (this.#consent || !this.#writeSettings) {
+      void this.updatePrefs({ consent: true });
+      this.settleConsent(true);
+      return Promise.resolve(true);
+    }
+    const p = this.updatePrefs({ consent: true }).then((ok) => {
+      this.#accepting = null;
+      this.settleConsent(ok && this.consented);
+      return ok && this.consented;
+    });
+    this.#accepting = p;
+    return p;
   }
 
   /** Refus, ou fermeture du dialogue sans accepter (Échap, croix) : les attentes reçoivent `false`. */
@@ -805,9 +879,10 @@ export class AiService {
     this.settleConsent(false);
   }
 
-  /** Retire le consentement (réglages). */
-  revokeConsent(): void {
-    void this.updatePrefs({ consent: false });
+  /** Retire le consentement (réglages) : les demandes en cours sont annulées. */
+  revokeConsent(): Promise<boolean> {
+    this.cancelAll();
+    return this.updatePrefs({ consent: false });
   }
 
   private settleConsent(ok: boolean) {

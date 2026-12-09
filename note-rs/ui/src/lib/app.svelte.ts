@@ -151,6 +151,9 @@ export function runLaunchedText(r: RunReport): string {
 /** Message quand les fichiers ne peuvent pas être transmis à Rust (hors WebView2). */
 export const DROP_UNAVAILABLE = "Import impossible : les fichiers déposés n'ont pas pu être transmis à l'application (dépôt de fichiers disponible seulement dans l'application de bureau).";
 
+/** Réglages de l'assistant : envoyés seulement s'ils sont dans le patch. */
+const AI_SETTING_KEYS = ["aiEnabled", "aiPanelModel", "aiInlineModel", "aiConsent", "aiDefaultScope"] as const;
+
 const DEFAULT_SETTINGS: Settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false };
 
 /** Réglage « Animations » : `system` suit Windows (prefers-reduced-motion), `on` toujours, `off` jamais. */
@@ -557,7 +560,9 @@ class AppState {
       /* pas de matchMedia */
     }
     await this.listen();
-    // Assistant IA : écoute de `ai-stream` (échec sans effet sur le reste de l'app).
+    // Assistant IA : écrivain de ses réglages (ce store, seul écrivain de
+    // `settings.json`), puis écoute de `ai-stream` (échec sans effet sur le reste de l'app).
+    ai.setWriter((patch) => this.updateSettings(patch));
     try {
       void ai.init().catch(() => {});
     } catch {
@@ -570,6 +575,9 @@ class AppState {
       .catch(() => (this.home = null));
     try {
       this.settings = await call(commands.getSettings());
+      // Réglages chargés : l'assistant peut reprendre l'ancien consentement
+      // du localStorage (écriture sûre : `this.settings` est le vrai fichier).
+      ai.applySettings(this.settings, { migrate: true });
     } catch (e) {
       this.toast("error", errorText(e));
     }
@@ -2025,8 +2033,16 @@ class AppState {
   }
 
   // ================================================================ réglages, session
-  async updateSettings(patch: Partial<Settings>) {
+  /**
+   * Enregistre `patch` ; renvoie les réglages enregistrés (normalisés par
+   * Rust), ou `null` en cas d'échec (toast affiché). Les réglages de
+   * l'assistant (`ai*`) absents du patch ne sont pas renvoyés : Rust garde la
+   * valeur enregistrée (une copie locale périmée n'écrase jamais l'accord).
+   */
+  async updateSettings(patch: Partial<Settings>): Promise<Settings | null> {
     const next = { ...this.settings, ...patch };
+    const sent: Settings = { ...next };
+    for (const k of AI_SETTING_KEYS) if (!(k in patch)) delete sent[k];
     // C2 : changer le réglage global « replier » annule la surcharge de ce workspace.
     if (patch.sidebarCollapsed !== undefined && this.sidebarCollapsedOverride !== null) {
       this.sidebarCollapsedOverride = null;
@@ -2035,10 +2051,12 @@ class AppState {
     this.settings = next;
     const my = this.settingsReq.next();
     try {
-      const saved = await call(commands.setSettings(next));
+      const saved = await call(commands.setSettings(sent));
       if (this.settingsReq.isCurrent(my)) this.settings = saved; // réponses obsolètes ignorées
+      return saved;
     } catch (e) {
       this.toast("error", errorText(e));
+      return null;
     }
   }
 

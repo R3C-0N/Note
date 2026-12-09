@@ -60,6 +60,15 @@
     });
   });
 
+  let consentState = $state<HTMLElement | null>(null);
+
+  /** « Retirer l'accord » : le bouton disparaît ; le focus passe au texte de
+   * l'état (annoncé par sa région `status`) au lieu de se perdre. */
+  function revoke() {
+    consentState?.focus();
+    void ai.revokeConsent();
+  }
+
   let wsName = $state(app.ws?.name ?? "");
   const close = () => (app.settingsOpen = false);
 </script>
@@ -129,8 +138,10 @@
         <div class="row">
           <div class="lbl">
             <span>Claude Code</span>
-            <small class:bad={cli.bad} data-testid="ai-cli-state">{cli.text}</small>
-            {#if cli.detail}<small class="detail" data-testid="ai-cli-detail">{cli.detail}</small>{/if}
+            <span class="status" role="status" aria-live="polite">
+              <small class:bad={cli.bad} data-testid="ai-cli-state">{cli.text}</small>
+              {#if cli.detail}<small class="detail" data-testid="ai-cli-detail">{cli.detail}</small>{/if}
+            </span>
           </div>
           <button type="button" class="u btn" onclick={() => ai.refreshStatus()} data-testid="ai-cli-refresh">Vérifier</button>
         </div>
@@ -157,14 +168,14 @@
         <div class="row">
           <div class="lbl">
             <span>Envoi des données à Anthropic</span>
-            <small data-testid="ai-consent-state">
+            <small data-testid="ai-consent-state" role="status" aria-live="polite" tabindex="-1" bind:this={consentState}>
               {ai.consented
                 ? "Accepté : le texte nécessaire (note, sélection, question) est envoyé à Anthropic à chaque demande."
                 : "Pas encore accepté : l'accord est demandé à la première utilisation."}
             </small>
           </div>
           {#if ai.consented}
-            <button type="button" class="u btn" onclick={() => ai.revokeConsent()} data-testid="ai-consent-revoke">Retirer l'accord</button>
+            <button type="button" class="u btn" onclick={revoke} data-testid="ai-consent-revoke">Retirer l'accord</button>
           {/if}
         </div>
       {/if}
@@ -275,6 +286,14 @@
   }
   .lbl small.bad {
     color: var(--danger);
+  }
+  .lbl .status {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .lbl small:focus {
+    outline: none;
   }
   .lbl small.detail {
     line-height: 1.35;

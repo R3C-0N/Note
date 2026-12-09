@@ -2,7 +2,7 @@
 // Lot 7 : service front de l'assistant. Commandes `ai_*` et événement
 // `ai-stream` simulés (aucun IPC, aucun appel à l'IA).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AiStart, AiStatus, AiStream, AiStreamEvent } from "$bindings";
+import type { AiStart, AiStatus, AiStream, AiStreamEvent, Settings } from "$bindings";
 import { AI_PREFS_DEFAULT, AiService, type AiSettingsPatch, type ConsentStore, LEGACY_CONSENT_KEY, prefsFromSettings, quotaText } from "../ai/service.svelte";
 import { lastLanguage, resetLanguageMemory } from "../ai/actions";
 
@@ -584,10 +584,37 @@ describe("corrections de relecture", () => {
 });
 
 describe("réglages de l'assistant (lot 11)", () => {
-  function prodService() {
-    const writes: AiSettingsPatch[] = [];
-    const s = new AiService({ schedule: (fn) => frames.push(fn), writeSettings: (p) => void writes.push(p) });
-    return { s, writes };
+  type Saved = Partial<Settings>;
+  /** Écrivain simulé : enregistre et renvoie les réglages complets ; `slow`
+   * retient chaque écriture jusqu'à `release()` ; `fail` ⇒ échec (`null`). */
+  function writer(initial: Saved = {}) {
+    const st = {
+      saved: { aiEnabled: true, aiPanelModel: "sonnet", aiInlineModel: "haiku", aiConsent: false, aiDefaultScope: "note", ...initial } as Saved,
+      writes: [] as AiSettingsPatch[],
+      slow: false,
+      fail: false,
+      pending: [] as (() => void)[],
+      release() {
+        const p = st.pending;
+        st.pending = [];
+        p.forEach((f) => f());
+      },
+      fn: (patch: AiSettingsPatch): Promise<Saved | null> => {
+        st.writes.push(patch);
+        const done = () => {
+          if (st.fail) return null;
+          st.saved = { ...st.saved, ...patch };
+          return { ...st.saved };
+        };
+        if (!st.slow) return Promise.resolve(done());
+        return new Promise((resolve) => st.pending.push(() => resolve(done())));
+      },
+    };
+    return st;
+  }
+  function prodService(w = writer()) {
+    const s = new AiService({ schedule: (fn) => frames.push(fn), writeSettings: w.fn });
+    return { s, w };
   }
 
   it("valeurs absentes ou inconnues ⇒ défauts (activé, Sonnet / Haiku, sans accord, cette note)", () => {
@@ -597,36 +624,133 @@ describe("réglages de l'assistant (lot 11)", () => {
     expect(prefsFromSettings(odd)).toEqual({ ...AI_PREFS_DEFAULT, inlineModel: "opus" });
   });
 
-  it("consentement lu dans les réglages (get_settings), accordé puis retiré par l'écrivain des réglages", async () => {
-    ipc.settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false, aiConsent: true, aiDefaultScope: "workspace" };
-    const { s, writes } = prodService();
-    expect(s.consented).toBe(false);
-    await s.init();
+  it("6. points d'entrée masqués tant que les réglages ne sont pas lus ; lecture en échec ⇒ défauts (visibles)", async () => {
+    const { s } = prodService();
+    expect(s.enabled).toBe(false);
+    expect(s.prefsLoaded).toBe(false);
+    s.openPanel();
+    expect(s.open).toBe(false);
+    ipc.settings = null; // get_settings en échec
+    await s.loadPrefs();
     expect(s.prefsLoaded).toBe(true);
-    expect(s.consented).toBe(true);
-    expect(s.scope).toBe("workspace");
-    s.revokeConsent();
+    expect(s.enabled).toBe(true);
     expect(s.consented).toBe(false);
-    expect(writes).toEqual([{ aiConsent: false }]);
-    const p = s.ensureConsent();
-    expect(s.consentPending).toBe(true); // réglages déjà lus : demande immédiate
-    s.acceptConsent();
-    await expect(p).resolves.toBe(true);
+
+    ipc.settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false, aiEnabled: false };
+    const { s: s2 } = prodService();
+    await s2.init();
+    expect(s2.prefsLoaded).toBe(true);
+    expect(s2.enabled).toBe(false);
+    s.dispose();
+    s2.dispose();
+  });
+
+  it("1. l'accord ne compte qu'une fois enregistré (écrivain lent) ; échec ⇒ refus et resynchronisation", async () => {
+    ipc.settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false, aiConsent: false };
+    const w = writer();
+    w.slow = true;
+    const { s } = prodService(w);
+    await s.init();
+    s.setWorkspace(W);
+    s.registerEditor("g", PAGE, editor().api);
+    const waiting = s.ensureConsent();
+    expect(s.consentPending).toBe(true);
+    const accepted = s.acceptConsent();
+    expect(s.acceptConsent()).toBe(accepted); // double clic : une seule écriture
+    await tick();
+    expect(w.writes).toEqual([{ aiConsent: true }]);
+    // Pas encore enregistré : pas d'accord, aucune demande ne part.
+    expect(s.consented).toBe(false);
+    expect(s.consentPending).toBe(true);
+    expect(s.ask("Q")?.code).toBe("consentRequired");
+    w.release();
+    await expect(accepted).resolves.toBe(true);
+    await expect(waiting).resolves.toBe(true);
     expect(s.consented).toBe(true);
-    expect(writes).toEqual([{ aiConsent: false }, { aiConsent: true }]);
-    // Plus rien dans le localStorage.
-    expect(localStorage.getItem(LEGACY_CONSENT_KEY)).toBeNull();
+    expect(s.prefs.consent).toBe(true);
+    expect(s.consentPending).toBe(false);
+
+    // Échec d'écriture : l'accord n'est pas donné, les réglages sont relus.
+    const revoked = s.revokeConsent();
+    expect(s.consented).toBe(false); // retiré aussitôt
+    w.release();
+    await expect(revoked).resolves.toBe(true);
+    w.fail = true;
+    const waiting2 = s.ensureConsent();
+    const p = s.acceptConsent();
+    w.release();
+    await expect(p).resolves.toBe(false);
+    await expect(waiting2).resolves.toBe(false);
+    expect(s.consented).toBe(false);
+    expect(s.prefs.consent).toBe(false);
     s.dispose();
   });
 
-  it("migration : accord laissé dans le localStorage repris une fois dans les réglages", async () => {
-    localStorage.setItem(LEGACY_CONSENT_KEY, "1");
-    ipc.settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false, aiConsent: false };
-    const { s, writes } = prodService();
+  it("3. échec d'une modification ⇒ réglages relus (pas d'état optimiste) ; succès ⇒ valeur normalisée", async () => {
+    ipc.settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false, aiPanelModel: "sonnet" };
+    const w = writer();
+    const { s } = prodService(w);
     await s.init();
+    w.fail = true;
+    await expect(s.updatePrefs({ panelModel: "opus" })).resolves.toBe(false);
+    expect(s.prefs.panelModel).toBe("sonnet");
+    w.fail = false;
+    // Rust normalise : la valeur renvoyée fait foi.
+    w.fn = ((patch: AiSettingsPatch) => {
+      w.writes.push(patch);
+      return Promise.resolve({ ...w.saved, aiInlineModel: "sonnet" });
+    }) as typeof w.fn;
+    s.setWriter(w.fn);
+    await expect(s.updatePrefs({ defaultScope: "workspace" })).resolves.toBe(true);
+    expect(s.prefs.inlineModel).toBe("sonnet");
+    s.dispose();
+  });
+
+  it("2 et 8. migration du localStorage : clé gardée tant que l'écriture n'a pas réussi", async () => {
+    localStorage.setItem(LEGACY_CONSENT_KEY, "1");
+    const w = writer();
+    w.fail = true;
+    const { s } = prodService(w);
+    ipc.settings = null;
+    s.applySettings({ aiConsent: false }, { migrate: true });
+    await tick();
+    await tick();
+    expect(w.writes).toEqual([{ aiConsent: true }]);
+    expect(s.consented).toBe(false);
+    expect(localStorage.getItem(LEGACY_CONSENT_KEY)).toBe("1");
+
+    w.fail = false;
+    s.applySettings({ aiConsent: false }, { migrate: true });
+    await tick();
     expect(s.consented).toBe(true);
-    expect(writes).toEqual([{ aiConsent: true }]);
     expect(localStorage.getItem(LEGACY_CONSENT_KEY)).toBeNull();
+
+    // Déjà accordé dans les réglages : clé effacée sans écriture.
+    localStorage.setItem(LEGACY_CONSENT_KEY, "1");
+    const n = w.writes.length;
+    s.applySettings({ aiConsent: true }, { migrate: true });
+    expect(w.writes).toHaveLength(n);
+    expect(localStorage.getItem(LEGACY_CONSENT_KEY)).toBeNull();
+    // Sans `migrate` (lecture par le service lui-même) : jamais de reprise.
+    localStorage.setItem(LEGACY_CONSENT_KEY, "1");
+    s.applySettings({ aiConsent: false });
+    expect(localStorage.getItem(LEGACY_CONSENT_KEY)).toBe("1");
+    s.dispose();
+  });
+
+  it("5. retirer l'accord annule les demandes en cours", async () => {
+    const { s } = prodService(writer({ aiConsent: true }));
+    s.applySettings({ aiConsent: true });
+    await s.init();
+    s.setWorkspace(W);
+    const onError = vi.fn();
+    const r = s.run({ action: "rewrite", pageId: PAGE, noteText: "a", selection: "a" }, { onError });
+    await tick();
+    expect(ipc.starts).toHaveLength(1);
+    await s.revokeConsent();
+    expect(ipc.cancels).toContain(r.requestId);
+    expect(onError.mock.calls[0][0].code).toBe("cancelled");
+    expect(s.consented).toBe(false);
     s.dispose();
   });
 
@@ -661,19 +785,19 @@ describe("réglages de l'assistant (lot 11)", () => {
     expect(svc.cli).toBe("unknown");
   });
 
-  it("updatePrefs : appliqué aussitôt, seuls les champs `ai*` modifiés sont écrits, statut relu", async () => {
-    const { s, writes } = prodService();
+  it("updatePrefs : seuls les champs `ai*` modifiés sont écrits, statut relu", async () => {
+    const { s, w } = prodService();
     ipc.status = { enabled: true, available: true, cliFound: true, version: "2.1.339", versionOk: true, loggedIn: null, problem: null, models: { panel: "opus", inline: "haiku" } };
     await s.updatePrefs({ panelModel: "opus" });
     await tick();
-    expect(writes).toEqual([{ aiPanelModel: "opus" }]);
+    expect(w.writes).toEqual([{ aiPanelModel: "opus" }]);
     expect(s.prefs.panelModel).toBe("opus");
     expect(s.status?.models.panel).toBe("opus");
     await s.updatePrefs({ defaultScope: "workspace" });
     expect(s.scope).toBe("workspace");
     await s.updatePrefs({ enabled: false });
     expect(s.enabled).toBe(false);
-    expect(writes.at(-1)).toEqual({ aiEnabled: false });
+    expect(w.writes.at(-1)).toEqual({ aiEnabled: false });
     s.dispose();
   });
 });
