@@ -45,7 +45,7 @@ use crate::fsutil::{
 use crate::import::{
     Copied, ImportControl, ImportDest, ImportFailure, ImportMode, ImportReport, ImportedItem, ImportedKind, SourceKind,
     HeldSource, WARN_SOURCE_KEPT, attachment_link, check_top_source, classify_child, clear_readonly, copy_chunked,
-    find_index_file, rename_no_replace, source_name, write_tmp_bytes,
+    find_index_file, is_md_name, rename_no_replace, source_name, write_tmp_bytes,
 };
 use crate::paste::{
     FileStamp, MAX_PASTE_BYTES, STAMP_HASH_LIMIT, file_stamp, hash_bytes, mark_confirmed, paste_confirm_marker, paste_token_dir,
@@ -2204,7 +2204,33 @@ impl FsPageStore {
         let kind = sniff_image(data).ok_or_else(|| {
             CoreError::InvalidImport("contenu collé refusé : ce n'est pas une image reconnue (PNG, JPEG, GIF, WebP, BMP, AVIF)".into())
         })?;
-        let name = pasted_image_name(at, kind);
+        self.import_named_bytes(page, data, &pasted_image_name(at, kind))
+    }
+
+    /// Octets produits par l'application (graphique SVG de l'assistant…)
+    /// posés comme une pièce jointe sur l'éditeur de `page`, sous le nom
+    /// `name` : mêmes garanties qu'une image collée ([`Self::import_bytes`]) —
+    /// dossier du `.md` réel (page-dossier : dans son dossier), nom rendu
+    /// unique (« (2) »), temporaire à la racine puis renommage sans
+    /// écrasement, cache, ordre, `attachments.json`, liens re-résolus,
+    /// `index.json`, lien à insérer dans `links`, hachage du contenu dans
+    /// `imported[0].content_hash`. **Aucun contrôle du contenu** : l'appelant
+    /// l'a produit ou assaini. Refus (`InvalidImport`, rien d'écrit) : plus de
+    /// [`MAX_PASTE_BYTES`], nom qui n'est pas un nom de pièce jointe déjà
+    /// propre (séparateur, caractère interdit, nom réservé Windows ou masqué,
+    /// `.md`).
+    pub fn import_named_bytes(&self, page: Uuid, data: &[u8], name: &str) -> Result<ImportReport> {
+        let len = data.len() as u64;
+        if len > MAX_PASTE_BYTES {
+            return Err(CoreError::InvalidImport(format!(
+                "contenu trop volumineux ({} Mo, au plus {} Mo)",
+                len.div_ceil(1024 * 1024),
+                MAX_PASTE_BYTES / (1024 * 1024)
+            )));
+        }
+        if attachment_file_name(name).as_deref() != Some(name) || is_hidden_file_name(name) || is_md_name(name) {
+            return Err(CoreError::InvalidImport(format!("« {name} » : nom de pièce jointe refusé")));
+        }
         let (parent, base) = {
             let mut inner = self.lock();
             self.ensure_loaded(&mut inner)?;
@@ -2218,7 +2244,7 @@ impl FsPageStore {
         let mut run =
             ImportRun { mode: ImportMode::Copy, ctl: &ctl, report: ImportReport::default(), att_orders: Vec::new(), stopped: false };
         let place = Place { parent, sort: base };
-        let step = self.import_att_bytes(&mut run, data, &name, &place);
+        let step = self.import_att_bytes(&mut run, data, name, &place);
         let top: Vec<(Uuid, ImportedKind, String)> = step
             .id
             .and_then(|id| run.report.imported.iter().find(|i| i.id == id).map(|i| (id, i.kind, i.name.clone())))

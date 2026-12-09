@@ -410,3 +410,46 @@ fn links_are_reported_for_top_level_items_only() {
     assert_eq!(r.linked[0], seul.id);
     assert!(seul.content_hash.is_some(), "hachage calculé pendant la copie");
 }
+
+// ------------------------------------------------- octets nommés par l'app
+
+#[test]
+fn named_bytes_are_written_beside_the_note_like_a_paste() {
+    let e = env();
+    let folder = e.store.create_page(None, "Projets 2026 é", true).unwrap();
+    let page = e.store.create_page(Some(folder.meta.id), "Note", false).unwrap();
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+    let r = e.store.import_named_bytes(page.meta.id, svg, "Graphique 2026-12-09 14-03-22.svg").unwrap();
+    assert_eq!(r.imported.len(), 1);
+    assert_eq!(r.imported[0].name, "Graphique 2026-12-09 14-03-22.svg");
+    assert_eq!(r.imported[0].content_hash, Some(hash_bytes(svg)));
+    assert_eq!(r.links, ["![Graphique 2026-12-09 14-03-22.svg](<Graphique 2026-12-09 14-03-22.svg>)"]);
+    let file = e.ws.join("Projets 2026 é/Graphique 2026-12-09 14-03-22.svg");
+    assert_eq!(fs::read(&file).unwrap(), svg);
+    // Doublon : « (2) », jamais d'écrasement.
+    let r2 = e.store.import_named_bytes(page.meta.id, b"<svg/>", "Graphique 2026-12-09 14-03-22.svg").unwrap();
+    assert_eq!(r2.imported[0].name, "Graphique 2026-12-09 14-03-22 (2).svg");
+    assert_eq!(fs::read(&file).unwrap(), svg);
+    // Cache et index à jour : la pièce jointe est connue du store.
+    let id = r.imported[0].id;
+    assert_eq!(e.store.attachment_stamp(id, None).unwrap().0.relative_path, "Projets 2026 é/Graphique 2026-12-09 14-03-22.svg");
+    let atts = fs::read_to_string(e.ws.join(".note/attachments.json")).unwrap().to_lowercase();
+    assert!(atts.contains("projets 2026 é/graphique 2026-12-09 14-03-22.svg"), "{atts}");
+    assert!(temp_files(&e.ws).is_empty());
+}
+
+#[test]
+fn named_bytes_refuse_bad_names_and_unknown_pages() {
+    let e = env();
+    let page = e.store.create_page(None, "Note", false).unwrap();
+    for bad in ["", "a/b.svg", r"..\x.svg", "x:y.svg", "con.svg", "desktop.ini", "page.md", ".note", "a.svg."] {
+        let err = e.store.import_named_bytes(page.meta.id, b"<svg/>", bad).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidImport(_)), "{bad} : {err:?}");
+    }
+    assert!(matches!(e.store.import_named_bytes(Uuid::new_v4(), b"<svg/>", "a.svg").unwrap_err(), CoreError::NotFound(_)));
+    let att = e.store.import_named_bytes(page.meta.id, b"<svg/>", "a.svg").unwrap().imported[0].id;
+    assert!(matches!(e.store.import_named_bytes(att, b"<svg/>", "b.svg").unwrap_err(), CoreError::NotFound(_)));
+    let mut names: Vec<String> = fs::read_dir(&e.ws).unwrap().flatten().map(|d| d.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, [".note", "Note.md", "a.svg"]);
+}

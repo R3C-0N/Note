@@ -121,7 +121,7 @@ pub(crate) fn source_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }
 
-fn is_md_name(name: &str) -> bool {
+pub(crate) fn is_md_name(name: &str) -> bool {
     let n = name.trim_end_matches(['.', ' ']);
     n.len() > 3 && n.is_char_boundary(n.len() - 3) && n[n.len() - 3..].eq_ignore_ascii_case(".md")
 }

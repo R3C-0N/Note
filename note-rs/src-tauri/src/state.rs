@@ -1685,8 +1685,7 @@ impl AppCore {
     /// page-dossier : dans son dossier), sous « Graphique AAAA-MM-JJ
     /// HH-MM-SS.svg » (heure locale `at`, « (2) » si doublon). Même chemin
     /// qu'un dépôt en copie : cache, ordre, `attachments.json`, `index.json`,
-    /// `tree-changed`, jeton d'annulation. Le fichier assaini transite par un
-    /// dossier temporaire du système (hors workspace), supprimé ensuite.
+    /// `tree-changed`, jeton d'annulation ([`FsPageStore::import_named_bytes`]).
     /// Refus : workspace changé (`workspaceChanged`), page inconnue ou pièce
     /// jointe (`notFound`).
     pub fn ai_save_chart_svg(&self, ws: Uuid, page: Uuid, svg: &str, at: chrono::NaiveDateTime) -> AppResult<ChartSvgReport> {
@@ -1696,21 +1695,9 @@ impl AppCore {
             // Page (jamais une pièce jointe) : `notFound` sinon.
             a.store.get_page(page)?;
             let name = format!("Graphique {}.svg", at.format("%Y-%m-%d %H-%M-%S"));
-            let dir = std::env::temp_dir().join(format!("note-chart-{}", Uuid::new_v4()));
-            let src = dir.join(&name);
-            let written = std::fs::create_dir(&dir).and_then(|()| std::fs::write(&src, clean.svg.as_bytes()));
-            let res = match written {
-                Ok(()) => {
-                    let cancel = AtomicBool::new(false);
-                    let progress = |_: &str, _: u64, _: u64| {};
-                    let ctl = ImportControl { cancel: &cancel, progress: &progress };
-                    a.store.import(std::slice::from_ref(&src), ImportDest::Beside { page }, note_core::ImportMode::Copy, &ctl)
-                }
-                Err(e) => Err(note_core::CoreError::Io { path: src.clone(), source: e }),
-            };
-            let _ = std::fs::remove_dir_all(&dir);
+            let res = a.store.import_named_bytes(page, clean.svg.as_bytes(), &name);
+            self.after_mutation(a, res.as_ref().is_ok_and(|r| !r.imported.is_empty()));
             let mut r = res?;
-            self.after_mutation(a, !r.imported.is_empty());
             let (Some(item), Some(link)) = (r.imported.first(), r.links.first()) else {
                 return Err(match r.failed.pop() {
                     Some(f) => f.error.into(),
