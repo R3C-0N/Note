@@ -261,11 +261,13 @@ export interface AiSlashSession {
   error: string | null;
   /** Image SVG en cours d'enregistrement (Garder d'un graphique SVG). */
   saving?: boolean;
+  /** Enregistrement de l'image en échec, réessayable sans relancer l'assistant (message). */
+  saveError?: string | null;
   /** Bloc d'aperçu (widget) : modèle partagé avec le composant. */
   model: SlashModel;
 }
 
-type SessionPatch = Partial<Pick<AiSlashSession, "status" | "phase" | "text" | "error" | "saving">>;
+type SessionPatch = Partial<Pick<AiSlashSession, "status" | "phase" | "text" | "error" | "saving" | "saveError">>;
 
 const startSlash = StateEffect.define<AiSlashSession>();
 const updateSlash = StateEffect.define<SessionPatch>();
@@ -343,6 +345,10 @@ export interface SlashBlockView {
   chart: ChartAnswer | null;
   /** Image SVG en cours d'enregistrement. */
   saving: boolean;
+  /** Enregistrement en échec (Garder devient « Réessayer l'enregistrement »), ou null. */
+  saveError: string | null;
+  /** Réponse mixte : ce qui sera gardé (« Seul le graphique sera inséré »), ou null. */
+  keepNote: string | null;
   /** Consigne libre en cours de saisie (survit au remontage du bloc). */
   draft: string;
 }
@@ -450,7 +456,22 @@ function plainBlock(el: HTMLElement, model: SlashModel): () => void {
 
 /** Aperçu d'une image SVG avant assainissement (jamais rendue) : « Image SVG (n éléments) ». */
 export function svgSummary(elements: number): string {
-  return `Image SVG (${elements} élément${elements > 1 ? "s" : ""})`;
+  return `Image SVG (≈ ${elements} élément${elements > 1 ? "s" : ""}, avant nettoyage)`;
+}
+
+/**
+ * Erreur d'enregistrement d'une image SVG (`saveChartSvg`) : `retryable`
+ * (page disparue, espace changé, disque…) garde la réponse et propose
+ * « Réessayer l'enregistrement » ; sinon (SVG refusé) la réponse est en erreur.
+ */
+export class SvgSaveError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "SvgSaveError";
+  }
 }
 
 const hideMark = Decoration.replace({});
@@ -496,47 +517,80 @@ export function extractMermaid(text: string): string | null {
   return "```mermaid\n" + m[1].replace(/\s+$/, "") + "\n```";
 }
 
-/** Réponse d'un graphique (action `chart`, lot 10c) : une seule forme. */
+/**
+ * Réponse d'un graphique (action `chart`, lot 10c) : une seule forme gardée.
+ * `mixed` : la réponse contient autre chose (texte, autre bloc) qui ne sera
+ * pas inséré.
+ */
 export type ChartAnswer =
   /** Tableau Markdown : inséré tel quel. */
-  | { form: "table"; body: string }
+  | { form: "table"; body: string; mixed: boolean }
   /** Bloc ```mermaid : inséré tel quel. */
-  | { form: "mermaid"; body: string }
-  /** Bloc ```svg : contenu (sans clôtures), assaini et écrit par Rust au Garder ; `elements` : balises ouvrantes. */
-  | { form: "svg"; svg: string; elements: number }
+  | { form: "mermaid"; body: string; mixed: boolean }
+  /** Bloc ```svg : contenu (sans clôtures), assaini et écrit par Rust au Garder ; `elements` : balises ouvrantes (avant nettoyage). */
+  | { form: "svg"; svg: string; elements: number; mixed: boolean }
+  /** Bloc ```svg non fermé (réponse tronquée, arrêtée) : rien à insérer. */
+  | { form: "svgIncomplete" }
   /** Une phrase (pas de données exploitables) : rien à insérer. */
   | { form: "sentence"; message: string };
 
-/** Bloc ```svg fermé de la réponse (contenu sans clôtures), ou null. */
-export function extractSvg(text: string): string | null {
-  const m = /```[ \t]*svg[^\n]*\n([\s\S]*?)\n?```/i.exec(text.replace(/\r\n?/g, "\n"));
-  return m && /<svg[\s>]/i.test(m[1]) ? m[1].trim() : null;
+const nl = (text: string) => text.replace(/\r\n?/g, "\n");
+
+/** Le reste de `text` une fois `part` retiré contient-il autre chose que des blancs ? */
+const restOf = (text: string, part: string) => {
+  const i = text.indexOf(part);
+  return i >= 0 && (text.slice(0, i) + text.slice(i + part.length)).trim().length > 0;
+};
+
+/** Bloc ```svg de la réponse : contenu (fermé), `incomplete` (ouvert, jamais fermé), ou null. */
+export function extractSvg(text: string): { svg: string; raw: string } | "incomplete" | null {
+  const t = nl(text);
+  const m = /```[ \t]*svg[^\n]*\n([\s\S]*?)\n?```/i.exec(t);
+  if (m && /<svg[\s>]/i.test(m[1])) return { svg: m[1].trim(), raw: m[0] };
+  if (!m && /```[ \t]*svg[^\n]*(\n|$)/i.test(t)) return "incomplete";
+  return null;
 }
 
-const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+/** Cellules d'une ligne de tableau (barres de bord retirées, `\|` gardé). */
+function tableCells(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  return s.split(/(?<!\\)\|/);
+}
+
+/** Ligne de séparation d'un tableau de `n` colonnes (une règle `---` seule n'en est pas une). */
+function isTableSeparator(line: string, n: number): boolean {
+  if (!line.includes("|") || !line.includes("-")) return false;
+  const cells = tableCells(line);
+  return cells.length === n && cells.every((c) => /^\s*:?-+:?\s*$/.test(c));
+}
 
 /**
  * Premier tableau Markdown (GFM) de la réponse : ligne d'en-tête, ligne de
- * séparation, lignes qui suivent tant qu'elles contiennent une barre ; null
- * sans tableau. Hors des blocs de code.
+ * séparation (autant de cellules que l'en-tête), lignes qui suivent tant
+ * qu'elles contiennent une barre ; null sans tableau. Les blocs de code sont
+ * sautés, sauf ceux sans langage ou ```markdown / ```md (un tableau y est
+ * souvent enveloppé).
  */
 export function extractTable(text: string): string | null {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  let fence: string | null = null;
+  const lines = nl(text).split("\n");
+  let fence: { marker: string; skip: boolean } | null = null;
   for (let i = 0; i + 1 < lines.length; i++) {
     const t = lines[i].trim();
-    const f = /^(`{3,}|~{3,})/.exec(t);
-    if (fence) {
-      if (f && t.startsWith(fence)) fence = null;
+    const f = /^(`{3,}|~{3,})\s*([^\s`]*)/.exec(t);
+    if (fence && f && t.startsWith(fence.marker) && !f[2]) {
+      fence = null;
       continue;
     }
-    if (f) {
-      fence = f[1];
+    if (!fence && f) {
+      fence = { marker: f[1], skip: !/^(?:|md|markdown)$/i.test(f[2]) };
       continue;
     }
-    if (!t.includes("|") || !TABLE_SEP.test(lines[i + 1]) || !lines[i + 1].includes("-")) continue;
+    if (fence?.skip) continue;
+    if (!t.includes("|") || !isTableSeparator(lines[i + 1], tableCells(t).length)) continue;
     const out = [lines[i], lines[i + 1]];
-    for (let j = i + 2; j < lines.length && lines[j].includes("|") && lines[j].trim(); j++) out.push(lines[j]);
+    for (let j = i + 2; j < lines.length && lines[j].includes("|") && lines[j].trim() && !/^\s*(`{3,}|~{3,})/.test(lines[j]); j++) out.push(lines[j]);
     return out.map((l) => l.replace(/\s+$/, "")).join("\n");
   }
   return null;
@@ -544,13 +598,20 @@ export function extractTable(text: string): string | null {
 
 /** Forme de la réponse d'un graphique ou d'un tableau ; null si vide. */
 export function chartAnswer(text: string): ChartAnswer | null {
-  const mermaid = extractMermaid(text);
-  if (mermaid) return { form: "mermaid", body: mermaid };
-  const svg = extractSvg(text);
-  if (svg) return { form: "svg", svg, elements: (svg.match(/<[A-Za-z]/g) ?? []).length };
-  const table = extractTable(text);
-  if (table) return { form: "table", body: table };
-  const message = text.replace(/\r\n?/g, "\n").trim();
+  const t = nl(text);
+  const mermaidRaw = /```[ \t]*mermaid[^\n]*\n[\s\S]*?\n?```/i.exec(t)?.[0];
+  const mermaid = extractMermaid(t);
+  if (mermaid) return { form: "mermaid", body: mermaid, mixed: restOf(t, mermaidRaw ?? mermaid) };
+  const svg = extractSvg(t);
+  if (svg === "incomplete") return { form: "svgIncomplete" };
+  if (svg) return { form: "svg", svg: svg.svg, elements: (svg.svg.match(/<[A-Za-z]/g) ?? []).length, mixed: restOf(t, svg.raw) };
+  const table = extractTable(t);
+  if (table) {
+    // Enveloppe ```markdown / ``` autour du tableau : pas « autre chose ».
+    const rest = t.replace(table, "").replace(/^\s*(`{3,}|~{3,})[^\n]*$/gm, "");
+    return { form: "table", body: table, mixed: rest.trim().length > 0 };
+  }
+  const message = t.trim();
   return message ? { form: "sentence", message } : null;
 }
 
@@ -558,6 +619,8 @@ export function chartAnswer(text: string): ChartAnswer | null {
 export function slashInsertText(kind: SlashKind, text: string): string | null {
   if (kind === "chart" || kind === "table") {
     const c = chartAnswer(text);
+    // « Faire un tableau » : un tableau seulement.
+    if (kind === "table") return c?.form === "table" ? c.body : null;
     return c && (c.form === "mermaid" || c.form === "table") ? c.body : null;
   }
   const body = text.replace(/\r\n?/g, "\n").trim();
@@ -826,7 +889,7 @@ export class AiSlashController {
 
   private launch(host: AiSlashHost) {
     this.abort();
-    if (this.session?.saving) this.patch({ saving: false });
+    if (this.session?.saving || this.session?.saveError) this.patch({ saving: false, saveError: null });
     const token = {};
     this.token = token;
     void this.request(token, host);
@@ -859,7 +922,7 @@ export class AiSlashController {
       instruction: action === "write" || s.kind === "table" ? this.instruction : null,
     };
     const live = () => this.token === token;
-    this.patch({ status: "pending", phase: "listen", text: "", error: null, saving: false });
+    this.patch({ status: "pending", phase: "listen", text: "", error: null, saving: false, saveError: null });
     this.run = host.run(req, {
       onPhase: (phase) => {
         if (live()) this.update({ phase });
@@ -919,7 +982,7 @@ export class AiSlashController {
   private viewFields(s: Omit<AiSlashSession, "model">, state: EditorState): Omit<SlashBlockView, "draft"> {
     const isChart = s.kind === "chart" || s.kind === "table";
     const chart = s.status === "done" && isChart ? chartAnswer(s.text) : null;
-    const svgOk = chart?.form === "svg" && !!this.getHost()?.saveChartSvg;
+    const svgOk = s.kind === "chart" && chart?.form === "svg" && !!this.getHost()?.saveChartSvg;
     const body = s.status === "done" ? slashInsertText(s.kind, s.text) : null;
     const saving = !!s.saving;
     const keepHint =
@@ -929,15 +992,21 @@ export class AiSlashController {
           ? "Indisponible en lecture seule"
           : saving
             ? "Enregistrement de l'image…"
-            : chart?.form === "svg" && !svgOk
-              ? "Image SVG indisponible ici"
-              : !body && !svgOk
-                ? chart?.form === "sentence"
-                  ? "Pas de données à représenter : rien à insérer"
-                  : isChart
-                    ? "Pas de graphique à insérer"
-                    : "Rien à insérer"
-                : null;
+            : s.kind === "table" && chart && chart.form !== "table" && chart.form !== "sentence"
+              ? "La réponse n'est pas un tableau"
+              : chart?.form === "svgIncomplete"
+                ? "Image SVG incomplète"
+                : chart?.form === "svg" && !svgOk
+                  ? "Image SVG indisponible ici"
+                  : !body && !svgOk
+                    ? chart?.form === "sentence"
+                      ? "Pas de données à représenter : rien à insérer"
+                      : isChart
+                        ? "Pas de graphique à insérer"
+                        : "Rien à insérer"
+                    : null;
+    const keepNote =
+      !keepHint && chart && "mixed" in chart && chart.mixed ? (chart.form === "table" ? "Seul le tableau sera inséré" : "Seul le graphique sera inséré") : null;
     return {
       status: s.status,
       phase: s.phase,
@@ -950,6 +1019,8 @@ export class AiSlashController {
       keepHint,
       chart,
       saving,
+      saveError: s.saveError ?? null,
+      keepNote,
     };
   }
 
@@ -966,7 +1037,7 @@ export class AiSlashController {
     const view = this.view;
     const s = this.session;
     if (!view || !s || s.status !== "done" || s.saving || view.state.readOnly) return false;
-    if (s.kind === "chart" || s.kind === "table") {
+    if (s.kind === "chart") {
       const c = chartAnswer(s.text);
       if (c?.form === "svg") return this.keepSvg(s, c.svg);
     }
@@ -1001,51 +1072,74 @@ export class AiSlashController {
    * rattachée au fichier comme un collage (`pasteCreated` : Ctrl+Z met le
    * fichier de côté, Ctrl+Y le remet). Session abandonnée, remplacée ou
    * éditeur en lecture seule entre-temps : lien non inséré, fichier relâché.
-   * Refus (SVG invalide, page disparue…) : message dans le bloc.
+   * SVG refusé (`SvgSaveError` non réessayable) : réponse en erreur, message
+   * dans le bloc. Autre échec : réponse gardée, message, et Garder devient
+   * « Réessayer l'enregistrement » (sans relancer l'assistant). Toute
+   * exception à l'insertion : fichier relâché, bloc rendu utilisable.
    */
   private keepSvg(s: AiSlashSession, svg: string): boolean {
     const host = this.getHost();
     if (!host?.saveChartSvg) return false;
     const token = {};
     this.saveToken = token;
-    this.patch({ saving: true });
+    this.patch({ saving: true, saveError: null });
     const release = (t: string | null) => {
       if (t) host.releasePastes?.([t]);
     };
+    /** Fin de l'enregistrement pour CETTE session (bloc encore là) : plus « Enregistrement… ». */
+    const settle = (patch: SessionPatch = {}) => {
+      if (this.saveToken === token) this.saveToken = null;
+      if (this.session?.id === s.id) this.patch({ saving: false, ...patch });
+    };
     host.saveChartSvg(svg).then(
       (rep) => {
-        const view = this.view;
-        const cur = this.session;
-        if (this.saveToken !== token || !view || !cur || cur.id !== s.id || view.state.readOnly) return release(rep.undoToken);
-        this.saveToken = null;
-        const ch = insertionFor(view.state, cur.from, cur.to, rep.markdownLink, true);
-        const g = guardEdit(view.state.facet(renderedBlocks), ch.from, ch.to, ch.insert, view.state.doc);
-        if (g.kind === "select" || g.kind === "reject") {
+        try {
+          const view = this.view;
+          const cur = this.session;
+          if (this.saveToken !== token || !view || !cur || cur.id !== s.id) return release(rep.undoToken);
+          if (view.state.readOnly) {
+            settle();
+            host.onNotice?.("info", "Note en lecture seule : image non insérée.");
+            return release(rep.undoToken);
+          }
+          this.saveToken = null;
+          const ch = insertionFor(view.state, cur.from, cur.to, rep.markdownLink, true);
+          const g = guardEdit(view.state.facet(renderedBlocks), ch.from, ch.to, ch.insert, view.state.doc);
+          if (g.kind === "select" || g.kind === "reject") {
+            settle();
+            host.onNotice?.("error", "Impossible de garder ici : un tableau ou un diagramme serait cassé.");
+            return release(rep.undoToken);
+          }
+          const effects: StateEffect<unknown>[] = [endSlash.of(null)];
+          if (rep.undoToken) effects.push(pasteCreated.of({ tokens: [rep.undoToken], from: ch.from, to: ch.from + ch.insert.length }));
+          view.dispatch({
+            changes: ch,
+            effects,
+            selection: { anchor: ch.from + ch.insert.length },
+            scrollIntoView: true,
+            userEvent: "input.paste.ai",
+            annotations: isolateHistory.of("full"),
+          });
+          this.token = null;
+          this.deferred = null;
+          if (rep.removed > 0) host.onNotice?.("info", `Image enregistrée : ${rep.removed} élément(s) retiré(s) par sécurité.`);
+          view.focus();
+        } catch (e) {
+          // Lien non inséré (le document n'a pas changé) : fichier relâché.
+          console.error(e);
           release(rep.undoToken);
-          this.patch({ saving: false });
-          host.onNotice?.("error", "Impossible de garder ici : un tableau ou un diagramme serait cassé.");
-          return;
+          try {
+            settle({ saveError: "Image non insérée." });
+          } catch (e2) {
+            console.error(e2);
+          }
         }
-        this.token = null;
-        this.deferred = null;
-        const effects: StateEffect<unknown>[] = [endSlash.of(null)];
-        if (rep.undoToken) effects.push(pasteCreated.of({ tokens: [rep.undoToken], from: ch.from, to: ch.from + ch.insert.length }));
-        view.dispatch({
-          changes: ch,
-          effects,
-          selection: { anchor: ch.from + ch.insert.length },
-          scrollIntoView: true,
-          userEvent: "input.paste.ai",
-          annotations: isolateHistory.of("full"),
-        });
-        if (rep.removed > 0) host.onNotice?.("info", `Image enregistrée : ${rep.removed} élément(s) retiré(s) par sécurité.`);
-        view.focus();
       },
       (err: unknown) => {
         if (this.saveToken !== token) return;
-        this.saveToken = null;
         const message = err instanceof Error && err.message ? err.message : "Image non enregistrée.";
-        this.patch({ saving: false, status: "error", phase: "error", error: message });
+        if (err instanceof SvgSaveError && !err.retryable) settle({ status: "error", phase: "error", error: message });
+        else settle({ saveError: message });
       },
     );
     return true;

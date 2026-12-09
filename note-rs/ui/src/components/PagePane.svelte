@@ -15,7 +15,7 @@
   import { MarkdownEditor, type AiSlashHost, type CursorState, type EditorOptions, type SelectionInfo } from "../lib/markdown/editor";
   import { ai } from "../lib/ai/service.svelte";
   import type { AiLangCode } from "../lib/ai/actions";
-  import { emojiNoteText, parseEmojis } from "../lib/markdown/aiSlash";
+  import { SvgSaveError, emojiNoteText, parseEmojis } from "../lib/markdown/aiSlash";
   import AiOrb from "./ai/AiOrb.svelte";
   import AiSlashBlock from "./ai/AiSlashBlock.svelte";
   import { editedLabel } from "../lib/time";
@@ -291,10 +291,11 @@
       try {
         return await call(commands.aiSaveChartSvg(W, pageId, svg));
       } catch (e) {
-        if (isKind(e, "invalidInput")) throw new Error(e instanceof Error ? e.message : "Image SVG refusée.");
-        if (isKind(e, "workspaceChanged")) throw new Error("L'espace de travail a changé : image non enregistrée.");
-        if (isKind(e, "notFound")) throw new Error("La note n'existe plus : image non enregistrée.");
-        throw new Error(errorText(e));
+        // SVG refusé : la réponse est en erreur ; le reste se réessaie sans relancer l'assistant.
+        if (isKind(e, "invalidInput")) throw new SvgSaveError(e instanceof Error ? e.message : "Image SVG refusée.", false);
+        if (isKind(e, "workspaceChanged")) throw new SvgSaveError("L'espace de travail a changé : image non enregistrée.", true);
+        if (isKind(e, "notFound")) throw new SvgSaveError("La note n'existe plus : image non enregistrée.", true);
+        throw new SvgSaveError(errorText(e), true);
       }
     },
     releasePastes: (tokens) => app.releasePasteTokens(W, tokens),

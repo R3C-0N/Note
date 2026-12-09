@@ -124,8 +124,12 @@
     {/if}
     {#if v.error}
       <p class="msg" role="alert" data-testid="ai-slash-error">{v.error}</p>
+    {:else if v.saveError}
+      <p class="msg" role="alert" data-testid="ai-slash-save-error">{v.saveError}</p>
     {:else if v.status === "done" && !v.canKeep && v.keepHint}
       <p class="msg" data-testid="ai-slash-hint">{v.keepHint}</p>
+    {:else if v.status === "done" && v.keepNote}
+      <p class="msg note" data-testid="ai-slash-note">{v.keepNote}</p>
     {/if}
     <div class="bar">
       {#if busy}
@@ -141,7 +145,7 @@
           disabled={!v.canKeep}
           title={v.keepHint ?? "Insérer dans la note"}
           onclick={() => model.keep()}
-          data-testid="ai-slash-keep">Garder</button
+          data-testid="ai-slash-keep">{v.saveError ? "Réessayer l'enregistrement" : "Garder"}</button
         >
         <button type="button" class="b" onclick={() => model.retry()} data-testid="ai-slash-retry">Réessayer</button>
         <button type="button" class="b" onclick={() => model.discard()} title="Abandonner (Échap)" data-testid="ai-slash-discard">Abandonner</button>
