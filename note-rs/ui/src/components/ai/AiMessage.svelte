@@ -15,6 +15,7 @@
     onOpenPage,
     onInsert,
     insertTarget = () => null,
+    insertOrigin = () => "",
     pageTitle = () => undefined,
   }: {
     message: AiChatMessage;
@@ -23,6 +24,8 @@
     onInsert: (text: string) => boolean;
     /** Page de l'éditeur qui recevra l'insertion (dernier éditeur actif de l'espace courant), ou null. */
     insertTarget?: () => string | null;
+    /** Texte actuel de la note qui recevra l'insertion : ses images distantes déjà présentes restent des images. */
+    insertOrigin?: () => string;
     /** Titre d'une page (confirmation d'insertion). */
     pageTitle?: (pageId: string) => string | undefined;
   } = $props();
@@ -90,7 +93,7 @@
 
   function doInsert() {
     confirmTarget = null;
-    const ok = onInsert(answerForInsert(message.text, message.sources));
+    const ok = onInsert(answerForInsert(message.text, message.sources, insertOrigin()));
     flash(ok ? { kind: "ok", text: "Inséré dans la note." } : { kind: "err", text: "Aucune note modifiable ouverte : placez le curseur dans une note." }, ok ? 2000 : 4000);
   }
 

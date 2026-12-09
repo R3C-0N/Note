@@ -272,7 +272,10 @@
     {/if}
 
     {#each messages as m (m.id)}
-      <AiMessage message={m} {onOpenPage} onInsert={insert} insertTarget={() => ai.activeEditor()?.pageId ?? null} {pageTitle} />
+      <AiMessage message={m} {onOpenPage} onInsert={insert} insertTarget={() => ai.activeEditor()?.pageId ?? null}
+        insertOrigin={() => ai.activeEditor()?.api.getText() ?? ""}
+        {pageTitle}
+      />
     {/each}
 
     {#if localError}

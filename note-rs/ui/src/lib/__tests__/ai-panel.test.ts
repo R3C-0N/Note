@@ -367,6 +367,26 @@ describe("insertion et copie", () => {
     expect(document.body.textContent).toContain("Inséré dans la note.");
   });
 
+  it("images distantes : gardées si déjà dans la note cible, sinon changées en lien", async () => {
+    const inserted: string[] = [];
+    cleanup.push(
+      ai.registerEditor(
+        "g1",
+        PAGE,
+        { getText: () => "Logo ![l](https://ex.org/logo.png)", insertAtCursor: (t: string) => (inserted.push(t), true) },
+        W,
+      ),
+    );
+    panel();
+    type("Q");
+    click(byTest("ai-send"));
+    await tick();
+    emit(lastRequestId(), { type: "delta", text: "![l](https://ex.org/logo.png) ![p](https://evil.example/p.png)" });
+    emit(lastRequestId(), { type: "done" });
+    click(byTest("ai-insert"));
+    expect(inserted).toEqual(["![l](https://ex.org/logo.png) [p](https://evil.example/p.png)"]);
+  });
+
   it("éditeur actif sur une autre page que la question ⇒ cible nommée, confirmation demandée", async () => {
     const inserted = editor();
     panel();
