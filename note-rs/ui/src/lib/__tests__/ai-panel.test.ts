@@ -467,7 +467,7 @@ describe("insertion et copie", () => {
 });
 
 describe("sources (portée « Tout l'espace »)", () => {
-  it("puces « Lecture… » puis « Lu », citation et source cliquables ⇒ page ouverte", async () => {
+  it("puces « Lecture… » puis « Sources lues : », citation et source cliquables ⇒ page ouverte", async () => {
     editor();
     const { opened } = panel();
     click(byTest("ai-scope")!.querySelectorAll("button")[1]);
@@ -483,7 +483,7 @@ describe("sources (portée « Tout l'espace »)", () => {
     emit(id, { type: "sources", sources: [{ n: 1, pageId: OTHER, title: "Réunion" }, { n: 2, pageId: PAGE, title: "Ici" }] });
     emit(id, { type: "delta", text: "Vous en parlez [1]." });
     const reads = byTest("ai-reads")!;
-    expect(reads.textContent).toContain("Lu");
+    expect(reads.textContent).toContain("Sources lues :");
     expect([...reads.querySelectorAll(".rchip")].map((c) => c.textContent)).toEqual(["Réunion", "Ici"]);
     // Citation dans le texte.
     click(byTest("ai-answer")!.querySelector(".ai-cite"));
@@ -507,6 +507,9 @@ describe("états du CLI, erreurs, quota", () => {
     emit(lastRequestId(), { type: "error", error: { code: "cliMissing", message: "Claude Code est introuvable." } });
     expect(byTest("ai-error")?.dataset.code).toBe("cliMissing");
     expect(byTest("ai-cli")?.textContent).toBe("Claude Code est introuvable.");
+    // Bandeau hors de la zone qui défile : reste visible quelle que soit la position du fil.
+    expect(byTest("ai-cli")?.closest(".scroll")).toBeNull();
+    expect(byTest("ai-cli")?.nextElementSibling?.contains(byTest("ai-input"))).toBe(true);
     expect(byTest("ai-status")?.textContent).toBe("Indisponible");
     const ta = byTest<HTMLTextAreaElement>("ai-input")!;
     expect(ta.disabled).toBe(true);

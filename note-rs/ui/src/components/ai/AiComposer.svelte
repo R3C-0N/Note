@@ -132,8 +132,9 @@
     border-radius: 50%;
     display: grid;
     place-content: center;
-    color: var(--primary-text);
-    background: var(--accent-line);
+    /* Inactif : gris neutre (--accent-line paraissait actif en sombre). */
+    color: var(--muted);
+    background: var(--hover);
     cursor: default;
     transition:
       background 0.15s,
@@ -142,6 +143,7 @@
   .send.ready,
   .send.stop {
     background: var(--accent);
+    color: var(--primary-text);
     cursor: pointer;
   }
   .send.ready:active,

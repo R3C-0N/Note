@@ -1,7 +1,7 @@
 <script lang="ts">
   // Un message du panneau Assistant : bulle de l'utilisateur, ou réponse de
   // l'assistant rendue EN FLUX par `AnswerView` (render.ts : aucun HTML
-  // interprété). Réponse : puces « Lecture… / Lu » des notes lues (portée
+  // interprété). Réponse : puces « Lecture… / Sources lues : » des notes lues (portée
   // « Tout l'espace »), texte, sources citées cliquables, puis « Insérer dans
   // la note » (au curseur du dernier éditeur actif, une étape d'annulation) et
   // « Copier ».
@@ -118,7 +118,7 @@
   <div class="aimsg" class:streaming aria-busy={streaming} data-testid="ai-answer" data-state={message.state}>
     {#if showReads}
       <div class="reads" data-testid="ai-reads">
-        <span class="rl">{streaming && !message.text ? "Lecture…" : "Lu"}</span>
+        <span class="rl">{streaming && !message.text ? "Lecture…" : "Sources lues :"}</span>
         {#each message.sources as s (s.n)}<span class="rchip" title={s.title}>{s.title}</span>{/each}
       </div>
     {/if}
@@ -257,16 +257,17 @@
     cursor: pointer;
     display: inline-grid;
     place-content: center;
-    min-width: 16px;
-    height: 16px;
-    padding: 0 3px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 4px;
+    box-sizing: border-box;
     margin: 0 1px;
     border-radius: 5px;
     background: var(--accent-soft);
     color: var(--text);
-    font-size: 10.5px;
+    font-size: 11.5px;
     font-weight: 700;
-    vertical-align: 2px;
+    vertical-align: 1px;
   }
   .answer :global(.ai-cite:focus-visible) {
     outline: 2px solid var(--accent);

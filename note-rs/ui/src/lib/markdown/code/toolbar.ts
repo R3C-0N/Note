@@ -663,7 +663,7 @@ const viewLife = ViewPlugin.fromClass(
 );
 
 /** Texte de la confirmation d'un code écrit par l'assistant. */
-export const AI_RUN_MESSAGE = "Ce code a été écrit par l'assistant. Vérifie-le avant de l'exécuter.";
+export const AI_RUN_MESSAGE = "Ce code a été écrit par l'assistant. Vérifiez-le avant de l'exécuter.";
 
 /**
  * Confirmation avant le premier lancement d'un bloc écrit par l'assistant :
@@ -703,7 +703,12 @@ export function confirmAiRun(langLabel: string, code: string, signal?: AbortSign
     ok.textContent = "Exécuter";
     ok.dataset.testid = "ai-run-ok";
     bar.append(cancel, ok);
-    box.append(msg, lang, pre, bar);
+    // Focus toujours visible dans le dialogue (Annuler le reçoit à l'ouverture, même après
+    // un clic : :focus-visible ne s'y afficherait pas).
+    const focusCss = document.createElement("style");
+    focusCss.textContent =
+      ".cm-ai-run-confirm button:focus,.cm-ai-run-confirm pre:focus{outline:2px solid var(--accent,#0f7c80);outline-offset:1px}";
+    box.append(focusCss, msg, lang, pre, bar);
     back.append(box);
     // Hors de l'éditeur (body) : styles posés ici, sur les jetons de l'app.
     back.style.cssText = "position:fixed;inset:0;z-index:2000;display:grid;place-items:center;background:rgba(0,0,0,.28)";
@@ -718,7 +723,9 @@ export function confirmAiRun(langLabel: string, code: string, signal?: AbortSign
       b.style.cssText =
         "min-height:30px;padding:0 12px;border-radius:7px;border:1px solid var(--border,rgba(0,0,0,.15));background:var(--surface,#fff);color:inherit;font:inherit;cursor:pointer";
     ok.style.background = "var(--accent,#2b6cb0)";
-    ok.style.color = "#fff";
+    // Texte de l'action principale sur l'accent : --primary-text (sombre en thème sombre,
+    // 7,64:1 ; le blanc n'y donnait que 2,33:1).
+    ok.style.color = "var(--primary-text, #fff)";
     ok.style.borderColor = "transparent";
     let done = false;
     const close = (v: boolean) => {

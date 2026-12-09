@@ -235,7 +235,11 @@
       <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
     </button>
     <button type="button" class="u hb" onclick={() => ai.closePanel()} aria-label="Fermer l'assistant" title="Fermer (Ctrl+J)" data-testid="ai-close">
-      <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
+      <!-- « Replier le panneau » (panneau latéral + flèche vers la droite) : une croix ici se
+           confondrait avec la croix de fermeture de la fenêtre, juste à côté. -->
+      <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+        ><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"></rect><path d="M10 2.75v10.5"></path><path d="M4.5 8h3.2M6.2 6.3 7.9 8 6.2 9.7"></path></svg
+      >
     </button>
     <!-- Place des boutons de fenêtre (posés par App au coin de la fenêtre). -->
     <div class="capspace" aria-hidden="true"></div>
@@ -259,9 +263,6 @@
       {/if}
     </div>
 
-    {#if cliProblem}
-      <div class="banner bad" role="alert" data-testid="ai-cli" data-cli={ai.cli}>{cliProblem}</div>
-    {/if}
     {#if ai.quotaMessage}
       <div class="banner" role="status" data-testid="ai-quota">
         <span>{ai.quotaMessage}</span>
@@ -282,6 +283,11 @@
       <p class="local" role="alert" data-testid="ai-local-error">{localError}</p>
     {/if}
   </div>
+
+  <!-- Hors de la zone qui défile : l'alerte reste visible au-dessus du composeur. -->
+  {#if cliProblem}
+    <div class="banner bad pinned" role="alert" data-testid="ai-cli" data-cli={ai.cli}>{cliProblem}</div>
+  {/if}
 
   <AiComposer
     bind:value={draft}
@@ -430,6 +436,10 @@
   .banner.bad {
     background: var(--danger-soft);
     color: var(--ai-error);
+  }
+  .banner.pinned {
+    flex: 0 0 auto;
+    margin: 0 18px 8px;
   }
   .x {
     flex: 0 0 auto;

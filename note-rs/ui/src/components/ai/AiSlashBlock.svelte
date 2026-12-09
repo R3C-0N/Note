@@ -207,10 +207,13 @@
     color: inherit;
     font: inherit;
   }
+  /* Texte proposé à la taille de la note (16 px, .pane-stacked .cm-editor). */
   .out {
     margin-top: 8px;
     white-space: pre-wrap;
     font-family: var(--font-text, inherit);
+    font-size: 16px;
+    color: var(--body, inherit);
     line-height: 1.55;
     max-height: 360px;
     overflow: auto;
@@ -258,7 +261,8 @@
     min-height: 28px;
     padding: 0 10px;
     border-radius: 7px;
-    border: 1px solid var(--border, rgba(0, 0, 0, 0.12));
+    /* Bordure lisible sur le dégradé du bloc (--border y disparaît). */
+    border: 1px solid color-mix(in srgb, var(--muted, #777) 55%, transparent);
     background: var(--surface, #fff);
     color: var(--text, inherit);
     font: inherit;
@@ -268,13 +272,15 @@
   .b:hover:not(:disabled) {
     background: var(--hover, rgba(0, 0, 0, 0.06));
   }
+  /* Action principale sur l'accent de l'app : texte --primary-text (4,98:1 en clair, 7,64:1 en sombre). */
   .b.on {
-    background: var(--ai-teal-deep, #0f9e9a);
+    background: var(--accent, #0f7c80);
     border-color: transparent;
-    color: #fff;
+    color: var(--primary-text, #fff);
   }
   .b.on:hover:not(:disabled) {
-    background: var(--ai-teal, #2ec4c0);
+    /* --accent-hover plutôt que brightness(1.08) : celui-ci tombe à 4,38:1 en clair. */
+    background: var(--accent-hover, #0a5a5d);
   }
   .b:disabled {
     opacity: 0.5;

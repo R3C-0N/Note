@@ -254,6 +254,10 @@ describe("provenance des blocs de code", () => {
     expect(dialog()?.textContent).toContain(AI_RUN_MESSAGE);
     expect(dialog()?.querySelector("pre")?.textContent).toBe("print(1)");
     expect(document.activeElement?.textContent).toBe("Annuler");
+    // Vouvoiement, focus visible dans le dialogue, texte d'Exécuter sur le jeton de contraste.
+    expect(AI_RUN_MESSAGE).toBe("Ce code a été écrit par l'assistant. Vérifiez-le avant de l'exécuter.");
+    expect(dialog()?.querySelector("style")?.textContent).toMatch(/\.cm-ai-run-confirm button:focus[^{]*\{outline:2px solid var\(--accent/);
+    expect(dialog()!.querySelector<HTMLButtonElement>('[data-testid="ai-run-ok"]')!.style.color).toBe("var(--primary-text, #fff)");
     dialog()!.querySelector<HTMLButtonElement>('[data-testid="ai-run-cancel"]')!.click();
     await vi.advanceTimersByTimeAsync(0);
     expect(dialog()).toBeNull();
