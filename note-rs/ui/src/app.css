@@ -105,6 +105,8 @@
   --primary-text: #15181c;
   --pill: #050607;
   --pill-hover: #2e2e33;
+  /* Pilule quasi noire sur --surface (1,19:1) : un liseré clair la détache, pas seulement l'ombre. */
+  --pill-shadow: 0 10px 30px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
   --comment: rgba(242, 166, 90, 0.18);
   --danger: #ef6b64;
   --danger-soft: rgba(239, 107, 100, 0.12);
