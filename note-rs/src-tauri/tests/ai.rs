@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use note_app_lib::ai::journal::{Journal, LOG_FILE};
 use note_app_lib::ai::{Provider, ScriptedCli, locate, run, testing};
-use note_app_lib::dto::{AiAction, AiErrorCode, AiLanguage, AiPhase, AiRequest, AiScope, AiStart};
+use note_app_lib::dto::{AiAction, AiErrorCode, AiLanguage, AiModel, AiModels, AiPhase, AiRequest, AiScope, AiStart};
+use note_app_lib::config::Settings;
 use note_app_lib::error::ErrorKind;
 use note_app_lib::events::{AiStreamEvent, AppEvent, CollectingSink};
 use note_app_lib::state::AppCore;
@@ -29,6 +30,8 @@ fn env_with(name: &str) -> Env {
     let tmp = tempfile::tempdir().unwrap();
     let sink = Arc::new(CollectingSink::default());
     let core = Arc::new(AppCore::new(tmp.path().join("config"), sink.clone()));
+    // Consentement de 1re utilisation donné (sinon `consentRequired`).
+    core.set_settings(Settings { ai_consent: Some(true), ..Settings::default() }).unwrap();
     let root = tmp.path().join(name);
     // Pièces jointes présentes dès l'ouverture (jamais envoyées à l'assistant).
     std::fs::create_dir_all(&root).unwrap();
@@ -466,4 +469,113 @@ fn launch_failure_shows_a_fixed_message_and_logs_the_cause() {
     let log = std::fs::read_to_string(log_dir.join(LOG_FILE)).unwrap();
     assert!(log.contains(r#""errorCode":"processFailed-permissiondenied""#), "{log}");
     assert!(log.contains(&rid.to_string()), "{log}");
+}
+
+/// Réglage « Assistant IA » désactivé (lot 11) : `ai_start` refusé
+/// `disabled` sans rien lancer, `ai_status` en `disabled` sans chercher le
+/// CLI ; une demande en vol est arrêtée ; réactivé : tout repart.
+#[test]
+fn disabled_assistant_refuses_everything() {
+    let e = env_with("WS");
+    let cli = ScriptedCli::text(testing::SILENT_AFTER_INIT);
+    let sent = cli.sent.clone();
+    e.core.ai().set_provider(Arc::new(cli));
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+
+    let mut st = e.core.get_settings().unwrap();
+    assert_eq!(st.ai_enabled, Some(true));
+    st.ai_enabled = Some(false);
+    e.core.set_settings(st.clone()).unwrap();
+    assert_eq!(error_code(&wait_final(&e.sink, rid)), Some(AiErrorCode::Disabled));
+
+    let before = e.sink.snapshot().len();
+    assert_eq!(refused(e.core.ai_start(e.ws, request(AiAction::Rewrite, page)).unwrap()), AiErrorCode::Disabled);
+    // Même une page inconnue : refus `disabled` avant toute lecture.
+    assert_eq!(refused(e.core.ai_start(e.ws, request(AiAction::Rewrite, Uuid::new_v4())).unwrap()), AiErrorCode::Disabled);
+    assert!(e.sink.snapshot()[before..].iter().all(|ev| !matches!(ev, AppEvent::AiStream(_))));
+    assert_eq!(sent.lock().unwrap().len(), 1, "rien de lancé une fois désactivé");
+    let status = e.core.ai_status().unwrap();
+    assert!(!status.enabled && !status.available && !status.cli_found, "{status:?}");
+    assert_eq!(status.problem.unwrap().code, AiErrorCode::Disabled);
+
+    // Désactivation relue au redémarrage.
+    let again = AppCore::new(e.tmp.path().join("config"), Arc::new(CollectingSink::default()));
+    assert!(!again.ai().enabled());
+
+    st.ai_enabled = Some(true);
+    e.core.set_settings(st).unwrap();
+    let status = e.core.ai_status().unwrap();
+    assert!(status.enabled && status.available, "{status:?}");
+}
+
+/// Modèles des réglages appliqués au service (et relus au démarrage) ;
+/// connexion apprise à la fin d'une demande.
+#[test]
+fn settings_models_reach_the_service_and_login_is_learnt() {
+    let e = env(testing::SUCCESS);
+    let log_dir = e.tmp.path().join("logs");
+    e.core.ai().set_journal(Some(Journal::new(&log_dir)));
+    assert_eq!(e.core.ai().models(), AiModels { panel: AiModel::Sonnet, inline: AiModel::Haiku });
+    let mut st = e.core.get_settings().unwrap();
+    st.ai_panel_model = Some(AiModel::Opus);
+    st.ai_inline_model = Some(AiModel::Sonnet);
+    e.core.set_settings(st).unwrap();
+    let models = AiModels { panel: AiModel::Opus, inline: AiModel::Sonnet };
+    assert_eq!(e.core.ai().models(), models);
+    assert_eq!(e.core.ai_status().unwrap().models, models);
+    let again = AppCore::new(e.tmp.path().join("config"), Arc::new(CollectingSink::default()));
+    assert_eq!(again.ai().models(), models);
+
+    assert_eq!(e.core.ai_status().unwrap().logged_in, None);
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    for action in [AiAction::Chat, AiAction::Rewrite] {
+        let req = request(action, page);
+        let rid = req.request_id;
+        started(e.core.ai_start(e.ws, req).unwrap());
+        wait_final(&e.sink, rid);
+    }
+    let log = std::fs::read_to_string(log_dir.join(LOG_FILE)).unwrap();
+    assert!(log.contains(r#""action":"chat""#) && log.contains(r#""model":"opus""#), "{log}");
+    assert!(log.contains(r#""action":"rewrite""#) && log.contains(r#""model":"sonnet""#), "{log}");
+    assert_eq!(e.core.ai_status().unwrap().logged_in, Some(true));
+
+    e.core.ai().set_provider(Arc::new(ScriptedCli::text(testing::ERROR)));
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    assert_eq!(error_code(&wait_final(&e.sink, rid)), Some(AiErrorCode::NotLoggedIn));
+    assert_eq!(e.core.ai_status().unwrap().logged_in, Some(false));
+}
+
+/// Défense en profondeur (R1b S2) : sans consentement enregistré dans les
+/// réglages, `ai_start` refuse `consentRequired` sans rien lancer ni émettre ;
+/// retirer l'accord refuse les demandes suivantes.
+#[test]
+fn consent_is_required_by_rust() {
+    let e = env(testing::SUCCESS);
+    let page = e.core.create_page(e.ws, None, "Page").unwrap().meta.id;
+    let mut st = e.core.get_settings().unwrap();
+    st.ai_consent = Some(false);
+    e.core.set_settings(st.clone()).unwrap();
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    assert_eq!(refused(e.core.ai_start(e.ws, req).unwrap()), AiErrorCode::ConsentRequired);
+    assert!(stream_of(&e.sink, rid).is_empty());
+    // Désactivé l'emporte sur le consentement.
+    st.ai_enabled = Some(false);
+    e.core.set_settings(st.clone()).unwrap();
+    assert_eq!(refused(e.core.ai_start(e.ws, request(AiAction::Rewrite, page)).unwrap()), AiErrorCode::Disabled);
+    st.ai_enabled = Some(true);
+    st.ai_consent = Some(true);
+    e.core.set_settings(st).unwrap();
+    let req = request(AiAction::Rewrite, page);
+    let rid = req.request_id;
+    started(e.core.ai_start(e.ws, req).unwrap());
+    assert_eq!(wait_final(&e.sink, rid).last(), Some(&AiStreamEvent::Done));
+    // Relu au redémarrage.
+    let again = AppCore::new(e.tmp.path().join("config"), Arc::new(CollectingSink::default()));
+    assert!(again.ai().consented());
 }

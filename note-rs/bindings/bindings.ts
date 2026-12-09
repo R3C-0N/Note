@@ -287,7 +287,12 @@ export type AiErrorCode =
  *  Claude Code est authentifié par une clé API (facturation à l'usage) :
  *  l'assistant n'utilise que l'abonnement (décision Q1), demande arrêtée.
  */
-"apiKeyBilling";
+"apiKeyBilling" | 
+/**
+ *  Consentement de 1re utilisation (envoi des données à Anthropic) non
+ *  donné dans les réglages : demande refusée sans rien lancer.
+ */
+"consentRequired";
 
 /**  Langue cible de « Traduire » (liste fermée). */
 export type AiLanguage = "fr" | "en" | "es" | "de" | "it";
@@ -392,13 +397,19 @@ export type AiSource = {
 /**
  *  Réponse de `ai_start` : la demande est partie (la suite arrive par
  *  `ai-stream`), ou elle est refusée avant tout lancement (CLI absent,
- *  trop de demandes, texte trop long, assistant désactivé). Aucun événement
+ *  trop de demandes, texte trop long, assistant désactivé, consentement
+ *  absent). Aucun événement
  *  n'est émis pour une demande refusée.
  */
 export type AiStart = { status: "started" } | { status: "refused"; error: AiError };
 
 /**  État de l'assistant sur ce poste (`ai_status` : aucun appel à l'IA). */
 export type AiStatus = {
+	/**
+	 *  Réglage « Assistant IA activé ». Désactivé : `available` faux,
+	 *  `problem` = `disabled`, le CLI n'est pas cherché.
+	 */
+	enabled: boolean,
 	/**
 	 *  Une demande peut être lancée (`ai_start` ne sera pas refusé pour
 	 *  `cliMissing` ni `disabled`).
@@ -409,6 +420,12 @@ export type AiStatus = {
 	version: string | null,
 	/**  `false` : version inattendue (avertissement, l'assistant reste utilisable). */
 	versionOk: boolean,
+	/**
+	 *  Claude Code connecté à un compte, appris à la dernière demande
+	 *  terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ; `null` :
+	 *  pas encore de demande depuis le lancement de Note.
+	 */
+	loggedIn: boolean | null,
 	/**
 	 *  Problème à afficher (`cliMissing`, `cliVersion`, `disabled`), sinon `null`.
 	 *  « Non connecté » n'est connu qu'à la première demande (`notLoggedIn`).
@@ -965,8 +982,13 @@ export type SessionState = {
 };
 
 /**
- *  Réglages de l'app (repris de l'app .NET). Objet complet en entrée comme en
- *  sortie ; un fichier incomplet est complété par les valeurs par défaut.
+ *  Réglages de l'app (repris de l'app .NET). Objet complet en sortie ; un
+ *  fichier incomplet est complété par les valeurs par défaut.
+ * 
+ *  Les réglages de l'assistant IA (`ai*`) sont facultatifs **en entrée** :
+ *  absent (ou `null`) ⇒ la valeur enregistrée est gardée (un front qui n'a pas
+ *  encore lu les réglages ne remet pas le consentement à zéro). Ils sont
+ *  toujours présents en sortie.
  */
 export type Settings = {
 	theme: Theme,
@@ -974,6 +996,19 @@ export type Settings = {
 	/**  Code BCP 47 (`en-US`, `fr-FR`, ...). */
 	spellcheckLanguage: string,
 	sidebarCollapsed: boolean,
+	/**
+	 *  Assistant IA activé (défaut : oui). Désactivé : aucun point d'entrée
+	 *  affiché, `ai_start` refusé et `ai_status` en `disabled`.
+	 */
+	aiEnabled?: boolean | null,
+	/**  Modèle du panneau (défaut : Sonnet). */
+	aiPanelModel?: AiModel | null,
+	/**  Modèle des actions courtes : pilule, slash, extras (défaut : Haiku). */
+	aiInlineModel?: AiModel | null,
+	/**  Consentement de 1re utilisation (envoi des données à Anthropic) donné. */
+	aiConsent?: boolean | null,
+	/**  Portée proposée à l'ouverture du panneau (défaut : cette note). */
+	aiDefaultScope?: AiScope | null,
 };
 
 /**

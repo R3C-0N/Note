@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use uuid::Uuid;
 
+use crate::dto::{AiModel, AiModels, AiScope};
 use crate::error::{AppError, AppResult, ErrorKind};
 
 const REGISTRY_FILE: &str = "workspaces.json";
@@ -83,8 +84,13 @@ pub enum Theme {
     Dark,
 }
 
-/// Réglages de l'app (repris de l'app .NET). Objet complet en entrée comme en
-/// sortie ; un fichier incomplet est complété par les valeurs par défaut.
+/// Réglages de l'app (repris de l'app .NET). Objet complet en sortie ; un
+/// fichier incomplet est complété par les valeurs par défaut.
+///
+/// Les réglages de l'assistant IA (`ai*`) sont facultatifs **en entrée** :
+/// absent (ou `null`) ⇒ la valeur enregistrée est gardée (un front qui n'a pas
+/// encore lu les réglages ne remet pas le consentement à zéro). Ils sont
+/// toujours présents en sortie.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -93,17 +99,41 @@ pub struct Settings {
     /// Code BCP 47 (`en-US`, `fr-FR`, ...).
     pub spellcheck_language: String,
     pub sidebar_collapsed: bool,
+    /// Assistant IA activé (défaut : oui). Désactivé : aucun point d'entrée
+    /// affiché, `ai_start` refusé et `ai_status` en `disabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_enabled: Option<bool>,
+    /// Modèle du panneau (défaut : Sonnet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_panel_model: Option<AiModel>,
+    /// Modèle des actions courtes : pilule, slash, extras (défaut : Haiku).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_inline_model: Option<AiModel>,
+    /// Consentement de 1re utilisation (envoi des données à Anthropic) donné.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_consent: Option<bool>,
+    /// Portée proposée à l'ouverture du panneau (défaut : cette note).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_default_scope: Option<AiScope>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         // Valeurs par défaut de LocalSettingsService.cs (SpellCheckEnabled = true,
         // SpellCheckLanguage = 0 = English).
+        let models = AiModels::default();
         Self {
             theme: Theme::System,
             spellcheck_enabled: true,
             spellcheck_language: "en-US".into(),
             sidebar_collapsed: false,
+            // Décision Q15 : activé, avertissement à la 1re utilisation.
+            ai_enabled: Some(true),
+            // Décision Q2 : Sonnet pour le panneau, Haiku pour le reste.
+            ai_panel_model: Some(models.panel),
+            ai_inline_model: Some(models.inline),
+            ai_consent: Some(false),
+            ai_default_scope: Some(AiScope::Note),
         }
     }
 }
@@ -111,8 +141,43 @@ impl Default for Settings {
 impl Settings {
     fn normalized(mut self) -> Self {
         let lang = self.spellcheck_language.trim();
-        self.spellcheck_language = if lang.is_empty() { Settings::default().spellcheck_language } else { lang.to_string() };
+        let d = Settings::default();
+        self.spellcheck_language = if lang.is_empty() { d.spellcheck_language } else { lang.to_string() };
+        self.ai_enabled = self.ai_enabled.or(d.ai_enabled);
+        self.ai_panel_model = self.ai_panel_model.or(d.ai_panel_model);
+        self.ai_inline_model = self.ai_inline_model.or(d.ai_inline_model);
+        self.ai_consent = self.ai_consent.or(d.ai_consent);
+        self.ai_default_scope = self.ai_default_scope.or(d.ai_default_scope);
         self
+    }
+
+    /// Réglages de l'assistant absents en entrée : repris de `stored`.
+    fn keep_missing_ai(mut self, stored: &Settings) -> Self {
+        self.ai_enabled = self.ai_enabled.or(stored.ai_enabled);
+        self.ai_panel_model = self.ai_panel_model.or(stored.ai_panel_model);
+        self.ai_inline_model = self.ai_inline_model.or(stored.ai_inline_model);
+        self.ai_consent = self.ai_consent.or(stored.ai_consent);
+        self.ai_default_scope = self.ai_default_scope.or(stored.ai_default_scope);
+        self
+    }
+
+    fn misses_ai(&self) -> bool {
+        self.ai_enabled.is_none()
+            || self.ai_panel_model.is_none()
+            || self.ai_inline_model.is_none()
+            || self.ai_consent.is_none()
+            || self.ai_default_scope.is_none()
+    }
+
+    /// Assistant activé.
+    pub fn ai_enabled(&self) -> bool {
+        self.ai_enabled.unwrap_or(true)
+    }
+
+    /// Modèles de l'assistant retenus.
+    pub fn ai_models(&self) -> AiModels {
+        let d = AiModels::default();
+        AiModels { panel: self.ai_panel_model.unwrap_or(d.panel), inline: self.ai_inline_model.unwrap_or(d.inline) }
     }
 }
 
@@ -364,9 +429,15 @@ impl ConfigStore {
         read_json_lenient::<Settings>(&self.dir.join(SETTINGS_FILE), &[]).normalized()
     }
 
+    /// Enregistre les réglages ; un réglage de l'assistant absent garde la
+    /// valeur enregistrée (relue sous le verrou du fichier).
     pub fn save_settings(&self, settings: Settings) -> AppResult<Settings> {
+        let path = self.dir.join(SETTINGS_FILE);
+        let file_lock = self.file_lock(&path);
+        let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = if settings.misses_ai() { settings.keep_missing_ai(&self.load_settings()) } else { settings };
         let settings = settings.normalized();
-        self.write(&self.dir.join(SETTINGS_FILE), &settings)?;
+        write_json(&path, &settings)?;
         Ok(settings)
     }
 
@@ -545,7 +616,13 @@ mod tests {
         assert_eq!(s, Settings::default());
         assert!(s.spellcheck_enabled);
         let saved = cfg
-            .save_settings(Settings { theme: Theme::Dark, spellcheck_enabled: false, spellcheck_language: "  ".into(), sidebar_collapsed: true })
+            .save_settings(Settings {
+                theme: Theme::Dark,
+                spellcheck_enabled: false,
+                spellcheck_language: "  ".into(),
+                sidebar_collapsed: true,
+                ..Settings::default()
+            })
             .unwrap();
         assert_eq!(saved.spellcheck_language, "en-US");
         assert_eq!(cfg.load_settings(), saved);
@@ -562,6 +639,70 @@ mod tests {
         // Fichier corrompu → défauts.
         fs::write(dir.path().join("settings.json"), "\u{feff}{ pas du json").unwrap();
         assert_eq!(cfg.load_settings(), Settings::default());
+    }
+
+    /// Lot 11 : réglages de l'assistant. Un ancien `settings.json` (sans
+    /// champ `ai*`) est relu sans perte, complété par les défauts (activé,
+    /// Sonnet / Haiku, sans consentement, portée « note ») ; une valeur
+    /// inconnue revient au défaut ; un champ absent en entrée garde la valeur
+    /// enregistrée.
+    #[test]
+    fn ai_settings_are_tolerant_and_kept_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(dir.path());
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"theme":"dark","spellcheckEnabled":false,"spellcheckLanguage":"fr-FR","sidebarCollapsed":true}"#).unwrap();
+        let s = cfg.load_settings();
+        assert_eq!((s.theme, s.spellcheck_enabled, s.spellcheck_language.as_str(), s.sidebar_collapsed), (Theme::Dark, false, "fr-FR", true));
+        assert_eq!(s.ai_enabled, Some(true));
+        assert_eq!(s.ai_models(), AiModels { panel: AiModel::Sonnet, inline: AiModel::Haiku });
+        assert_eq!(s.ai_consent, Some(false));
+        assert_eq!(s.ai_default_scope, Some(AiScope::Note));
+        // Sortie : tous les champs présents.
+        let json = serde_json::to_value(&s).unwrap();
+        for k in ["aiEnabled", "aiPanelModel", "aiInlineModel", "aiConsent", "aiDefaultScope"] {
+            assert!(json.get(k).is_some(), "{k} absent : {json}");
+        }
+
+        // Valeurs inconnues ou mal typées : défaut pour ce champ seulement.
+        fs::write(
+            &path,
+            r#"{"theme":"light","aiEnabled":"oui","aiPanelModel":"gpt-5","aiInlineModel":"opus","aiConsent":true,"aiDefaultScope":"monde"}"#,
+        )
+        .unwrap();
+        let s = cfg.load_settings();
+        assert_eq!(s.theme, Theme::Light);
+        assert_eq!(s.ai_enabled, Some(true));
+        assert_eq!(s.ai_models(), AiModels { panel: AiModel::Sonnet, inline: AiModel::Opus });
+        assert_eq!(s.ai_consent, Some(true));
+        assert_eq!(s.ai_default_scope, Some(AiScope::Note));
+        // `null` : défaut.
+        fs::write(&path, r#"{"aiEnabled":null,"aiConsent":null}"#).unwrap();
+        let s = cfg.load_settings();
+        assert_eq!((s.ai_enabled, s.ai_consent), (Some(true), Some(false)));
+
+        // Enregistrement complet puis partiel (front qui n'a pas lu les réglages) :
+        // les champs `ai*` absents gardent la valeur enregistrée.
+        let full = Settings {
+            ai_enabled: Some(false),
+            ai_panel_model: Some(AiModel::Opus),
+            ai_inline_model: Some(AiModel::Sonnet),
+            ai_consent: Some(true),
+            ai_default_scope: Some(AiScope::Workspace),
+            ..Settings::default()
+        };
+        assert_eq!(cfg.save_settings(full.clone()).unwrap(), full);
+        let partial: Settings =
+            serde_json::from_str(r#"{"theme":"dark","spellcheckEnabled":true,"spellcheckLanguage":"en-US","sidebarCollapsed":false}"#).unwrap();
+        assert_eq!(partial.ai_consent, None);
+        let saved = cfg.save_settings(partial).unwrap();
+        assert_eq!(saved.theme, Theme::Dark);
+        assert_eq!(saved, Settings { theme: Theme::Dark, ..full.clone() });
+        assert_eq!(cfg.load_settings(), saved);
+        // Un champ explicite l'emporte.
+        let revoked = cfg.save_settings(Settings { ai_consent: Some(false), ..saved }).unwrap();
+        assert_eq!(revoked.ai_consent, Some(false));
+        assert_eq!(cfg.load_settings().ai_enabled, Some(false));
     }
 
     /// Non-régression B2 : 4 threads × 300 écritures concurrentes, aucune erreur,

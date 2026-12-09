@@ -852,6 +852,9 @@ pub enum AiErrorCode {
     /// Claude Code est authentifié par une clé API (facturation à l'usage) :
     /// l'assistant n'utilise que l'abonnement (décision Q1), demande arrêtée.
     ApiKeyBilling,
+    /// Consentement de 1re utilisation (envoi des données à Anthropic) non
+    /// donné dans les réglages : demande refusée sans rien lancer.
+    ConsentRequired,
 }
 
 /// Erreur de l'assistant.
@@ -884,6 +887,7 @@ impl AiErrorCode {
             Self::ApiKeyBilling => {
                 "Claude Code est connecté avec une clé API (facturation à l'usage) : l'assistant n'utilise que l'abonnement."
             }
+            Self::ConsentRequired => "Acceptez l'envoi des données à Anthropic pour utiliser l'assistant.",
         }
     }
 }
@@ -901,7 +905,8 @@ impl AiError {
 
 /// Réponse de `ai_start` : la demande est partie (la suite arrive par
 /// `ai-stream`), ou elle est refusée avant tout lancement (CLI absent,
-/// trop de demandes, texte trop long, assistant désactivé). Aucun événement
+/// trop de demandes, texte trop long, assistant désactivé, consentement
+/// absent). Aucun événement
 /// n'est émis pour une demande refusée.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -914,6 +919,9 @@ pub enum AiStart {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AiStatus {
+    /// Réglage « Assistant IA activé ». Désactivé : `available` faux,
+    /// `problem` = `disabled`, le CLI n'est pas cherché.
+    pub enabled: bool,
     /// Une demande peut être lancée (`ai_start` ne sera pas refusé pour
     /// `cliMissing` ni `disabled`).
     pub available: bool,
@@ -922,6 +930,10 @@ pub struct AiStatus {
     pub version: Option<String>,
     /// `false` : version inattendue (avertissement, l'assistant reste utilisable).
     pub version_ok: bool,
+    /// Claude Code connecté à un compte, appris à la dernière demande
+    /// terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ; `null` :
+    /// pas encore de demande depuis le lancement de Note.
+    pub logged_in: Option<bool>,
     /// Problème à afficher (`cliMissing`, `cliVersion`, `disabled`), sinon `null`.
     /// « Non connecté » n'est connu qu'à la première demande (`notLoggedIn`).
     pub problem: Option<AiError>,

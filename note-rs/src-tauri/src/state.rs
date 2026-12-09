@@ -375,7 +375,8 @@ impl AppCore {
     pub fn with_watch_options(config_dir: impl Into<PathBuf>, sink: Arc<dyn EventSink>, watch_options: WatchOptions) -> Self {
         let config = ConfigStore::new(config_dir);
         let registry = config.load_registry();
-        Self {
+        let settings = config.load_settings();
+        let core = Self {
             config,
             sink: Arc::clone(&sink),
             watch_options,
@@ -393,7 +394,16 @@ impl AppCore {
             discard: Mutex::new(default_discard()),
             download_policy: Mutex::new(DownloadPolicy::default()),
             ai: AiService::new(Arc::clone(&sink)),
-        }
+        };
+        core.apply_ai_settings(&settings);
+        core
+    }
+
+    /// Réglages de l'assistant (activé, modèles) appliqués au service.
+    fn apply_ai_settings(&self, settings: &Settings) {
+        self.ai.set_models(settings.ai_models());
+        self.ai.set_consented(settings.ai_consent.unwrap_or(false));
+        self.ai.set_enabled(settings.ai_enabled());
     }
 
     /// Dépôts en attente (rempli par le handler WebView2, consommé par les imports).
@@ -1649,6 +1659,11 @@ impl AppCore {
     /// l'arrête toujours.
     pub fn ai_start(&self, ws: Uuid, request: AiRequest) -> AppResult<AiStart> {
         self.ensure_running()?;
+        // Désactivé ou consentement absent : refus immédiat, sans chercher le
+        // CLI ni lire la page.
+        if let Some(error) = self.ai.gate() {
+            return Ok(AiStart::Refused { error });
+        }
         // Détection hors verrou : la première fois, `claude.exe --version` (5 s au plus).
         let cli = self.ai.detect();
         self.with_active(ws, |a| {
@@ -1674,7 +1689,9 @@ impl AppCore {
 
     pub fn set_settings(&self, settings: Settings) -> AppResult<Settings> {
         self.ensure_running()?;
-        self.config.save_settings(settings)
+        let saved = self.config.save_settings(settings)?;
+        self.apply_ai_settings(&saved);
+        Ok(saved)
     }
 
     /// Session du workspace `ws`, qui doit être l'actif (pages disparues retirées).

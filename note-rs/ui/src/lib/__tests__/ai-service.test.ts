@@ -3,7 +3,7 @@
 // `ai-stream` simulés (aucun IPC, aucun appel à l'IA).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiStart, AiStatus, AiStream, AiStreamEvent } from "$bindings";
-import { AiService, type ConsentStore, quotaText } from "../ai/service.svelte";
+import { AI_PREFS_DEFAULT, AiService, type AiSettingsPatch, type ConsentStore, LEGACY_CONSENT_KEY, prefsFromSettings, quotaText } from "../ai/service.svelte";
 import { lastLanguage, resetLanguageMemory } from "../ai/actions";
 
 const W = "11111111-1111-4111-8111-111111111111";
@@ -26,6 +26,8 @@ const ipc = vi.hoisted(() => ({
   /** Réponse de `ai_start` en attente (résolue à la main). */
   hold: null as null | { resolve: () => void },
   status: null as unknown,
+  /** Réponse de `get_settings` (null : erreur). */
+  settings: null as unknown,
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -35,6 +37,7 @@ vi.mock("../api", async (importOriginal) => {
     commands: {
       ...real.commands,
       aiStatus: () => Promise.resolve({ status: "ok", data: ipc.status }),
+      getSettings: () => Promise.resolve(ipc.settings ? { status: "ok", data: ipc.settings } : { status: "error", error: { kind: "io", message: "x" } }),
       aiStart: (w: string, request: Record<string, unknown>) => {
         ipc.starts.push({ W: w, request });
         const res = ipc.startRes ?? { status: "ok", data: { status: "started" } };
@@ -114,6 +117,7 @@ beforeEach(async () => {
   ipc.cancels = [];
   ipc.startRes = null;
   ipc.hold = null;
+  ipc.settings = null;
   frames = [];
   localStorage.clear();
   resetLanguageMemory();
@@ -381,7 +385,7 @@ describe("demandes en ligne (pilule, slash)", () => {
 
 describe("statut, quota, consentement", () => {
   it("ai_status : CLI absent / disponible", async () => {
-    const base: AiStatus = { available: false, cliFound: false, version: null, versionOk: false, problem: { code: "cliMissing", message: "Introuvable." }, models: { panel: "sonnet", inline: "haiku" } };
+    const base: AiStatus = { enabled: true, available: false, cliFound: false, version: null, versionOk: false, loggedIn: null, problem: { code: "cliMissing", message: "Introuvable." }, models: { panel: "sonnet", inline: "haiku" } };
     ipc.status = base;
     await svc.refreshStatus();
     expect(svc.cli).toBe("missing");
@@ -576,5 +580,100 @@ describe("corrections de relecture", () => {
     s.dispose();
     await expect(p).resolves.toBe(false);
     expect(s.consentPending).toBe(false);
+  });
+});
+
+describe("réglages de l'assistant (lot 11)", () => {
+  function prodService() {
+    const writes: AiSettingsPatch[] = [];
+    const s = new AiService({ schedule: (fn) => frames.push(fn), writeSettings: (p) => void writes.push(p) });
+    return { s, writes };
+  }
+
+  it("valeurs absentes ou inconnues ⇒ défauts (activé, Sonnet / Haiku, sans accord, cette note)", () => {
+    expect(prefsFromSettings(null)).toEqual(AI_PREFS_DEFAULT);
+    expect(AI_PREFS_DEFAULT).toEqual({ enabled: true, panelModel: "sonnet", inlineModel: "haiku", consent: false, defaultScope: "note" });
+    const odd = { aiEnabled: "oui", aiPanelModel: "gpt", aiInlineModel: "opus", aiConsent: 1, aiDefaultScope: "monde" } as never;
+    expect(prefsFromSettings(odd)).toEqual({ ...AI_PREFS_DEFAULT, inlineModel: "opus" });
+  });
+
+  it("consentement lu dans les réglages (get_settings), accordé puis retiré par l'écrivain des réglages", async () => {
+    ipc.settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false, aiConsent: true, aiDefaultScope: "workspace" };
+    const { s, writes } = prodService();
+    expect(s.consented).toBe(false);
+    await s.init();
+    expect(s.prefsLoaded).toBe(true);
+    expect(s.consented).toBe(true);
+    expect(s.scope).toBe("workspace");
+    s.revokeConsent();
+    expect(s.consented).toBe(false);
+    expect(writes).toEqual([{ aiConsent: false }]);
+    const p = s.ensureConsent();
+    expect(s.consentPending).toBe(true); // réglages déjà lus : demande immédiate
+    s.acceptConsent();
+    await expect(p).resolves.toBe(true);
+    expect(s.consented).toBe(true);
+    expect(writes).toEqual([{ aiConsent: false }, { aiConsent: true }]);
+    // Plus rien dans le localStorage.
+    expect(localStorage.getItem(LEGACY_CONSENT_KEY)).toBeNull();
+    s.dispose();
+  });
+
+  it("migration : accord laissé dans le localStorage repris une fois dans les réglages", async () => {
+    localStorage.setItem(LEGACY_CONSENT_KEY, "1");
+    ipc.settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false, aiConsent: false };
+    const { s, writes } = prodService();
+    await s.init();
+    expect(s.consented).toBe(true);
+    expect(writes).toEqual([{ aiConsent: true }]);
+    expect(localStorage.getItem(LEGACY_CONSENT_KEY)).toBeNull();
+    s.dispose();
+  });
+
+  it("désactivé : panneau fermé, demandes annulées et refusées `disabled`, aucune demande de consentement", async () => {
+    svc.registerEditor("g", PAGE, editor().api);
+    svc.openPanel();
+    const onError = vi.fn();
+    const r = svc.run({ action: "rewrite", pageId: PAGE, noteText: "a", selection: "a" }, { onError });
+    await tick();
+    expect(ipc.starts).toHaveLength(1);
+    svc.applySettings({ aiEnabled: false });
+    expect(svc.enabled).toBe(false);
+    expect(svc.open).toBe(false);
+    expect(svc.cli).toBe("disabled");
+    expect(ipc.cancels).toContain(r.requestId);
+    expect(onError.mock.calls[0][0].code).toBe("cancelled");
+
+    svc.openPanel();
+    expect(svc.open).toBe(false);
+    expect(svc.ask("Q")?.code).toBe("disabled");
+    const onError2 = vi.fn();
+    svc.run({ action: "rewrite", pageId: PAGE, noteText: "a", selection: "a" }, { onError: onError2 });
+    await tick();
+    expect(onError2.mock.calls[0][0]).toEqual({ code: "disabled", message: "L'assistant est désactivé dans les réglages." });
+    expect(ipc.starts).toHaveLength(1);
+    await expect(svc.ensureConsent()).resolves.toBe(false);
+    svc.requestConsent();
+    expect(svc.consentPending).toBe(false);
+
+    svc.applySettings({ aiEnabled: true });
+    expect(svc.enabled).toBe(true);
+    expect(svc.cli).toBe("unknown");
+  });
+
+  it("updatePrefs : appliqué aussitôt, seuls les champs `ai*` modifiés sont écrits, statut relu", async () => {
+    const { s, writes } = prodService();
+    ipc.status = { enabled: true, available: true, cliFound: true, version: "2.1.339", versionOk: true, loggedIn: null, problem: null, models: { panel: "opus", inline: "haiku" } };
+    await s.updatePrefs({ panelModel: "opus" });
+    await tick();
+    expect(writes).toEqual([{ aiPanelModel: "opus" }]);
+    expect(s.prefs.panelModel).toBe("opus");
+    expect(s.status?.models.panel).toBe("opus");
+    await s.updatePrefs({ defaultScope: "workspace" });
+    expect(s.scope).toBe("workspace");
+    await s.updatePrefs({ enabled: false });
+    expect(s.enabled).toBe(false);
+    expect(writes.at(-1)).toEqual({ aiEnabled: false });
+    s.dispose();
   });
 });

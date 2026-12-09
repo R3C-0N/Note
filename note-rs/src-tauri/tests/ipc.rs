@@ -224,6 +224,15 @@ print(1)
             "history": [{ "role": "user", "text": "?" }]
         })
     };
+    // Lot 11 : sans consentement enregistré, refus `consentRequired` ; le
+    // consentement passe par `set_settings` (champs `ai*` facultatifs en entrée).
+    let start = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": request(&pid) })).unwrap();
+    assert_eq!(start["error"]["code"], "consentRequired", "{start}");
+    let settings = invoke(&webview, "get_settings", json!({})).unwrap();
+    assert_eq!((settings["aiEnabled"].clone(), settings["aiConsent"].clone()), (json!(true), json!(false)), "{settings}");
+    let partial = json!({ "theme": "dark", "spellcheckEnabled": true, "spellcheckLanguage": "fr-FR", "sidebarCollapsed": false, "aiConsent": true });
+    let saved = invoke(&webview, "set_settings", json!({ "settings": partial })).unwrap();
+    assert_eq!((saved["aiConsent"].clone(), saved["aiPanelModel"].clone()), (json!(true), json!("sonnet")), "{saved}");
     let start = invoke(&webview, "ai_start", json!({ "expectedWorkspaceId": id, "request": request(&pid) })).unwrap();
     assert_eq!(start["status"], "refused", "{start}");
     assert_eq!(start["error"]["code"], "cliMissing", "{start}");
@@ -401,6 +410,7 @@ fn ai_start_streams_ai_stream_events_through_ipc() {
     builder.mount_events(&app);
     let core = Arc::new(AppCore::new(tmp.path().join("config"), Arc::new(TauriSink::new(app.handle().clone()))));
     core.ai().set_provider(Arc::new(ScriptedCli::text(testing::SUCCESS)));
+    core.set_settings(note_app_lib::config::Settings { ai_consent: Some(true), ..Default::default() }).unwrap();
     let picker: FolderPicker = Arc::new(|| None);
     let (runner, _) = recording_runner(&tmp.path().join("exec"));
     app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(RecordingOpener::default()), Arc::new(runner)));

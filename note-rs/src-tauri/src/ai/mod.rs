@@ -92,7 +92,7 @@ impl AiAction {
 }
 
 impl AiErrorCode {
-    pub const ALL: [AiErrorCode; 13] = [
+    pub const ALL: [AiErrorCode; 14] = [
         Self::CliMissing,
         Self::CliVersion,
         Self::NotLoggedIn,
@@ -106,6 +106,7 @@ impl AiErrorCode {
         Self::Busy,
         Self::Disabled,
         Self::ApiKeyBilling,
+        Self::ConsentRequired,
     ];
 
     /// Nom camelCase (= sérialisation, = code du journal).
@@ -124,6 +125,7 @@ impl AiErrorCode {
             Self::Busy => "busy",
             Self::Disabled => "disabled",
             Self::ApiKeyBilling => "apiKeyBilling",
+            Self::ConsentRequired => "consentRequired",
         }
     }
 }
@@ -497,6 +499,14 @@ pub struct AiService {
     provider: RwLock<Arc<dyn Provider>>,
     journal: RwLock<Option<Arc<journal::Journal>>>,
     models: Mutex<AiModels>,
+    /// Réglage « Assistant IA activé » (désactivé : tout est refusé en `disabled`).
+    enabled: std::sync::atomic::AtomicBool,
+    /// Consentement de 1re utilisation enregistré dans les réglages (défense
+    /// en profondeur : le front affiche le dialogue avant toute demande).
+    consented: std::sync::atomic::AtomicBool,
+    /// Connexion de Claude Code apprise à la dernière demande terminée :
+    /// `Some(true)` réponse reçue, `Some(false)` `notLoggedIn`, `None` inconnu.
+    logged_in: Arc<Mutex<Option<bool>>>,
     inflight: InflightMap,
 }
 
@@ -518,6 +528,9 @@ impl AiService {
             provider: RwLock::new(Arc::new(NoCli)),
             journal: RwLock::new(None),
             models: Mutex::new(AiModels::default()),
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            consented: std::sync::atomic::AtomicBool::new(false),
+            logged_in: Arc::new(Mutex::new(None)),
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -538,6 +551,40 @@ impl AiService {
         *lock(&self.models) = models;
     }
 
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn consented(&self) -> bool {
+        self.consented.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Consentement de 1re utilisation (réglages). Retiré : les demandes en
+    /// vol continuent (elles avaient été acceptées), les suivantes sont refusées.
+    pub fn set_consented(&self, consented: bool) {
+        self.consented.store(consented, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Refus avant tout lancement : assistant désactivé, puis consentement absent.
+    pub fn gate(&self) -> Option<AiError> {
+        if !self.enabled() {
+            Some(AiError::new(AiErrorCode::Disabled))
+        } else if !self.consented() {
+            Some(AiError::new(AiErrorCode::ConsentRequired))
+        } else {
+            None
+        }
+    }
+
+    /// Active ou désactive l'assistant (réglages). Désactiver annule les
+    /// demandes en vol (`disabled`).
+    pub fn set_enabled(&self, enabled: bool) {
+        let was = self.enabled.swap(enabled, std::sync::atomic::Ordering::SeqCst);
+        if was && !enabled {
+            self.cancel_all(AiErrorCode::Disabled);
+        }
+    }
+
     fn provider(&self) -> Arc<dyn Provider> {
         read_lock(&self.provider).clone()
     }
@@ -549,22 +596,40 @@ impl AiService {
     }
 
     /// État sur ce poste (aucun appel à l'IA).
+    /// Désactivé : `disabled`, sans chercher le CLI (aucun processus lancé).
     pub fn status(&self) -> AiStatus {
         let models = self.models();
+        let logged_in = *lock(&self.logged_in);
+        if !self.enabled() {
+            return AiStatus {
+                enabled: false,
+                available: false,
+                cli_found: false,
+                version: None,
+                version_ok: false,
+                logged_in,
+                problem: Some(AiError::new(AiErrorCode::Disabled)),
+                models,
+            };
+        }
         match self.detect() {
             Ok(info) => AiStatus {
+                enabled: true,
                 available: true,
                 cli_found: true,
                 problem: (!info.version_ok).then(|| AiError::new(AiErrorCode::CliVersion)),
                 version: info.version,
                 version_ok: info.version_ok,
+                logged_in,
                 models,
             },
             Err(_) => AiStatus {
+                enabled: true,
                 available: false,
                 cli_found: false,
                 version: None,
                 version_ok: false,
+                logged_in,
                 problem: Some(AiError::new(AiErrorCode::CliMissing)),
                 models,
             },
@@ -592,6 +657,9 @@ impl AiService {
         let rid = request.request_id;
         let invalid = |m: String| AppError::new(ErrorKind::InvalidInput, m);
         let duplicate = || invalid(format!("demande à l'assistant déjà en cours : {rid}"));
+        if let Some(error) = self.gate() {
+            return Ok(AiStart::Refused { error });
+        }
         if lock(&self.inflight).contains_key(&rid) {
             return Err(duplicate());
         }
@@ -655,7 +723,8 @@ impl AiService {
             let reason = reason.clone();
             let inflight = self.inflight.clone();
             let journal = read_lock(&self.journal).clone();
-            Box::new(move |_handler, report| finish(&stream, &reason, &inflight, journal.as_deref(), report, log))
+            let logged_in = self.logged_in.clone();
+            Box::new(move |_handler, report| finish(&stream, &reason, &inflight, journal.as_deref(), &logged_in, report, log))
         };
         match backend.start_boxed(launch, Box::new(Handler(stream)), done) {
             Ok(handle) => {
@@ -763,6 +832,7 @@ fn finish(
     reason: &CancelReason,
     inflight: &InflightMap,
     journal: Option<&journal::Journal>,
+    logged_in: &Mutex<Option<bool>>,
     report: run::RunReport,
     log: LogInfo,
 ) {
@@ -812,6 +882,11 @@ fn finish(
         if let Err(e) = j.append(&journal::AiLogEntry::from_report(&info, &report, usage, code)) {
             eprintln!("note-app: journal de l'assistant non écrit : {e}");
         }
+    }
+    match &final_event {
+        AiStreamEvent::Done => *lock(logged_in) = Some(true),
+        AiStreamEvent::Error { error } if error.code == AiErrorCode::NotLoggedIn => *lock(logged_in) = Some(false),
+        _ => {}
     }
     lock(inflight).remove(&s.request_id);
     s.emit(final_event);

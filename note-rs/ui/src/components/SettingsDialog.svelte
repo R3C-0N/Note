@@ -1,7 +1,10 @@
 <script lang="ts">
-  // Réglages : thème, correcteur orthographique, barre latérale, espace de travail.
+  // Réglages : thème, correcteur orthographique, barre latérale, assistant IA,
+  // espace de travail.
+  import { onMount } from "svelte";
   import { app, type Motion } from "../lib/app.svelte";
-  import type { Theme } from "../lib/api";
+  import { ai } from "../lib/ai/service.svelte";
+  import type { AiModel, AiScope, Theme } from "../lib/api";
   import { displayPath } from "../lib/search";
   import Svg from "./Svg.svelte";
 
@@ -23,6 +26,39 @@
     { v: "es-ES", label: "Español" },
     { v: "it-IT", label: "Italiano" },
   ];
+
+  const MODELS: { v: AiModel; label: string }[] = [
+    { v: "haiku", label: "Haiku (rapide)" },
+    { v: "sonnet", label: "Sonnet (équilibré)" },
+    { v: "opus", label: "Opus (le plus capable, plus lent)" },
+  ];
+  const SCOPES: { v: AiScope; label: string }[] = [
+    { v: "note", label: "Cette note" },
+    { v: "workspace", label: "Tout l'espace" },
+  ];
+
+  /** État de Claude Code pour la section « Assistant IA » (aucun appel à l'IA). */
+  function cliSummary(): { text: string; detail: string | null; bad: boolean } {
+    const st = ai.status;
+    if (!ai.enabled) return { text: "Assistant désactivé", detail: null, bad: false };
+    if (!st) return { text: "Vérification…", detail: null, bad: false };
+    if (!st.cliFound) return { text: "Introuvable", detail: st.problem?.message ?? null, bad: true };
+    const version = st.version ? `Version ${st.version}` : "Version inconnue";
+    const parts = [st.versionOk ? version : `${version} (non vérifiée avec Note)`];
+    const notLogged = st.loggedIn === false || ai.cli === "notLoggedIn";
+    if (notLogged) parts.push("non connecté");
+    else if (st.loggedIn === true) parts.push("connecté");
+    else parts.push("connexion vérifiée à la première demande");
+    const detail = notLogged ? (ai.cliMessage ?? "Lancez « claude » dans un terminal et connectez-vous (/login).") : !st.versionOk ? (st.problem?.message ?? null) : null;
+    return { text: parts.join(" · "), detail, bad: notLogged };
+  }
+  const cli = $derived(cliSummary());
+
+  onMount(() => {
+    void ai.loadPrefs().then(() => {
+      if (ai.enabled) void ai.refreshStatus();
+    });
+  });
 
   let wsName = $state(app.ws?.name ?? "");
   const close = () => (app.settingsOpen = false);
@@ -83,6 +119,57 @@
       </label>
     </section>
 
+    <section data-testid="settings-ai">
+      <h3>Assistant IA</h3>
+      <label class="row">
+        <div class="lbl"><span>Activer l'assistant</span><small>Panneau (Ctrl J), actions sur la sélection et commande « / ». Utilise Claude Code et votre abonnement Claude.</small></div>
+        <input type="checkbox" class="switch" checked={ai.prefs.enabled} onchange={(e) => ai.updatePrefs({ enabled: e.currentTarget.checked })} data-testid="ai-enabled-toggle" />
+      </label>
+      {#if ai.prefs.enabled}
+        <div class="row">
+          <div class="lbl">
+            <span>Claude Code</span>
+            <small class:bad={cli.bad} data-testid="ai-cli-state">{cli.text}</small>
+            {#if cli.detail}<small class="detail" data-testid="ai-cli-detail">{cli.detail}</small>{/if}
+          </div>
+          <button type="button" class="u btn" onclick={() => ai.refreshStatus()} data-testid="ai-cli-refresh">Vérifier</button>
+        </div>
+        <label class="row">
+          <div class="lbl"><span>Modèle du panneau</span><small>Questions et explications.</small></div>
+          <select value={ai.prefs.panelModel} onchange={(e) => ai.updatePrefs({ panelModel: e.currentTarget.value as AiModel })} data-testid="ai-panel-model">
+            {#each MODELS as m}<option value={m.v}>{m.label}</option>{/each}
+          </select>
+        </label>
+        <label class="row">
+          <div class="lbl"><span>Modèle des actions courtes</span><small>Réécrire, traduire, « / », graphiques, emojis.</small></div>
+          <select value={ai.prefs.inlineModel} onchange={(e) => ai.updatePrefs({ inlineModel: e.currentTarget.value as AiModel })} data-testid="ai-inline-model">
+            {#each MODELS as m}<option value={m.v}>{m.label}</option>{/each}
+          </select>
+        </label>
+        <div class="row">
+          <div class="lbl"><span>Le panneau peut lire</span><small>Portée proposée à l'ouverture.</small></div>
+          <div role="group" aria-label="Portée par défaut du panneau" class="seg">
+            {#each SCOPES as sc}
+              <button type="button" class="u" aria-pressed={ai.prefs.defaultScope === sc.v} onclick={() => ai.updatePrefs({ defaultScope: sc.v })} data-ai-scope-choice={sc.v}>{sc.label}</button>
+            {/each}
+          </div>
+        </div>
+        <div class="row">
+          <div class="lbl">
+            <span>Envoi des données à Anthropic</span>
+            <small data-testid="ai-consent-state">
+              {ai.consented
+                ? "Accepté : le texte nécessaire (note, sélection, question) est envoyé à Anthropic à chaque demande."
+                : "Pas encore accepté : l'accord est demandé à la première utilisation."}
+            </small>
+          </div>
+          {#if ai.consented}
+            <button type="button" class="u btn" onclick={() => ai.revokeConsent()} data-testid="ai-consent-revoke">Retirer l'accord</button>
+          {/if}
+        </div>
+      {/if}
+    </section>
+
     {#if app.ws}
       <section>
         <h3>Espace de travail</h3>
@@ -106,6 +193,7 @@
         <dt>Ctrl W</dt><dd>Fermer l'onglet</dd>
         <dt>Ctrl B / I</dt><dd>Gras / italique</dd>
         <dt>Ctrl clic</dt><dd>Ouvrir un lien dans un onglet</dd>
+        {#if ai.enabled}<dt>Ctrl J</dt><dd>Assistant</dd>{/if}
       </dl>
     </section>
   </div>
@@ -184,6 +272,12 @@
   }
   .path {
     word-break: break-all;
+  }
+  .lbl small.bad {
+    color: var(--danger);
+  }
+  .lbl small.detail {
+    line-height: 1.35;
   }
   .seg {
     display: flex;
