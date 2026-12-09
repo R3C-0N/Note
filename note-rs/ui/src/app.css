@@ -53,6 +53,32 @@
   --code-op: #59616a;
   --code-esc: #a04a00;
   --code-var: #1d4f91;
+  /* Assistant IA (orbe, shimmer, bloc généré) : sphère sombre « bille de verre » posée sur
+     le fond clair, palette teal + violet ; le rose n'apparaît qu'en reflet secondaire
+     (--ai-rose-glint). OrbGl (lib/ai/orb/palette.ts) reprend les mêmes valeurs. */
+  --ai-body-top: #1b1640;
+  --ai-body-bottom: #0b2a2e;
+  --ai-core-1: #12232d;
+  --ai-core-2: #05080b;
+  --ai-teal: #2ec4c0;
+  --ai-teal-2: #5fd6cf;
+  --ai-teal-deep: #0f9e9a;
+  --ai-violet: #7c5cff;
+  --ai-violet-2: #8a6cf0;
+  --ai-mist: #9fe3df;
+  --ai-core: #f3fffe;
+  --ai-fresnel: #9a8cff;
+  --ai-rim-light: #6fd6d0;
+  --ai-specular: rgba(255, 255, 255, 0.62);
+  --ai-rose-glint: rgba(242, 154, 200, 0.4);
+  --ai-rim: rgba(15, 124, 128, 0.25);
+  --ai-error: #c2413b;
+  --ai-shadow: 0 10px 24px rgba(10, 40, 45, 0.28);
+  --ai-shadow-sm: 0 2px 5px rgba(10, 40, 45, 0.3);
+  --ai-shimmer-1: #cdebec;
+  --ai-shimmer-2: #e3dcff;
+  --ai-gen-bg-1: #eef8f8;
+  --ai-gen-bg-2: #f3f0ff;
   color-scheme: light;
 }
 
@@ -97,6 +123,16 @@
   --code-op: #a3abb4;
   --code-esc: #e9a86b;
   --code-var: #9cc4f5;
+  /* Même sphère sombre ; liseré teal plus lumineux pour la détacher du fond nuit. */
+  --ai-rim-light: #8ff0e8;
+  --ai-rim: rgba(111, 214, 208, 0.5);
+  --ai-error: #ef6b64;
+  --ai-shadow: 0 10px 24px rgba(0, 0, 0, 0.55), 0 0 18px rgba(46, 196, 192, 0.12);
+  --ai-shadow-sm: 0 2px 5px rgba(0, 0, 0, 0.5);
+  --ai-shimmer-1: #1d4a4c;
+  --ai-shimmer-2: #2f2a55;
+  --ai-gen-bg-1: #16292b;
+  --ai-gen-bg-2: #1f1c33;
   color-scheme: dark;
 }
 
