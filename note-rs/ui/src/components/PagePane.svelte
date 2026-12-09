@@ -12,7 +12,9 @@
   import { Autosaver, type AutosaveState } from "../lib/autosave";
   import { shouldApplyLive } from "../lib/sync";
   import { needsCheck, shouldKeepDraft } from "../lib/drafts";
-  import { MarkdownEditor, type CursorState, type EditorOptions, type SelectionInfo } from "../lib/markdown/editor";
+  import { MarkdownEditor, type AiInlineHost, type CursorState, type EditorOptions, type SelectionInfo } from "../lib/markdown/editor";
+  import { ai } from "../lib/ai/service.svelte";
+  import type { AiLangCode } from "../lib/ai/actions";
   import { editedLabel } from "../lib/time";
   import { fly, saveThenFly } from "../lib/fly";
   import { allTabs } from "../lib/layout";
@@ -249,9 +251,11 @@
       onCommentClick: (id) => app.openComments(pageId, id, groupId),
       ...pasteOptions(),
       ...codeOptions(),
+      ai: aiHost,
     });
     if (draft) adoptDraft(draft, false);
     applyComments();
+    registerAi();
     if (saved) {
       // Ancre notée sur le texte de l'instantané : recalée sur l'écart appliqué depuis.
       const a = saved.scroll.anchor;
@@ -265,6 +269,61 @@
       if (saved?.editor?.focused) editor.focus();
     }
   });
+
+  // ---------------------------------------------------------- assistant IA (lot 9)
+  // Actions de la pilule (`aiInline.ts`) : service partagé, page de ce panneau.
+  // Lu au moment de l'action par l'éditeur (options courantes).
+  const aiHost: AiInlineHost = {
+    get pageId() {
+      return pageId;
+    },
+    ensureConsent: () => ai.ensureConsent(),
+    run: (req, handlers) => ai.run(req, handlers),
+    onNotice: (kind, message) => app.toast(kind, message),
+  };
+
+  // Éditeur enregistré auprès du service : contexte de la note et « Insérer
+  // dans la note » (panneau) au curseur, en une étape d'annulation. Plusieurs
+  // panneaux empilés d'une même zone partagent son `groupId` : celui qui prend
+  // le focus se réenregistre (il devient l'éditeur de la zone et le dernier actif).
+  let unregisterAi: (() => void) | null = null;
+  function registerAi() {
+    const ed = editor;
+    if (!ed) return;
+    unregisterAi?.();
+    unregisterAi = ai.registerEditor(
+      groupId,
+      pageId,
+      {
+        getText: () => ed.lfText,
+        getCursor: () => ed.selection().to,
+        insertAtCursor: (text) => editor === ed && !editorReadOnly(ed) && ed.insertAtCursor(text),
+        isReadOnly: () => editorReadOnly(ed),
+      },
+      W,
+    );
+  }
+  // Focus : réenregistrement (remplace l'entrée de la zone si un panneau voisin
+  // l'avait prise, et fait de cet éditeur le dernier actif, comme `touchEditor`).
+  function onEditorFocus() {
+    if (editor) registerAi();
+  }
+
+  function aiAction(action: "rewrite" | "shorten" | "expand" | "translate" | "explain", lang?: AiLangCode) {
+    const ed = editor;
+    if (!ed || editorReadOnly(ed)) return;
+    if (action !== "explain") {
+      ed.aiStart(action, lang ?? null);
+      return;
+    }
+    const ctx = ed.aiExplainContext();
+    if (!ctx) return;
+    void ai.ensureConsent().then((ok) => {
+      if (!ok || editor !== ed) return;
+      const err = ai.explain({ pageId, ...ctx });
+      if (err) app.toast("error", err.message);
+    });
+  }
 
   // Collage de fichiers et d'images (Ctrl+V, `app.pasteIntoPage`) et
   // annulation / rétablissement / relâchement de ses fichiers. `W` : celui
@@ -402,6 +461,7 @@
       onCommentClick: (id) => app.openComments(pageId, id, groupId),
       ...pasteOptions(),
       ...codeOptions(),
+      ai: aiHost,
     });
   });
 
@@ -786,6 +846,15 @@
   onDestroy(() => {
     clearTimeout(followTimer);
     cancelAnimationFrame(scrollRaf);
+    // Changement de page, panneau fermé : la demande IA de la pilule est annulée
+    // (rien n'a été écrit dans le document), l'éditeur quitte le service.
+    try {
+      editor?.aiAbort();
+    } catch (e) {
+      console.error(e);
+    }
+    unregisterAi?.();
+    unregisterAi = null;
     // Fenêtres Mermaid fermées d'abord : leurs frappes en attente entrent dans
     // le document avant l'instantané et la lecture du texte à enregistrer.
     try {
@@ -984,6 +1053,7 @@
           data-testid="editor"
           data-file-drop="editor"
           role="presentation"
+          onfocusin={onEditorFocus}
           ondragover={fileDragOver}
           ondrop={fileDrop}
         ></div>
@@ -1022,6 +1092,11 @@
           readOnly={app.switching}
           insertBlocked={!!cursor?.insertBlocked}
           onComment={comment}
+          onAi={aiAction}
+          ai={sel.ai}
+          onAiStop={() => editor?.aiStop()}
+          onAiKeep={() => editor?.aiKeep()}
+          onAiDiscard={() => editor?.aiDiscard()}
         />
       {/if}
     {/if}

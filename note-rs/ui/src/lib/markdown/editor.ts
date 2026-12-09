@@ -45,11 +45,14 @@ import { codeHighlight } from "./code/highlight";
 import { codeEnter } from "./code/enter";
 import { type RunLanguage, codeLanguages } from "./code/languages";
 import { External, runGuardField } from "./code/runGuard";
+import { type AiInlineAction, type AiInlineHost, type AiInlineSession, AiInlineController, aiInlineField, aiSession, explainContext } from "./aiInline";
+import type { AiLangCode } from "../ai/actions";
 
 export type EditorMode = "rich" | "markdown";
 export type { BlockKind, CursorState, InlineMark, ListKind } from "./format";
 export type { PasteRec } from "./pasteUndo";
 export type { PastePlan } from "../editorPaste";
+export type { AiInlineAction, AiInlineHost, AiInlineSession } from "./aiInline";
 
 export interface SelectionInfo {
   from: number;
@@ -57,6 +60,12 @@ export interface SelectionInfo {
   /** Rectangle (coordonnées fenêtre) couvrant le début de la sélection. */
   rect: { left: number; right: number; top: number; bottom: number };
   active: Record<InlineFormat, boolean>;
+  /**
+   * Action IA de la pilule en cours (`aiInline.ts`) : la plage est alors celle
+   * de la session (même sans focus ni sélection), pour garder la pilule
+   * (Stop, Garder, Abandonner) au-dessus du texte généré.
+   */
+  ai: AiInlineSession | null;
 }
 
 export interface EditorOptions {
@@ -190,6 +199,11 @@ export interface EditorOptions {
    * le code lu au moment du clic. Lu au moment de l'action (options courantes).
    */
   onRunCode?: (req: { language: RunLanguage; code: string }) => void;
+  /**
+   * Actions IA de la pilule (lot 9, `aiInline.ts`) : service et page. Absent :
+   * `aiStart` refuse. Lu au moment de l'action (options courantes).
+   */
+  ai?: AiInlineHost | null;
 }
 
 /**
@@ -330,6 +344,8 @@ export class MarkdownEditor {
    * avant (ancre de défilement).
    */
   readonly restoredChanges: ChangeDesc | null = null;
+  /** Actions IA de la pilule : session suivie, flux, Garder / Abandonner. */
+  private readonly aiCtl = new AiInlineController(() => this.opts.ai);
 
   constructor(parent: HTMLElement, opts: EditorOptions) {
     this.opts = opts;
@@ -356,6 +372,8 @@ export class MarkdownEditor {
       trackedPositions,
       // Exécuter grisé 2 s après une modification externe d'un bloc ``` (code/runGuard.ts).
       runGuardField,
+      // Remplacement IA en flux sur la sélection (pilule), dans les deux modes.
+      this.aiCtl.extension(),
       // Rappels lus sur les options courantes : un état repris (mémoire
       // d'onglet) prévient cet éditeur-ci, pas celui qui l'a quitté.
       pasteUndo(() => this.opts),
@@ -370,7 +388,8 @@ export class MarkdownEditor {
         // Focus suivi tant que la vue est affichée : à la destruction, le DOM est
         // déjà retiré (Svelte) et `hasFocus` ne dit plus rien.
         if (u.focusChanged && u.view.dom.isConnected) this.focused = u.view.hasFocus;
-        if (u.selectionSet || u.focusChanged || u.docChanged || u.geometryChanged) this.emitSelection();
+        const aiChanged = u.startState.field(aiInlineField, false) !== u.state.field(aiInlineField, false);
+        if (u.selectionSet || u.focusChanged || u.docChanged || u.geometryChanged || aiChanged) this.emitSelection();
         if (u.transactions.length) this.emitCursor();
       }),
       EditorView.domEventHandlers({
@@ -391,6 +410,7 @@ export class MarkdownEditor {
       this.view.dispatch(tr);
       if (opts.restore) this.restoredChanges = tr.changes.desc;
     }
+    this.aiCtl.attach(this.view);
     this.snapOutOfBlocks();
     this.emitCursor();
   }
@@ -587,17 +607,18 @@ export class MarkdownEditor {
 
   private emitSelection() {
     const v = this.view;
-    const r = v.state.selection.main;
-    if (r.empty || !v.hasFocus) return this.opts.onSelection(null);
-    const a = v.coordsAtPos(r.from);
-    const b = v.coordsAtPos(r.to);
+    const ai = aiSession(v.state);
+    const r = ai ?? v.state.selection.main;
+    if (!ai && (r.from === r.to || !v.hasFocus)) return this.opts.onSelection(null);
+    const a = v.coordsAtPos(r.from, 1);
+    const b = v.coordsAtPos(r.to, -1);
     if (!a || !b) return this.opts.onSelection(null);
     const sameLine = Math.abs(a.top - b.top) < 4;
     const rect = sameLine
       ? { left: a.left, right: b.right, top: a.top, bottom: b.bottom }
       : { left: a.left, right: a.left + 1, top: a.top, bottom: a.bottom };
     const active = Object.fromEntries(FORMATS.map((f) => [f, isWrapped(v.state, f)])) as Record<InlineFormat, boolean>;
-    this.opts.onSelection({ from: r.from, to: r.to, rect, active });
+    this.opts.onSelection({ from: r.from, to: r.to, rect, active, ai });
   }
 
   setOptions(opts: EditorOptions) {
@@ -835,13 +856,90 @@ export class MarkdownEditor {
     return true;
   }
 
+  // ------------------------------------------------ actions IA (lot 9)
+
+  /**
+   * Lance une action IA de la pilule sur la sélection (`aiInline.ts`) : le
+   * résultat remplace la sélection en flux, puis Garder / Abandonner. `false` :
+   * lecture seule, sélection vide, ou pas de service (`opts.ai`).
+   */
+  aiStart(action: AiInlineAction, lang?: AiLangCode | null): boolean {
+    return this.aiCtl.start(action, lang);
+  }
+
+  /** Garder : une seule étape d'annulation. */
+  aiKeep(): boolean {
+    const ok = this.aiCtl.keep();
+    if (ok) this.view.focus();
+    return ok;
+  }
+
+  /** Abandonner : texte d'origine intact (à l'octet), sélection rendue. */
+  aiDiscard(): void {
+    this.aiCtl.discard();
+    this.view.focus();
+  }
+
+  /** Stop : génération arrêtée, réponse partielle proposée (sinon fermée). */
+  aiStop(): void {
+    this.aiCtl.stop();
+  }
+
+  /** Ferme la session IA sans rien garder (changement de page, destruction). */
+  aiAbort(): void {
+    this.aiCtl.close();
+  }
+
+  /** Session IA de la pilule en cours, ou null. */
+  get aiSession(): AiInlineSession | null {
+    return aiSession(this.view.state);
+  }
+
+  /** Sélection et texte autour, pour « Expliquer » (panneau) ; null : sélection vide. */
+  aiExplainContext() {
+    return explainContext(this.view.state);
+  }
+
+  /**
+   * « Insérer dans la note » (panneau IA) : au curseur, en UNE étape
+   * d'annulation, sans effacer la sélection (insertion après elle). Texte de
+   * plusieurs lignes : posé en bloc (lignes vides autour si la ligne a déjà du
+   * texte). Dans un bloc affiché (tableau, diagramme) : sous le bloc. `false` :
+   * lecture seule ou texte vide.
+   */
+  insertAtCursor(text: string): boolean {
+    const view = this.view;
+    const body = text.replace(/\r\n?/g, "\n");
+    if (!body || view.state.readOnly) return false;
+    const doc = view.state.doc;
+    let where = view.state.selection.main.to;
+    const inside = view.state.facet(renderedBlocks).find((b) => where > b.from && where < b.to);
+    if (inside) where = inside.to;
+    const line = doc.lineAt(where);
+    const multi = body.includes("\n");
+    const before = multi && where > line.from ? "\n\n" : "";
+    const after = multi && where < line.to ? "\n\n" : "";
+    const insert = before + body + after;
+    view.dispatch({
+      changes: { from: where, insert },
+      selection: { anchor: where + before.length + body.length },
+      scrollIntoView: true,
+      userEvent: "ai.insert",
+      annotations: isolateHistory.of("full"),
+    });
+    return true;
+  }
+
   /** État à restituer au prochain éditeur de cette colonne (option `restore`). */
   snapshot(): EditorSnapshot {
+    // Jamais de session IA dans la mémoire d'onglet (sa demande ne survit pas).
+    this.aiCtl.close();
     this.handedOff = this.view.state;
     return { state: this.view.state, focused: this.view.dom.isConnected ? this.view.hasFocus : this.focused };
   }
 
   destroy() {
+    this.aiCtl.destroy();
     // Fenêtres Mermaid ouvertes par cet éditeur : fermées d'abord (frappes en
     // attente poussées dans le document tant que la vue vit encore).
     closeMermaidWindows(this.view);

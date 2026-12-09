@@ -14,6 +14,12 @@
   import type { BlockKind, InlineFormat, LineFormat } from "../lib/markdown/format";
   import { blockEntry, blockMenu } from "../lib/markdown/blocks";
   import Svg from "./Svg.svelte";
+  import AiOrb from "./ai/AiOrb.svelte";
+  import { ACTIONS, type AiLangCode, orderedLanguages } from "../lib/ai/actions";
+  import type { AiInlineAction, AiInlineSession } from "../lib/markdown/aiInline";
+
+  /** Action choisie dans le mode IA : remplacement sur place, ou « Expliquer » (panneau). */
+  type PillAiAction = AiInlineAction | "explain";
 
   let {
     x,
@@ -31,6 +37,12 @@
     readOnly = false,
     insertBlocked = false,
     onComment,
+    onAi,
+    ai = null,
+    onAiStop,
+    onAiKeep,
+    onAiDiscard,
+    aiSuggestion = null,
   }: {
     /** Centre horizontal souhaité (px, fenêtre). */
     x: number;
@@ -59,7 +71,53 @@
     /** Curseur dans un bloc de code ou HTML (`CursorState.insertBlocked`) : entrées d'insertion désactivées. */
     insertBlocked?: boolean;
     onComment: () => void;
+    /** Actions IA (bouton orbe, lot 9) ; absent : pas de bouton. `lang` : Traduire. */
+    onAi?: (action: PillAiAction, lang?: AiLangCode) => void;
+    /** Action IA en cours sur la sélection : orbe, état, Stop / Annuler, puis Garder / Abandonner. */
+    ai?: Pick<AiInlineSession, "status" | "phase"> | null;
+    onAiStop?: () => void;
+    onAiKeep?: () => void;
+    onAiDiscard?: () => void;
+    /** Suggestion contextuelle du mode IA (lot 10b, ex. « Faire un graphique ») ; null : aucune. */
+    aiSuggestion?: { label: string; run: () => void } | null;
   } = $props();
+
+  // Mode IA (lot 9, maquette « pilule IA ») : le bouton orbe remplace le contenu
+  // de la pilule par Retour + les actions (Réécrire… Expliquer) ; « Traduire ▸ »
+  // par Retour + les langues (dernière utilisée en tête). Pendant une action :
+  // orbe + état + Stop / Annuler, puis Garder / Abandonner.
+  let menu = $state<"format" | "ai" | "lang">("format");
+  const AI_ITEMS = [ACTIONS.rewrite, ACTIONS.shorten, ACTIONS.expand, ACTIONS.translate, ACTIONS.explain];
+  /** Lecture seule, ou sélection dans un tableau (le texte généré casserait la grille). */
+  const aiOff = $derived(readOnly || block === "table");
+  const aiTitle = $derived(readOnly ? "Indisponible en lecture seule" : block === "table" ? "Indisponible dans un tableau" : "Actions IA sur la sélection");
+  const genLabel = $derived(
+    !ai ? "" : ai.status === "done" ? "Suggestion" : ai.status === "streaming" || ai.phase === "write" ? "Rédaction…" : ai.phase === "search" ? "Lecture…" : "Réflexion…",
+  );
+  function pickAi(a: PillAiAction) {
+    if (a === "translate") {
+      menu = "lang";
+      return;
+    }
+    menu = "format";
+    onAi?.(a);
+  }
+  function pickLang(code: AiLangCode) {
+    menu = "format";
+    onAi?.("translate", code);
+  }
+  function back() {
+    menu = menu === "lang" ? "ai" : "format";
+  }
+  // Échap sur un bouton de la pilule : remonte d'un niveau, ou annule la génération.
+  function onKey(e: KeyboardEvent) {
+    if (e.key !== "Escape" || e.isComposing) return;
+    if (ai) onAiDiscard?.();
+    else if (menu !== "format") back();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }
 
   // Ne pas voler le focus de l'éditeur (la sélection doit rester).
   const keep = (e: MouseEvent) => e.preventDefault();
@@ -133,8 +191,15 @@
   // (effet, avant l'affichage) peut corriger `left` près d'un bord.
   let placed = $state(false);
   $effect(() => {
-    if (!root || !more) return;
+    if (!root) return;
     void current; // le libellé du sélecteur de bloc change la largeur
+    void menu; // mode IA, langues, génération : autre contenu, autre largeur
+    void genLabel;
+    void ai?.status;
+    if (!more) {
+      full = root.offsetWidth;
+      return;
+    }
     full = lastFull = root.offsetWidth - more.offsetWidth + more.scrollWidth;
     if (blkBtn) menuX = blkBtn.offsetLeft + blkBtn.offsetWidth / 2;
     const id = requestAnimationFrame(() => requestAnimationFrame(() => (placed = true)));
@@ -175,18 +240,56 @@
 
 <span
   role="toolbar"
-  aria-label="Mettre en forme la sélection"
+  aria-label={ai ? "Action IA en cours" : menu === "format" ? "Mettre en forme la sélection" : "Actions IA sur la sélection"}
   class="pill"
   class:follow={follow || !placed}
   class:below
   style:left="{left}px"
   style:top="{y}px"
   onmousedown={keep}
+  onkeydown={onKey}
   tabindex="-1"
   data-testid="format-pill"
   bind:this={root}
   out:pillOut
 >
+  {#if ai}
+  <span class="aig" role="status" data-testid="pill-ai-gen" data-status={ai.status}>
+    <span class="orbw"><AiOrb state={ai.phase} size={20} /></span>
+    <span class="plab">{genLabel}</span>
+    <span class="sep" aria-hidden="true"></span>
+    {#if ai.status === "done"}
+      <button type="button" class="pb txt on" onclick={() => onAiKeep?.()} disabled={readOnly} data-testid="pill-ai-keep">Garder</button>
+      <button type="button" class="pb txt" onclick={() => onAiDiscard?.()} data-testid="pill-ai-discard">Abandonner</button>
+    {:else}
+      <button type="button" class="pb" aria-label="Arrêter la génération" title="Arrêter (la réponse reçue reste proposée)" onclick={() => onAiStop?.()} data-testid="pill-ai-stop"><span class="stop" aria-hidden="true"></span></button>
+      <button type="button" class="pb txt" onclick={() => onAiDiscard?.()} title="Annuler (Échap)" data-testid="pill-ai-cancel">Annuler</button>
+    {/if}
+  </span>
+  {:else if menu !== "format"}
+  <span class="aig" data-testid={menu === "ai" ? "pill-ai-menu" : "pill-ai-langs"}>
+    <button type="button" class="pb" aria-label={menu === "lang" ? "Retour aux actions IA" : "Retour à la mise en forme"} onclick={back} data-testid="pill-ai-back"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M8.5 3L4.5 7l4 4" fill="none" stroke="var(--pill-text)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path></svg></button>
+    <span class="sep" aria-hidden="true"></span>
+    {#if menu === "ai"}
+      {#if aiSuggestion}
+        {@const sugg = aiSuggestion}
+        <button type="button" class="pb txt sugg" title="Suggéré pour cette sélection" onclick={() => { menu = "format"; sugg.run(); }} data-testid="pill-ai-suggestion">{sugg.label}</button>
+        <span class="sep" aria-hidden="true"></span>
+      {/if}
+      {#each AI_ITEMS as a (a.id)}
+        <button type="button" class="pb txt" title={a.hint} aria-haspopup={a.needsLanguage ? "true" : undefined} onclick={() => pickAi(a.id as PillAiAction)} data-testid="pill-ai-{a.id}">{a.label}{#if a.needsLanguage}<span class="caret" aria-hidden="true">&nbsp;▸</span>{/if}</button>
+      {/each}
+    {:else}
+      {#each orderedLanguages() as l (l.code)}
+        <button type="button" class="pb txt" onclick={() => pickLang(l.code)} data-testid="pill-ai-lang-{l.code}">{l.label}</button>
+      {/each}
+    {/if}
+  </span>
+  {:else}
+  {#if onAi}
+    <button type="button" class="pb aiq" aria-label="Actions IA sur la sélection" title={aiTitle} disabled={aiOff} onclick={() => (menu = "ai")} data-testid="pill-ai"><AiOrb state="idle" size={20} /></button>
+    <span class="sep" aria-hidden="true"></span>
+  {/if}
   <button type="button" class="pb" class:on={active.bold} aria-label="Gras" aria-pressed={active.bold} style="font-weight: 700" onclick={() => onInline("bold")}>B</button>
   <button type="button" class="pb" class:on={active.italic} aria-label="Italique" aria-pressed={active.italic} style="font-style: italic" onclick={() => onInline("italic")}>I</button>
   <button type="button" class="pb" class:on={active.underline} aria-label="Souligné" aria-pressed={active.underline} style="text-decoration: underline; text-underline-offset: 2px" onclick={() => onInline("underline")}>U</button>
@@ -248,6 +351,7 @@
     </span>
     <button type="button" class="pb dots" aria-label="Plus d'options de mise en forme" aria-haspopup="true"><Svg name="dots" size={16} color="var(--pill-text)" /></button>
   </span>
+  {/if}
 </span>
 
 <style>
@@ -525,6 +629,48 @@
   .blk:hover .menu.down .opt,
   .blk:focus-within .menu.down .opt {
     transform: none;
+  }
+  /* Mode IA (lot 9) : libellés texte, orbe, état de la génération. */
+  .aig {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .pb.txt {
+    grid-auto-flow: column;
+    font-size: 13px;
+    padding: 0 10px;
+  }
+  .pb.txt.on {
+    font-weight: 600;
+  }
+  .pb.aiq {
+    padding: 0 6px;
+  }
+  .pb.aiq:disabled {
+    opacity: 0.45;
+  }
+  .orbw {
+    display: flex;
+    padding-left: 6px;
+  }
+  .plab {
+    padding: 0 8px 0 6px;
+    color: var(--pill-text);
+    font-size: 13px;
+    font-family: var(--font);
+  }
+  .stop {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: var(--pill-text);
+  }
+  /* Suggestion contextuelle (lot 10b) : dégradé teal → violet de l'assistant. */
+  .pb.sugg {
+    background: linear-gradient(90deg, var(--ai-teal-deep), var(--ai-violet));
+    color: #fff;
+    font-weight: 600;
   }
   .morewrap:hover .dots,
   .morewrap:focus-within .dots {
