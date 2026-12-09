@@ -49,7 +49,7 @@
   // celle de la fenêtre pour la navigation et les zones.
   const aiWidth = $derived(aiPanelWidth(shellWidth));
   const aiOpen = $derived(ai.open && !!app.ws);
-  const layoutWidth = $derived(aiOpen ? shellWidthBeside(shellWidth, aiWidth) : shellWidth);
+  const layoutWidth = $derived(aiOpen && shellWidth > 0 ? shellWidthBeside(shellWidth, aiWidth) : shellWidth);
   /** Largeur maximale du panneau latéral pour que les zones tiennent (Infinity : une zone). */
   const fitMax = $derived(navFitMax(layoutWidth, groups.length));
   const squeezed = $derived(isSqueezed(layoutWidth, sidebarWidthOf(app.sidebarWidth), groups.length));
@@ -185,12 +185,16 @@
   let workEl = $state<HTMLElement | null>(null);
   const zonesWidth = () => [...(workEl?.querySelectorAll<HTMLElement>(":scope > .zone") ?? [])].reduce((n, z) => n + z.offsetWidth, 0);
 
+  /** Un dialogue de l'app est ouvert (raccourcis neutralisés, Échap lui revient). */
+  const modalOpen = () => !!(app.settingsOpen || app.confirmReq || app.promptReq || ai.consentPending);
+
   function keydown(e: KeyboardEvent) {
+    // Ctrl+J d'abord : toujours neutralisé (téléchargements de WebView2), même sans espace.
+    if (aiShortcut(e, !app.ws || showPicker || modalOpen())) return;
     if (!app.ws || showPicker) return;
     // Ctrl+Alt+→ / Ctrl+\ (touche physique) / Ctrl+1…8 ; rien sous un dialogue modal.
     if (app.zoneKey(e)) return;
     const k = e.key.toLowerCase();
-    if (aiShortcut(e, !!(app.settingsOpen || app.confirmReq || app.promptReq))) return;
     if (e.ctrlKey && k === "k") {
       e.preventDefault();
       // Toujours accès à la recherche : panneau rouvert s'il le faut (panneaux
@@ -271,7 +275,7 @@
       {/each}
     </div>
     {#if aiOpen}
-      <AiPanel width={aiWidth} onOpenPage={(id) => app.openPage(id)} />
+      <AiPanel width={aiWidth} onOpenPage={(id) => app.openPage(id)} {modalOpen} />
     {/if}
     <!-- Boutons de fenêtre : coin haut-droit de la fenêtre, hors de la rangée de zones
          qui défile (toujours visibles) ; la barre d'onglets de droite leur garde la place. -->

@@ -11,6 +11,7 @@ import AiPanel, {
   aiPanelWidth,
   aiShortcut,
   commentsFit,
+  toggleLabel,
   orbStateOf,
   panelFocus,
   shellWidthBeside,
@@ -98,9 +99,9 @@ function editor(readOnly = false) {
   return inserted;
 }
 
-function panel() {
+function panel(modal = { open: false }) {
   const opened: string[] = [];
-  const cmp = mount(AiPanel, { target: document.body, props: { onOpenPage: (id: string) => opened.push(id) } });
+  const cmp = mount(AiPanel, { target: document.body, props: { onOpenPage: (id: string) => opened.push(id), modalOpen: () => modal.open } });
   cleanup.push(() => unmount(cmp));
   flushSync();
   return { opened };
@@ -178,6 +179,8 @@ describe("panneau : état vide", () => {
     expect(ipc.starts).toHaveLength(1);
     expect(ipc.starts[0].request).toMatchObject({ action: "chat", scope: "workspace", pageId: PAGE });
     expect(ai.scope).toBe("workspace");
+    // Le bouton disparu, le focus revient au champ (Échap reste utilisable).
+    expect(document.activeElement).toBe(byTest("ai-input"));
   });
 });
 
@@ -241,6 +244,47 @@ describe("question, flux, Stop", () => {
     expect(ai.busy).toBe(false);
   });
 
+  it("Échap avec le focus hors du panneau (body) ⇒ arrêt ; pas sous un dialogue ni si la touche est déjà prise", async () => {
+    editor();
+    const modal = { open: false };
+    panel(modal);
+    type("Q");
+    press(byTest("ai-input")!, "Enter");
+    await tick();
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    // Dialogue ouvert : Échap lui revient.
+    modal.open = true;
+    press(document.body, "Escape");
+    expect(ipc.cancels).toHaveLength(0);
+    modal.open = false;
+    // Touche déjà prise par un autre composant (éditeur, menu).
+    const taken = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    taken.preventDefault();
+    document.body.dispatchEvent(taken);
+    expect(ipc.cancels).toHaveLength(0);
+    press(document.body, "Escape");
+    expect(ipc.cancels).toEqual([lastRequestId()]);
+  });
+
+  it("lecteurs d'écran : aria-busy pendant le flux, annonce polie du texte à la fin seulement", async () => {
+    editor();
+    panel();
+    type("Q");
+    press(byTest("ai-input")!, "Enter");
+    await tick();
+    const id = lastRequestId();
+    emit(id, { type: "delta", text: "**Bon**jour" });
+    const ans = byTest("ai-answer")!;
+    expect(ans.getAttribute("aria-busy")).toBe("true");
+    const live = byTest("ai-announce")!;
+    expect(live.getAttribute("aria-live")).toBe("polite");
+    expect(live.textContent).toBe("");
+    emit(id, { type: "done" });
+    expect(ans.getAttribute("aria-busy")).toBe("false");
+    expect(live.textContent).toBe("Bonjour");
+  });
+
   it("Maj+Entrée ne part pas", async () => {
     editor();
     panel();
@@ -300,6 +344,28 @@ describe("insertion et copie", () => {
     click(byTest("ai-insert"));
     expect(inserted).toEqual(["Voir **ceci** \\<img onerror=x>"]);
     expect(document.body.textContent).toContain("Inséré dans la note.");
+  });
+
+  it("après insertion, le focus revient au dernier éditeur actif", async () => {
+    const inserted = editor();
+    // Éditeur (hors panneau) qui a eu le focus avant le panneau.
+    const cm = document.createElement("div");
+    cm.className = "cm-editor";
+    const content = document.createElement("div");
+    content.tabIndex = 0;
+    cm.appendChild(content);
+    document.body.appendChild(cm);
+    panel();
+    content.focus();
+    type("Q");
+    byTest("ai-input")!.focus();
+    press(byTest("ai-input")!, "Enter");
+    await tick();
+    emit(lastRequestId(), { type: "delta", text: "R" });
+    emit(lastRequestId(), { type: "done" });
+    click(byTest("ai-insert"));
+    expect(inserted).toEqual(["R"]);
+    expect(document.activeElement).toBe(content);
   });
 
   it("éditeur en lecture seule ⇒ refus affiché, rien d'inséré", async () => {
@@ -375,11 +441,15 @@ describe("états du CLI, erreurs, quota", () => {
     expect(byTest("ai-error")?.dataset.code).toBe("cliMissing");
     expect(byTest("ai-cli")?.textContent).toBe("Claude Code est introuvable.");
     expect(byTest("ai-status")?.textContent).toBe("Indisponible");
+    const ta = byTest<HTMLTextAreaElement>("ai-input")!;
+    expect(ta.disabled).toBe(true);
+    expect(ta.placeholder).toBe("Assistant indisponible…");
     type("Encore");
     expect(byTest("ai-send")?.getAttribute("aria-disabled")).toBe("true");
     click(byTest("ai-send"));
     await tick();
     expect(ipc.starts).toHaveLength(1);
+    expect(toggleLabel(ai.phase, ai.cli)).toBe("Assistant — Indisponible");
   });
 
   it("non connecté ⇒ bandeau, nouvel essai possible", async () => {
@@ -460,6 +530,29 @@ describe("consentement de première utilisation", () => {
     expect(ipc.starts).toHaveLength(0);
     expect(byTest<HTMLTextAreaElement>("ai-input")!.value).toBe("Q");
   });
+
+  it("dialogue modal : reste de l'app inerte, Échap n'atteint pas les autres écouteurs", async () => {
+    ai.revokeConsent();
+    editor();
+    panel();
+    type("Q");
+    click(byTest("ai-send"));
+    const others: string[] = [];
+    const other = (e: KeyboardEvent) => others.push(e.key);
+    window.addEventListener("keydown", other);
+    cleanup.push(() => window.removeEventListener("keydown", other));
+    const dlg = mount(AiConsent, { target: document.body });
+    flushSync();
+    const pane = byTest("ai-panel")!;
+    expect(pane.inert).toBe(true);
+    expect(byTest("ai-consent")!.closest("[inert]")).toBeNull();
+    press(document.body, "Escape");
+    expect(others).toEqual([]);
+    expect(ai.consentPending).toBe(false);
+    // Démonté : l'app redevient active.
+    unmount(dlg);
+    expect(pane.inert).toBe(false);
+  });
 });
 
 describe("Ctrl+J", () => {
@@ -489,6 +582,20 @@ describe("Ctrl+J", () => {
     expect(aiShortcut(key({ key: "j" }), false)).toBe(false);
     expect(aiShortcut(key({ key: "k", ctrlKey: true }), false)).toBe(false);
     expect(ai.open).toBe(false);
+  });
+
+  it("focus demandé seulement si le panneau devient visible", () => {
+    panelFocus.next = false;
+    const stuck = { open: false, consentPending: false, togglePanel() {} };
+    expect(aiShortcut(key({ key: "j", ctrlKey: true }), false, stuck)).toBe(true);
+    expect(panelFocus.next).toBe(false);
+  });
+
+  it("libellé du bouton de la barre d'onglets selon l'état", () => {
+    expect(toggleLabel("idle", "ok")).toBe("Assistant — Prêt");
+    expect(toggleLabel("write", "ok")).toBe("Assistant — Rédaction…");
+    expect(toggleLabel("idle", "notLoggedIn")).toBe("Assistant — Erreur");
+    expect(toggleLabel("idle", "disabled")).toBe("Assistant — Indisponible");
   });
 
   it("le panneau monté avec un focus demandé le donne au champ", async () => {

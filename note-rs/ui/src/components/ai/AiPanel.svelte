@@ -67,9 +67,16 @@
     // Ctrl+J = téléchargements dans WebView2 : toujours neutralisé.
     e.preventDefault();
     if (blocked || svc.consentPending) return true;
-    if (!svc.open) panelFocus.next = true;
     svc.togglePanel();
+    // Focus demandé seulement si le panneau devient visible.
+    panelFocus.next = svc.open;
     return true;
+  }
+
+  /** Libellé du bouton de la barre d'onglets : « Assistant — <statut> ». */
+  export function toggleLabel(phase: AiUiPhase, cli: string): string {
+    const st = cli === "missing" || cli === "disabled" ? "Indisponible" : PHASE_LABELS[orbStateOf(phase, cli)];
+    return `Assistant — ${st}`;
   }
 </script>
 
@@ -87,10 +94,13 @@
   let {
     width = AI_PANEL_W,
     onOpenPage,
+    modalOpen = () => false,
   }: {
     width?: number;
     /** Clic sur une source : ouvrir la page. */
     onOpenPage: (pageId: string) => void;
+    /** Un dialogue de l'app est ouvert : Échap lui revient. */
+    modalOpen?: () => boolean;
   } = $props();
 
   const CLI_FALLBACK: Record<string, string> = {
@@ -130,6 +140,8 @@
   function suggest(s: AiSuggestion) {
     ai.scope = s.scope;
     send(s.question, s.scope);
+    // Le bouton de suggestion disparaît (état vide quitté) : le focus revient au champ.
+    input?.focus();
   }
 
   // Consentement accepté : la question en attente part ; refusé : elle reste dans le champ.
@@ -140,17 +152,32 @@
     if (ai.consented) send(w.text, w.scope);
   });
 
-  function insert(text: string): boolean {
-    return ai.insertAtCursor(text);
+  /** Dernier élément d'éditeur (hors panneau) qui a eu le focus : l'éditeur actif. */
+  let lastEditorEl: HTMLElement | null = null;
+  function trackFocus(e: FocusEvent) {
+    const t = e.target;
+    if (!(t instanceof HTMLElement) || section?.contains(t)) return;
+    if (t.closest(".cm-editor")) lastEditorEl = t;
   }
 
-  function key(e: KeyboardEvent) {
-    // Échap : arrête la réponse en cours (décision Q8).
-    if (e.key === "Escape" && ai.busy) {
-      e.preventDefault();
-      e.stopPropagation();
-      ai.stop();
+  function insert(text: string): boolean {
+    const ok = ai.insertAtCursor(text);
+    if (ok) {
+      // Le focus revient à l'éditeur (après l'insertion, au curseur déplacé).
+      const ed = ai.activeEditor()?.api as { focus?: () => void } | undefined;
+      if (ed?.focus) ed.focus();
+      else if (lastEditorEl?.isConnected) lastEditorEl.focus();
     }
+    return ok;
+  }
+
+  // Échap : arrête la réponse en cours (décision Q8), où que soit le focus,
+  // sauf si un dialogue est ouvert ou si un autre composant a déjà pris la touche.
+  function key(e: KeyboardEvent) {
+    if (e.key !== "Escape" || !ai.busy || e.defaultPrevented) return;
+    if (ai.consentPending || modalOpen()) return;
+    e.preventDefault();
+    ai.stop();
   }
 
   function newConversation() {
@@ -192,8 +219,9 @@
   });
 </script>
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<section class="aipane fadein" aria-label="Assistant" style:flex-basis="{width}px" style:width="{width}px" bind:this={section} onkeydown={key} data-testid="ai-panel">
+<svelte:window onkeydown={key} onfocusin={trackFocus} />
+
+<section class="aipane fadein" aria-label="Assistant" style:flex-basis="{width}px" style:width="{width}px" bind:this={section} data-testid="ai-panel">
   <header class="head" data-tauri-drag-region="deep">
     <div class="ttl">
       <span class="name">Assistant</span>

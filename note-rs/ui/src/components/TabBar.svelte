@@ -29,7 +29,7 @@
   import PageIcon from "./PageIcon.svelte";
   import Svg from "./Svg.svelte";
   import AiOrb from "./ai/AiOrb.svelte";
-  import { panelFocus } from "./ai/AiPanel.svelte";
+  import { orbStateOf, panelFocus, toggleLabel } from "./ai/AiPanel.svelte";
   import { ai } from "../lib/ai/service.svelte";
 
   // Une barre par zone de la vue scindée : elle montre et agit sur `group`. Les
@@ -43,9 +43,10 @@
   // ouvert : la place des boutons passe alors dans l'en-tête du panneau).
   const lastZone = $derived(app.layout.groups[app.layout.groups.length - 1]?.id === group.id);
   function toggleAi() {
-    if (!ai.open) panelFocus.next = true;
     ai.togglePanel();
+    panelFocus.next = ai.open;
   }
+  const aiLabel = $derived(toggleLabel(ai.phase, ai.cli));
 
   const OUT_MS = 190; // durée de tabOut (180 ms) + marge
   const IN_MS = 300; // durée de tabIn (240 ms) + marge
@@ -382,12 +383,12 @@
       class="u aib"
       class:on={ai.open}
       aria-pressed={ai.open}
-      aria-label="Assistant"
-      title="Assistant (Ctrl+J)"
+      aria-label={aiLabel}
+      title="{aiLabel} (Ctrl+J)"
       onclick={toggleAi}
       data-testid="ai-toggle"
     >
-      <AiOrb state={ai.phase} size={24} label="Assistant" />
+      <AiOrb state={orbStateOf(ai.phase, ai.cli)} size={24} label={aiLabel} />
     </button>
   {/if}
   {#if caps}<div class="capspace" aria-hidden="true"></div>{/if}

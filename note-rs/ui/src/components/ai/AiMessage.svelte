@@ -49,6 +49,7 @@
   let feedback = $state<{ kind: "ok" | "err"; text: string } | null>(null);
   let copied = $state(false);
   let fbTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
   function flash(f: { kind: "ok" | "err"; text: string }, ms = 2400) {
     feedback = f;
     if (fbTimer) clearTimeout(fbTimer);
@@ -56,6 +57,17 @@
   }
   $effect(() => () => {
     if (fbTimer) clearTimeout(fbTimer);
+    if (copyTimer) clearTimeout(copyTimer);
+  });
+
+  // Lecteurs d'écran : la réponse est annoncée une fois terminée (texte rendu,
+  // sans les marqueurs Markdown), pas morceau par morceau.
+  let announce = $state("");
+  $effect(() => {
+    if (message.role !== "assistant") return;
+    const el = body;
+    void message.text;
+    announce = message.state === "done" && el ? (el.textContent ?? "") : "";
   });
 
   function insert() {
@@ -70,7 +82,8 @@
       if (!c?.writeText) throw new Error("presse-papiers indisponible");
       await c.writeText(text);
       copied = true;
-      setTimeout(() => (copied = false), 1600);
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => (copied = false), 1600);
     } catch {
       flash({ kind: "err", text: "Copie impossible." });
     }
@@ -80,7 +93,7 @@
 {#if message.role === "user"}
   <div class="ubub inR" data-testid="ai-user-msg">{message.text}</div>
 {:else}
-  <div class="aimsg" class:streaming data-testid="ai-answer" data-state={message.state}>
+  <div class="aimsg" class:streaming aria-busy={streaming} data-testid="ai-answer" data-state={message.state}>
     {#if showReads}
       <div class="reads" data-testid="ai-reads">
         <span class="rl">{streaming && !message.text ? "Lecture…" : "Lu"}</span>
@@ -103,6 +116,7 @@
         <button type="button" class="u act" onclick={copy} data-testid="ai-copy">{copied ? "Copié" : "Copier"}</button>
       </div>
     {/if}
+    <div class="sr" aria-live="polite" data-testid="ai-announce">{announce}</div>
     {#if feedback}
       <p class="fb" class:bad={feedback.kind === "err"} role="status">{feedback.text}</p>
     {/if}
@@ -110,6 +124,14 @@
 {/if}
 
 <style>
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
   .ubub {
     align-self: flex-end;
     max-width: 85%;

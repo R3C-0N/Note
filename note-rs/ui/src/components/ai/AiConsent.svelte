@@ -7,28 +7,38 @@
   import { ai } from "../../lib/ai/service.svelte";
 
   let okBtn = $state<HTMLButtonElement | null>(null);
+  let scrim = $state<HTMLElement | null>(null);
   let prev: HTMLElement | null = null;
+
+  // Échap : pris en capture au niveau de la fenêtre, avant tout autre
+  // écouteur (dialogues de l'app, éditeur), et n'atteint personne d'autre.
+  function key(e: KeyboardEvent) {
+    if (e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    ai.declineConsent();
+  }
 
   onMount(() => {
     prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Dialogue modal : le reste de l'app devient inerte (ni focus ni clic).
+    const made: HTMLElement[] = [];
+    for (const el of scrim?.parentElement?.children ?? []) {
+      if (el === scrim || !(el instanceof HTMLElement) || el.inert) continue;
+      el.inert = true;
+      made.push(el);
+    }
+    window.addEventListener("keydown", key, true);
     setTimeout(() => okBtn?.focus(), 0);
     return () => {
+      window.removeEventListener("keydown", key, true);
+      for (const el of made) el.inert = false;
       if (prev?.isConnected) prev.focus();
     };
   });
-
-  function key(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      ai.declineConsent();
-    }
-  }
 </script>
 
-<svelte:window onkeydown={key} />
-
-<div class="scrim fadein" role="presentation" onmousedown={(e) => e.target === e.currentTarget && ai.declineConsent()}>
+<div bind:this={scrim} class="scrim fadein" role="presentation" onmousedown={(e) => e.target === e.currentTarget && ai.declineConsent()}>
   <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="ai-consent-title" aria-describedby="ai-consent-body" data-testid="ai-consent">
     <h2 id="ai-consent-title">Avant d'utiliser l'assistant</h2>
     <div id="ai-consent-body" class="body">

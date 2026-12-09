@@ -59,7 +59,8 @@
       bind:value
       rows="1"
       onkeydown={key}
-      placeholder="Posez une question sur vos notes…"
+      {disabled}
+      placeholder={disabled ? "Assistant indisponible…" : "Posez une question sur vos notes…"}
       aria-label="Question à l'assistant"
       data-testid="ai-input"
     ></textarea>
@@ -117,6 +118,9 @@
     overflow-wrap: anywhere;
     overflow-y: auto;
     color: var(--text);
+  }
+  textarea:disabled {
+    cursor: default;
   }
   textarea::placeholder {
     color: var(--muted);
