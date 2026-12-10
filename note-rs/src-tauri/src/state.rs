@@ -50,7 +50,7 @@ use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntr
 use crate::download::{self, DownloadPolicy, MAX_DOWNLOAD_URLS, download_permit, fetch_with, run_bounded};
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
-    AiErrorCode, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, ChartSvgReport, LinkKind, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
+    AiAttachmentPick, AiErrorCode, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, ChartSvgReport, LinkKind, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
     DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
@@ -1715,6 +1715,24 @@ impl AppCore {
                 removed: u32::try_from(clean.removed).unwrap_or(u32::MAX),
             })
         })
+    }
+
+    /// Pièces jointes du panneau Assistant lues depuis le dépôt `drop_id`
+    /// (consommé ; chemins rangés par le handler WebView2, jamais venus de la
+    /// page). Dépôt inconnu, expiré ou déjà utilisé : `invalidInput`.
+    pub fn ai_read_dropped_attachments(&self, drop_id: &str) -> AppResult<AiAttachmentPick> {
+        self.ensure_running()?;
+        let paths = self.drops.take(drop_id).ok_or_else(|| {
+            AppError::new(ErrorKind::InvalidInput, format!("dépôt « {drop_id} » inconnu, expiré ou déjà utilisé"))
+        })?;
+        Ok(crate::ai::attach::read_paths(&paths))
+    }
+
+    /// Pièces jointes lues depuis les fichiers choisis dans la boîte de
+    /// dialogue native (« Joindre ») : chemins donnés par Rust, jamais par la page.
+    pub fn ai_read_picked_attachments(&self, paths: &[PathBuf]) -> AppResult<AiAttachmentPick> {
+        self.ensure_running()?;
+        Ok(crate::ai::attach::read_paths(paths))
     }
 
     /// Annule la demande `request_id` (`cancelled`) ; `true` si elle était en

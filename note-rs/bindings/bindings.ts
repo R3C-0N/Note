@@ -207,6 +207,23 @@ export const commands = {
 	 *  ou pièce jointe).
 	 */
 	aiSaveChartSvg: (expectedWorkspaceId: string, pageId: string, svg: string, options?: InvokeOptions) => typedError<ChartSvgReport, AppError>(__TAURI_INVOKE("ai_save_chart_svg", { expectedWorkspaceId, pageId, svg }, options)),
+	/**
+	 *  Pièces jointes d'une question du panneau Assistant, lues depuis un dépôt
+	 *  de l'Explorateur (`dropId` rangé par le handler WebView2, message
+	 *  `note-drop:<id>` ; usage unique, 60 s). Fichiers lus côté Rust (le front ne
+	 *  fournit jamais de chemin) : 5 au plus, image (signature PNG, JPEG, GIF,
+	 *  WebP, BMP, AVIF ; SVG refusé), PDF (`%PDF-`), texte UTF-8 (100 000
+	 *  caractères au plus) ; les autres sont dans `refused` avec un message
+	 *  français. Rien n'est écrit sur disque ni envoyé. `dropId` inconnu, expiré
+	 *  ou déjà utilisé : `invalidInput`.
+	 */
+	aiReadDroppedAttachments: (dropId: string, options?: InvokeOptions) => typedError<AiAttachmentPick, AppError>(__TAURI_INVOKE("ai_read_dropped_attachments", { dropId }, options)),
+	/**
+	 *  « Joindre » du panneau Assistant : boîte de dialogue native de choix de
+	 *  fichiers (plusieurs), ouverte par Rust ; fichiers lus comme
+	 *  `aiReadDroppedAttachments`. Annulée : pièce et refus vides.
+	 */
+	aiPickAttachments: (options?: InvokeOptions) => typedError<AiAttachmentPick, AppError>(__TAURI_INVOKE("ai_pick_attachments", undefined, options)),
 };
 
 /** Events */
@@ -260,6 +277,66 @@ export type AiAction =
  */
 "suggestEmoji";
 
+/**
+ *  Pièce jointe d'une question du panneau (`chat`) : envoyée **une seule
+ *  fois**, avec la question où elle est jointe ; les tours suivants n'en
+ *  gardent que la mention ([`AiTurn::attachments`]). Au plus 5 pièces et
+ *  20 Mo (octets décodés) par question ; refus `attachmentRefused` sinon.
+ */
+export type AiAttachment = {
+	/**
+	 *  Nom affiché (assaini côté Rust : dernier segment, sans contrôle,
+	 *  120 caractères au plus). Jamais écrit au journal.
+	 */
+	name: string,
+	/**
+	 *  Type MIME : `image/png`, `image/jpeg`, `image/gif`, `image/webp`
+	 *  (doit correspondre à la signature), `application/pdf` ; ignoré pour
+	 *  `text` (toujours envoyé en `text/plain`).
+	 */
+	mime: string,
+	kind: AiAttachmentKind,
+	/**  Contenu encodé en base64 standard (alphabet `+/`, avec `=`). */
+	data: string,
+};
+
+/**  Nature d'une pièce jointe envoyée à l'assistant. */
+export type AiAttachmentKind = 
+/**
+ *  PNG, JPEG, GIF ou WebP (vérifié par la signature ; BMP / AVIF à
+ *  ré-encoder par le front avant l'envoi ; SVG refusé).
+ */
+"image" | 
+/**  PDF (signature `%PDF-`). */
+"pdf" | 
+/**  Texte ou code en UTF-8 (100 000 caractères au plus). */
+"text";
+
+/**
+ *  Fichiers lus côté Rust (déposés depuis l'Explorateur ou choisis par
+ *  « Joindre ») : pièces prêtes à joindre (images éventuellement à réduire
+ *  ou à ré-encoder par le front : `image/bmp` et `image/avif` possibles ici,
+ *  refusés par `aiStart`) et fichiers refusés, dans l'ordre reçu.
+ */
+export type AiAttachmentPick = {
+	attachments: AiAttachment[],
+	refused: AiAttachmentRefusal[],
+};
+
+/**  Mention d'une pièce jointe dans l'historique (sans contenu). */
+export type AiAttachmentRef = {
+	name: string,
+	kind: AiAttachmentKind,
+};
+
+/**  Fichier refusé à la lecture (`aiReadDroppedAttachments`, `aiPickAttachments`). */
+export type AiAttachmentRefusal = {
+	/**  Nom du fichier (assaini). */
+	name: string,
+	/**  En français, à afficher tel quel. */
+	message: string,
+};
+
 /**  Erreur de l'assistant. */
 export type AiError = {
 	code: AiErrorCode,
@@ -302,7 +379,12 @@ export type AiErrorCode =
  *  Consentement de 1re utilisation (envoi des données à Anthropic) non
  *  donné dans les réglages : demande refusée sans rien lancer.
  */
-"consentRequired";
+"consentRequired" | 
+/**
+ *  Pièce jointe refusée (trop de pièces, trop lourdes, type non pris en
+ *  charge, contenu qui ne correspond pas au type annoncé) : le message dit pourquoi.
+ */
+"attachmentRefused";
 
 /**  Langue cible de « Traduire » (liste fermée). */
 export type AiLanguage = "fr" | "en" | "es" | "de" | "it";
@@ -379,6 +461,8 @@ export type AiRequest = {
 	targetLang?: AiLanguage | null,
 	/**  Tours précédents de la conversation (`chat`), du plus ancien au plus récent. */
 	history?: AiTurn[],
+	/**  Pièces jointes de la question (`chat` seulement ; ailleurs : `invalidInput`). */
+	attachments?: AiAttachment[],
 };
 
 /**  Auteur d'un tour de l'historique du panneau. */
@@ -480,6 +564,14 @@ export type AiStreamEvent =
 export type AiTurn = {
 	role: AiRole,
 	text: string,
+	/**
+	 *  Pièces jointes de ce tour (question de l'utilisateur) : **jamais leur
+	 *  contenu**, seulement le nom et la nature. Rust les écrit dans le tour
+	 *  sous la forme « [image jointe : nom] » / « [fichier joint : nom] »
+	 *  (une ligne chacune, après le texte) : le front n'écrit pas ces mentions
+	 *  lui-même dans `text`.
+	 */
+	attachments?: AiAttachmentRef[],
 };
 
 /**  Erreur d'une commande. */

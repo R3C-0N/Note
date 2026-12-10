@@ -3,7 +3,7 @@
 //! requête, 1 Mo puis rotation vers `ai-log.1.jsonl` (l'ancien est écrasé).
 //!
 //! **Jamais de texte** : ni note, ni sélection, ni question, ni réponse, ni
-//! sortie d'erreur. Seulement des identifiants, des tailles, des durées, le
+//! sortie d'erreur, ni nom de pièce jointe. Seulement des identifiants, des tailles, des durées, le
 //! coût indicatif (décision Q18 : coût dans le journal local seulement) et un
 //! code d'issue. Les champs textuels libres d'apparence (`action`, `scope`,
 //! `model`, `error_code`) sont réduits à des identifiants (`[A-Za-z0-9_-]`,
@@ -60,6 +60,9 @@ pub struct AiLogEntry {
     /// Code d'erreur (`timeout`, `toolRefused`…), sans message.
     pub error_code: Option<String>,
     pub exit_code: Option<i32>,
+    /// Pièces jointes : nombre, types et octets — **jamais les noms ni le contenu**.
+    #[serde(default)]
+    pub attachments: super::attach::AttachmentStats,
 }
 
 /// Mesures du protocole pour le journal (aucun texte).
@@ -166,6 +169,7 @@ impl AiLogEntry {
             outcome: outcome.to_string(),
             error_code,
             exit_code,
+            attachments: super::attach::AttachmentStats::default(),
         }
     }
 

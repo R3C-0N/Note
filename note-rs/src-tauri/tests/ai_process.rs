@@ -56,7 +56,7 @@ impl Fixture {
     }
 
     fn launch(limits: Limits) -> Launch {
-        Launch { model: "haiku", system_prompt: SYSTEM, stdin: SECRET_NOTE.into(), limits }
+        Launch { model: "haiku", system_prompt: SYSTEM, stdin: line(SECRET_NOTE), limits }
     }
 
     fn run(&self, limits: Limits) -> (Recorder, RunReport) {
@@ -100,6 +100,11 @@ impl Fixture {
     }
 }
 
+/// Ligne `stream-json` d'un message texte seul (comme `AiService`).
+fn line(text: &str) -> String {
+    note_app_lib::ai::attach::user_message_line(text, &[])
+}
+
 fn fast() -> Limits {
     Limits {
         first_byte: Duration::from_secs(10),
@@ -115,7 +120,7 @@ fn success_args_stdin_env_and_cwd() {
     let (rec, r) = f.run(fast());
     assert_eq!(r.outcome, Outcome::Completed { code: Some(0) }, "{r:?}");
     assert_eq!(rec.text, "Le chat dort sur le canapé.");
-    assert_eq!(r.stdin_bytes, SECRET_NOTE.len());
+    assert_eq!(r.stdin_bytes, line(SECRET_NOTE).len());
 
     let rep = f.report_json();
     // Arguments : exactement la ligne attendue, aucune donnée de l'utilisateur.
@@ -124,7 +129,9 @@ fn success_args_stdin_env_and_cwd() {
     assert_eq!(args.len(), 21);
     assert!(args.iter().all(|a| !a.contains("privée") && !a.contains("coffre")));
     // Texte reçu intact par l'entrée standard.
-    assert_eq!(rep["stdin"].as_str().unwrap(), SECRET_NOTE);
+    assert_eq!(rep["stdin"].as_str().unwrap(), line(SECRET_NOTE));
+    assert_eq!(rep["messages"][0]["text"].as_str().unwrap(), SECRET_NOTE);
+    assert_eq!(rep["messages"][0]["blocks"], serde_json::json!([]));
     // Environnement : liste blanche + variables fixes + variables du faux CLI.
     let env = rep["env"].as_object().unwrap();
     assert_env_filtered(env);
@@ -173,15 +180,15 @@ fn real_system_prompt_and_large_stdin_end_to_end() {
     let big: String = format!("{SECRET_NOTE}\n").repeat(1_000_000 / (SECRET_NOTE.len() + 1) + 1);
     assert!(big.len() > 1_000_000);
     let f = Fixture::new(testing::SUCCESS);
-    let launch = Launch { model: "sonnet", system_prompt: SYSTEM_CHART, stdin: big.clone(), limits: fast() };
+    let launch = Launch { model: "sonnet", system_prompt: SYSTEM_CHART, stdin: line(&big), limits: fast() };
     let (_, r) = f.run_launch(&f.backend(), launch, Recorder::default(), None);
     assert_eq!(r.outcome, Outcome::Completed { code: Some(0) });
-    assert_eq!(r.stdin_bytes, big.len());
+    assert_eq!(r.stdin_bytes, line(&big).len());
     let rep = f.report_json();
     let args: Vec<String> = rep["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
     assert_eq!(args, spawn::build_args("sonnet", SYSTEM_CHART).unwrap());
     assert_eq!(args[10], SYSTEM_CHART);
-    assert_eq!(rep["stdin"].as_str().unwrap(), big);
+    assert_eq!(rep["messages"][0]["text"].as_str().unwrap(), big);
     f.assert_cwd_removed();
 }
 
@@ -377,6 +384,6 @@ fn journal_has_no_text() {
         assert!(!text.contains(leak), "{leak:?} dans le journal : {text}");
     }
     let e: AiLogEntry = serde_json::from_str(text.trim()).unwrap();
-    assert_eq!((e.outcome.as_str(), e.sent_bytes, e.answer_chars), ("ok", SECRET_NOTE.len(), 27));
+    assert_eq!((e.outcome.as_str(), e.sent_bytes, e.answer_chars), ("ok", line(SECRET_NOTE).len(), 27));
     assert!(e.received_bytes > 0 && e.cost_usd == Some(0.0002206));
 }

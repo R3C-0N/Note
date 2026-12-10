@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    AiRequest, AiStart, AiStatus, AttachReport, ChartSvgReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
+    AiAttachmentPick, AiRequest, AiStart, AiStatus, AttachReport, ChartSvgReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
     Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -26,6 +26,11 @@ use crate::state::AppCore;
 /// Boîte de dialogue de choix de dossier (injectée : plugin dialog en production,
 /// réponse fixe en test). `None` = annulée.
 pub type FolderPicker = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// Boîte de dialogue de choix de fichiers à joindre à une question de
+/// l'assistant (injectée : plugin dialog en production, réponse fixe en
+/// test). Vide = annulée.
+pub type FilesPicker = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 
 /// État géré par Tauri.
 #[derive(Clone)]
@@ -38,11 +43,20 @@ pub struct AppState {
     /// Exécution des blocs de code (injectée : interpréteurs et terminal du
     /// système en production, doublures en test).
     pub runner: Arc<Runner>,
+    /// Choix des fichiers à joindre (« Joindre » du panneau Assistant) ;
+    /// par défaut aucun (voir [`AppState::with_files_picker`]).
+    pub files_picker: FilesPicker,
 }
 
 impl AppState {
     pub fn new(core: Arc<AppCore>, folder_picker: FolderPicker, opener: Arc<dyn Opener>, runner: Arc<Runner>) -> Self {
-        Self { core, folder_picker, opener, runner }
+        Self { core, folder_picker, opener, runner, files_picker: Arc::new(Vec::new) }
+    }
+
+    /// Installe la boîte de dialogue de choix des fichiers à joindre.
+    pub fn with_files_picker(mut self, files_picker: FilesPicker) -> Self {
+        self.files_picker = files_picker;
+        self
     }
 }
 
@@ -702,6 +716,36 @@ pub async fn ai_start(state: State<'_, AppState>, expected_workspace_id: Uuid, r
 #[specta::specta]
 pub async fn ai_cancel(state: State<'_, AppState>, request_id: Uuid) -> AppResult<bool> {
     state.core.ai_cancel(request_id)
+}
+
+/// Pièces jointes d'une question du panneau Assistant, lues depuis un dépôt
+/// de l'Explorateur (`dropId` rangé par le handler WebView2, message
+/// `note-drop:<id>` ; usage unique, 60 s). Fichiers lus côté Rust (le front ne
+/// fournit jamais de chemin) : 5 au plus, image (signature PNG, JPEG, GIF,
+/// WebP, BMP, AVIF ; SVG refusé), PDF (`%PDF-`), texte UTF-8 (100 000
+/// caractères au plus) ; les autres sont dans `refused` avec un message
+/// français. Rien n'est écrit sur disque ni envoyé. `dropId` inconnu, expiré
+/// ou déjà utilisé : `invalidInput`.
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_read_dropped_attachments(state: State<'_, AppState>, drop_id: String) -> AppResult<AiAttachmentPick> {
+    blocking(&state, move |c| c.ai_read_dropped_attachments(&drop_id)).await
+}
+
+/// « Joindre » du panneau Assistant : boîte de dialogue native de choix de
+/// fichiers (plusieurs), ouverte par Rust ; fichiers lus comme
+/// `aiReadDroppedAttachments`. Annulée : pièce et refus vides.
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_pick_attachments(state: State<'_, AppState>) -> AppResult<AiAttachmentPick> {
+    let picker = Arc::clone(&state.files_picker);
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = picker();
+        core.ai_read_picked_attachments(&paths)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("tâche interrompue : {e}")))?
 }
 
 /// Image SVG d'un graphique de l'assistant (texte du bloc ```svg, clôture

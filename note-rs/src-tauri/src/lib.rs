@@ -98,6 +98,8 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::ai_start,
             commands::ai_cancel,
             commands::ai_save_chart_svg,
+            commands::ai_read_dropped_attachments,
+            commands::ai_pick_attachments,
         ])
         .events(collect_events![
             WorkspaceChanged,
@@ -239,7 +241,24 @@ pub fn run() {
             core.ai().set_provider(ai_provider());
             core.ai().set_journal(Some(ai::journal::Journal::new(&local_data)));
             let temp_root = runner.temp_root.clone();
-            app.manage(AppState::new(Arc::clone(&core), picker, Arc::new(attachments::SystemOpener), runner));
+            // « Joindre » du panneau Assistant : plusieurs fichiers, choisis
+            // dans la boîte native ouverte par Rust (aucune permission front).
+            let handle = app.handle().clone();
+            let files_picker: commands::FilesPicker = Arc::new(move || {
+                use tauri_plugin_dialog::DialogExt;
+                handle
+                    .dialog()
+                    .file()
+                    .set_title("Joindre à la question")
+                    .add_filter("Images, PDF et textes", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "pdf", "txt", "md", "csv", "json", "log", "xml", "html", "css", "js", "ts", "py", "rs", "cs", "java", "c", "cpp", "h", "sql", "yaml", "yml", "toml", "ini", "ps1", "sh"])
+                    .add_filter("Tous les fichiers", &["*"])
+                    .blocking_pick_files()
+                    .map(|v| v.into_iter().filter_map(|p| p.into_path().ok()).collect())
+                    .unwrap_or_default()
+            });
+            app.manage(
+                AppState::new(Arc::clone(&core), picker, Arc::new(attachments::SystemOpener), runner).with_files_picker(files_picker),
+            );
             // Dossiers temporaires d'exécution de plus de 24 h : purgés au démarrage (au mieux).
             std::thread::spawn(move || run::purge_old(&temp_root, std::time::SystemTime::now()));
             // Fichiers déposés depuis l'Explorateur : chemins rangés sous un `dropId`.

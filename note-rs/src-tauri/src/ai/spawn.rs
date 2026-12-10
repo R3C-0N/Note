@@ -10,8 +10,9 @@
 //! `orchestrator/src-tauri/src/process/spawn.rs`, **sans** `bypassPermissions`).
 //!
 //! Aucune donnée de l'utilisateur n'est jamais placée sur la ligne de
-//! commande : le texte (notes, question, sélection) passe par l'entrée
-//! standard (`--input-format text`), que l'appelant écrit puis ferme.
+//! commande : le message (notes, question, sélection, pièces jointes) passe
+//! par l'entrée standard (`--input-format stream-json` : une ligne `user`,
+//! `ai/attach.rs`), que l'appelant écrit puis ferme.
 
 // Les crochets de test (surcharge du chemin du CLI, environnement injecté,
 // faux CLI) ne doivent jamais entrer dans un binaire optimisé : l'E2E les
@@ -124,8 +125,9 @@ pub fn validate_system_prompt(prompt: &str) -> Result<(), LaunchError> {
 }
 
 /// Arguments de `claude.exe` : ligne validée au lot 0 (plan §8), plus
-/// `--input-format text` (valeur par défaut du CLI, rendue explicite : le
-/// texte arrive par l'entrée standard). Seules valeurs variables : l'alias de
+/// `--input-format stream-json` (1.5.0 : une ligne JSON `user` sur l'entrée
+/// standard, texte + images / documents joints ; format vérifié avec le CLI
+/// 2.1.339, `attach::user_message_line`). Seules valeurs variables : l'alias de
 /// modèle (constante de [`MODEL_ALIASES`]) et le prompt système (constante du
 /// code). Jamais `--bare` (exige une clé API), `bypassPermissions`,
 /// `--dangerously-skip-permissions` ni `--permission-prompt-tool`.
@@ -139,7 +141,7 @@ pub fn build_args(model: &'static str, system_prompt: &str) -> Result<Vec<String
         "--verbose",
         "--include-partial-messages",
         "--input-format",
-        "text",
+        "stream-json",
         "--model",
         model,
         "--system-prompt",
@@ -401,7 +403,7 @@ mod tests {
                 "--verbose",
                 "--include-partial-messages",
                 "--input-format",
-                "text",
+                "stream-json",
                 "--model",
                 "haiku",
                 "--system-prompt",

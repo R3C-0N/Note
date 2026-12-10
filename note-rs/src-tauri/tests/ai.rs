@@ -63,6 +63,7 @@ fn request(action: AiAction, page: Uuid) -> AiRequest {
         instruction: None,
         target_lang: Some(AiLanguage::En),
         history: vec![],
+        attachments: vec![],
     }
 }
 

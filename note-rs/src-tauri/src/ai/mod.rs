@@ -19,6 +19,7 @@
 //! Le front n'envoie qu'une [`AiAction`] et des paramètres bornés
 //! ([`AiRequest`]) : il ne peut jamais fabriquer de consigne.
 
+pub mod attach;
 pub mod context;
 pub mod journal;
 pub mod locate;
@@ -40,7 +41,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::events::{AppEvent, EventSink};
 
 pub use crate::dto::{
-    AiAction, AiError, AiErrorCode, AiLanguage, AiModel, AiModels, AiPhase, AiQuota, AiQuotaWindow, AiRequest, AiRole, AiScope, AiSource, AiTurn,
+    AiAction, AiAttachment, AiAttachmentKind, AiAttachmentPick, AiAttachmentRef, AiAttachmentRefusal, AiError, AiErrorCode, AiLanguage, AiModel, AiModels, AiPhase, AiQuota, AiQuotaWindow, AiRequest, AiRole, AiScope, AiSource, AiTurn,
 };
 pub use crate::events::{AiStream, AiStreamEvent};
 
@@ -95,7 +96,7 @@ impl AiAction {
 }
 
 impl AiErrorCode {
-    pub const ALL: [AiErrorCode; 14] = [
+    pub const ALL: [AiErrorCode; 15] = [
         Self::CliMissing,
         Self::CliVersion,
         Self::NotLoggedIn,
@@ -110,6 +111,7 @@ impl AiErrorCode {
         Self::Disabled,
         Self::ApiKeyBilling,
         Self::ConsentRequired,
+        Self::AttachmentRefused,
     ];
 
     /// Nom camelCase (= sérialisation, = code du journal).
@@ -129,6 +131,7 @@ impl AiErrorCode {
             Self::Disabled => "disabled",
             Self::ApiKeyBilling => "apiKeyBilling",
             Self::ConsentRequired => "consentRequired",
+            Self::AttachmentRefused => "attachmentRefused",
         }
     }
 }
@@ -201,6 +204,9 @@ impl PrepareError {
 /// modèle selon l'action. `title` : titre de la page lu côté Rust ;
 /// `context` : notes de l'espace (ignorées hors `chat` en portée `workspace`).
 pub fn prepare(workspace_id: Uuid, request: &AiRequest, title: &str, context: &[ContextNote], models: AiModels) -> Result<PreparedRequest, PrepareError> {
+    if !request.attachments.is_empty() && request.action != AiAction::Chat {
+        return Err(PrepareError::Invalid("pièces jointes : question du panneau seulement".into()));
+    }
     let built = prompt::build_user_prompt(request, title, context)?;
     Ok(PreparedRequest {
         request_id: request.request_id,
@@ -520,6 +526,8 @@ struct LogInfo {
     action: AiAction,
     scope: AiScope,
     model: &'static str,
+    /// Nombre, types et taille des pièces jointes (jamais noms ni contenu).
+    attachments: attach::AttachmentStats,
 }
 
 impl AiService {
@@ -688,6 +696,11 @@ impl AiService {
         if let Err(e) = prepare(workspace_id, request, title, &[], models) {
             return refuse(e);
         }
+        // Pièces jointes contrôlées une seule fois (décodage, signatures).
+        let attachments = match attach::validate(&request.attachments) {
+            Ok(a) => a,
+            Err(message) => return Ok(AiStart::Refused { error: AiError::with_message(AiErrorCode::AttachmentRefused, message) }),
+        };
         let Ok(info) = cli else {
             return Ok(AiStart::Refused { error: AiError::new(AiErrorCode::CliMissing) });
         };
@@ -750,11 +763,18 @@ impl AiService {
             prelude: Some(prelude),
             final_event: None,
         }));
-        let log = LogInfo { page_id: prepared.page_id, action: prepared.action, scope: prepared.scope, model: prepared.model.cli_alias() };
+        let log = LogInfo {
+            page_id: prepared.page_id,
+            action: prepared.action,
+            scope: prepared.scope,
+            model: prepared.model.cli_alias(),
+            attachments: attachments.stats,
+        };
         let launch = run::Launch {
             model: log.model,
             system_prompt: prepared.system_prompt,
-            stdin: prepared.user_prompt,
+            // `--input-format stream-json` : une ligne `user` (texte + pièces).
+            stdin: attach::user_message_line(&prepared.user_prompt, &attachments.items),
             limits: provider.limits(),
         };
         let done: run::Done<Box<dyn run::StreamHandler>> = {
@@ -861,6 +881,7 @@ fn launch_failed_entry(request_id: Uuid, workspace_id: Uuid, log: &LogInfo, e: &
         outcome: "error".to_string(),
         error_code: Some(format!("processFailed-{}", journal::ident(&cause))),
         exit_code: None,
+        attachments: log.attachments,
     }
 }
 
@@ -918,7 +939,9 @@ fn finish(
             AiStreamEvent::Error { error } => Some(error.code.id()),
             _ => None,
         };
-        if let Err(e) = j.append(&journal::AiLogEntry::from_report(&info, &report, usage, code)) {
+        let mut entry = journal::AiLogEntry::from_report(&info, &report, usage, code);
+        entry.attachments = log.attachments;
+        if let Err(e) = j.append(&entry) {
             eprintln!("note-app: journal de l'assistant non écrit : {e}");
         }
     }
@@ -950,6 +973,7 @@ mod tests {
             instruction: Some("Une liste".into()),
             target_lang: Some(AiLanguage::En),
             history: vec![],
+            attachments: vec![],
         }
     }
 
