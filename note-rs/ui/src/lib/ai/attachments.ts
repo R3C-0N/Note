@@ -34,6 +34,8 @@ export const IMAGE_KEEP_BYTES = 3_500_000;
 export const IMAGE_MAX_BYTES = 3_750_000;
 /** Fichier image lu au plus avant réduction (décodage en mémoire). */
 export const IMAGE_SOURCE_MAX_BYTES = 64 * 1024 * 1024;
+/** Pixels d'une image source au plus (lus dans l'en-tête, avant tout décodage). */
+export const IMAGE_MAX_PIXELS = 50_000_000;
 /** Grand côté de la miniature (px, deux fois la taille affichée). */
 export const THUMB_SIDE = 96;
 /** Fichier ou texte collé : caractères au plus (= limite de Rust). */
@@ -93,6 +95,8 @@ export interface AttachSource {
   size: number;
   /** Lecture des octets (une seule fois, après validation du type). */
   read(): Promise<Uint8Array>;
+  /** Nature fixée par Rust (pièce lue côté Rust) : fait foi, pas l'extension. */
+  kind?: AiAttachmentKind;
 }
 
 /** Décision sur un type de fichier. */
@@ -111,7 +115,9 @@ export const MSG = {
   imageTooLarge: (n: string) => `« ${n} » : image trop lourde.`,
   badText: (n: string) => `« ${n} » : fichier texte illisible (UTF-8 attendu).`,
   longText: (n: string) => `« ${n} » : texte trop long (100 000 caractères au plus).`,
-  badPdf: (n: string) => `« ${n} » : PDF illisible.`,
+  badPdf: (n: string) => `« ${n} » n'est pas un PDF.`,
+  empty: (n: string) => `« ${n} » est vide.`,
+  imageTooBig: (n: string) => `« ${n} » : image trop grande (50 mégapixels au plus).`,
   unreadable: (n: string) => `« ${n} » : fichier illisible.`,
 } as const;
 
@@ -158,6 +164,20 @@ export function classify(name: string, type: string): Classified {
   if (TEXT_MIME.test(mime)) return { ok: true, kind: "text", mediaType: "text/plain", reencode: false };
   if (!ext && TEXT_NAMES.has((name.split(/[\\/]/).pop() ?? "").toLowerCase())) return { ok: true, kind: "text", mediaType: "text/plain", reencode: false };
   return { ok: false, message: MSG.unknown(name) };
+}
+
+/**
+ * Type d'une source : pièce lue par Rust ⇒ sa nature et son type MIME
+ * (contrôlés par signature côté Rust) ; sinon `classify` (nom, type annoncé).
+ */
+export function classifySource(src: Pick<AttachSource, "name" | "type" | "kind">): Classified {
+  if (src.kind === "image") {
+    const mime = (src.type || "").toLowerCase();
+    return { ok: true, kind: "image", mediaType: mime, reencode: !IMAGE_MIME_DIRECT.has(mime) };
+  }
+  if (src.kind === "pdf") return { ok: true, kind: "pdf", mediaType: "application/pdf", reencode: false };
+  if (src.kind === "text") return { ok: true, kind: "text", mediaType: "text/plain", reencode: false };
+  return classify(src.name, src.type);
 }
 
 // ------------------------------------------------------------------ outils
@@ -249,10 +269,16 @@ export interface DecodedImage {
  * ni `OffscreenCanvas`).
  */
 export interface ImageCodec {
-  decode(blob: Blob): Promise<DecodedImage>;
+  /**
+   * Décode (orientation EXIF appliquée). `size` : décodage directement à
+   * cette taille (`resizeWidth` / `resizeHeight`), pour ne jamais tenir en
+   * mémoire une image géante en pleine taille.
+   */
+  decode(blob: Blob, size?: { width: number; height: number }): Promise<DecodedImage>;
   /**
    * Dessine `img` à `width` × `height` puis encode. `type` absent : PNG si
-   * l'image dessinée a de la transparence, sinon JPEG. Rend les octets et le
+   * l'image dessinée a de la transparence, sinon JPEG. JPEG : fond blanc sous
+   * l'image (jamais de transparence rendue en noir). Rend les octets et le
    * type choisi.
    */
   encode(img: DecodedImage, width: number, height: number, type?: "image/png" | "image/jpeg"): Promise<{ bytes: Uint8Array; type: "image/png" | "image/jpeg" }>;
@@ -260,9 +286,11 @@ export interface ImageCodec {
 
 /** Codec du navigateur : `createImageBitmap` + `OffscreenCanvas`, jamais de DOM. */
 export const browserCodec: ImageCodec = {
-  async decode(blob) {
+  async decode(blob, size) {
     if (typeof createImageBitmap !== "function") throw new Error("createImageBitmap indisponible");
-    return createImageBitmap(blob);
+    const opts: ImageBitmapOptions = { imageOrientation: "from-image" };
+    if (size) Object.assign(opts, { resizeWidth: size.width, resizeHeight: size.height, resizeQuality: "high" });
+    return createImageBitmap(blob, opts);
   },
   async encode(img, width, height, type) {
     if (typeof OffscreenCanvas !== "function") throw new Error("OffscreenCanvas indisponible");
@@ -274,6 +302,13 @@ export const browserCodec: ImageCodec = {
     ctx.drawImage(img as unknown as CanvasImageSource, 0, 0, width, height);
     let out = type;
     if (!out) out = hasAlpha(ctx.getImageData(0, 0, width, height).data) ? "image/png" : "image/jpeg";
+    if (out === "image/jpeg") {
+      // Fond blanc SOUS l'image déjà dessinée (zones transparentes).
+      ctx.globalCompositeOperation = "destination-over";
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, width, height);
+      ctx.globalCompositeOperation = "source-over";
+    }
     const blob = await canvas.convertToBlob(out === "image/jpeg" ? { type: out, quality: JPEG_QUALITY } : { type: out });
     return { bytes: new Uint8Array(await blob.arrayBuffer()), type: out };
   },
@@ -301,6 +336,75 @@ export function sniffImage(b: Uint8Array): string | null {
   return null;
 }
 
+const be16 = (b: Uint8Array, i: number) => (i + 1 < b.length ? (b[i] << 8) | b[i + 1] : -1);
+const le16 = (b: Uint8Array, i: number) => (i + 1 < b.length ? b[i] | (b[i + 1] << 8) : -1);
+const be32 = (b: Uint8Array, i: number) => (i + 3 < b.length ? ((b[i] << 24) >>> 0) + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3] : -1);
+const le24 = (b: Uint8Array, i: number) => (i + 2 < b.length ? b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) : -1);
+const le32 = (b: Uint8Array, i: number) => (i + 3 < b.length ? (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) : NaN);
+
+/** Segments JPEG avant les données (`SOS`) : marqueur et début du segment. */
+function* jpegSegments(b: Uint8Array): Generator<{ marker: number; at: number }> {
+  let i = 2;
+  for (let guard = 0; guard < 4096 && i + 3 < b.length; guard++) {
+    if (b[i] !== 0xff) return;
+    while (i < b.length && b[i] === 0xff) i++;
+    const m = b[i];
+    if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) {
+      i++;
+      continue;
+    }
+    if (m === 0xd9 || m === 0xda) return;
+    yield { marker: m, at: i + 1 };
+    const len = be16(b, i + 1);
+    if (len < 2) return;
+    i += 1 + len;
+  }
+}
+
+/**
+ * Dimensions lues dans l'en-tête (PNG, GIF, JPEG, WebP, BMP), sans décoder ;
+ * `null` : inconnues (AVIF, en-tête tronqué). Comme `image_dimensions` (attach.rs).
+ */
+export function imageHeaderSize(b: Uint8Array, mime: string | null = sniffImage(b)): { width: number; height: number } | null {
+  const ok = (w: number, h: number) => (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 ? { width: w, height: h } : null);
+  const ascii = (i: number, t: string) => Array.from(t).every((c, k) => b[i + k] === c.charCodeAt(0));
+  switch (mime) {
+    case "image/png":
+      return ascii(12, "IHDR") ? ok(be32(b, 16), be32(b, 20)) : null;
+    case "image/gif":
+      return ok(le16(b, 6), le16(b, 8));
+    case "image/jpeg":
+      for (const { marker, at } of jpegSegments(b)) {
+        if ((marker >= 0xc0 && marker <= 0xcf) && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return ok(be16(b, at + 5), be16(b, at + 3));
+      }
+      return null;
+    case "image/webp":
+      if (ascii(12, "VP8 ")) return b[23] === 0x9d && b[24] === 0x01 && b[25] === 0x2a ? ok(le16(b, 26) & 0x3fff, le16(b, 28) & 0x3fff) : null;
+      if (ascii(12, "VP8L")) {
+        if (b[20] !== 0x2f) return null;
+        const bits = le32(b, 21) >>> 0;
+        return ok((bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1);
+      }
+      if (ascii(12, "VP8X")) return ok(le24(b, 24) + 1, le24(b, 27) + 1);
+      return null;
+    case "image/bmp": {
+      const dib = le32(b, 14);
+      if (dib === 12) return ok(le16(b, 18), le16(b, 20));
+      return ok(Math.abs(le32(b, 18)), Math.abs(le32(b, 22)));
+    }
+    default:
+      return null;
+  }
+}
+
+/** JPEG porteur d'EXIF (segment APP1 « Exif ») : position GPS, orientation… */
+export function jpegHasExif(b: Uint8Array): boolean {
+  for (const { marker, at } of jpegSegments(b)) {
+    if (marker === 0xe1 && b[at + 2] === 0x45 && b[at + 3] === 0x78 && b[at + 4] === 0x69 && b[at + 5] === 0x66) return true;
+  }
+  return false;
+}
+
 /** Image prête : octets envoyés, type, dimensions, miniature. */
 export interface PreparedImage {
   bytes: Uint8Array;
@@ -321,25 +425,38 @@ export async function prepareImage(name: string, bytes: Uint8Array, mediaType: s
   const sniffed = sniffImage(bytes);
   if (sniffed) mediaType = sniffed;
   if (!sniffed || !IMAGE_MIME_DIRECT.has(sniffed)) reencode = true;
+  // JPEG avec EXIF : toujours ré-encodé (position GPS retirée, orientation appliquée).
+  const exif = sniffed === "image/jpeg" && jpegHasExif(bytes);
+  if (exif) reencode = true;
+  // Dimensions lues dans l'en-tête : une image géante est refusée sans être décodée.
+  const head = sniffed ? imageHeaderSize(bytes, sniffed) : null;
+  if (head && head.width * head.height > IMAGE_MAX_PIXELS) throw new Error(MSG.imageTooBig(name));
+  const headFit = head ? fitWithin(head.width, head.height, IMAGE_MAX_SIDE) : null;
+  // Décodage directement réduit, sauf JPEG avec EXIF (une rotation inverserait largeur et hauteur).
+  const shrink = !exif && !!head && !!headFit && (headFit.width !== head.width || headFit.height !== head.height);
   let img: DecodedImage;
   try {
-    img = await codec.decode(new Blob([bytes as BlobPart], { type: mediaType }));
+    img = await codec.decode(new Blob([bytes as BlobPart], { type: mediaType }), shrink ? headFit! : undefined);
   } catch {
     throw new Error(MSG.badImage(name));
   }
   try {
     if (!(img.width > 0 && img.height > 0)) throw new Error(MSG.badImage(name));
-    const fit = fitWithin(img.width, img.height, IMAGE_MAX_SIDE);
-    const resize = fit.width !== img.width || fit.height !== img.height;
-    let out = { bytes, type: mediaType };
+    // Sans en-tête lisible (AVIF) : contrôle après décodage.
+    if (!head && img.width * img.height > IMAGE_MAX_PIXELS) throw new Error(MSG.imageTooBig(name));
+    // Taille décodée (orientation EXIF appliquée, déjà réduite si `shrink`).
+    const src = { width: img.width, height: img.height };
+    const fit = fitWithin(src.width, src.height, IMAGE_MAX_SIDE);
+    const resize = shrink || fit.width !== src.width || fit.height !== src.height;
+    let out: { bytes: Uint8Array; type: string } = { bytes, type: mediaType };
     if (reencode || resize || bytes.length > IMAGE_KEEP_BYTES) {
-      const enc = await codec.encode(img, fit.width, fit.height);
-      out = enc;
-      // Encore trop lourde en PNG (photo avec transparence) : JPEG.
-      if (enc.bytes.length > IMAGE_MAX_BYTES && enc.type === "image/png") out = await codec.encode(img, fit.width, fit.height, "image/jpeg");
+      // Source PNG : PNG d'abord (captures d'écran nettes), JPEG si trop lourd.
+      const first = await codec.encode(img, fit.width, fit.height, sniffed === "image/png" ? "image/png" : undefined);
+      out = first;
+      if (first.bytes.length > IMAGE_MAX_BYTES && first.type === "image/png") out = await codec.encode(img, fit.width, fit.height, "image/jpeg");
     }
     if (out.bytes.length > IMAGE_MAX_BYTES) throw new Error(MSG.imageTooLarge(name));
-    const t = fitWithin(img.width, img.height, THUMB_SIDE);
+    const t = fitWithin(src.width, src.height, THUMB_SIDE);
     const th = await codec.encode(img, t.width, t.height);
     return { bytes: out.bytes, mediaType: out.type, width: fit.width, height: fit.height, thumb: `data:${th.type};base64,${toBase64(th.bytes)}` };
   } catch (e) {
@@ -358,7 +475,7 @@ export async function prepareImage(name: string, bytes: Uint8Array, mediaType: s
 
 /** Carte d'une pièce en préparation (affichée aussitôt, remplie ensuite). */
 export function placeholder(name: string, kind: AiAttachmentKind, mediaType: string): AiPendingAttachment {
-  return { id: localId(), kind, name, mediaType, data: "", bytes: 0, meta: "préparation…", thumb: null, preview: null, ready: false };
+  return { id: localId(), kind, name, mediaType, data: "", bytes: 0, meta: "Préparation…", thumb: null, preview: null, ready: false };
 }
 
 /** Pièce « texte collé » (long collage dans le champ). */
@@ -393,6 +510,7 @@ export async function prepareFile(src: AttachSource, c: Extract<Classified, { ok
   } catch {
     throw new Error(MSG.unreadable(src.name));
   }
+  if (bytes.length === 0) throw new Error(MSG.empty(src.name));
   const base = { name: src.name, kind: c.kind, ready: true } as const;
   if (c.kind === "image") {
     const img = await prepareImage(src.name, bytes, c.mediaType, c.reencode, codec);
@@ -409,28 +527,47 @@ export async function prepareFile(src: AttachSource, c: Extract<Classified, { ok
     };
   }
   if (c.kind === "pdf") {
-    // Signature « %PDF- » au début (quelques octets parasites tolérés).
-    const head = new TextDecoder("latin1").decode(bytes.subarray(0, 1024));
-    if (!head.includes("%PDF-")) throw new Error(MSG.badPdf(src.name));
+    // Signature « %PDF- » au tout début, comme Rust (attach.rs).
+    if (!startsWith(bytes, "%PDF-")) throw new Error(MSG.badPdf(src.name));
     return { ...base, mediaType: "application/pdf", data: toBase64(bytes), bytes: bytes.length, meta: `PDF · ${formatBytes(bytes.length)}`, thumb: null, preview: null };
   }
-  let text: string;
-  try {
-    if (bytes.subarray(0, 8192).includes(0)) throw new Error("binaire");
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/^﻿/, "");
-  } catch {
-    throw new Error(MSG.badText(src.name));
-  }
+  const text = decodeText(bytes);
+  if (text === null) throw new Error(MSG.badText(src.name));
+  if (!text.trim()) throw new Error(MSG.empty(src.name));
   if (text.length > MAX_TEXT_CHARS) throw new Error(MSG.longText(src.name));
   return {
     ...base,
     mediaType: "text/plain",
     data: text,
-    bytes: bytes.length,
+    bytes: utf8Bytes(text),
     meta: `fichier · ${plural(lineCount(text), "ligne")}`,
     thumb: null,
     preview: previewOf(text),
   };
+}
+
+function startsWith(b: Uint8Array, t: string): boolean {
+  return b.length >= t.length && Array.from(t).every((c, i) => b[i] === c.charCodeAt(0));
+}
+
+/**
+ * Texte d'un fichier, comme Rust (`decode_text`) : UTF-8 (BOM retiré) ou
+ * UTF-16 avec BOM ; aucun NUL dans tout le texte. `null` : pas un texte.
+ */
+export function decodeText(bytes: Uint8Array): string | null {
+  let text: string;
+  try {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) text = new TextDecoder("utf-16le", { fatal: true }).decode(bytes.subarray(2));
+    else if (bytes[0] === 0xfe && bytes[1] === 0xff) text = new TextDecoder("utf-16be", { fatal: true }).decode(bytes.subarray(2));
+    else text = new TextDecoder("utf-8", { fatal: true }).decode(startsWithBom(bytes) ? bytes.subarray(3) : bytes);
+  } catch {
+    return null;
+  }
+  return text.includes("\u0000") ? null : text;
+}
+
+function startsWithBom(b: Uint8Array): boolean {
+  return b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf;
 }
 
 /** Source lue dans le navigateur (`File` collé, déposé ou choisi). */
@@ -463,8 +600,8 @@ export function payloadOf(list: readonly AiPendingAttachment[]): AiAttachmentPay
 }
 
 /** Pièce lue par Rust (dépôt, « Joindre ») : source à préparer comme un fichier de la page. */
-export function wireSource(a: Pick<AiAttachmentPayload, "name" | "mime" | "data">): AttachSource {
-  return { name: a.name, type: a.mime, size: base64Size(a.data), read: async () => fromBase64(a.data) };
+export function wireSource(a: Pick<AiAttachmentPayload, "name" | "mime" | "kind" | "data">): AttachSource {
+  return { name: a.name, type: a.mime, kind: a.kind, size: base64Size(a.data), read: async () => fromBase64(a.data) };
 }
 
 /** Mention gardée dans la conversation (jamais le contenu). */

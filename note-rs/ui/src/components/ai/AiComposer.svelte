@@ -7,7 +7,8 @@
   // texte collé qui devient une pièce. Le dépôt depuis l'Explorateur est reçu
   // par le panneau entier (AiPanel).
   import type { AiScope } from "$bindings";
-  import { snapshotClipboard } from "../../lib/editorPaste";
+  import { tick } from "svelte";
+  import { analyzePaste, snapshotClipboard } from "../../lib/editorPaste";
   import { cardLabel, fileSource, isLongPaste, pastedImageName, type AiPendingAttachment, type AttachSource } from "../../lib/ai/attachments";
 
   let {
@@ -20,9 +21,10 @@
     onScope,
     input = $bindable(null),
     attachments = [],
-    notice = null,
+    notices = [],
     dropping = false,
     onFiles = () => {},
+    onPasteFiles,
     onPasteText = () => false,
     onRemove = () => {},
     onDismissNotice = () => {},
@@ -40,12 +42,18 @@
     input?: HTMLTextAreaElement | null;
     /** Pièces jointes en attente. */
     attachments?: AiPendingAttachment[];
-    /** Refus de la dernière pièce (6e pièce, trop lourd, type refusé…). */
-    notice?: string | null;
+    /** Refus de pièces (6e pièce, trop lourd, type refusé…), cumulés. */
+    notices?: string[];
     /** Un fichier est glissé au-dessus du panneau. */
     dropping?: boolean;
-    /** Fichiers collés ou choisis dans la page. */
+    /** Fichiers choisis dans la page (sélecteur de repli). */
     onFiles?: (files: AttachSource[]) => void;
+    /**
+     * Fichiers collés, appelé PENDANT l'événement : `files` à transmettre à
+     * Rust par chemin si possible (Explorateur), `fallback` lus dans la page
+     * sinon (capture d'écran : nom « Image collée n »). Absent : `onFiles(fallback)`.
+     */
+    onPasteFiles?: (files: File[], fallback: AttachSource[]) => void;
     /** Long texte collé : `true` s'il devient une pièce (sinon collé dans le champ). */
     onPasteText?: (text: string) => boolean;
     onRemove?: (id: string) => void;
@@ -60,6 +68,21 @@
   let picker = $state<HTMLInputElement | null>(null);
 
   const preparing = $derived(attachments.some((a) => !a.ready));
+  /** Annonce polie (lecteurs d'écran) : préparation en cours, puis pièces prêtes. */
+  const announce = $derived(
+    preparing ? "Préparation des pièces jointes…" : attachments.length ? `${attachments.length} pièce${attachments.length > 1 ? "s" : ""} jointe${attachments.length > 1 ? "s" : ""} prête${attachments.length > 1 ? "s" : ""}` : "",
+  );
+  let list = $state<HTMLElement | null>(null);
+
+  /** « Retirer » : le focus passe au « Retirer » suivant (ou précédent), sinon au champ. */
+  async function remove(id: string) {
+    const i = attachments.findIndex((a) => a.id === id);
+    onRemove(id);
+    await tick();
+    const buttons = list ? [...list.querySelectorAll<HTMLButtonElement>("button.rm")] : [];
+    const next = buttons[Math.min(Math.max(0, i), buttons.length - 1)];
+    (next ?? input)?.focus();
+  }
   const ready = $derived(!disabled && !preparing && (value.trim().length > 0 || attachments.length > 0));
 
   function pick() {
@@ -78,14 +101,18 @@
 
   // Collage : fichiers et images ⇒ pièces jointes ; long texte ⇒ « Texte collé n ».
   // Instantané pris PENDANT l'événement (le presse-papiers n'est plus lisible après).
+  // Word / Excel / Outlook ajoutent une capture de la sélection à côté du texte :
+  // même règle que l'éditeur (`analyzePaste`, `officeRender`) ⇒ on colle le texte.
   function paste(e: ClipboardEvent) {
     if (disabled) return;
     const snap = snapshotClipboard(e.clipboardData);
     if (!snap) return;
-    if (snap.files.length > 0) {
+    const office = snap.files.length > 0 && analyzePaste(snap).ignored.some((i) => i.reason === "officeRender");
+    const files = office ? [] : snap.files;
+    if (files.length > 0) {
       e.preventDefault();
       const taken: { name: string }[] = [...attachments];
-      const sources = snap.files.map((f) => {
+      const fallback = files.map((f) => {
         const src = fileSource(f.file);
         if (f.type.startsWith("image/")) {
           src.name = pastedImageName(f.name, f.type, taken);
@@ -93,10 +120,14 @@
         }
         return src;
       });
-      onFiles(sources);
+      if (onPasteFiles) onPasteFiles(files.map((f) => f.file), fallback);
+      else onFiles(fallback);
       return;
     }
-    if (snap.text && isLongPaste(snap.text) && onPasteText(snap.text)) e.preventDefault();
+    if (!snap.text || !isLongPaste(snap.text)) return;
+    // Long texte : une pièce, ou un refus affiché ; jamais collé quand même.
+    e.preventDefault();
+    onPasteText(snap.text);
   }
 
   function send() {
@@ -125,7 +156,7 @@
 
 <div class="foot">
   {#if attachments.length > 0}
-    <ul class="atts" aria-label="Pièces jointes" data-testid="ai-attachments">
+    <ul class="atts" aria-label="Pièces jointes" data-testid="ai-attachments" bind:this={list}>
       {#each attachments as a (a.id)}
         <li class="att" class:busy={!a.ready} aria-label={cardLabel(a)} aria-busy={!a.ready} data-testid="ai-attachment" data-kind={a.kind}>
           <span class="thumb" aria-hidden="true">
@@ -139,16 +170,19 @@
           </span>
           <span class="nm" title={a.name}>{a.name}</span>
           <span class="mt">{a.meta}</span>
-          <button type="button" class="u rm" aria-label="Retirer {a.name}" title="Retirer" onclick={() => onRemove(a.id)} data-testid="ai-attachment-remove">
+          <button type="button" class="u rm" aria-label="Retirer {a.name}" title="Retirer" onclick={() => void remove(a.id)} data-testid="ai-attachment-remove">
             <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
           </button>
         </li>
       {/each}
     </ul>
   {/if}
-  {#if notice}
+  <span class="sr" role="status" aria-live="polite" data-testid="ai-attach-status">{announce}</span>
+  {#if notices.length}
     <div class="notice" role="alert" data-testid="ai-attach-notice">
-      <span>{notice}</span>
+      <ul class="nl">
+        {#each notices as n, i (i)}<li>{n}</li>{/each}
+      </ul>
       <button type="button" class="u nx" aria-label="Masquer le message" onclick={onDismissNotice}>
         <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
       </button>
@@ -327,8 +361,22 @@
     font-size: 12.5px;
     line-height: 1.4;
   }
-  .notice span {
+  .nl {
     flex: 1;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .nx {
     flex: 0 0 auto;

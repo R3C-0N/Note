@@ -41,6 +41,7 @@ import {
   MAX_TOTAL_BYTES,
   MSG as ATTACH_MSG,
   classify,
+  classifySource,
   fileSource,
   MAX_TEXT_CHARS,
   mentionOf,
@@ -259,6 +260,8 @@ interface Inflight {
   message: AiChatMessage | null;
   /** Dernière phase signalée (rappel seulement à chaque changement). */
   phase: AiUiPhase | null;
+  /** Annulée (Stop, bascule d'espace…), à distinguer d'une fin normale. */
+  cancelled?: boolean;
 }
 
 // ----------------------------------------------------------------- service
@@ -310,8 +313,8 @@ export class AiService {
   panelRequestId = $state<string | null>(null);
   /** Pièces jointes en attente de la prochaine question du panneau (mémoire seulement). */
   attachments = $state<AiPendingAttachment[]>([]);
-  /** Dernier refus de pièce jointe (6e pièce, trop lourd, type refusé…), effaçable. */
-  attachNotice = $state<string | null>(null);
+  /** Refus de pièces jointes (6e pièce, trop lourd, type refusé…), cumulés, effaçables. */
+  attachNotices = $state<string[]>([]);
 
   #W: string | null = null;
   #inflight = new Map<string, Inflight>();
@@ -594,17 +597,16 @@ export class AiService {
   /** Efface la conversation de l'espace courant (la demande en cours et les pièces en attente sont abandonnées). */
   newConversation(): void {
     this.stop();
+    this.clearAttachments();
     if (this.#W) this.conversations[this.#W] = [];
     this.phase = "idle";
   }
 
-  /** Stop / Échap : annule la demande du panneau et vide les pièces jointes en attente. */
+  /**
+   * Stop / Échap : annule la demande du panneau. Les pièces jointes en
+   * attente sont gardées (elles servent à la question suivante).
+   */
   stop(): void {
-    this.clearAttachments();
-    this.stopPanelRequest();
-  }
-
-  private stopPanelRequest(): void {
     if (this.panelRequestId) this.cancel(this.panelRequestId);
   }
 
@@ -615,62 +617,81 @@ export class AiService {
     return this.attachments.every((a) => a.ready);
   }
 
-  /** Vide les pièces en attente ; les préparations en cours sont abandonnées. */
+  /** Vide les pièces en attente et les refus ; les préparations en cours sont abandonnées. */
   clearAttachments(): void {
     this.#attachGen++;
     if (this.attachments.length) this.attachments = [];
-    this.attachNotice = null;
+    if (this.attachNotices.length) this.attachNotices = [];
   }
 
   removeAttachment(id: string): void {
     this.attachments = this.attachments.filter((a) => a.id !== id);
   }
 
-  dismissAttachNotice(): void {
-    this.attachNotice = null;
+  dismissAttachNotices(): void {
+    this.attachNotices = [];
   }
 
-  /** Long texte collé dans le champ : devient une pièce « Texte collé n ». `false` si refusé. */
+  /** Ajoute des refus à la liste affichée (sans doublon consécutif, MAX_NOTICES derniers). */
+  private notify(...messages: string[]): void {
+    if (!messages.length) return;
+    const next = [...this.attachNotices];
+    for (const m of messages) if (next[next.length - 1] !== m) next.push(m);
+    this.attachNotices = next.slice(-MAX_NOTICES);
+  }
+
+  /** Long texte collé dans le champ : devient une pièce « Texte collé n ». `false` si refusé (refus affiché). */
   addPastedText(text: string): boolean {
     if (this.attachments.length >= MAX_ATTACHMENTS) {
-      this.attachNotice = ATTACH_MSG.tooMany;
+      this.notify(ATTACH_MSG.tooMany);
       return false;
     }
     const a = pastedText(text, this.attachments);
     if (text.length > MAX_TEXT_CHARS) {
-      this.attachNotice = ATTACH_MSG.longText(a.name);
+      this.notify(ATTACH_MSG.longText(a.name));
       return false;
     }
     if (totalBytes(this.attachments) + a.bytes > MAX_TOTAL_BYTES) {
-      this.attachNotice = ATTACH_MSG.tooHeavy;
+      this.notify(ATTACH_MSG.tooHeavy);
       return false;
     }
-    this.attachNotice = null;
     this.attachments = [...this.attachments, a];
     return true;
   }
 
   /**
-   * Fichiers déposés sur le panneau (Explorateur). Avec un chemin : envoyés à
-   * Rust sous un `dropId` (`note-drop:<id>`), qui les lit et les vérifie
-   * (jamais de chemin fourni par la page) ; sans chemin (hors WebView2,
-   * glisser d'une autre app) : lus dans la page.
+   * Fichiers déposés sur le panneau ou collés depuis l'Explorateur. Avec un
+   * chemin : envoyés à Rust sous un `dropId` (`note-drop:<id>`), qui les lit
+   * et les vérifie (jamais de chemin fourni par la page) ; une carte
+   * « Préparation… » par fichier pendant la lecture. Sans chemin (capture
+   * collée, hors WebView2) : `fallback` (par défaut les `File`), lus dans la
+   * page. À appeler PENDANT l'événement (l'envoi à WebView2 est synchrone).
    */
-  async attachDropped(files: readonly File[]): Promise<void> {
-    if (!files.length) return;
+  attachDropped(files: readonly File[], fallback: readonly AttachSource[] = files.map(fileSource)): Promise<void> {
+    if (!files.length) return Promise.resolve();
     const dropId = newDropId();
-    if (postDroppedFiles(dropId, files)) {
-      const gen = this.#attachGen;
-      try {
-        const pick = await call(commands.aiReadDroppedAttachments(dropId));
+    if (!postDroppedFiles(dropId, files)) return this.addAttachments(fallback);
+    const gen = this.#attachGen;
+    const room = Math.max(0, MAX_ATTACHMENTS - this.attachments.length);
+    const holders = files.slice(0, room).map((f) => {
+      const c = classify(f.name, f.type);
+      return placeholder(f.name, c.ok ? c.kind : "text", c.ok ? c.mediaType : "");
+    });
+    this.attachments = [...this.attachments, ...holders];
+    const ids = new Set(holders.map((h) => h.id));
+    const unhold = () => (this.attachments = this.attachments.filter((a) => !ids.has(a.id)));
+    return call(commands.aiReadDroppedAttachments(dropId)).then(
+      (pick) => {
         if (gen !== this.#attachGen) return;
+        unhold();
         return this.addAttachments(pick.attachments.map(wireSource), pick.refused.map((r) => r.message));
-      } catch (e) {
-        if (gen === this.#attachGen) this.attachNotice = errorText(e);
-        return;
-      }
-    }
-    return this.addAttachments(files.map(fileSource));
+      },
+      (e: unknown) => {
+        if (gen !== this.#attachGen) return;
+        unhold();
+        this.notify(errorText(e));
+      },
+    );
   }
 
   /** « Joindre » : sélecteur natif, fichiers lus et vérifiés par Rust. */
@@ -682,24 +703,23 @@ export class AiService {
       if (!pick.attachments.length && !pick.refused.length) return; // sélection annulée
       return this.addAttachments(pick.attachments.map(wireSource), pick.refused.map((r) => r.message));
     } catch (e) {
-      if (gen === this.#attachGen) this.attachNotice = errorText(e);
+      if (gen === this.#attachGen) this.notify(errorText(e));
     }
   }
 
   /**
    * Joint des fichiers (collés, déposés, choisis par « Joindre »). Refus
-   * signalés dans `attachNotice` (une phrase par refus) ; les autres pièces
-   * sont gardées. Chaque carte apparaît aussitôt (« préparation… ») puis se
-   * remplit ; l'image est réduite avant d'être comptée dans les 20 Mo.
-   * Renvoie la fin de toutes les préparations (tests).
+   * ajoutés à `attachNotices` ; les autres pièces sont gardées. Chaque carte
+   * apparaît aussitôt (« Préparation… ») puis se remplit ; l'image est réduite
+   * avant d'être comptée dans les 20 Mo. Pièce venue de Rust : sa nature et
+   * son type font foi (pas l'extension). Renvoie la fin des préparations.
    */
   addAttachments(sources: readonly AttachSource[], refused: readonly string[] = []): Promise<void> {
     const gen = this.#attachGen;
     const notices: string[] = [...refused];
     const jobs: Promise<void>[] = [];
-    let added = 0;
     for (const src of sources) {
-      const c = classify(src.name, src.type);
+      const c = classifySource(src);
       if (!c.ok) {
         notices.push(c.message);
         continue;
@@ -715,7 +735,6 @@ export class AiService {
       }
       const ph = placeholder(src.name, c.kind, c.mediaType);
       this.attachments = [...this.attachments, ph];
-      added++;
       jobs.push(
         prepareFile(src, c, this.#codec).then(
           (ready) => {
@@ -724,7 +743,7 @@ export class AiService {
             if (others.length === this.attachments.length) return; // retirée pendant la préparation
             if (totalBytes(others) + ready.bytes > MAX_TOTAL_BYTES) {
               this.attachments = others;
-              this.attachNotice = ATTACH_MSG.tooHeavy;
+              this.notify(ATTACH_MSG.tooHeavy);
               return;
             }
             this.attachments = this.attachments.map((a) => (a.id === ph.id ? { ...ready, id: ph.id } : a));
@@ -732,29 +751,32 @@ export class AiService {
           (e: unknown) => {
             if (gen !== this.#attachGen) return;
             this.attachments = this.attachments.filter((a) => a.id !== ph.id);
-            this.attachNotice = e instanceof Error && e.message ? e.message : ATTACH_MSG.unreadable(src.name);
+            this.notify(e instanceof Error && e.message ? e.message : ATTACH_MSG.unreadable(src.name));
           },
         ),
       );
     }
-    this.attachNotice = notices.length ? notices.join(" ") : added ? null : this.attachNotice;
+    this.notify(...notices);
     return Promise.all(jobs).then(() => {});
   }
 
   /**
    * Question du panneau, sur la note de l'éditeur actif (et l'espace si
    * `scope === "workspace"`). Renvoie l'erreur locale éventuelle (rien n'est parti).
+   * Les pièces jointes en attente partent avec la question ; elles ne sont
+   * retirées qu'une fois la demande acceptée par Rust (`started`) : refusée
+   * (`attachmentRefused`…), elles restent pour corriger et renvoyer.
    */
   ask(question: string, opts: { scope?: AiScope } = {}): AiFrontError | null {
     const q = question.trim();
-    // Pièces jointes en attente : envoyées avec cette question, une seule fois.
     const pending = this.attachments;
     if (!q && pending.length === 0) return null;
     if (!this.attachmentsReady) return { code: "failed", message: "Pièces jointes en préparation : patientez un instant." };
     const ed = this.activeEditor();
     const scope = opts.scope ?? this.scope;
     const history = this.history();
-    const err = this.panelRequest(
+    const sent = new Set(pending.map((a) => a.id));
+    return this.panelRequest(
       { role: "user", text: q, action: "chat", scope, attachments: pending.map(mentionOf) },
       ed && {
         action: "chat",
@@ -767,14 +789,14 @@ export class AiService {
         history,
         ...(pending.length ? { attachments: payloadOf(pending) } : {}),
       },
+      sent.size
+        ? () => {
+            // Acceptée : les octets ne restent pas en mémoire (la bulle garde la mention).
+            this.attachments = this.attachments.filter((a) => !sent.has(a.id));
+            this.attachNotices = [];
+          }
+        : undefined,
     );
-    if (!err) {
-      // Parties : les octets ne restent pas en mémoire (la bulle garde la mention).
-      this.#attachGen++;
-      this.attachments = [];
-      this.attachNotice = null;
-    }
-    return err;
   }
 
   /** Pilule « Expliquer » : la réponse arrive dans le panneau (ouvert au besoin). */
@@ -797,7 +819,7 @@ export class AiService {
     );
   }
 
-  private panelRequest(user: Pick<AiChatMessage, "role" | "text" | "action" | "scope" | "attachments">, req: AiRunRequest | null): AiFrontError | null {
+  private panelRequest(user: Pick<AiChatMessage, "role" | "text" | "action" | "scope" | "attachments">, req: AiRunRequest | null, onStarted?: () => void): AiFrontError | null {
     if (!this.enabled) return { ...DISABLED };
     const W = this.#W;
     if (!W) return this.localError("noWorkspace");
@@ -806,7 +828,7 @@ export class AiService {
       this.requestConsent();
       return this.localError("consentRequired");
     }
-    this.stopPanelRequest();
+    this.stop();
     // Relire depuis l'état : `??=` rendrait le tableau brut, pas le proxy réactif.
     if (!this.conversations[W]) this.conversations[W] = [];
     const list = this.conversations[W];
@@ -815,7 +837,7 @@ export class AiService {
     list.push(this.newMessage({ role: "assistant", text: "", action: user.action, scope: user.scope, pageId: req.pageId, state: "streaming" }));
     // Lire l'élément depuis le tableau : c'est le proxy réactif.
     const message = list[list.length - 1];
-    const run = this.launch(W, req, {}, message);
+    const run = this.launch(W, req, {}, message, onStarted);
     message.requestId = run.requestId;
     this.panelRequestId = run.requestId;
     return null;
@@ -887,7 +909,7 @@ export class AiService {
     return this.launch(W, req, handlers, null);
   }
 
-  private launch(W: string, req: AiRunRequest, handlers: AiRunHandlers, message: AiChatMessage | null): AiRun {
+  private launch(W: string, req: AiRunRequest, handlers: AiRunHandlers, message: AiChatMessage | null, onStarted?: () => void): AiRun {
     const id = uuid();
     const { attachments, ...rest } = req;
     const request: AiRequest = {
@@ -908,20 +930,25 @@ export class AiService {
     const f: Inflight = { id, W, action: request.action, text: "", pending: "", handlers, message, phase: null };
     this.#inflight.set(id, f);
     this.setPhase(f, "listen");
-    void this.start(f, W, request);
+    void this.start(f, W, request, onStarted);
     return { requestId: id, cancel: () => this.cancel(id) };
   }
 
-  private async start(f: Inflight, W: string, request: AiRequest): Promise<void> {
+  private async start(f: Inflight, W: string, request: AiRequest, onStarted?: () => void): Promise<void> {
     try {
       await this.init();
       // Annulée pendant `init` : rien n'est lancé.
       if (!this.#inflight.has(f.id)) return;
       const r = await call(commands.aiStart(W, request));
-      if (r.status === "refused") this.finish(f, r.error);
+      if (r.status === "refused") {
+        this.finish(f, r.error);
+        return;
+      }
+      // Acceptée (et pas annulée entre-temps ; une réponse déjà finie compte).
+      if (onStarted && !f.cancelled) safe(onStarted);
       // Annulée pendant l'appel : le premier `ai_cancel` a pu passer avant que
       // Rust n'enregistre la demande ; on le renvoie maintenant qu'elle existe.
-      else if (!this.#inflight.has(f.id)) void commands.aiCancel(f.id).catch(() => {});
+      if (!this.#inflight.has(f.id) && f.cancelled) void commands.aiCancel(f.id).catch(() => {});
     } catch (e) {
       this.finish(f, startError(e));
     }
@@ -931,6 +958,7 @@ export class AiService {
   cancel(requestId: string): void {
     const f = this.#inflight.get(requestId);
     if (!f) return;
+    f.cancelled = true;
     this.finish(f, CANCELLED);
     void commands.aiCancel(requestId).catch(() => {});
   }
@@ -1146,6 +1174,9 @@ export class AiService {
 }
 
 // -------------------------------------------------------------- utilitaires
+
+/** Refus de pièces jointes gardés à l'écran, au plus. */
+const MAX_NOTICES = 6;
 
 /** Consigne envoyée quand la question est vide mais que des pièces sont jointes. */
 export const DEFAULT_ATTACH_QUESTION = "Que contiennent les pièces jointes ?";

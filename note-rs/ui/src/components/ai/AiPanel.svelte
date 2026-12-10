@@ -126,6 +126,7 @@
 
   // Dépôt de fichiers de l'Explorateur sur tout le panneau (`data-file-drop="ai"` :
   // la garde globale, dropGuard.ts, autorise la copie ici et empêche la navigation).
+  // Assistant indisponible : pas de zone de dépôt (curseur « interdit »).
   function dragEnter(e: DragEvent) {
     if (!hasFiles(e.dataTransfer) || blocked) return;
     dragDepth++;
@@ -259,7 +260,7 @@
   style:width="{width}px"
   bind:this={section}
   data-testid="ai-panel"
-  data-file-drop="ai"
+  data-file-drop={blocked ? undefined : "ai"}
   ondragenter={dragEnter}
   ondragleave={dragLeave}
   ondrop={drop}
@@ -337,12 +338,13 @@
     onStop={() => ai.stop()}
     onScope={(s) => (ai.scope = s)}
     attachments={ai.attachments}
-    notice={ai.attachNotice}
+    notices={ai.attachNotices}
     {dropping}
     onFiles={(files) => void ai.addAttachments(files)}
+    onPasteFiles={(files, fallback) => void ai.attachDropped(files, fallback)}
     onPasteText={(text) => ai.addPastedText(text)}
     onRemove={(id) => ai.removeAttachment(id)}
-    onDismissNotice={() => ai.dismissAttachNotice()}
+    onDismissNotice={() => ai.dismissAttachNotices()}
     onPick={() => void ai.pickAttachments()}
   />
 </section>
