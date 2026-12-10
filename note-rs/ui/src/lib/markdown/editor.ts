@@ -33,7 +33,8 @@ import { tableRich } from "./table/extension";
 import { tableSpans } from "./table/blocks";
 import { insertTableSpec } from "./table/insert";
 import { inTable } from "./table/selection";
-import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
+import { type PasteRec, dropPasteLinks, pasteCreated, pasteLinksRange, pasteTokens, pasteUndo } from "./pasteUndo";
+import { htmlToMarkdown } from "./htmlPaste";
 import { type ClipboardSnapshot, type PastePlan, analyzePaste, hasPasteWork, snapshotClipboard } from "../editorPaste";
 import { OVER_CAPS_NOTICE, type PasteTarget, clipboardGrid, pasteTarget, tablePasteSpec } from "./table/pasteGrid";
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
@@ -430,6 +431,7 @@ export class MarkdownEditor {
       EditorView.domEventHandlers({
         mousedown: (e, view) => this.onMouseDown(e, view),
         paste: (e, view) => this.onPaste(e, view),
+        keydown: (e) => this.onKeyDown(e),
         click: (e) => {
           if (taskBoxOf(e.target)) e.preventDefault();
         },
@@ -554,9 +556,10 @@ export class MarkdownEditor {
    * presse-papiers n'est lisible que pendant l'événement). Rien à importer,
    * pas de rappel, ou lecture seule : `false`, CodeMirror colle normalement.
    * Ordre : lecture seule (inchangé) ; puis, curseur dans une cellule d'un
-   * tableau modifiable (mode riche), tableau collé (`pasteGrid`) ; puis
-   * fichiers et images (`onPasteFiles`) ; puis collage de CodeMirror, que la
-   * garde des cellules corrige (`table/guard.ts`).
+   * tableau modifiable (mode riche), tableau collé (`pasteGrid`) ; puis HTML
+   * collé formaté (`pasteFormatted`, sauf juste après Ctrl+Maj+V : brut) ;
+   * puis fichiers et images (`onPasteFiles`) ; puis collage de CodeMirror,
+   * que la garde des cellules corrige (`table/guard.ts`).
    */
   private onPaste(e: ClipboardEvent, view: EditorView): boolean {
     const cb = this.opts.onPasteFiles;
@@ -569,16 +572,20 @@ export class MarkdownEditor {
       if (plan && (plan.files.length || plan.dataImages.length || plan.remoteImages.length)) refused(plan);
       return false;
     }
+    // Ctrl+Maj+V juste avant : collage en texte brut (chemin d'avant le collage formaté).
+    const plain = Date.now() - this.plainPasteAt < PLAIN_PASTE_MS;
+    this.plainPasteAt = 0;
     // Curseur dans une cellule d'un tableau modifiable (mode riche) : un tableau
     // collé remplit les cellules (`table/pasteGrid.ts`).
     const target = pasteTarget(view.state);
-    if (!cb && !target) return false;
     const snap = snapshotClipboard(e.clipboardData);
     if (!snap) return false;
     if (target) {
       const done = this.pasteGrid(e, view, snap, target);
       if (done) return true;
     }
+    // HTML collé (Word, page web…) : converti en Markdown (`htmlPaste.ts`).
+    if (!plain && this.pasteFormatted(e, view, snap, !!target)) return true;
     if (!cb) return false;
     const plan = analyzePaste(snap);
     if (!hasPasteWork(plan)) return false;
@@ -622,6 +629,81 @@ export class MarkdownEditor {
     const plan = analyzePaste(snap);
     if (!hasPasteWork(plan)) return true;
     const at = trackPos(view, view.state.selection.main.head);
+    try {
+      cb({ ...plan, letTextThrough: false }, at);
+    } catch (err) {
+      at.release();
+      throw err;
+    }
+    return true;
+  }
+
+  /** Heure du dernier Ctrl+Maj+V (le `paste` qui suit est collé en texte brut). */
+  private plainPasteAt = 0;
+
+  /** Ctrl+Maj+V : le collage qui suit est en texte brut ; la touche continue vers le navigateur. */
+  private onKeyDown(e: KeyboardEvent): boolean {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.code === "KeyV" || e.key.toLowerCase() === "v")) this.plainPasteAt = Date.now();
+    return false;
+  }
+
+  /**
+   * Collage formaté (décisions 1.5.0) : le `text/html` du presse-papiers est
+   * converti en Markdown (`htmlToMarkdown`) et collé en UNE transaction
+   * `input.paste` (les gardes de blocs la corrigent comme un collage
+   * ordinaire). `false` : collage ordinaire (`text/plain`), quand :
+   * - pas de HTML, HTML brut (VS Code, plus de 2 Mo), rien de converti ;
+   * - sélection dans un bloc de code (Mermaid compris) ou un code en ligne ;
+   * - dans un tableau (`cell`) : conversion en ligne seulement, une seule
+   *   ligne, sinon brut (la grille, `pasteGrid`, a déjà été essayée) ;
+   * - « Copier l'image » (le plan ne laisse pas passer de texte) ;
+   * - aucune mise en forme réelle et images (s'il y en a) toutes après le
+   *   texte : le collage d'avant donne le même résultat.
+   * Images du HTML : importées par `onPasteFiles` comme avant ; chaque lien
+   * est placé à l'endroit de son `<img>` (`placedPastes`, `insertLinks`).
+   */
+  private pasteFormatted(e: ClipboardEvent, view: EditorView, snap: ClipboardSnapshot, cell: boolean): boolean {
+    const state = view.state;
+    if (!snap.html || !snap.text.trim() || inCodeSelection(state)) return false;
+    const inCell = cell || inTable(state) || state.selection.ranges.some((r) => inTableNode(state, r.from));
+    const conv = htmlToMarkdown(snap.html, { inline: inCell });
+    if (!conv || !conv.markdown.trim()) return false;
+    const cb = this.opts.onPasteFiles;
+    const plan = cb ? analyzePaste(snap) : null;
+    if (plan && !plan.letTextThrough) return false;
+    // Rang k de l'image retenue (`htmlOrder[k]`) ⇒ position dans le Markdown.
+    const slotOf: (number | null)[] = [];
+    if (plan?.htmlIndex && plan.htmlImgCount === conv.imgCount && state.selection.ranges.length === 1 && !inCell) {
+      const byOrd = new Map(conv.images.map((i) => [i.ord, i.offset] as const));
+      for (const ord of plan.htmlIndex) slotOf.push(byOrd.get(ord) ?? null);
+    }
+    const md = conv.markdown;
+    const scattered = slotOf.some((o) => o !== null && o < md.length);
+    if (!conv.rich && !scattered) return false;
+    e.preventDefault();
+    const sel = state.selection.main;
+    const glue = blockGlue(state, sel.from, sel.to, conv.startsBlock, conv.endsBlock);
+    const text = glue.before + md + glue.after;
+    view.dispatch(state.replaceSelection(text), { userEvent: "input.paste", scrollIntoView: true });
+    if (!plan || !cb || !hasPasteWork(plan)) return true;
+    // Texte tel quel (aucun filtre ne l'a retouché) : positions des images connues.
+    const exact = slotOf.length > 0 && view.state.doc.sliceString(sel.from, sel.from + text.length) === text;
+    const base = sel.from + glue.before.length;
+    const end = trackPos(view, exact ? base + md.length : view.state.selection.main.head);
+    const slots = exact ? slotOf.map((o) => (o === null ? null : trackPos(view, base + o))) : [];
+    const at: TrackedPos = {
+      get pos() {
+        return end.pos;
+      },
+      get stale() {
+        return end.stale;
+      },
+      release() {
+        end.release();
+        for (const s of slots) s?.release();
+      },
+    };
+    if (exact) placedPastes.set(at, { files: plan.files.length, slots });
     try {
       cb({ ...plan, letTextThrough: false }, at);
     } catch (err) {
@@ -872,7 +954,22 @@ export class MarkdownEditor {
    * déjà retirés depuis (avertir plutôt).
    */
   dropLinks(tokens: readonly string[]): boolean {
-    return dropPasteLinks(this.view, tokens);
+    const pieces = placedPieces.get(tokens.join("\n"));
+    if (!pieces) return dropPasteLinks(this.view, tokens);
+    // Collage formaté : la plage couvre le texte entre les images, seuls les liens partent.
+    const rec = pasteLinksRange(this.view.state, tokens);
+    if (!rec) return false;
+    const text = this.view.state.doc.sliceString(rec.from, rec.to);
+    const changes: { from: number; to: number }[] = [];
+    let i = 0;
+    for (const p of pieces) {
+      const j = text.indexOf(p, i);
+      if (j < 0) return false;
+      changes.push({ from: rec.from + j, to: rec.from + j + p.length });
+      i = j + p.length;
+    }
+    this.view.dispatch({ changes, annotations: Transaction.addToHistory.of(false) });
+    return true;
   }
 
   /** Jetons de collage connus de l'état courant (historique compris). */
@@ -1293,6 +1390,8 @@ export function trackPos(view: EditorView, pos: number, opts: { untilPaste?: boo
  */
 export function insertLinks(view: EditorView, at: number | TrackedPos, links: readonly string[], tokens?: readonly string[]): boolean {
   if (typeof at !== "number" && at.stale) return false;
+  const placed = typeof at !== "number" ? placedPastes.get(at) : undefined;
+  if (placed && placed.files + placed.slots.length === links.length && !view.state.readOnly) return insertPlaced(view, at as TrackedPos, placed, links, tokens);
   const pos = typeof at === "number" ? at : at.pos;
   const list = links.filter((l) => l.length > 0);
   if (!list.length || view.state.readOnly) return false;
@@ -1317,6 +1416,113 @@ export function insertLinks(view: EditorView, at: number | TrackedPos, links: re
     annotations: isolateHistory.of("full"),
   });
   return true;
+}
+
+// ------------------------------------------------------------ collage formaté
+
+/** Délai entre Ctrl+Maj+V et l'événement `paste` qu'il déclenche. */
+const PLAIN_PASTE_MS = 1000;
+
+/**
+ * Collage formaté avec images (`pasteFormatted`) : position suivie de chaque
+ * image retenue du HTML (`htmlOrder[k]` ⇒ `slots[k]`, `null` : pas de repère,
+ * lien en fin de texte), après les `files` liens des fichiers. Clé : la
+ * position passée à `onPasteFiles`, rendue telle quelle à `insertLinks`.
+ */
+const placedPastes = new WeakMap<TrackedPos, { files: number; slots: (TrackedPos | null)[] }>();
+
+/**
+ * Textes insérés par `insertPlaced` (clé : jetons joints) : leur plage
+ * d'annulation couvre aussi le texte collé entre deux images, `dropLinks`
+ * ne retire donc que ces textes-là.
+ */
+const placedPieces = new Map<string, string[]>();
+
+/**
+ * Liens d'un collage formaté placés chacun à l'endroit de son image (liens
+ * des fichiers, puis repère manquant : en fin de texte), en UNE transaction
+ * (un Ctrl+Z les retire tous ; `pasteCreated` avec tous les jetons). Chaque
+ * lien forme son propre paragraphe (ligne vide avant et après s'il y a du
+ * texte sur la ligne). La sélection de l'utilisateur n'est pas déplacée.
+ */
+function insertPlaced(view: EditorView, end: TrackedPos, placed: { files: number; slots: (TrackedPos | null)[] }, links: readonly string[], tokens?: readonly string[]): boolean {
+  const state = view.state;
+  const doc = state.doc;
+  const blocks = state.facet(renderedBlocks);
+  const at = new Map<number, string[]>();
+  links.forEach((link, i) => {
+    if (!link) return;
+    const slot = i >= placed.files ? placed.slots[i - placed.files] : null;
+    let pos = Math.max(0, Math.min(slot && !slot.stale ? slot.pos : end.pos, doc.length));
+    const inside = blocks.find((b) => pos > b.from && pos < b.to);
+    if (inside) pos = inside.to;
+    const list = at.get(pos) ?? [];
+    list.push(link);
+    at.set(pos, list);
+  });
+  if (!at.size) return false;
+  const changes: { from: number; insert: string }[] = [];
+  const pieces: string[] = [];
+  for (const [pos, list] of [...at].sort((a, b) => a[0] - b[0])) {
+    const line = doc.lineAt(pos);
+    const before = pos > line.from ? "\n\n" : line.number > 1 && doc.line(line.number - 1).text.trim() !== "" ? "\n" : "";
+    const after = pos < line.to ? "\n\n" : line.number < doc.lines && doc.line(line.number + 1).text.trim() !== "" ? "\n" : "";
+    const insert = before + list.join("\n\n") + after;
+    changes.push({ from: pos, insert });
+    pieces.push(insert);
+  }
+  const first = changes[0].from;
+  const last = changes[changes.length - 1];
+  if (tokens?.length) placedPieces.set(tokens.join("\n"), pieces);
+  view.dispatch({
+    changes,
+    effects: tokens?.length ? pasteCreated.of({ tokens: [...tokens], from: first, to: last.from + last.insert.length }) : [],
+    scrollIntoView: true,
+    userEvent: "input.drop",
+    annotations: isolateHistory.of("full"),
+  });
+  return true;
+}
+
+/** Une sélection touche un bloc de code (délimité, indenté, Mermaid) ou un code en ligne : collage brut. */
+function inCodeSelection(state: EditorState): boolean {
+  const tree = syntaxTree(state);
+  const code = (pos: number, side: -1 | 1) => {
+    for (let n: SyntaxNode | null = tree.resolve(pos, side); n; n = n.parent) {
+      if (n.name === "FencedCode" || n.name === "CodeBlock" || n.name === "InlineCode") return true;
+    }
+    return false;
+  };
+  return state.selection.ranges.some((r) => code(r.from, 1) || code(r.from, -1) || code(r.to, -1));
+}
+
+/** `pos` est dans un tableau GFM (mode Markdown compris). */
+function inTableNode(state: EditorState, pos: number): boolean {
+  for (let n: SyntaxNode | null = syntaxTree(state).resolve(pos, 1); n; n = n.parent) if (n.name === "Table") return true;
+  return false;
+}
+
+/**
+ * Sauts de ligne autour d'un Markdown collé en `[from, to]` : un bloc (titre,
+ * liste, tableau…) en tête commence sa ligne (ligne vide après du texte),
+ * et rien ne suit un bloc final sur sa ligne ; un paragraphe se colle au
+ * texte autour, comme du texte.
+ */
+function blockGlue(state: EditorState, from: number, to: number, startsBlock: boolean, endsBlock: boolean): { before: string; after: string } {
+  const doc = state.doc;
+  const a = doc.lineAt(from);
+  const b = doc.lineAt(to);
+  let before = "";
+  let after = "";
+  if (startsBlock) {
+    if (doc.sliceString(a.from, from).trim() !== "") before = "\n\n";
+    else if (from === a.from && a.number > 1 && doc.line(a.number - 1).text.trim() !== "") before = "\n";
+  }
+  if (endsBlock) {
+    if (doc.sliceString(to, b.to).trim() !== "") after = "\n\n";
+    else if (b.number < doc.lines && doc.line(b.number + 1).text.trim() !== "") after = "\n";
+  }
+  return { before, after };
 }
 
 export type Eol = "\n" | "\r\n";

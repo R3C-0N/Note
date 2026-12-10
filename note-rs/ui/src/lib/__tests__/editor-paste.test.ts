@@ -545,12 +545,13 @@ describe.each<EditorMode>(["rich", "markdown"])("MarkdownEditor, collage (mode %
     expect(ed.lfText).toBe("abc");
   });
 
-  it("texte seul, ou rendu Office seul : collage ordinaire, rappel non appelé", () => {
+  it("texte seul, ou rendu Office seul : rappel non appelé (le tableau Excel est collé formaté)", () => {
     const { ed, calls } = make("", mode);
     paste(ed, clipboard({ text: "bonjour" }));
     paste(ed, clipboard({ text: " A1", html: EXCEL_HTML, files: [file("image.png", "image/png")] }));
     expect(calls).toEqual([]);
-    expect(ed.lfText).toBe("bonjour A1");
+    // Collage formaté (1.5.0) : le tableau HTML devient un tableau GFM, sur sa propre ligne.
+    expect(ed.lfText).toBe("bonjour\n\n| A1 | B1 |\n| --- | --- |");
   });
 
   it("sans rappel `onPasteFiles` : comportement inchangé (texte collé, fichiers ignorés)", () => {

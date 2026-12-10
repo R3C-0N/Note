@@ -63,6 +63,20 @@ import { EditorSelection, type EditorState, type TransactionSpec } from "@codemi
 import { MAX_TABLE_CELLS, MAX_TABLE_COLUMNS } from "./blocks";
 import { type ParsedTable, fillFromGrid, parseTable, rowCount, rowLine, splitLine } from "./edit";
 import { tableSelection } from "./selection";
+import {
+  MAX_PASTE_HTML,
+  SKIP,
+  elementsOf,
+  isBold,
+  isHidden,
+  isItalic,
+  nodesOf,
+  parseHtml,
+  spanOf,
+  visibleCells,
+  visibleRows,
+  wrap,
+} from "../htmlPaste";
 
 /**
  * Grille de valeurs (rangées de cellules), texte Markdown d'une cellule
@@ -81,7 +95,7 @@ export interface OverCaps {
 export type GridRead = Grid | OverCaps | null;
 
 /** Au-delà, le HTML n'est pas analysé (images `data:` de plusieurs Mo) : `text/plain` décide. */
-export const MAX_GRID_HTML = 2 * 1024 * 1024;
+export const MAX_GRID_HTML = MAX_PASTE_HTML;
 
 export const isOver = (g: GridRead): g is OverCaps => !!g && !Array.isArray(g);
 
@@ -226,8 +240,6 @@ export function gridFromText(text: string, htmlTable = false): GridRead {
 
 // -------------------------------------------------------------------- HTML
 
-/** Contenu non textuel : écarté. */
-const SKIP = new Set(["SCRIPT", "STYLE", "TEMPLATE", "HEAD", "TITLE", "META", "LINK", "IMG", "PICTURE", "SVG", "OBJECT", "IFRAME", "NOSCRIPT"]);
 /** Blocs : séparés par un saut de ligne dans la cellule (cellules d'un tableau imbriqué comprises). */
 const BLOCK = new Set(["P", "DIV", "LI", "UL", "OL", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "PRE", "TABLE", "TR", "TD", "TH", "SECTION", "ARTICLE"]);
 
@@ -236,62 +248,6 @@ interface Marks {
   italic: boolean;
   strike: boolean;
   link: boolean;
-}
-
-/** Valeur d'une propriété du style en ligne (`font-weight`…), en minuscules. */
-function styleValue(el: Element, prop: string): string | null {
-  const style = el.getAttribute("style");
-  if (!style) return null;
-  const m = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, "i").exec(style);
-  return m ? m[1].trim().toLowerCase() : null;
-}
-
-/** Élément masqué : `display:none` en ligne ou attribut `hidden`. */
-const isHidden = (el: Element) => el.hasAttribute("hidden") || styleValue(el, "display") === "none";
-
-/** Rangée masquée (dont la rangée cachée d'Excel : `height=0 style='display:none'`). */
-const hiddenRow = (tr: Element) => isHidden(tr) || /^0(px)?$/i.test((tr.getAttribute("height") ?? "").trim()) || /^0(px)?$/.test(styleValue(tr, "height") ?? "");
-
-function isBold(el: Element): boolean | null {
-  const w = styleValue(el, "font-weight");
-  if (w) {
-    if (w === "bold" || w === "bolder") return true;
-    const n = Number.parseInt(w, 10);
-    if (!Number.isNaN(n)) return n >= 600;
-    return false; // normal, lighter…
-  }
-  return el.tagName === "B" || el.tagName === "STRONG" ? true : null;
-}
-
-function isItalic(el: Element): boolean | null {
-  const s = styleValue(el, "font-style");
-  if (s) return s === "italic" || s === "oblique";
-  return el.tagName === "I" || el.tagName === "EM" ? true : null;
-}
-
-/** Entoure `inner` d'une marque, espaces de bord laissés dehors (`** a **` ne serait pas du gras). */
-function wrap(inner: string, open: string, close = open): string {
-  const core = inner.trim();
-  if (!core) return inner;
-  const lead = inner.slice(0, inner.length - inner.trimStart().length);
-  const trail = inner.slice(inner.trimEnd().length);
-  return `${lead}${open}${core}${close}${trail}`;
-}
-
-/**
- * Enfants d'un nœud, par les liens entre frères : `children`, `childNodes`,
- * `rows` et `cells` sont des collections vivantes, quadratiques dans jsdom
- * sur une grande rangée (14 s mesurées pour 10 000 cellules).
- */
-function nodesOf(el: Node): Node[] {
-  const out: Node[] = [];
-  for (let c = el.firstChild; c; c = c.nextSibling) out.push(c);
-  return out;
-}
-function elementsOf(el: Element): Element[] {
-  const out: Element[] = [];
-  for (let c = el.firstElementChild; c; c = c.nextElementSibling) out.push(c);
-  return out;
 }
 
 /** Texte Markdown en ligne d'un nœud (voir l'en-tête : mise en forme simple). */
@@ -344,22 +300,6 @@ function cellValue(td: Element): string {
     .join("\n");
 }
 
-/** Rangées visibles d'un tableau (sections comprises, tableaux imbriqués exclus ; voir `elementsOf`). */
-function visibleRows(t: Element): Element[] {
-  const out: Element[] = [];
-  for (const child of elementsOf(t)) {
-    const tag = child.tagName.toUpperCase();
-    if (tag === "TR") {
-      if (!hiddenRow(child)) out.push(child);
-    } else if ((tag === "THEAD" || tag === "TBODY" || tag === "TFOOT") && !isHidden(child)) {
-      for (const tr of elementsOf(child)) if (tr.tagName.toUpperCase() === "TR" && !hiddenRow(tr)) out.push(tr);
-    }
-  }
-  return out;
-}
-/** Cellules visibles d'une rangée. */
-const visibleCells = (tr: Element) => elementsOf(tr).filter((td) => /^T[DH]$/i.test(td.tagName) && !isHidden(td));
-
 /** Tableau de mise en page : une seule cellule visible, qui ne contient qu'un tableau : on y descend. */
 function dataTable(table: Element): Element {
   let t = table;
@@ -398,9 +338,6 @@ function plainRows(table: Element): string {
     .map((tr) => visibleCells(tr).map((td) => cellValue(td).replace(/\n/g, " ")).join("\t"))
     .join("\n");
 }
-
-/** Nombre entier d'un attribut (`colspan`, `rowspan`), au moins 1. */
-const spanOf = (td: Element, name: string) => Math.max(1, Number.parseInt(td.getAttribute(name) ?? "1", 10) || 1);
 
 /**
  * Grille d'un HTML dont le contenu visible est un seul tableau (règle 1 de

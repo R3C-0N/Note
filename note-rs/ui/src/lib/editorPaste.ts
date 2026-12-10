@@ -148,6 +148,15 @@ export interface PastePlan {
    * d'où vient la k-ième image retenue (liens insérés dans cet ordre).
    */
   htmlOrder: ("data" | "remote")[];
+  /**
+   * Rang, parmi les `<img src>` du HTML (dans l'ordre), de chaque image
+   * retenue (`htmlIndex[k]` pour `htmlOrder[k]`) : le collage formaté place
+   * son lien à l'endroit de cette `<img>` (`markdown/htmlPaste.ts`). Absent :
+   * plan construit à la main.
+   */
+  htmlIndex?: number[];
+  /** Nombre d'`<img src>` du HTML (accord avec le compte de `htmlToMarkdown`). */
+  htmlImgCount?: number;
   ignored: Ignored[];
   /** Contenu sans chemin au-delà de 50 Mo : confirmer, puis `pasteImage(…, true)`. */
   needsConfirmLarge: boolean;
@@ -442,7 +451,7 @@ function totals(images: readonly File[], data: readonly DataImage[]): Pick<Paste
 }
 
 /** Image du HTML retenue après le premier tri. */
-type Candidate = { src: string; data: DataParse | null };
+type Candidate = { src: string; data: DataParse | null; ord: number };
 
 const LAZY_ATTRS = ["data-src", "data-lazy-src", "data-original"];
 
@@ -488,9 +497,11 @@ export function analyzePaste(
   // 1. <img> retenues : décoratives, substitutions et doublons écartés.
   const cands: Candidate[] = [];
   const seen = new Set<string>();
+  let ordinal = 0;
   for (const attrs of html ? imageTags(stripNoise(html)) : []) {
     let src = (attrs.get("src") ?? "").trim();
     if (!src) continue; // srcset seul : choix v1.
+    const ord = ordinal++;
     if (isDecorative(attrs)) {
       ignored.push({ reason: "decorative", detail: short(src) });
       continue;
@@ -507,7 +518,7 @@ export function analyzePaste(
     }
     if (seen.has(src)) continue;
     seen.add(src);
-    cands.push({ src, data });
+    cands.push({ src, data, ord });
   }
 
   const office = !!snap.html && isOfficeHtml(snap.html);
@@ -530,8 +541,9 @@ export function analyzePaste(
   const remoteImages: RemoteImage[] = [];
   const dataImages: DataImage[] = [];
   const htmlOrder: ("data" | "remote")[] = [];
+  const htmlIndex: number[] = [];
   let dataTotal = 0;
-  for (const { src, data } of cands) {
+  for (const { src, data, ord } of cands) {
     if (dupes) {
       ignored.push({ reason: "duplicateOfFile", detail: short(src) });
       continue;
@@ -543,6 +555,7 @@ export function analyzePaste(
         dataTotal += data.ok.size;
         dataImages.push(data.ok);
         htmlOrder.push("data");
+        htmlIndex.push(ord);
       }
       continue;
     }
@@ -561,6 +574,7 @@ export function analyzePaste(
     }
     remoteImages.push({ url: src, host });
     htmlOrder.push("remote");
+    htmlIndex.push(ord);
   }
 
   return {
@@ -570,6 +584,8 @@ export function analyzePaste(
     remoteImages,
     dataImages,
     htmlOrder,
+    htmlIndex,
+    htmlImgCount: ordinal,
     ignored,
     ...totals(fileImages, dataImages),
   };
