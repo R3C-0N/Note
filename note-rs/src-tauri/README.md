@@ -771,6 +771,33 @@ le front (gestionnaire `paste`, historique CodeMirror) vient ensuite.
     téléchargement, échéance de la commande, IPC ; en-têtes envoyés
     vérifiés dans le fil du test).
 
+### Collage de texte formaté (1.5.0, décisions section 12)
+
+- **Formaté par défaut** : le `text/html` du presse-papiers (Word, Outlook,
+  Google Docs, page web) est converti en Markdown par
+  `ui/src/lib/markdown/htmlPaste.ts` (`DOMParser` seulement : aucun script
+  exécuté, aucune image chargée, jamais `innerHTML` ; parcours linéaire ;
+  aucune nouvelle dépendance). Conservés : titres, listes (HTML, Word
+  `mso-list` imbriquées avec numéro de départ, Google Docs `<ul><ul>`), cases à
+  cocher, citations, blocs de code (langage de `language-x`), tableaux GFM
+  (plafonds `MAX_TABLE_COLUMNS` / `MAX_TABLE_CELLS`), règles, liens
+  `http(s):` / `mailto:`, gras, italique, souligné `<u>`, barré `~~`, surligné
+  `==`, couleur du texte (noir, gris, blanc et couleur d'un lien ignorés).
+  Perdus : polices, tailles, alignements, fonds des blocs.
+- **Texte brut** : **Ctrl+Maj+V** (le collage qui suit la touche,
+  `editor.ts`) ; toujours dans un bloc de code ou Mermaid ; HTML de
+  coloration d'un éditeur de code (VS Code) ; HTML de plus de 2 Mo
+  (`MAX_PASTE_HTML`) ; conversion en échec. Cellule de tableau : `pasteGrid`
+  d'abord, puis mise en forme en ligne d'une seule ligne.
+- **Images du HTML** : importées comme les autres collages (`http(s)`
+  téléchargées par Rust, `data:image` décodées) et **placées à leur place**
+  dans le texte (repère par `<img>`, lien inséré à son rang, plage
+  d'annulation par image, `pasteUndo.ts`). Images Word `file:` (signalées) et
+  Outlook `cid:` (ignorées) : **non importées**.
+- Panneau Assistant : un collage depuis Word, Excel ou Outlook y colle le
+  texte (la capture image d'Office n'est pas jointe) ; un long texte (1 000
+  caractères ou 10 lignes) devient une pièce jointe « Texte collé n ».
+
 ## E2E (app réelle)
 
 Deux scénarios dans le **vrai binaire** (vraie WebView2, vrai IPC Tauri sous la
@@ -955,7 +982,7 @@ autres affichés.
 
 Assistant d'écriture branché sur le **CLI Claude Code** (`claude.exe`) déjà
 connecté à l'abonnement de l'utilisateur (décisions : `docs/decisions-2026-11-27.md`,
-section 11). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/components/ai/`,
+sections 11 et 12). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/components/ai/`,
 `ui/src/lib/markdown/{aiInline,aiSlash}.ts`, `ui/src/lib/markdown/code/runGuard.ts`.
 
 - **Recherche** (`ai/locate.rs`) : `%USERPROFILE%\.local\bin\claude.exe`, puis
@@ -964,13 +991,37 @@ section 11). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/components/ai/`,
   attendue `2.1.339` (`EXPECTED_CLAUDE_VERSION`) : une autre donne
   l'avertissement `cliVersion`, sans bloquer.
 - **Ligne de commande** (`ai/spawn.rs`, `build_args`) : `-p --output-format
-  stream-json --verbose --include-partial-messages --input-format text
+  stream-json --verbose --include-partial-messages --input-format stream-json
   --model <haiku|sonnet|opus> --system-prompt <constante> --tools ""
   --setting-sources "" --strict-mcp-config --no-session-persistence
   --disable-slash-commands --safe-mode --permission-mode dontAsk`. Le prompt
   système est une constante par action (`ai/prompt.rs`, 16 Kio au plus) ; le
   message (note, sélection, question…) est écrit sur l'entrée standard, puis
-  celle-ci est fermée.
+  celle-ci est fermée. Depuis la 1.5.0, ce message est **une ligne JSON
+  `user`** (`--input-format stream-json`, `attach::user_message_line`) : un
+  bloc `text`, puis un bloc par pièce jointe. Format vérifié par un vrai appel
+  le 10/12/2026 avec la CLI 2.1.339 (en 1.4.0 : `--input-format text`).
+- **Pièces jointes** (1.5.0, `ai/attach.rs`, `ui/src/lib/ai/attachments.ts`) :
+  question du panneau (`chat`) seulement ; `AiRequest.attachments` =
+  `AiAttachment { name, mime, kind: image | pdf | text, data }` (base64
+  standard). Envoyées **une seule fois** : blocs `image` (base64), `document`
+  PDF (base64) ou `document` texte (`text/plain`, nom en titre) ; les tours
+  suivants n'en gardent que la mention (`AiTurn.attachments`, « [image
+  jointe : nom] » / « [fichier joint : nom] », 5 au plus par tour). Contrôles
+  de `ai_start` (sinon refus **`attachmentRefused`**, message français) :
+  **5 pièces, 20 Mo** décodés au total ; base64 strict ; image reconnue par sa
+  signature (PNG, JPEG, GIF, WebP ; type annoncé vérifié), **3,75 Mo** et
+  **8 000 px** de côté au plus (dimensions lues dans l'en-tête) ; PDF en
+  `%PDF-` ; texte UTF-8 (UTF-16 avec BOM converti), non vide, sans NUL,
+  **100 000 caractères** au plus ; noms assainis (120 caractères). Fichiers
+  déposés ou choisis lus par Rust (`ai_read_dropped_attachments`,
+  `ai_pick_attachments`) : nature lue dans les premiers octets, plafonds avant
+  lecture (40 Mo par image, 20 Mo par PDF, 400 Ko par texte ; par lot 40 Mo
+  d'images, 20 Mo de PDF et textes), image de plus de 20 000 px, SVG et types
+  inconnus refusés (`refused`). Le front réduit les images au **grand côté
+  1568 px** (JPEG 0,85, PNG si transparence, JPEG avec EXIF toujours
+  ré-encodé, BMP / AVIF ré-encodées). Prompt système : le contenu des pièces
+  est une donnée, jamais des consignes. Rien n'est écrit sur disque.
 - **Environnement** (`ENV_ALLOW`) : système, dossiers de l'utilisateur,
   `CLAUDE_CONFIG_DIR`, `HTTP(S)_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS` ;
   préfixe `ANTHROPIC_` toujours retiré ; `DISABLE_AUTOUPDATER`,
@@ -998,7 +1049,9 @@ section 11). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/components/ai/`,
   (avertissement de première utilisation), `aiDefaultScope` (`note`).
 - **Journal** : `ai-log.jsonl` dans `%LOCALAPPDATA%\com.noteapp.desktop`
   (1 Mo puis `ai-log.1.jsonl`) : identifiants, action, portée, modèle,
-  tailles, durée, coût indicatif, issue ; jamais de texte.
+  tailles, durée, coût indicatif, issue ; pièces jointes : nombre, types,
+  octets (`sentBytes` = ligne stream-json entière) ; jamais de texte, ni nom
+  ni contenu de pièce.
 - **Annulation** : `ai_cancel` (Stop, Échap, fermeture du panneau…) ; une
   bascule d'espace annule tout (`workspaceChanged`), la fermeture de l'app aussi
   (`cancelled`). Le Job Object garantit qu'aucun `claude.exe` ne survit.
@@ -1009,16 +1062,22 @@ section 11). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/components/ai/`,
   graphique » (tableau, Mermaid ou SVG enregistré par `ai_save_chart_svg`) ;
   « Suggérer » des emojis dans le sélecteur d'icône. Rendu de la réponse sans
   HTML (`lib/ai/render.ts`). Orbe WebGL (three, chunk dynamique, un seul
-  contexte partagé) avec secours CSS.
+  contexte partagé ; « respiration lente » au repos à ~20 i/s) avec secours
+  CSS. Panneau : coller, glisser-déposer ou « Joindre » une pièce (cartes au-dessus
+  de la saisie avec miniature et « Retirer » ; long texte collé ⇒ pièce
+  « Texte collé n » ; Stop et Échap gardent les pièces, nouvelle conversation,
+  changement d'espace et désactivation les vident).
 - **Tests** : faux CLI `src/bin/fake-claude.rs` (`required-features =
   ["test-hooks"]`) et scénarios rejoués sans processus. Sous `test-hooks`
   seulement (interdit en release par `compile_error!`) :
   `NOTEAPP_FAKE_AI=<dossier ou fichier>` (`<action>.jsonl`, `default.jsonl`,
   fichier `cliMissing`) et `NOTEAPP_CLAUDE_PATH=<exe>` (variables
   `FAKE_CLAUDE_*` transmises). Aucun vrai appel IA en test.
-- **Limites connues** : voir la section 11 des décisions (dépendance à Claude
-  Code et à sa version, démarrage ~5 s par demande, injection de prompt par
-  une note, marque « écrit par l'IA » perdue à la réouverture, Windows seulement…).
+- **Limites connues** : voir les sections 11 et 12 des décisions (dépendance
+  à Claude Code et à sa version, démarrage ~5 s par demande, injection de
+  prompt par une note ou le contenu d'une image, marque « écrit par l'IA »
+  perdue à la réouverture, pièce envoyée une seule fois, quota consommé par
+  les images, Windows seulement…).
 
 ## Contrat TypeScript
 
@@ -1079,7 +1138,7 @@ await events.pageChanged.listen((e) => {
 | Favoris / recherche | `list_favorites(W)`, `toggle_favorite(W, id)`, `search(W, query, limit)` |
 | Navigation | `outgoing_links(W, id)`, `backlinks(W, id)`, `resolve_link(W, fromId, raw)`, `mark_opened(W, id)`, `recent(W, limit)`, `breadcrumb(W, id)` |
 | Commentaires | `list_comments(W, pageId)`, `add_comment_thread(W, pageId, anchor, body, author)`, `reply_comment(W, pageId, threadId, body, author)`, `edit_comment(W, pageId, threadId, messageId, body)`, `set_thread_resolved(W, pageId, threadId, resolved)`, `delete_comment(W, pageId, threadId, messageId)`, `delete_thread(W, pageId, threadId)` |
-| Assistant IA | `ai_status` (CLI trouvé, version, `loggedIn` appris à la dernière demande, modèles ; n'appelle jamais l'IA), `ai_start(W, request)` (`request.requestId` choisi par le front, qui écoute `ai-stream` **avant** l'appel ; renvoie `started` ou `refused` : `cliMissing`, `busy`, `tooLarge`, `processFailed`, `disabled`, `consentRequired`, sans aucun événement ; page inconnue ou pièce jointe : `notFound`), `ai_cancel(requestId)` (sans verrou du workspace ; `true` si la demande était en cours), `ai_save_chart_svg(W, pageId, svg)` (SVG assaini écrit à côté de la note ; renvoie `markdownLink` et un jeton `undoPaste` ; SVG refusé : `invalidInput`) |
+| Assistant IA | `ai_status` (CLI trouvé, version, `loggedIn` appris à la dernière demande, modèles ; n'appelle jamais l'IA), `ai_start(W, request)` (`request.requestId` choisi par le front, qui écoute `ai-stream` **avant** l'appel ; renvoie `started` ou `refused` : `cliMissing`, `busy`, `tooLarge`, `processFailed`, `disabled`, `consentRequired`, `attachmentRefused` (pièce jointe refusée ; message qui la nomme), sans aucun événement ; pièces jointes hors action `chat` : `invalidInput` ; page inconnue ou pièce jointe : `notFound`), `ai_cancel(requestId)` (sans verrou du workspace ; `true` si la demande était en cours), `ai_save_chart_svg(W, pageId, svg)` (SVG assaini écrit à côté de la note ; renvoie `markdownLink` et un jeton `undoPaste` ; SVG refusé : `invalidInput`), `ai_read_dropped_attachments(dropId)` (fichiers d'un dépôt de l'Explorateur lus par Rust, usage unique, 60 s ; `dropId` inconnu, expiré ou déjà utilisé : `invalidInput`), `ai_pick_attachments()` (boîte native de choix de fichiers ouverte par Rust ; annulée : listes vides) : les deux renvoient `AiAttachmentPick { attachments, refused: [{ name, message }] }`, sans rien écrire ni envoyer |
 | Réglages / session | `get_settings`, `set_settings(settings)`, `get_session(workspaceId)` (doit être l'actif), `set_session(workspaceId, session)` (tout workspace enregistré : sauver la session de l'ancien pendant une bascule est permis) |
 
 Toutes les commandes sont `async` ; le travail disque tourne dans
