@@ -22,7 +22,7 @@ import { type DropMode, newDropId, postDroppedFiles } from "./fileDrop";
 import { type ImportJob, applyProgress, newJob } from "./importJobs";
 import { importReportToast } from "./importReport";
 import { linkedFileName } from "./linkTarget";
-import type { EditorMode, EditorOptions, PasteRec, TrackedPos } from "./markdown/editor";
+import { type EditorMode, type EditorOptions, type PasteRec, type TrackedPos, setPasteParts } from "./markdown/editor";
 import { type AttachedLinks, type EditorLinkTarget, insertImported } from "./editorDrop";
 import { pasteTokens } from "./markdown/pasteUndo";
 import { type PastePlan, confirmDownloadText, confirmLargeText, ignoredLines, keptText, nameList, settleUnpathed, splitByPath } from "./editorPaste";
@@ -1687,6 +1687,8 @@ class AppState {
       const tokens = parts.flatMap((x) => x.tokens);
       if (links.length) void this.refreshTree();
       if (!links.length) return "empty";
+      // Collage formaté : rang de chaque lien, pour placer chaque image réussie à sa place.
+      setPasteParts(at, parts);
       // Cœur commun avec le dépôt : une insertion, jetons joints, relâchés sinon.
       const ins = insertImported(target, pageId, at, links, tokens, (t) => this.releasePasteTokens(W, t));
       if (ins === "inserted") return "inserted";

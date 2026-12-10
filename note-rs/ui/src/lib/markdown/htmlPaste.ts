@@ -30,6 +30,7 @@
 // éditeur de code (VS Code : un seul `<pre>` ou `<div>` monospace qui ne
 // contient que des `span` / `div` / `br`), rien de visible.
 import { COLOR_CLOSE, COLOR_RE, colorOpen } from "./inline";
+import { MAX_TABLE_CELLS, MAX_TABLE_COLUMNS } from "./table/blocks";
 
 /** Au-delà, le HTML n'est pas analysé (images `data:` de plusieurs Mo) : `text/plain` est collé. */
 export const MAX_PASTE_HTML = 2 * 1024 * 1024;
@@ -37,7 +38,7 @@ export const MAX_PASTE_HTML = 2 * 1024 * 1024;
 // ------------------------------------------------------ outils communs (pasteGrid)
 
 /** Contenu non textuel : écarté. */
-export const SKIP = new Set(["SCRIPT", "STYLE", "TEMPLATE", "HEAD", "TITLE", "META", "LINK", "IMG", "PICTURE", "SVG", "OBJECT", "IFRAME", "NOSCRIPT"]);
+export const SKIP = new Set(["SCRIPT", "STYLE", "TEMPLATE", "HEAD", "TITLE", "META", "LINK", "IMG", "SVG", "OBJECT", "IFRAME", "NOSCRIPT"]);
 
 /** Valeur d'une propriété du style en ligne (`font-weight`…), en minuscules. */
 export function styleValue(el: Element, prop: string): string | null {
@@ -182,8 +183,27 @@ export function pasteColor(value: string | null | undefined): string | null {
     const out = `#${rgb.map((n) => n.toString(16).padStart(2, "0")).join("")}`;
     return COLOR_RE.test(out) ? out : null;
   }
-  return /^[a-z]{3,24}$/.test(v) && COLOR_RE.test(v) ? v : null;
+  return NAMED_COLORS.has(v) && COLOR_RE.test(v) ? v : null;
 }
+
+/** Couleurs nommées de CSS (hors neutres) : un autre mot (`url`, `repeat`…) n'est pas une couleur. */
+const NAMED_COLORS = new Set(
+  (
+    "aliceblue antiquewhite aqua aquamarine azure beige bisque blanchedalmond blue blueviolet brown burlywood cadetblue " +
+    "chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgreen darkkhaki " +
+    "darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray " +
+    "darkslategrey darkturquoise darkviolet deeppink deepskyblue dodgerblue firebrick floralwhite forestgreen fuchsia " +
+    "ghostwhite gold goldenrod green greenyellow honeydew hotpink indianred indigo khaki lavender lavenderblush lawngreen " +
+    "lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgreen lightpink lightsalmon lightseagreen " +
+    "lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon " +
+    "mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen " +
+    "mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab " +
+    "orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum " +
+    "powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna " +
+    "skyblue slateblue slategray slategrey springgreen steelblue tan teal thistle tomato turquoise violet wheat " +
+    "yellow yellowgreen"
+  ).split(" "),
+);
 
 /** Couleur de fond (surligné) : `background-color`, ou première couleur de `background`. */
 function backgroundColor(el: Element): string | null {
@@ -191,7 +211,8 @@ function backgroundColor(el: Element): string | null {
   if (!bg) return null;
   const direct = pasteColor(bg);
   if (direct) return direct;
-  const first = /(#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|\b[a-z]{3,24}\b)/i.exec(bg);
+  // `background:url(x) …` : l'image de fond n'est pas un surligné.
+  const first = /(#[0-9a-f]{3,8}\b|rgba?\([^)]*\)|\b[a-z]{3,24}\b)/i.exec(bg.replace(/url\([^)]*\)/gi, " "));
   return first ? pasteColor(first[1]) : null;
 }
 
@@ -253,9 +274,9 @@ export interface HtmlPaste {
 }
 
 /** Repère d'image dans le Markdown en cours de construction (caractères privés retirés du texte). */
-const SENT_OPEN = "";
-const SENT_CLOSE = "";
-const SENT_RE = /(\d+)/g;
+const SENT_OPEN = "\uE000";
+const SENT_CLOSE = "\uE001";
+const SENT_RE = /\uE000(\d+)\uE001/g;
 const sentinel = (ord: number) => `${SENT_OPEN}${ord}${SENT_CLOSE}`;
 const visible = (s: string) => s.replace(SENT_RE, "").trim() !== "";
 
@@ -305,7 +326,8 @@ function escapeText(s: string, inLink: boolean, cell: boolean): string {
     let esc = false;
     switch (c) {
       case "\\":
-        esc = !!next && /[!-/:-@[-`{-~]/.test(next);
+        // En fin de morceau : une marque peut suivre (`a\` puis `**b**`).
+        esc = !next || /[!-/:-@[-`{-~]/.test(next);
         break;
       case "*":
       case "`":
@@ -341,12 +363,18 @@ function escapeText(s: string, inLink: boolean, cell: boolean): string {
   return out;
 }
 
-/** Début de ligne qui ferait un bloc (`#`, `>`, `- `, `1. `, `---`) : échappé. */
-function escapeLineStart(line: string): string {
+/**
+ * Début de ligne qui ferait un bloc : échappé. Première ligne d'un bloc
+ * (`first`) : `#`, `>`, `- `, `+ `, `1. `, `[x]:` (définition de référence),
+ * `---`. Ligne suivante d'un paragraphe : seulement ce qui interrompt un
+ * paragraphe (`#`, `>`, puce, `1.` / `1)`, soulignement Setext `-` / `=`).
+ */
+function escapeLineStart(line: string, first: boolean): string {
   if (/^#{1,6}(\s|$)/.test(line) || /^>/.test(line) || /^[-+](\s|$)/.test(line)) return `\\${line}`;
   const num = /^(\d{1,9})([.)])(\s|$)/.exec(line);
-  if (num) return `${num[1]}\\${line.slice(num[1].length)}`;
-  if (/^(-\s*){3,}$/.test(line)) return `\\${line}`;
+  if (num && (first || num[1] === "1")) return `${num[1]}\\${line.slice(num[1].length)}`;
+  if (/^-+\s*$/.test(line) || /^=+\s*$/.test(line)) return `\\${line}`;
+  if (first && /^\[[^\]]+\]:/.test(line)) return `\\${line}`;
   return line;
 }
 
@@ -355,6 +383,48 @@ type Key = (typeof KEYS)[number];
 
 type Mode = "para" | "heading" | "cell";
 
+/** Marques à délimiteurs (`**`, `*`, `~~`, `==`) : sensibles à la ponctuation qui les touche. */
+const DELIMITED = new Set<Key>(["bold", "italic", "strike", "highlight"]);
+const PUNCT = /[\p{P}\p{S}]/u;
+
+/**
+ * Sépare la ponctuation au bord d'un segment marqué : `[avant, marqué,
+ * après]`. Les morceaux de ponctuation sortis perdent la marque `key`.
+ */
+function splitEdgePunct(seg: Run[], key: Key): [Run[], Run[], Run[]] {
+  const pre: Run[] = [];
+  const post: Run[] = [];
+  const mid = [...seg];
+  const off = (r: Extract<Run, { t: string }>, t: string): Run => ({ t, m: { ...r.m, [key]: false } });
+  while (mid.length) {
+    const r = mid[0];
+    if (!("t" in r) || r.code) break;
+    let a = 0;
+    while (a < r.t.length && PUNCT.test(r.t[a])) a++;
+    if (!a) break;
+    pre.push(off(r, r.t.slice(0, a)));
+    if (a === r.t.length) mid.shift();
+    else {
+      mid[0] = { ...r, t: r.t.slice(a) };
+      break;
+    }
+  }
+  while (mid.length) {
+    const r = mid[mid.length - 1];
+    if (!("t" in r) || r.code) break;
+    let b = r.t.length;
+    while (b > 0 && PUNCT.test(r.t[b - 1])) b--;
+    if (b === r.t.length) break;
+    post.unshift(off(r, r.t.slice(b)));
+    if (b === 0) mid.pop();
+    else {
+      mid[mid.length - 1] = { ...r, t: r.t.slice(0, b) };
+      break;
+    }
+  }
+  return [pre, mid, post];
+}
+
 class Writer {
   rich = false;
 
@@ -362,14 +432,21 @@ class Writer {
   runs(runs: Run[], mode: Mode): string {
     const list = mode === "heading" ? runs.map((r) => ({ ...r, m: { ...r.m, bold: false } })) : runs;
     const out = this.group(list, 0, mode);
-    if (mode === "cell") return out.replace(/\s+/g, (ws) => (ws.includes("\n") ? "<br>" : " ")).trim();
+    // Cellule : `<br>` de début et de fin retirés (`<td><p>a</p></td>` de Word, Docs, Outlook).
+    if (mode === "cell") return out.replace(/^\s+|\s+$/g, "").replace(/\s+/g, (ws) => (ws.includes("\n") ? "<br>" : " "));
     const lines = out.split("\n").map((l) => l.replace(/[ \t]+/g, " ").trim());
     if (mode === "heading") return lines.filter((l) => l !== "").join(" ");
     // Au plus une ligne vide d'affilée (deux `<br>` : nouveau paragraphe).
     const kept: string[] = [];
     for (const l of lines) if (l !== "" || (kept.length && kept[kept.length - 1] !== "")) kept.push(l);
     while (kept.length && kept[kept.length - 1] === "") kept.pop();
-    return kept.map(escapeLineStart).join("\n");
+    return kept.map((l, i) => escapeLineStart(l, i === 0 || kept[i - 1] === "")).join("\n");
+  }
+
+  /** Espaces au bord du texte de `runs` (mot copié au milieu d'une phrase : espaces gardés). */
+  edges(runs: Run[]): { lead: boolean; trail: boolean } {
+    const texts = runs.filter((r): r is Extract<Run, { t: string }> => "t" in r && r.t !== "");
+    return { lead: !!texts.length && /^\s/.test(texts[0].t), trail: !!texts.length && /\s$/.test(texts[texts.length - 1].t) };
   }
 
   private group(runs: Run[], level: number, mode: Mode): string {
@@ -380,8 +457,17 @@ class Writer {
       const v = runs[i].m[key];
       let j = i + 1;
       while (j < runs.length && runs[j].m[key] === v) j++;
-      const inner = this.group(runs.slice(i, j), level + 1, mode);
-      out += v ? this.apply(key, v, inner) : inner;
+      const seg = runs.slice(i, j);
+      if (v && DELIMITED.has(key)) {
+        // Ponctuation au bord d'une marque (`**"a"**` collé à un mot ne serait pas du gras) : laissée dehors.
+        const [pre, mid, post] = splitEdgePunct(seg, key);
+        out += this.group(pre, level + 1, mode);
+        if (mid.length) out += this.apply(key, v, this.group(mid, level + 1, mode), mode);
+        out += this.group(post, level + 1, mode);
+      } else {
+        const inner = this.group(seg, level + 1, mode);
+        out += v ? this.apply(key, v, inner, mode) : inner;
+      }
       i = j;
     }
     return out;
@@ -399,8 +485,13 @@ class Writer {
     return escapeText(r.t, !!r.m.href, mode === "cell");
   }
 
-  private apply(key: Key, v: string | boolean, inner: string): string {
+  private apply(key: Key, v: string | boolean, inner: string, mode: Mode): string {
     if (!visible(inner)) return inner;
+    if (key !== "href") {
+      // Marque sur deux paragraphes (`<b>a<br><br>b</b>`) : fermée et rouverte de chaque côté de la ligne vide.
+      const parts = inner.split(/(\n[ \t]*\n)/);
+      if (parts.length > 1) return parts.map((p, k) => (k % 2 ? p : this.apply(key, v, p, mode))).join("");
+    }
     this.rich = true;
     switch (key) {
       case "bold":
@@ -420,7 +511,9 @@ class Writer {
         const images = [...inner.matchAll(SENT_RE)].map((m) => m[0]).join("");
         const label = inner.replace(SENT_RE, "").replace(/\s+/g, " ").trim();
         if (!label) return inner; // image seule dans le lien : l'image, sans lien.
-        const dest = /[\s()<>]/.test(href) ? `<${href.replace(/[<>]/g, encodeURIComponent)}>` : href;
+        // Dans une cellule, un `|` de l'adresse couperait la cellule.
+        const url = mode === "cell" ? href.replace(/\|/g, "%7C") : href;
+        const dest = /[\s()<>]/.test(url) ? `<${url.replace(/[<>]/g, encodeURIComponent)}>` : url;
         const lead = inner.slice(0, inner.length - inner.trimStart().length);
         const trail = inner.slice(inner.trimEnd().length);
         return `${lead}[${label}](${dest})${images}${trail}`;
@@ -488,7 +581,7 @@ class Reader {
   /** Morceaux en ligne d'un nœud. */
   inline(node: Node, m: Marks, out: Run[]): void {
     if (node.nodeType === 3) {
-      const t = (node.nodeValue ?? "").replace(/[]/g, "").replace(/[\t\n\r  ]+/g, " ");
+      const t = (node.nodeValue ?? "").replace(/[\uE000\uE001]/g, "").replace(/[\t\n\r \u00A0]+/g, " ");
       if (t) out.push({ t, m });
       return;
     }
@@ -506,7 +599,7 @@ class Reader {
       return;
     }
     if (CODE_TAGS.has(tag)) {
-      const t = (el.textContent ?? "").replace(/[]/g, "").replace(/[\t\n\r  ]+/g, " ");
+      const t = (el.textContent ?? "").replace(/[\uE000\uE001]/g, "").replace(/[\t\n\r \u00A0]+/g, " ");
       if (t) out.push({ t, m, code: true });
       return;
     }
@@ -547,7 +640,7 @@ class Reader {
             i = j;
           } else break;
         }
-        out.push({ kind: "list", list: this.wordList(items, ctx) });
+        for (const list of this.wordList(items, ctx)) out.push({ kind: "list", list });
         continue;
       }
       if (BLOCK_TAGS.has(tag)) {
@@ -640,36 +733,50 @@ class Reader {
     return list;
   }
 
-  /** Liste Word : paragraphes `mso-list` (niveau, puce ou numéro retiré). */
-  private wordList(paras: Element[], ctx: Marks): List {
-    type Level = { level: number; list: List };
-    let root: List | null = null;
+  /**
+   * Listes Word : paragraphes `mso-list` (niveau, puce ou numéro retiré).
+   * Numéro de départ lu dans la première marque (`3.`, `c)`, `iv.`) ; une
+   * nouvelle liste quand le type (puces / numéros) ou la liste Word (`l0`,
+   * `l1`) change au même niveau.
+   */
+  private wordList(paras: Element[], ctx: Marks): List[] {
+    type Level = { level: number; list: List; id: string };
+    const roots: List[] = [];
     const stack: Level[] = [];
     for (const p of paras) {
       const level = wordListLevel(p);
-      const marker = Array.from(p.querySelectorAll("[style]"))
-        .find((e) => styleValue(e, "mso-list") === "ignore")
-        ?.textContent?.replace(/[\s ]+/g, "") ?? "";
-      const ordered = /^[([]?(\d{1,4}|[a-z]{1,3})[.)\]]$/i.test(marker);
+      const id = /\bl(\d+)\b/.exec(styleValue(p, "mso-list") ?? "")?.[1] ?? "";
+      const marker =
+        Array.from(p.querySelectorAll("[style]"))
+          .find((e) => styleValue(e, "mso-list") === "ignore")
+          ?.textContent?.replace(/\s+/g, "") ?? "";
+      const num = /^[([]?(\d{1,9}|[a-z]{1,4})[.)\]]$/i.exec(marker);
+      const ordered = !!num;
       const runs: Run[] = [];
       const m = this.marks(p, ctx);
       for (const c of nodesOf(p)) this.inline(c, m, runs);
       const item: ListItem = { blocks: [{ kind: "p", runs }], checked: null };
       while (stack.length && stack[stack.length - 1].level > level) stack.pop();
-      const top = stack[stack.length - 1];
+      let top: Level | undefined = stack[stack.length - 1];
+      // Même niveau, autre type ou autre liste : la liste s'arrête là.
+      if (top && top.level === level && (top.list.ordered !== ordered || top.id !== id)) {
+        stack.pop();
+        top = stack[stack.length - 1];
+      }
+      const fresh = (): List => ({ ordered, start: num ? markerNumber(num[1]) : 1, items: [] });
       if (!top) {
-        // Premier élément, ou retour sous le premier niveau rencontré : la même liste.
-        root ??= { ordered, start: 1, items: [] };
-        stack.push({ level, list: root });
+        const list = fresh();
+        roots.push(list);
+        stack.push({ level, list, id });
       } else if (top.level < level) {
         const parent = top.list.items[top.list.items.length - 1];
-        const list: List = { ordered, start: 1, items: [] };
+        const list = fresh();
         parent.blocks.push({ kind: "list", list });
-        stack.push({ level, list });
+        stack.push({ level, list, id });
       }
       stack[stack.length - 1].list.items.push(item);
     }
-    return root ?? { ordered: false, start: 1, items: [] };
+    return roots;
   }
 
   /** Tableau : GFM, ou traversé s'il sert à la mise en page. */
@@ -685,6 +792,21 @@ class Reader {
       for (const r of cells) for (const td of r) this.blocks(td, this.marks(td, ctx), out);
       return;
     }
+    // Plafonds du rendu modifiable (`pasteGrid`) : au-delà, une rangée par paragraphe.
+    let width = 0;
+    for (const r of cells) width = Math.max(width, r.reduce((n, td) => n + Math.min(spanOf(td, "colspan"), MAX_TABLE_COLUMNS + 1), 0));
+    if (width > MAX_TABLE_COLUMNS || width * rows.length > MAX_TABLE_CELLS) {
+      for (const r of cells) {
+        const runs: Run[] = [];
+        r.forEach((td, k) => {
+          if (k) runs.push({ t: " | ", m: ctx });
+          const m = this.marks(td, ctx);
+          for (const n of nodesOf(td)) this.inline(n, m, runs);
+        });
+        out.push({ kind: "p", runs: runs.map((x) => ("br" in x ? { t: " ", m: x.m } : x)) });
+      }
+      return;
+    }
     const grid: Run[][][] = [];
     const taken: Set<number>[] = [];
     rows.forEach((_tr, r) => {
@@ -693,7 +815,8 @@ class Reader {
       let c = 0;
       for (const td of cells[r]) {
         while (busy.has(c)) row[c++] = [];
-        const span = Math.min(spanOf(td, "colspan"), 1000);
+        const span = Math.min(spanOf(td, "colspan"), MAX_TABLE_COLUMNS - c);
+        if (span <= 0) break;
         const down = Math.min(spanOf(td, "rowspan"), rows.length - r);
         const runs: Run[] = [];
         const m = this.marks(td, ctx);
@@ -711,6 +834,23 @@ class Reader {
     });
     out.push({ kind: "table", rows: grid });
   }
+}
+
+/** Numéro d'une marque de liste Word : `3`, `c` (3), `iv` (4) ; au moins 0. */
+function markerNumber(mark: string): number {
+  if (/^\d+$/.test(mark)) return Number.parseInt(mark, 10);
+  const m = mark.toLowerCase();
+  if (/^[ivxlc]+$/.test(m) && m !== "c" && m !== "l") {
+    const val: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100 };
+    let n = 0;
+    for (let k = 0; k < m.length; k++) {
+      const a = val[m[k]];
+      const b = val[m[k + 1]] ?? 0;
+      n += a < b ? -a : a;
+    }
+    return Math.max(1, n);
+  }
+  return m.length === 1 ? m.charCodeAt(0) - 96 : 1;
 }
 
 /** Case à cocher au début d'un élément de liste (`<input type=checkbox>`, hors listes imbriquées). */
@@ -737,10 +877,17 @@ function preText(el: Element): string {
     }
   };
   walk(el);
-  return out.replace(/[]/g, "").replace(/ /g, " ").replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+  return out.replace(/[\uE000\uE001]/g, "").replace(/\u00A0/g, " ").replace(/\r\n?/g, "\n").replace(/\n+$/, "");
 }
 
 // ------------------------------------------------------------ écriture
+
+/** Espaces de fin de ligne retirés, ligne par ligne (pas de regex `/[ ]+$/gm`, quadratique sur de longues indentations). */
+const trimLineEnds = (text: string) =>
+  text
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .join("\n");
 
 const indent = (text: string, n: number) =>
   text
@@ -759,8 +906,8 @@ function renderList(w: Writer, list: List): string {
   return list.items
     .map((item, i) => {
       const marker = list.ordered ? `${list.start + i}.` : "-";
-      const parts = item.blocks.map((b) => renderBlock(w, b)).filter((s) => s !== "");
-      let first = parts.length && item.blocks[0].kind === "p" ? parts.shift()! : "";
+      const all = item.blocks.map((b) => ({ kind: b.kind, text: renderBlock(w, b) })).filter((x) => x.text !== "");
+      let first = all.length && all[0].kind === "p" ? all.shift()!.text : "";
       let checked = item.checked;
       const box = leadingBox(first);
       if (box) {
@@ -771,8 +918,15 @@ function renderList(w: Writer, list: List): string {
       const width = marker.length + 1;
       const [line0, ...more] = first.split("\n");
       const lead = [line0, ...more.map((l) => (l ? " ".repeat(width) + l : l))].join("\n");
-      const body = [lead, ...parts.map((p) => indent(p, width))];
-      return (head + body.join("\n")).replace(/[ ]+$/gm, "");
+      // Liste sous un paragraphe : ligne suivante ; autres blocs (deuxième paragraphe…) : ligne vide (liste lâche).
+      let body = lead;
+      let prev: Block["kind"] | null = first ? "p" : null;
+      for (const x of all) {
+        body += prev === null ? "\n" : x.kind === "list" && prev === "p" ? "\n" : "\n\n";
+        body += indent(x.text, width);
+        prev = x.kind;
+      }
+      return trimLineEnds(head + body);
     })
     .join("\n");
 }
@@ -832,6 +986,9 @@ export function isCodeEditorHtml(doc: Document): boolean {
   const ws = styleValue(root, "white-space") ?? "";
   const mono = /monospace|consolas|courier|menlo|monaco|cascadia|fira code|jetbrains/i.test(font) || ws.startsWith("pre");
   if (tag !== "PRE" && !(tag === "DIV" && mono)) return false;
+  // Bloc de code d'une page web (`<pre><code class="language-x">`) : un bloc ``` avec son langage.
+  const langOf = (e: Element | null) => /(?:^|\s)(?:language|lang)-[\w+#.-]+/i.test(e?.getAttribute("class") ?? "");
+  if (tag === "PRE" && (langOf(root) || langOf(root.querySelector("code")))) return false;
   for (const el of Array.from(root.querySelectorAll("*"))) {
     if (!/^(SPAN|DIV|BR|CODE|PRE)$/i.test(el.tagName)) return false;
   }
@@ -846,7 +1003,15 @@ export function isCodeEditorHtml(doc: Document): boolean {
 export function htmlToMarkdown(html: string, opts: { inline?: boolean } = {}): HtmlPaste | null {
   if (!html || html.length > MAX_PASTE_HTML) return null;
   const doc = parseHtml(html);
-  if (!doc?.body || isCodeEditorHtml(doc)) return null;
+  return doc ? documentToMarkdown(doc, opts) : null;
+}
+
+/** Repère d'image et ses espaces : une seule espace reste entre deux mots. */
+const SENT_SPACED = new RegExp(`( ?)${SENT_OPEN}\\d+${SENT_CLOSE}( ?)`, "g");
+
+/** Conversion d'un document déjà analysé (voir `htmlToMarkdown`). */
+export function documentToMarkdown(doc: Document, opts: { inline?: boolean } = {}): HtmlPaste | null {
+  if (!doc.body || isCodeEditorHtml(doc)) return null;
   const reader = new Reader(doc);
   const blocks: Block[] = [];
   reader.blocks(doc.body, NO_MARKS, blocks);
@@ -857,13 +1022,15 @@ export function htmlToMarkdown(html: string, opts: { inline?: boolean } = {}): H
     // Titre réduit à son texte en ligne (gras compris : pas de `#` dans une cellule).
     const text = w.runs(shown[0].runs, "para").replace(SENT_RE, "").trim();
     if (!text || text.includes("\n")) return null;
-    return { markdown: text, rich: w.rich, startsBlock: false, endsBlock: false, images: [], imgCount: reader.imgCount };
+    const e = w.edges(shown[0].runs);
+    return { markdown: `${e.lead ? " " : ""}${text}${e.trail ? " " : ""}`, rich: w.rich, startsBlock: false, endsBlock: false, images: [], imgCount: reader.imgCount };
   }
   let md = "";
   const images: { ord: number; offset: number }[] = [];
   let pending: number[] = [];
   let firstKind: Block["kind"] | null = null;
   let lastKind: Block["kind"] | null = null;
+  const shown: Block[] = [];
   for (const b of blocks) {
     const s = renderBlock(w, b);
     const ords = [...s.matchAll(SENT_RE)].map((m) => Number(m[1]));
@@ -871,10 +1038,15 @@ export function htmlToMarkdown(html: string, opts: { inline?: boolean } = {}): H
       pending.push(...ords);
       continue;
     }
+    shown.push(b);
     for (const ord of pending) images.push({ ord, offset: md.length });
     pending = [];
     if (md) md += "\n\n";
-    const clean = ords.length ? s.replace(/( ?)\d+( ?)/g, (_all, a: string, b: string) => (a && b ? " " : a + b)).replace(/[ \t]+$/gm, "").replace(/\n{3,}/g, "\n\n").replace(/^\n+|\n+$/g, "") : s;
+    const clean = ords.length
+      ? trimLineEnds(s.replace(SENT_SPACED, (_all, a: string, z: string) => (a && z ? " " : a + z)))
+          .replace(/\n{3,}/g, "\n\n")
+          .replace(/^\n+|\n+$/g, "")
+      : s;
     md += clean;
     for (const ord of ords) images.push({ ord, offset: md.length });
     firstKind ??= b.kind;
@@ -882,6 +1054,11 @@ export function htmlToMarkdown(html: string, opts: { inline?: boolean } = {}): H
   }
   for (const ord of pending) images.push({ ord, offset: md.length });
   if (!md && !images.length) return null;
+  // Un seul paragraphe (mot copié au milieu d'une phrase) : espaces de bord gardés.
+  if (shown.length === 1 && shown[0].kind === "p" && !images.length) {
+    const e = w.edges(shown[0].runs);
+    md = `${e.lead ? " " : ""}${md}${e.trail ? " " : ""}`;
+  }
   return {
     markdown: md,
     rich: w.rich,

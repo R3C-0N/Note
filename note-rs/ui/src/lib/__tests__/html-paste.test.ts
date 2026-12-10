@@ -12,8 +12,9 @@ vi.mock("../markdown/mermaid/render", async (orig) => {
 });
 
 import { type PastePlan, analyzePaste } from "../editorPaste";
-import { type EditorMode, type EditorOptions, MarkdownEditor, type TrackedPos } from "../markdown/editor";
-import { MAX_PASTE_HTML, htmlToMarkdown, pasteColor } from "../markdown/htmlPaste";
+import { type EditorMode, type EditorOptions, MarkdownEditor, type TrackedPos, setPasteParts } from "../markdown/editor";
+import { Transaction } from "@codemirror/state";
+import { MAX_PASTE_HTML, documentToMarkdown, htmlToMarkdown, pasteColor } from "../markdown/htmlPaste";
 import { GDOCS, OUTLOOK, VSCODE, WEB, WORD } from "./html-paste-samples";
 
 const RangeProto = Range.prototype as Partial<Range>;
@@ -149,8 +150,9 @@ describe("htmlToMarkdown : détails", () => {
   });
 
   it("échappement : texte qui formerait du Markdown", () => {
+    // `<b>*</b>` : ponctuation seule, pas de marque (S6).
     expect(md(frag(`<p>1. pas une liste</p><p># pas un titre</p><p>a_b _c_ [[x]] <b>*</b> &lt;div&gt; ~~z~~</p>`))).toBe(
-      "1\\. pas une liste\n\n\\# pas un titre\n\na_b \\_c\\_ \\[\\[x\\]] **\\*** \\<div> \\~\\~z\\~\\~",
+      "1\\. pas une liste\n\n\\# pas un titre\n\na_b \\_c\\_ \\[\\[x\\]] \\* \\<div> \\~\\~z\\~\\~",
     );
   });
 
@@ -188,13 +190,31 @@ describe("htmlToMarkdown : détails", () => {
     expect(md(html)).toBe("Vu");
   });
 
-  it("temps linéaire : 1 Mo de HTML Word converti rapidement", () => {
+  it("temps linéaire (C8) : conversion seule, hors analyse jsdom, sur deux tailles", () => {
     const para = `<p class=MsoNormal><span lang=FR>Ligne <b>grasse</b> et <span style='color:#C00000'>rouge</span><o:p></o:p></span></p>`;
-    const html = frag(para.repeat(Math.floor(1_000_000 / para.length)));
+    const docOf = (n: number) => new DOMParser().parseFromString(frag(para.repeat(n)), "text/html");
+    const time = (n: number) => {
+      const doc = docOf(n);
+      const t0 = performance.now();
+      const r = documentToMarkdown(doc)!;
+      const dt = performance.now() - t0;
+      expect(r.markdown.split("\n\n").length).toBe(n);
+      return dt;
+    };
+    time(200); // chauffe
+    const small = Math.max(1, time(1000));
+    const big = time(4000);
+    // Linéaire : ×4 en taille ⇒ bien moins que ×16 (quadratique) en temps.
+    expect(big / small).toBeLessThan(10);
+  });
+
+  it("listes très imbriquées (C7) : pas de regex quadratique", () => {
+    const deep = "<ul><li>x".repeat(200) + "</li></ul>".repeat(200);
     const t0 = performance.now();
-    const r = htmlToMarkdown(html)!;
-    expect(performance.now() - t0).toBeLessThan(5000);
-    expect(r.markdown.split("\n\n").length).toBe(Math.floor(1_000_000 / para.length));
+    const out = md(frag(deep))!;
+    expect(performance.now() - t0).toBeLessThan(3000);
+    expect(out.split("\n")).toHaveLength(200);
+    expect(out.split("\n")[199]).toBe(`${" ".repeat(2 * 199)}- x`);
   });
 
   it("mode en ligne (cellule) : une ligne mise en forme, sinon brut", () => {
@@ -406,5 +426,192 @@ describe("MarkdownEditor : images du HTML à leur place", () => {
     calls[0].at.release();
     expect(calls[0].at.stale).toBe(true);
     expect(ed.lfText).toBe(before);
+  });
+});
+
+// ------------------------------------------------------------ relecture de e7b2f64
+
+describe("htmlToMarkdown : relecture", () => {
+  it("B1 : cellules Word / Docs / Outlook `<td><p>a</p></td>` sans `<br>` de bord", () => {
+    const html = frag(
+      `<table><tr><td><p class=MsoNormal>Nom<o:p></o:p></p></td><td><p>Valeur</p></td></tr>` +
+        `<tr><td><p>a</p><p>b</p></td><td><div>c</div></td></tr></table>`,
+    );
+    expect(md(html)).toBe("| Nom | Valeur |\n| --- | --- |\n| a<br>b | c |");
+  });
+
+  it("C1 : plafonds du tableau (colonnes, colspan énorme) : une rangée par paragraphe", () => {
+    const wide = `<table><tr>${"<td>x</td>".repeat(101)}</tr><tr><td>y</td></tr></table>`;
+    const out = md(frag(wide))!;
+    expect(out.startsWith("x | x | x")).toBe(true);
+    expect(out.endsWith("\n\ny")).toBe(true);
+    const span = md(frag(`<table><tr><td colspan="100000">a</td></tr><tr><td>b</td><td>c</td></tr></table>`))!;
+    expect(span.startsWith("a\n\nb | c")).toBe(true);
+    const ok = md(frag(`<table><tr><td colspan="3">a</td></tr><tr><td>b</td><td>c</td><td rowspan="999">d</td></tr></table>`));
+    expect(ok).toBe("| a | | |\n| --- | --- | --- |\n| b | c | d |");
+  });
+
+  it("C2 : un mot en gras copié au milieu d'une phrase garde ses espaces de bord", () => {
+    expect(md(frag(`<b> mot </b>`))).toBe(" **mot** ");
+    expect(md(frag(`<span>le </span><b>mot</b>`))).toBe("le **mot**");
+  });
+
+  it("C3 : plusieurs paragraphes dans un `<li>` : liste lâche", () => {
+    expect(md(frag(`<ul><li><p>un</p><p>deux</p></li><li><p>trois</p><ul><li>sous</li></ul></li></ul>`))).toBe(
+      "- un\n\n  deux\n- trois\n  - sous",
+    );
+  });
+
+  it("C4 : une marque sur deux paragraphes est fermée et rouverte de chaque côté de la ligne vide", () => {
+    expect(md(frag(`<p><b>a<br><br>b</b></p>`))).toBe("**a**\n\n**b**");
+  });
+
+  it("C5 : définition de référence et soulignement Setext échappés", () => {
+    expect(md(frag(`<p>[note]: https://x.fr</p><p>Titre<br>---</p><p>Titre<br>-</p><p>a<br>==</p>`))).toBe(
+      "\\[note]: https://x.fr\n\nTitre\n\\---\n\nTitre\n\\-\n\na\n\\=\\=",
+    );
+  });
+
+  it("C6 : `|` dans l'adresse d'un lien en cellule ⇒ %7C", () => {
+    expect(md(frag(`<table><tr><td><a href="https://x.fr/?a=1|2">l</a></td><td>v</td></tr></table>`))).toBe(
+      "| [l](https://x.fr/?a=1%7C2) | v |\n| --- | --- |",
+    );
+  });
+
+  it("C9 : liste Word : numéro de départ de la première marque, nouvelle liste quand le type change", () => {
+    const li = (lvl: number, mark: string, text: string, id = "l0") =>
+      `<p class=MsoListParagraph style='mso-list:${id} level${lvl} lfo1'><span style='mso-list:Ignore'>${mark}<span>&nbsp; </span></span>${text}</p>`;
+    expect(md(frag(li(1, "3.", "Trois") + li(1, "4.", "Quatre") + li(2, "c)", "Sous c") + li(1, "·", "Puce")))).toBe(
+      "3. Trois\n4. Quatre\n   3. Sous c\n\n- Puce",
+    );
+    expect(md(frag(li(1, "iv.", "Quatre")))).toBe("4. Quatre");
+    expect(md(frag(li(1, "1.", "A") + li(1, "1.", "B", "l1")))).toBe("1. A\n\n1. B");
+  });
+
+  it("S2 : `<picture>` : l'image de repli est repérée", () => {
+    const r = htmlToMarkdown(frag(`<p>Avant</p><picture><source srcset="a.webp"><img src="https://x.fr/a.png"></picture><p>Après <b>x</b></p>`))!;
+    expect(r.images).toEqual([{ ord: 0, offset: "Avant".length }]);
+  });
+
+  it("S4 : dans un paragraphe, seuls les débuts de ligne qui l'interrompent sont échappés", () => {
+    expect(md(frag(`<p>a<br>2. b<br>1. c<br>[x]: y<br># d</p>`))).toBe("a\n2. b\n1\\. c\n[x]: y\n\\# d");
+  });
+
+  it("S5 : `background:url(x)` n'est pas un surligné ; un fond coloré, oui", () => {
+    expect(md(frag(`<p><span style="background:url(x.png) repeat">a</span> <span style="background:#ff0 url(y)">b</span></p>`))).toBe("a ==b==");
+  });
+
+  it("S6 : ponctuation au bord d'une marque laissée dehors", () => {
+    expect(md(frag(`<p>x<b>"a"</b>y <i>(b)</i></p>`))).toBe('x"**a**"y (*b*)');
+  });
+
+  it("S7 : `\\` en fin de morceau avant une marque", () => {
+    expect(md(frag(`<p>a\\<b>b</b></p>`))).toBe("a\\\\**b**");
+  });
+
+  it("`<pre><code class=language-x>` seul copié d'un site : bloc ``` avec son langage", () => {
+    const r = htmlToMarkdown(frag(`<pre><code class="language-python">print(1)</code></pre>`))!;
+    expect(r.markdown).toBe("```python\nprint(1)\n```");
+    expect(r.rich).toBe(true);
+  });
+
+  it("S10 : une rangée Excel de plusieurs cellules reste un tableau valide", () => {
+    expect(md(frag(`<table><tr><td>a</td><td>b</td></tr></table>`))).toBe("| a | b |\n| --- | --- |");
+  });
+});
+
+describe("MarkdownEditor : relecture", () => {
+  it("S1 : une image échoue, l'autre va quand même à sa place (rangs de l'app)", () => {
+    const html = frag(`<p>Un</p><img src="https://exemple.com/a.png"><p>Deux <b>x</b></p><img src="https://exemple.com/b.png"><p>Trois</p>`);
+    const { ed, calls } = make("");
+    paste(ed, clipboard({ text: "Un Deux x Trois", html }));
+    const { at } = calls[0];
+    // Seule la 2e image (k = 1, aucun fichier : rang 1) est revenue.
+    setPasteParts(at, [{ rank: 1, links: ["![b](b.png)"], tokens: ["tb"] }]);
+    expect(ed.insertLinks(at, ["![b](b.png)"], ["tb"])).toBe(true);
+    expect(ed.lfText).toBe("Un\n\nDeux **x**\n\n![b](b.png)\n\nTrois");
+  });
+
+  it("plage d'annulation par image : texte modifié entre deux images, Ctrl+Z met de côté chaque fichier, Ctrl+Y retire un lien seul", () => {
+    const undone: string[][] = [];
+    const redone: string[][] = [];
+    const html = frag(`<p>Un</p><img src="https://exemple.com/a.png"><p>Deux <b>x</b></p><img src="https://exemple.com/b.png"><p>Trois</p>`);
+    const { ed, calls } = make("", "rich", {
+      onPasteUndo: (rec) => void undone.push([...rec.tokens]),
+      onPasteRedo: (rec) => void redone.push([...rec.tokens]),
+    });
+    paste(ed, clipboard({ text: "Un Deux x Trois", html }));
+    const { at } = calls[0];
+    setPasteParts(at, [
+      { rank: 0, links: ["![a](a.png)"], tokens: ["ta"] },
+      { rank: 1, links: ["![b](b.png)"], tokens: ["tb"] },
+    ]);
+    expect(ed.insertLinks(at, ["![a](a.png)", "![b](b.png)"], ["ta", "tb"])).toBe(true);
+    expect(ed.lfText).toBe("Un\n\n![a](a.png)\n\nDeux **x**\n\n![b](b.png)\n\nTrois");
+    // Modification ENTRE les deux images, hors historique (synchronisation d'une autre colonne).
+    const at2 = ed.lfText.indexOf("Deux");
+    ed.view.dispatch({ changes: { from: at2, insert: "+" }, annotations: Transaction.addToHistory.of(false) });
+    expect(undo(ed.view)).toBe(true);
+    expect(ed.lfText).toBe("Un\n\n+Deux **x**\n\nTrois");
+    expect(undone.sort()).toEqual([["ta"], ["tb"]]);
+    expect(redo(ed.view)).toBe(true);
+    expect(redone.sort()).toEqual([["ta"], ["tb"]]);
+    // Fichier `b` non remis : seul son lien part.
+    expect(ed.dropLinks(["tb"])).toBe(true);
+    expect(ed.lfText).toBe("Un\n\n![a](a.png)\n\n+Deux **x**\n\nTrois");
+  });
+
+  it("S3 : collage dans une citation ou un élément de liste : préfixe repris", () => {
+    const quote = make("> cite ", "markdown");
+    cursor(quote.ed, 7);
+    paste(quote.ed, clipboard({ text: "a b", html: frag("<p><b>a</b></p><p>b</p>") }));
+    expect(quote.ed.lfText).toBe("> cite **a**\n>\n> b");
+    const list = make("- item ", "markdown");
+    cursor(list.ed, 7);
+    paste(list.ed, clipboard({ text: "a b", html: frag("<p><b>a</b></p><ul><li>b</li></ul>") }));
+    expect(list.ed.lfText).toBe("- item **a**\n\n  - b");
+  });
+
+  it("S8 : conversion qui lève : collage brut", () => {
+    const spy = vi.spyOn(DOMParser.prototype, "parseFromString").mockImplementation(
+      () =>
+        ({
+          get body(): HTMLElement {
+            throw new Error("boum");
+          },
+        }) as unknown as Document,
+    );
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { ed } = make("");
+      paste(ed, clipboard({ text: "brut", html: frag("<p><b>brut</b></p>") }));
+      expect(ed.lfText).toBe("brut");
+    } finally {
+      spy.mockRestore();
+      err.mockRestore();
+    }
+  });
+
+  it("S9 : Ctrl+Maj+V oublié même quand le collage s'arrête en lecture seule", () => {
+    const parent = document.body.appendChild(document.createElement("div"));
+    const opts: EditorOptions = {
+      doc: "",
+      mode: "rich",
+      readOnly: true,
+      spellcheck: true,
+      lang: "fr-FR",
+      defaultEol: "\n",
+      onChange: () => {},
+      onOpenLink: () => {},
+      onSelection: () => {},
+      onCommentClick: () => {},
+    };
+    const ed = new MarkdownEditor(parent, opts);
+    editors.push(ed);
+    ed.view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true, bubbles: true }));
+    paste(ed, clipboard({ text: "x", html: frag("<p><b>x</b></p>") }));
+    ed.setOptions({ ...opts, readOnly: false });
+    paste(ed, clipboard({ text: "x", html: frag("<p><b>x</b></p>") }));
+    expect(ed.lfText).toBe("**x**");
   });
 });

@@ -99,6 +99,27 @@ function insertedRange(tr: Transaction): { from: number; to: number } | null {
   return from < 0 ? null : { from, to };
 }
 
+/**
+ * Plage des liens d'un effet `pasteCreated` (nouveau document). Un seul
+ * effet : tout le texte inséré par la transaction. Plusieurs (collage
+ * formaté : un lien à la place de chaque image) : l'insertion qui commence
+ * à `rec.from` (position dans le document de départ, comme tout effet de
+ * la transaction), pour que chaque image garde sa propre plage.
+ */
+function createdRange(tr: Transaction, rec: PasteRec): { from: number; to: number } {
+  let count = 0;
+  for (const e of tr.effects) if (e.is(pasteCreated)) count++;
+  let changes = 0;
+  tr.changes.iterChangedRanges(() => void changes++);
+  if (count <= 1 && changes <= 1) return insertedRange(tr) ?? rec;
+  const hit: { from: number; to: number }[] = [];
+  tr.changes.iterChanges((fA, tA, fB, tB) => {
+    if (!hit.length && fA === rec.from && fA === tA && tB > fB) hit.push({ from: fB, to: tB });
+  });
+  const at = tr.changes.mapPos(rec.from, -1);
+  return hit[0] ?? { from: at, to: at };
+}
+
 interface PasteState {
   /** Tous les jetons connus de cet état (liens présents ou fichiers mis de côté) : à relâcher quand l'état disparaît. */
   readonly tokens: ReadonlySet<string>;
@@ -121,7 +142,7 @@ const pasteState = StateField.define<PasteState>({
     for (const e of tr.effects) {
       if (e.is(pasteCreated)) {
         if (e.value.tokens.some((t) => !tokens.has(t))) tokens = new Set([...tokens, ...e.value.tokens]);
-        const r = insertedRange(tr) ?? e.value;
+        const r = createdRange(tr, e.value);
         if (live === value.live) live = new Map(live);
         (live as Map<string, PasteRec>).set(keyOf(e.value.tokens), { tokens: e.value.tokens, from: r.from, to: r.to });
       } else if (e.is(pasteRemoved) || e.is(forgetLinks)) {
@@ -146,7 +167,7 @@ export function pasteUndo(handlers: () => PasteHandlers): Extension {
       const out: StateEffect<PasteRec>[] = [];
       for (const e of tr.effects) {
         if (e.is(pasteCreated)) {
-          const r = insertedRange(tr) ?? e.value;
+          const r = createdRange(tr, e.value);
           out.push(pasteRemoved.of({ tokens: e.value.tokens, from: r.from, to: r.to }));
         } else if (e.is(pasteRemoved)) {
           const at = tr.changes.mapPos(e.value.from, -1);
@@ -164,7 +185,7 @@ export function pasteUndo(handlers: () => PasteHandlers): Extension {
           if (undo && e.is(pasteRemoved)) {
             handlers().onPasteUndo?.(e.value);
           } else if (redo && e.is(pasteCreated)) {
-            const r = insertedRange(tr) ?? e.value;
+            const r = createdRange(tr, e.value);
             handlers().onPasteRedo?.({ tokens: e.value.tokens, from: r.from, to: r.to });
           }
         }

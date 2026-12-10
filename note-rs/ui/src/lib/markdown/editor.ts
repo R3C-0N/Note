@@ -33,7 +33,7 @@ import { tableRich } from "./table/extension";
 import { tableSpans } from "./table/blocks";
 import { insertTableSpec } from "./table/insert";
 import { inTable } from "./table/selection";
-import { type PasteRec, dropPasteLinks, pasteCreated, pasteLinksRange, pasteTokens, pasteUndo } from "./pasteUndo";
+import { type PasteRec, dropPasteLinks, pasteCreated, pasteTokens, pasteUndo } from "./pasteUndo";
 import { htmlToMarkdown } from "./htmlPaste";
 import { type ClipboardSnapshot, type PastePlan, analyzePaste, hasPasteWork, snapshotClipboard } from "../editorPaste";
 import { OVER_CAPS_NOTICE, type PasteTarget, clipboardGrid, pasteTarget, tablePasteSpec } from "./table/pasteGrid";
@@ -564,6 +564,10 @@ export class MarkdownEditor {
   private onPaste(e: ClipboardEvent, view: EditorView): boolean {
     const cb = this.opts.onPasteFiles;
     const refused = this.opts.onPasteRefused;
+    // Ctrl+Maj+V juste avant : collage en texte brut (chemin d'avant le collage formaté).
+    // Lu et oublié avant tout retour anticipé.
+    const plain = Date.now() - this.plainPasteAt < PLAIN_PASTE_MS;
+    this.plainPasteAt = 0;
     if (view.state.readOnly) {
       // CodeMirror ignore le collage ; refus signalé s'il y avait à importer.
       if (!refused) return false;
@@ -572,9 +576,6 @@ export class MarkdownEditor {
       if (plan && (plan.files.length || plan.dataImages.length || plan.remoteImages.length)) refused(plan);
       return false;
     }
-    // Ctrl+Maj+V juste avant : collage en texte brut (chemin d'avant le collage formaté).
-    const plain = Date.now() - this.plainPasteAt < PLAIN_PASTE_MS;
-    this.plainPasteAt = 0;
     // Curseur dans une cellule d'un tableau modifiable (mode riche) : un tableau
     // collé remplit les cellules (`table/pasteGrid.ts`).
     const target = pasteTarget(view.state);
@@ -666,7 +667,14 @@ export class MarkdownEditor {
     const state = view.state;
     if (!snap.html || !snap.text.trim() || inCodeSelection(state)) return false;
     const inCell = cell || inTable(state) || state.selection.ranges.some((r) => inTableNode(state, r.from));
-    const conv = htmlToMarkdown(snap.html, { inline: inCell });
+    let conv: ReturnType<typeof htmlToMarkdown>;
+    try {
+      conv = htmlToMarkdown(snap.html, { inline: inCell });
+    } catch (err) {
+      // HTML inattendu : collage brut plutôt que rien.
+      console.error(err);
+      return false;
+    }
     if (!conv || !conv.markdown.trim()) return false;
     const cb = this.opts.onPasteFiles;
     const plan = cb ? analyzePaste(snap) : null;
@@ -683,14 +691,17 @@ export class MarkdownEditor {
     e.preventDefault();
     const sel = state.selection.main;
     const glue = blockGlue(state, sel.from, sel.to, conv.startsBlock, conv.endsBlock);
-    const text = glue.before + md + glue.after;
+    // Dans une citation ou un élément de liste : préfixe repris sur chaque ligne collée.
+    const lineFrom = state.doc.lineAt(sel.from).from;
+    const pre = withPrefix(glue.before + md + glue.after, state.selection.ranges.length === 1 ? continuationPrefix(state, lineFrom, sel.from) : "");
+    const text = pre.text;
     view.dispatch(state.replaceSelection(text), { userEvent: "input.paste", scrollIntoView: true });
     if (!plan || !cb || !hasPasteWork(plan)) return true;
     // Texte tel quel (aucun filtre ne l'a retouché) : positions des images connues.
     const exact = slotOf.length > 0 && view.state.doc.sliceString(sel.from, sel.from + text.length) === text;
-    const base = sel.from + glue.before.length;
-    const end = trackPos(view, exact ? base + md.length : view.state.selection.main.head);
-    const slots = exact ? slotOf.map((o) => (o === null ? null : trackPos(view, base + o))) : [];
+    const at0 = (o: number) => sel.from + pre.map(glue.before.length + o);
+    const end = trackPos(view, exact ? at0(md.length) : view.state.selection.main.head);
+    const slots = exact ? slotOf.map((o) => (o === null ? null : trackPos(view, at0(o)))) : [];
     const at: TrackedPos = {
       get pos() {
         return end.pos;
@@ -954,22 +965,7 @@ export class MarkdownEditor {
    * déjà retirés depuis (avertir plutôt).
    */
   dropLinks(tokens: readonly string[]): boolean {
-    const pieces = placedPieces.get(tokens.join("\n"));
-    if (!pieces) return dropPasteLinks(this.view, tokens);
-    // Collage formaté : la plage couvre le texte entre les images, seuls les liens partent.
-    const rec = pasteLinksRange(this.view.state, tokens);
-    if (!rec) return false;
-    const text = this.view.state.doc.sliceString(rec.from, rec.to);
-    const changes: { from: number; to: number }[] = [];
-    let i = 0;
-    for (const p of pieces) {
-      const j = text.indexOf(p, i);
-      if (j < 0) return false;
-      changes.push({ from: rec.from + j, to: rec.from + j + p.length });
-      i = j + p.length;
-    }
-    this.view.dispatch({ changes, annotations: Transaction.addToHistory.of(false) });
-    return true;
+    return dropPasteLinks(this.view, tokens);
   }
 
   /** Jetons de collage connus de l'état courant (historique compris). */
@@ -1391,7 +1387,8 @@ export function trackPos(view: EditorView, pos: number, opts: { untilPaste?: boo
 export function insertLinks(view: EditorView, at: number | TrackedPos, links: readonly string[], tokens?: readonly string[]): boolean {
   if (typeof at !== "number" && at.stale) return false;
   const placed = typeof at !== "number" ? placedPastes.get(at) : undefined;
-  if (placed && placed.files + placed.slots.length === links.length && !view.state.readOnly) return insertPlaced(view, at as TrackedPos, placed, links, tokens);
+  const parts = placed && !view.state.readOnly ? partsOf(placed, links, tokens ?? []) : null;
+  if (placed && parts) return insertPlaced(view, at as TrackedPos, placed, parts);
   const pos = typeof at === "number" ? at : at.pos;
   const list = links.filter((l) => l.length > 0);
   if (!list.length || view.state.readOnly) return false;
@@ -1423,65 +1420,148 @@ export function insertLinks(view: EditorView, at: number | TrackedPos, links: re
 /** Délai entre Ctrl+Maj+V et l'événement `paste` qu'il déclenche. */
 const PLAIN_PASTE_MS = 1000;
 
-/**
- * Collage formaté avec images (`pasteFormatted`) : position suivie de chaque
- * image retenue du HTML (`htmlOrder[k]` ⇒ `slots[k]`, `null` : pas de repère,
- * lien en fin de texte), après les `files` liens des fichiers. Clé : la
- * position passée à `onPasteFiles`, rendue telle quelle à `insertLinks`.
- */
-const placedPastes = new WeakMap<TrackedPos, { files: number; slots: (TrackedPos | null)[] }>();
+/** Liens d'un même élément du presse-papiers : rang (fichiers d'abord, puis images du HTML : `files + k`), liens, jetons. */
+export interface PastePart {
+  rank: number;
+  links: readonly string[];
+  tokens: readonly string[];
+}
+
+interface Placed {
+  /** Nombre de fichiers du plan (leurs liens vont en fin de texte). */
+  files: number;
+  /** Position suivie de chaque image retenue du HTML (`htmlOrder[k]` ⇒ `slots[k]`), `null` : pas de repère. */
+  slots: (TrackedPos | null)[];
+  /** Liens rangés par l'app (`setPasteParts`) : placés même si une image a échoué. */
+  parts?: PastePart[];
+}
 
 /**
- * Textes insérés par `insertPlaced` (clé : jetons joints) : leur plage
- * d'annulation couvre aussi le texte collé entre deux images, `dropLinks`
- * ne retire donc que ces textes-là.
+ * Collage formaté avec images (`pasteFormatted`). Clé : la position passée
+ * à `onPasteFiles`, rendue telle quelle à `insertLinks`.
  */
-const placedPieces = new Map<string, string[]>();
+const placedPastes = new WeakMap<TrackedPos, Placed>();
+
+/**
+ * Rangs des liens d'un collage (`app.pasteIntoPage`, juste avant
+ * `insertLinks`) : chaque lien d'image réussie va à la place de son image,
+ * même si une autre a échoué ou n'a pas été téléchargée. Sans effet pour une
+ * position qui ne vient pas d'un collage formaté.
+ */
+export function setPasteParts(at: TrackedPos, parts: readonly PastePart[]): void {
+  const placed = placedPastes.get(at);
+  if (placed) placed.parts = parts.map((p) => ({ rank: p.rank, links: [...p.links], tokens: [...p.tokens] }));
+}
+
+/** Parts d'un collage formaté : celles de l'app si elles décrivent ces liens, sinon un lien par rang (tous présents), sinon `null`. */
+function partsOf(placed: Placed, links: readonly string[], tokens: readonly string[]): PastePart[] | null {
+  const given = placed.parts;
+  if (given && given.flatMap((p) => p.links).join("\n") === links.join("\n")) return given;
+  if (links.length !== placed.files + placed.slots.length) return null;
+  const paired = tokens.length === links.length;
+  return links.map((l, i) => ({ rank: i, links: [l], tokens: paired ? [tokens[i]] : i === 0 ? [...tokens] : [] }));
+}
 
 /**
  * Liens d'un collage formaté placés chacun à l'endroit de son image (liens
- * des fichiers, puis repère manquant : en fin de texte), en UNE transaction
- * (un Ctrl+Z les retire tous ; `pasteCreated` avec tous les jetons). Chaque
- * lien forme son propre paragraphe (ligne vide avant et après s'il y a du
- * texte sur la ligne). La sélection de l'utilisateur n'est pas déplacée.
+ * des fichiers, et repère manquant : en fin de texte), en UNE transaction
+ * (un Ctrl+Z les retire tous). Un effet `pasteCreated` par point
+ * d'insertion, avec ses jetons et sa propre plage (`pasteUndo` :
+ * `createdRange`) : chaque fichier est mis de côté ou remis avec son lien,
+ * même après une modification du texte entre deux images. Chaque lien forme
+ * son paragraphe (ligne vide avant et après s'il y a du texte), préfixe de
+ * citation ou de liste de la ligne repris. La sélection n'est pas déplacée.
  */
-function insertPlaced(view: EditorView, end: TrackedPos, placed: { files: number; slots: (TrackedPos | null)[] }, links: readonly string[], tokens?: readonly string[]): boolean {
+function insertPlaced(view: EditorView, end: TrackedPos, placed: Placed, parts: PastePart[]): boolean {
   const state = view.state;
   const doc = state.doc;
   const blocks = state.facet(renderedBlocks);
-  const at = new Map<number, string[]>();
-  links.forEach((link, i) => {
-    if (!link) return;
-    const slot = i >= placed.files ? placed.slots[i - placed.files] : null;
+  const at = new Map<number, { links: string[]; tokens: string[] }>();
+  for (const part of parts) {
+    const links = part.links.filter((l) => l.length > 0);
+    if (!links.length) continue;
+    const k = part.rank - placed.files;
+    const slot = k >= 0 ? (placed.slots[k] ?? null) : null;
     let pos = Math.max(0, Math.min(slot && !slot.stale ? slot.pos : end.pos, doc.length));
     const inside = blocks.find((b) => pos > b.from && pos < b.to);
     if (inside) pos = inside.to;
-    const list = at.get(pos) ?? [];
-    list.push(link);
-    at.set(pos, list);
-  });
+    const g = at.get(pos) ?? { links: [], tokens: [] };
+    g.links.push(...links);
+    g.tokens.push(...part.tokens);
+    at.set(pos, g);
+  }
   if (!at.size) return false;
   const changes: { from: number; insert: string }[] = [];
-  const pieces: string[] = [];
-  for (const [pos, list] of [...at].sort((a, b) => a[0] - b[0])) {
+  const effects: StateEffect<PasteRec>[] = [];
+  for (const [pos, g] of [...at].sort((a, b) => a[0] - b[0])) {
     const line = doc.lineAt(pos);
+    const cont = continuationPrefix(state, line.from, line.to);
     const before = pos > line.from ? "\n\n" : line.number > 1 && doc.line(line.number - 1).text.trim() !== "" ? "\n" : "";
     const after = pos < line.to ? "\n\n" : line.number < doc.lines && doc.line(line.number + 1).text.trim() !== "" ? "\n" : "";
-    const insert = before + list.join("\n\n") + after;
+    const insert = withPrefix(before + g.links.join("\n\n") + after, cont).text;
     changes.push({ from: pos, insert });
-    pieces.push(insert);
+    if (g.tokens.length) effects.push(pasteCreated.of({ tokens: g.tokens, from: pos, to: pos }));
   }
-  const first = changes[0].from;
-  const last = changes[changes.length - 1];
-  if (tokens?.length) placedPieces.set(tokens.join("\n"), pieces);
   view.dispatch({
     changes,
-    effects: tokens?.length ? pasteCreated.of({ tokens: [...tokens], from: first, to: last.from + last.insert.length }) : [],
+    effects,
     scrollIntoView: true,
     userEvent: "input.drop",
     annotations: isolateHistory.of("full"),
   });
   return true;
+}
+
+/**
+ * Préfixe à répéter sur les lignes suivantes d'un texte collé sur la ligne
+ * `[from, pos]` : citation (`> `) et retrait d'un élément de liste (`- `,
+ * `1. `, case), pour rester dans la citation ou l'élément. `""` hors de ces blocs.
+ */
+function continuationPrefix(state: EditorState, from: number, pos: number): string {
+  const head = state.doc.sliceString(from, pos);
+  const m = /^([ \t]*(?:>[ \t]?)*)([ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?/.exec(head);
+  if (!m) return "";
+  const quote = m[1].includes(">");
+  const list = m[2] ? " ".repeat(m[2].length) : "";
+  if (!quote && !list) {
+    // Ligne de suite d'un élément de liste (indentée) : même retrait.
+    for (let n: SyntaxNode | null = syntaxTree(state).resolve(from, 1); n; n = n.parent) {
+      if (n.name === "ListItem") return /^[ \t]*/.exec(head)![0];
+    }
+    return "";
+  }
+  return m[1] + list;
+}
+
+/**
+ * `text` avec `cont` en tête de chaque ligne après la première (ligne vide :
+ * `cont` sans espace final) ; `map` convertit une position de `text`.
+ */
+function withPrefix(text: string, cont: string): { text: string; map: (off: number) => number } {
+  if (!cont || !text.includes("\n")) return { text, map: (o) => o };
+  const lines = text.split("\n");
+  const starts: number[] = [];
+  const added: number[] = [];
+  let pos = 0;
+  let add = 0;
+  const out = lines.map((l, i) => {
+    starts.push(pos);
+    pos += l.length + 1;
+    if (i === 0) {
+      added.push(0);
+      return l;
+    }
+    const p = l ? cont : cont.trimEnd();
+    add += p.length;
+    added.push(add);
+    return p + l;
+  });
+  const map = (off: number) => {
+    let i = 0;
+    while (i + 1 < starts.length && starts[i + 1] <= off) i++;
+    return off + added[i];
+  };
+  return { text: out.join("\n"), map };
 }
 
 /** Une sélection touche un bloc de code (délimité, indenté, Mermaid) ou un code en ligne : collage brut. */
