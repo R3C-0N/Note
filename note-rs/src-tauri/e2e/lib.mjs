@@ -146,12 +146,13 @@ export async function waitUiReady(cdp, timeoutMs = 30000) {
   const end = Date.now() + timeoutMs;
   let status = null;
   while (Date.now() < end) {
+    // Document en cours de création (navigation, rechargement) : `documentElement` peut encore être nul.
     status = await cdp.eval(`(() => ({
-      ipc: !!window.__TAURI_INTERNALS__, ready: document.readyState, ui: document.documentElement.dataset.ready === "1",
-      theme: document.documentElement.dataset.theme || null, title: document.title, url: location.href,
+      ipc: !!window.__TAURI_INTERNALS__, ready: document.readyState, ui: document.documentElement?.dataset.ready === "1",
+      theme: document.documentElement?.dataset.theme || null, title: document.title, url: location.href,
       screen: document.querySelector('[data-testid="workspace-picker"]') ? "workspace-picker" : document.querySelector('[data-testid="sidebar"],[data-testid="spine"]') ? "notes" : null,
       workspace: document.querySelector('[data-testid="ws-button"]')?.textContent.trim() || null,
-    }))()`);
+    }))()`).catch((e) => ({ error: String(e) }));
     if (status.ipc && status.ready === "complete" && status.ui) return status;
     await sleep(200);
   }
