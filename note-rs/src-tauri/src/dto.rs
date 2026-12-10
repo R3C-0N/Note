@@ -801,7 +801,7 @@ pub struct AiTurn {
     /// contenu**, seulement le nom et la nature. Rust les écrit dans le tour
     /// sous la forme « [image jointe : nom] » / « [fichier joint : nom] »
     /// (une ligne chacune, après le texte) : le front n'écrit pas ces mentions
-    /// lui-même dans `text`.
+    /// lui-même dans `text`. Au plus 5 par tour : les suivantes sont ignorées.
     #[serde(default)]
     pub attachments: Vec<AiAttachmentRef>,
 }

@@ -44,7 +44,9 @@ pub struct AiLogEntry {
     pub scope: String,
     /// Alias de modèle.
     pub model: String,
-    /// Caractères envoyés (entrée standard).
+    /// Octets écrits sur l'entrée standard : depuis 1.5.0, la ligne `stream-json`
+    /// entière (enveloppe JSON, texte échappé et base64 des pièces jointes
+    /// compris), donc nettement plus que le texte de la demande.
     pub sent_bytes: usize,
     /// Octets lus sur la sortie du CLI.
     pub received_bytes: usize,

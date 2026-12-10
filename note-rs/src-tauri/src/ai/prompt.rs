@@ -333,7 +333,7 @@ fn push_history(out: &mut String, history: &[crate::dto::AiTurn]) {
         let full = if turn.attachments.is_empty() {
             turn.text.clone()
         } else {
-            let mentions: Vec<String> = turn.attachments.iter().map(super::attach::mention_ref).collect();
+            let mentions: Vec<String> = turn.attachments.iter().take(super::attach::MAX_ATTACHMENTS).map(super::attach::mention_ref).collect();
             if turn.text.is_empty() { mentions.join("\n") } else { format!("{}\n{}", turn.text, mentions.join("\n")) }
         };
         let text = tail_chars(&full, room);
