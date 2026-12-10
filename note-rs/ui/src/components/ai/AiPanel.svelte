@@ -91,6 +91,7 @@
   import AiOrb from "./AiOrb.svelte";
   import AiMessage from "./AiMessage.svelte";
   import AiComposer from "./AiComposer.svelte";
+  import { hasFiles } from "../../lib/dropGuard";
 
   let {
     width = AI_PANEL_W,
@@ -119,6 +120,32 @@
   let section = $state<HTMLElement | null>(null);
   /** Refus local de la dernière question (aucune note ouverte…), affiché sous la liste. */
   let localError = $state<string | null>(null);
+  /** Des fichiers sont glissés au-dessus du panneau (cadre du champ en pointillés). */
+  let dropping = $state(false);
+  let dragDepth = 0;
+
+  // Dépôt de fichiers de l'Explorateur sur tout le panneau (`data-file-drop="ai"` :
+  // la garde globale, dropGuard.ts, autorise la copie ici et empêche la navigation).
+  function dragEnter(e: DragEvent) {
+    if (!hasFiles(e.dataTransfer) || blocked) return;
+    dragDepth++;
+    dropping = true;
+  }
+  function dragLeave(e: DragEvent) {
+    if (!hasFiles(e.dataTransfer)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropping = false;
+  }
+  function drop(e: DragEvent) {
+    dragDepth = 0;
+    dropping = false;
+    if (!hasFiles(e.dataTransfer) || blocked) return;
+    e.preventDefault();
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length) void ai.attachDropped(files);
+    input?.focus();
+  }
+
   /** Question gardée pendant la demande de consentement : renvoyée si l'utilisateur accepte. */
   let waiting: { text: string; scope: AiScope } | null = null;
 
@@ -225,7 +252,18 @@
 
 <svelte:window onkeydown={key} onfocusin={trackFocus} />
 
-<section class="aipane fadein" aria-label="Assistant" style:flex-basis="{width}px" style:width="{width}px" bind:this={section} data-testid="ai-panel">
+<section
+  class="aipane fadein"
+  aria-label="Assistant"
+  style:flex-basis="{width}px"
+  style:width="{width}px"
+  bind:this={section}
+  data-testid="ai-panel"
+  data-file-drop="ai"
+  ondragenter={dragEnter}
+  ondragleave={dragLeave}
+  ondrop={drop}
+>
   <header class="head" data-tauri-drag-region="deep">
     <div class="ttl">
       <span class="name">Assistant</span>
@@ -298,6 +336,14 @@
     onSend={(t) => send(t)}
     onStop={() => ai.stop()}
     onScope={(s) => (ai.scope = s)}
+    attachments={ai.attachments}
+    notice={ai.attachNotice}
+    {dropping}
+    onFiles={(files) => void ai.addAttachments(files)}
+    onPasteText={(text) => ai.addPastedText(text)}
+    onRemove={(id) => ai.removeAttachment(id)}
+    onDismissNotice={() => ai.dismissAttachNotice()}
+    onPick={() => void ai.pickAttachments()}
   />
 </section>
 

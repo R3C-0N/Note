@@ -9,6 +9,7 @@
   import { AnswerView, answerForInsert, citedSources } from "../../lib/ai/render";
   import type { AiSource } from "$bindings";
   import AiSources from "./AiSources.svelte";
+  import { mentionText } from "../../lib/ai/attachments";
 
   let {
     message,
@@ -113,7 +114,24 @@
 </script>
 
 {#if message.role === "user"}
-  <div class="ubub inR" data-testid="ai-user-msg">{message.text}</div>
+  {#if message.attachments?.length}
+    <!-- Pièces jointes à la question : miniature et nom seulement (le contenu est parti une fois). -->
+    <ul class="uatts inR" aria-label="Pièces jointes à la question" data-testid="ai-user-attachments">
+      {#each message.attachments as a, i (i)}
+        <li class="uatt" data-kind={a.kind} aria-label={mentionText(a)} title={a.name}>
+          {#if a.thumb}
+            <img src={a.thumb} alt="" draggable="false" />
+          {:else}
+            <span class="ug" aria-hidden="true">{a.kind === "pdf" ? "PDF" : "{ }"}</span>
+            <span class="un" aria-hidden="true">{a.name}</span>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {#if message.text}
+    <div class="ubub inR" data-testid="ai-user-msg">{message.text}</div>
+  {/if}
 {:else}
   <div class="aimsg" class:streaming aria-busy={streaming} data-testid="ai-answer" data-state={message.state}>
     {#if showReads}
@@ -160,6 +178,48 @@
     overflow: hidden;
     clip-path: inset(50%);
     white-space: nowrap;
+  }
+  .uatts {
+    align-self: flex-end;
+    list-style: none;
+    margin: 0 0 -10px;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    max-width: 85%;
+  }
+  .uatt {
+    height: 48px;
+    min-width: 48px;
+    max-width: 150px;
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--hover);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .uatt img {
+    width: 48px;
+    height: 48px;
+    object-fit: cover;
+  }
+  .ug {
+    flex: 0 0 auto;
+    padding-left: 10px;
+    font-weight: 700;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .un {
+    padding-right: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .ubub {
     align-self: flex-end;

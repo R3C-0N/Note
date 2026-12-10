@@ -45,6 +45,7 @@
       <p>L'assistant passe par Claude Code et votre abonnement Claude. Pour répondre, il envoie à <b>Anthropic</b> :</p>
       <ul>
         <li>votre question ou la consigne choisie ;</li>
+        <li>les images et fichiers que vous joignez ;</li>
         <li>le titre de la note et son texte, ou la sélection avec le texte autour ;</li>
         <li>les échanges précédents de la conversation ;</li>
         <li>avec « Tout l'espace », le contenu des notes trouvées dans l'espace.</li>

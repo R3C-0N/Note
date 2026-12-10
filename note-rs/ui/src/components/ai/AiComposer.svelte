@@ -2,7 +2,13 @@
   // Pied du panneau Assistant : champ de question, Envoyer qui devient Stop
   // pendant une réponse (décision Q8 ; Échap fait de même, géré par le
   // panneau), segment « Peut lire : Cette note / Tout l'espace » (Q4).
+  // Pièces jointes (1.5.0) : cartes au-dessus du champ (miniature, nom,
+  // « Retirer »), bouton « Joindre », collage d'images ou de fichiers, long
+  // texte collé qui devient une pièce. Le dépôt depuis l'Explorateur est reçu
+  // par le panneau entier (AiPanel).
   import type { AiScope } from "$bindings";
+  import { snapshotClipboard } from "../../lib/editorPaste";
+  import { cardLabel, fileSource, isLongPaste, pastedImageName, type AiPendingAttachment, type AttachSource } from "../../lib/ai/attachments";
 
   let {
     value = $bindable(""),
@@ -13,6 +19,14 @@
     onStop,
     onScope,
     input = $bindable(null),
+    attachments = [],
+    notice = null,
+    dropping = false,
+    onFiles = () => {},
+    onPasteText = () => false,
+    onRemove = () => {},
+    onDismissNotice = () => {},
+    onPick,
   }: {
     value?: string;
     /** Une réponse arrive : le bouton devient Stop. */
@@ -24,9 +38,66 @@
     onStop: () => void;
     onScope: (s: AiScope) => void;
     input?: HTMLTextAreaElement | null;
+    /** Pièces jointes en attente. */
+    attachments?: AiPendingAttachment[];
+    /** Refus de la dernière pièce (6e pièce, trop lourd, type refusé…). */
+    notice?: string | null;
+    /** Un fichier est glissé au-dessus du panneau. */
+    dropping?: boolean;
+    /** Fichiers collés ou choisis dans la page. */
+    onFiles?: (files: AttachSource[]) => void;
+    /** Long texte collé : `true` s'il devient une pièce (sinon collé dans le champ). */
+    onPasteText?: (text: string) => boolean;
+    onRemove?: (id: string) => void;
+    onDismissNotice?: () => void;
+    /**
+     * « Joindre » par le sélecteur natif (commande Rust). Absent :
+     * `<input type="file">` (fichiers lus dans la page).
+     */
+    onPick?: () => void;
   } = $props();
 
-  const ready = $derived(!disabled && value.trim().length > 0);
+  let picker = $state<HTMLInputElement | null>(null);
+
+  const preparing = $derived(attachments.some((a) => !a.ready));
+  const ready = $derived(!disabled && !preparing && (value.trim().length > 0 || attachments.length > 0));
+
+  function pick() {
+    if (disabled) return;
+    if (onPick) return onPick();
+    picker?.click();
+  }
+
+  function picked(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const files = Array.from(el.files ?? []);
+    // Même fichier choisi deux fois de suite : l'événement doit repartir.
+    el.value = "";
+    if (files.length) onFiles(files.map(fileSource));
+  }
+
+  // Collage : fichiers et images ⇒ pièces jointes ; long texte ⇒ « Texte collé n ».
+  // Instantané pris PENDANT l'événement (le presse-papiers n'est plus lisible après).
+  function paste(e: ClipboardEvent) {
+    if (disabled) return;
+    const snap = snapshotClipboard(e.clipboardData);
+    if (!snap) return;
+    if (snap.files.length > 0) {
+      e.preventDefault();
+      const taken: { name: string }[] = [...attachments];
+      const sources = snap.files.map((f) => {
+        const src = fileSource(f.file);
+        if (f.type.startsWith("image/")) {
+          src.name = pastedImageName(f.name, f.type, taken);
+          taken.push({ name: src.name });
+        }
+        return src;
+      });
+      onFiles(sources);
+      return;
+    }
+    if (snap.text && isLongPaste(snap.text) && onPasteText(snap.text)) e.preventDefault();
+  }
 
   function send() {
     if (busy) return onStop();
@@ -53,12 +124,49 @@
 </script>
 
 <div class="foot">
-  <div class="ain">
+  {#if attachments.length > 0}
+    <ul class="atts" aria-label="Pièces jointes" data-testid="ai-attachments">
+      {#each attachments as a (a.id)}
+        <li class="att" class:busy={!a.ready} aria-label={cardLabel(a)} aria-busy={!a.ready} data-testid="ai-attachment" data-kind={a.kind}>
+          <span class="thumb" aria-hidden="true">
+            {#if a.thumb}
+              <img src={a.thumb} alt="" draggable="false" />
+            {:else if a.kind === "text" && a.preview}
+              <span class="pre">{a.preview}</span>
+            {:else}
+              <span class="glyph">{a.kind === "pdf" ? "PDF" : a.kind === "image" ? "▣" : "{ }"}</span>
+            {/if}
+          </span>
+          <span class="nm" title={a.name}>{a.name}</span>
+          <span class="mt">{a.meta}</span>
+          <button type="button" class="u rm" aria-label="Retirer {a.name}" title="Retirer" onclick={() => onRemove(a.id)} data-testid="ai-attachment-remove">
+            <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
+          </button>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+  {#if notice}
+    <div class="notice" role="alert" data-testid="ai-attach-notice">
+      <span>{notice}</span>
+      <button type="button" class="u nx" aria-label="Masquer le message" onclick={onDismissNotice}>
+        <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path></svg>
+      </button>
+    </div>
+  {/if}
+  <div class="ain" class:dropping>
+    <button type="button" class="u join" onclick={pick} {disabled} aria-label="Joindre" title="Joindre des images, des PDF ou des fichiers texte" data-testid="ai-attach">
+      <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 7.6 8.1 12.7a3.3 3.3 0 0 1-4.7-4.7l5.4-5.4a2.2 2.2 0 0 1 3.1 3.1l-5.3 5.3a1.1 1.1 0 0 1-1.6-1.6l4.8-4.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+    </button>
+    {#if !onPick}
+      <input bind:this={picker} type="file" multiple hidden tabindex="-1" aria-hidden="true" onchange={picked} data-testid="ai-attach-input" />
+    {/if}
     <textarea
       bind:this={input}
       bind:value
       rows="1"
       onkeydown={key}
+      onpaste={paste}
       {disabled}
       placeholder={disabled ? "Assistant indisponible…" : "Posez une question sur vos notes…"}
       aria-label="Question à l'assistant"
@@ -103,9 +211,133 @@
       box-shadow 0.2s,
       background 0.2s;
   }
+  .ain.dropping {
+    background: var(--surface);
+    outline: 1.5px dashed var(--accent);
+    outline-offset: 2px;
+  }
   .ain:focus-within {
     background: var(--surface);
     box-shadow: 0 0 0 1.5px var(--accent);
+  }
+  .join {
+    flex: 0 0 auto;
+    width: 32px;
+    height: 32px;
+    margin-left: -8px;
+    border-radius: 50%;
+    display: grid;
+    place-content: center;
+    color: var(--muted);
+  }
+  .join:hover:not(:disabled) {
+    background: var(--tile-hover);
+    color: var(--text);
+  }
+  .atts {
+    list-style: none;
+    margin: 0;
+    padding: 2px 0;
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+  }
+  .att {
+    position: relative;
+    flex: 0 0 112px;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--hover);
+    overflow: hidden;
+  }
+  .att.busy {
+    opacity: 0.6;
+  }
+  .thumb {
+    height: 56px;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    background: var(--surface);
+  }
+  .thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .pre {
+    align-self: start;
+    justify-self: stretch;
+    padding: 5px 7px;
+    font-size: 8.5px;
+    line-height: 1.3;
+    white-space: pre;
+    overflow: hidden;
+    color: var(--muted);
+    -webkit-mask-image: linear-gradient(#000 55%, transparent);
+    mask-image: linear-gradient(#000 55%, transparent);
+  }
+  .glyph {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .nm {
+    padding: 5px 8px 0;
+    font-size: 12px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mt {
+    padding: 0 8px 6px;
+    font-size: 10.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .rm {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: grid;
+    place-content: center;
+    background: var(--surface);
+    color: var(--text-2);
+    box-shadow: var(--shadow-tab);
+  }
+  .rm:hover {
+    color: var(--text);
+  }
+  .notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 8px;
+    background: var(--danger-soft);
+    color: var(--ai-error);
+    font-size: 12.5px;
+    line-height: 1.4;
+  }
+  .notice span {
+    flex: 1;
+  }
+  .nx {
+    flex: 0 0 auto;
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    display: grid;
+    place-content: center;
+    color: inherit;
   }
   textarea {
     all: unset;

@@ -35,6 +35,28 @@ import type {
   Settings,
 } from "../api";
 import { rememberLanguage } from "./actions";
+import { newDropId, postDroppedFiles } from "../fileDrop";
+import {
+  MAX_ATTACHMENTS,
+  MAX_TOTAL_BYTES,
+  MSG as ATTACH_MSG,
+  classify,
+  fileSource,
+  MAX_TEXT_CHARS,
+  mentionOf,
+  pastedText,
+  payloadOf,
+  placeholder,
+  prepareFile,
+  refOf,
+  totalBytes,
+  wireSource,
+  type AiAttachmentMention,
+  type AiAttachmentPayload,
+  type AiPendingAttachment,
+  type AttachSource,
+  type ImageCodec,
+} from "./attachments";
 
 // ------------------------------------------------------------------ types
 
@@ -66,6 +88,8 @@ export interface AiChatMessage {
   requestId: string | null;
   /** Page de l'éditeur au moment de la demande. */
   pageId: string | null;
+  /** Pièces jointes à la question (mention et miniature seulement, jamais le contenu). */
+  attachments?: AiAttachmentMention[];
 }
 
 /** Rappels d'une demande lancée par `run` (pilule, slash, extras). */
@@ -83,6 +107,8 @@ export interface AiRunHandlers {
 export type AiRunRequest = Omit<AiRequest, "requestId" | "history" | "scope"> & {
   scope?: AiScope;
   history?: AiTurn[];
+  /** Pièces jointes de la question du panneau (envoyées une seule fois). */
+  attachments?: AiAttachmentPayload[];
 };
 
 export interface AiRun {
@@ -282,6 +308,10 @@ export class AiService {
   conversations = $state<Record<string, AiChatMessage[]>>({});
   /** Id de la demande en cours du panneau. */
   panelRequestId = $state<string | null>(null);
+  /** Pièces jointes en attente de la prochaine question du panneau (mémoire seulement). */
+  attachments = $state<AiPendingAttachment[]>([]);
+  /** Dernier refus de pièce jointe (6e pièce, trop lourd, type refusé…), effaçable. */
+  attachNotice = $state<string | null>(null);
 
   #W: string | null = null;
   #inflight = new Map<string, Inflight>();
@@ -302,9 +332,13 @@ export class AiService {
   #listening: Promise<void> | null = null;
   /** Génération d'écoute (invalidée par `dispose`). */
   #gen = 0;
+  /** Génération des pièces jointes (invalidée quand elles sont vidées : préparations en cours ignorées). */
+  #attachGen = 0;
+  #codec: ImageCodec | undefined;
 
-  constructor(opts: { schedule?: FrameScheduler; consent?: ConsentStore; writeSettings?: AiSettingsWriter } = {}) {
+  constructor(opts: { schedule?: FrameScheduler; consent?: ConsentStore; writeSettings?: AiSettingsWriter; codec?: ImageCodec } = {}) {
     this.#schedule = opts.schedule ?? defaultScheduler;
+    this.#codec = opts.codec;
     this.#consent = opts.consent ?? null;
     this.#writeSettings = opts.writeSettings ?? null;
     this.consented = this.#consent ? this.#consent.get() : false;
@@ -435,6 +469,7 @@ export class AiService {
     if (!on) {
       this.open = false;
       this.cancelAll();
+      this.clearAttachments();
       this.settleConsent(false);
       this.phase = "idle";
       this.setCli("disabled", DISABLED.message);
@@ -476,6 +511,7 @@ export class AiService {
   dispose(): void {
     this.#gen++;
     this.cancelAll();
+    this.clearAttachments();
     this.settleConsent(false);
     this.#unlisten?.();
     this.#unlisten = null;
@@ -490,6 +526,8 @@ export class AiService {
   setWorkspace(W: string | null): void {
     if (W === this.#W) return;
     this.cancelAll();
+    // Pièces jointes de l'espace quitté : jamais envoyées dans un autre.
+    this.clearAttachments();
     this.#W = W;
     this.phase = "idle";
     // Le quota concerne le compte, pas l'espace : l'alerte est gardée.
@@ -553,16 +591,154 @@ export class AiService {
     this.quota = null;
   }
 
-  /** Efface la conversation de l'espace courant (la demande en cours est annulée). */
+  /** Efface la conversation de l'espace courant (la demande en cours et les pièces en attente sont abandonnées). */
   newConversation(): void {
     this.stop();
     if (this.#W) this.conversations[this.#W] = [];
     this.phase = "idle";
   }
 
-  /** Stop / Échap : annule la demande du panneau. */
+  /** Stop / Échap : annule la demande du panneau et vide les pièces jointes en attente. */
   stop(): void {
+    this.clearAttachments();
+    this.stopPanelRequest();
+  }
+
+  private stopPanelRequest(): void {
     if (this.panelRequestId) this.cancel(this.panelRequestId);
+  }
+
+  // ------------------------------------------------------- pièces jointes
+
+  /** Toutes les pièces en attente sont prêtes (images réduites, fichiers lus). */
+  get attachmentsReady(): boolean {
+    return this.attachments.every((a) => a.ready);
+  }
+
+  /** Vide les pièces en attente ; les préparations en cours sont abandonnées. */
+  clearAttachments(): void {
+    this.#attachGen++;
+    if (this.attachments.length) this.attachments = [];
+    this.attachNotice = null;
+  }
+
+  removeAttachment(id: string): void {
+    this.attachments = this.attachments.filter((a) => a.id !== id);
+  }
+
+  dismissAttachNotice(): void {
+    this.attachNotice = null;
+  }
+
+  /** Long texte collé dans le champ : devient une pièce « Texte collé n ». `false` si refusé. */
+  addPastedText(text: string): boolean {
+    if (this.attachments.length >= MAX_ATTACHMENTS) {
+      this.attachNotice = ATTACH_MSG.tooMany;
+      return false;
+    }
+    const a = pastedText(text, this.attachments);
+    if (text.length > MAX_TEXT_CHARS) {
+      this.attachNotice = ATTACH_MSG.longText(a.name);
+      return false;
+    }
+    if (totalBytes(this.attachments) + a.bytes > MAX_TOTAL_BYTES) {
+      this.attachNotice = ATTACH_MSG.tooHeavy;
+      return false;
+    }
+    this.attachNotice = null;
+    this.attachments = [...this.attachments, a];
+    return true;
+  }
+
+  /**
+   * Fichiers déposés sur le panneau (Explorateur). Avec un chemin : envoyés à
+   * Rust sous un `dropId` (`note-drop:<id>`), qui les lit et les vérifie
+   * (jamais de chemin fourni par la page) ; sans chemin (hors WebView2,
+   * glisser d'une autre app) : lus dans la page.
+   */
+  async attachDropped(files: readonly File[]): Promise<void> {
+    if (!files.length) return;
+    const dropId = newDropId();
+    if (postDroppedFiles(dropId, files)) {
+      const gen = this.#attachGen;
+      try {
+        const pick = await call(commands.aiReadDroppedAttachments(dropId));
+        if (gen !== this.#attachGen) return;
+        return this.addAttachments(pick.attachments.map(wireSource), pick.refused.map((r) => r.message));
+      } catch (e) {
+        if (gen === this.#attachGen) this.attachNotice = errorText(e);
+        return;
+      }
+    }
+    return this.addAttachments(files.map(fileSource));
+  }
+
+  /** « Joindre » : sélecteur natif, fichiers lus et vérifiés par Rust. */
+  async pickAttachments(): Promise<void> {
+    const gen = this.#attachGen;
+    try {
+      const pick = await call(commands.aiPickAttachments());
+      if (gen !== this.#attachGen) return;
+      if (!pick.attachments.length && !pick.refused.length) return; // sélection annulée
+      return this.addAttachments(pick.attachments.map(wireSource), pick.refused.map((r) => r.message));
+    } catch (e) {
+      if (gen === this.#attachGen) this.attachNotice = errorText(e);
+    }
+  }
+
+  /**
+   * Joint des fichiers (collés, déposés, choisis par « Joindre »). Refus
+   * signalés dans `attachNotice` (une phrase par refus) ; les autres pièces
+   * sont gardées. Chaque carte apparaît aussitôt (« préparation… ») puis se
+   * remplit ; l'image est réduite avant d'être comptée dans les 20 Mo.
+   * Renvoie la fin de toutes les préparations (tests).
+   */
+  addAttachments(sources: readonly AttachSource[], refused: readonly string[] = []): Promise<void> {
+    const gen = this.#attachGen;
+    const notices: string[] = [...refused];
+    const jobs: Promise<void>[] = [];
+    let added = 0;
+    for (const src of sources) {
+      const c = classify(src.name, src.type);
+      if (!c.ok) {
+        notices.push(c.message);
+        continue;
+      }
+      if (this.attachments.length >= MAX_ATTACHMENTS) {
+        if (!notices.includes(ATTACH_MSG.tooMany)) notices.push(ATTACH_MSG.tooMany);
+        continue;
+      }
+      // Fichier non image déjà plus lourd que le plafond : refusé sans le lire.
+      if (c.kind !== "image" && totalBytes(this.attachments) + src.size > MAX_TOTAL_BYTES) {
+        if (!notices.includes(ATTACH_MSG.tooHeavy)) notices.push(ATTACH_MSG.tooHeavy);
+        continue;
+      }
+      const ph = placeholder(src.name, c.kind, c.mediaType);
+      this.attachments = [...this.attachments, ph];
+      added++;
+      jobs.push(
+        prepareFile(src, c, this.#codec).then(
+          (ready) => {
+            if (gen !== this.#attachGen) return;
+            const others = this.attachments.filter((a) => a.id !== ph.id);
+            if (others.length === this.attachments.length) return; // retirée pendant la préparation
+            if (totalBytes(others) + ready.bytes > MAX_TOTAL_BYTES) {
+              this.attachments = others;
+              this.attachNotice = ATTACH_MSG.tooHeavy;
+              return;
+            }
+            this.attachments = this.attachments.map((a) => (a.id === ph.id ? { ...ready, id: ph.id } : a));
+          },
+          (e: unknown) => {
+            if (gen !== this.#attachGen) return;
+            this.attachments = this.attachments.filter((a) => a.id !== ph.id);
+            this.attachNotice = e instanceof Error && e.message ? e.message : ATTACH_MSG.unreadable(src.name);
+          },
+        ),
+      );
+    }
+    this.attachNotice = notices.length ? notices.join(" ") : added ? null : this.attachNotice;
+    return Promise.all(jobs).then(() => {});
   }
 
   /**
@@ -571,22 +747,34 @@ export class AiService {
    */
   ask(question: string, opts: { scope?: AiScope } = {}): AiFrontError | null {
     const q = question.trim();
-    if (!q) return null;
+    // Pièces jointes en attente : envoyées avec cette question, une seule fois.
+    const pending = this.attachments;
+    if (!q && pending.length === 0) return null;
+    if (!this.attachmentsReady) return { code: "failed", message: "Pièces jointes en préparation : patientez un instant." };
     const ed = this.activeEditor();
     const scope = opts.scope ?? this.scope;
     const history = this.history();
-    return this.panelRequest(
-      { role: "user", text: q, action: "chat", scope },
+    const err = this.panelRequest(
+      { role: "user", text: q, action: "chat", scope, attachments: pending.map(mentionOf) },
       ed && {
         action: "chat",
         pageId: ed.pageId,
         scope,
         noteText: ed.api.getText(),
         cursor: ed.api.getCursor?.() ?? null,
-        question: q,
+        // Question vide avec des pièces : consigne par défaut (Rust exige une question).
+        question: q || DEFAULT_ATTACH_QUESTION,
         history,
+        ...(pending.length ? { attachments: payloadOf(pending) } : {}),
       },
     );
+    if (!err) {
+      // Parties : les octets ne restent pas en mémoire (la bulle garde la mention).
+      this.#attachGen++;
+      this.attachments = [];
+      this.attachNotice = null;
+    }
+    return err;
   }
 
   /** Pilule « Expliquer » : la réponse arrive dans le panneau (ouvert au besoin). */
@@ -609,7 +797,7 @@ export class AiService {
     );
   }
 
-  private panelRequest(user: Pick<AiChatMessage, "role" | "text" | "action" | "scope">, req: AiRunRequest | null): AiFrontError | null {
+  private panelRequest(user: Pick<AiChatMessage, "role" | "text" | "action" | "scope" | "attachments">, req: AiRunRequest | null): AiFrontError | null {
     if (!this.enabled) return { ...DISABLED };
     const W = this.#W;
     if (!W) return this.localError("noWorkspace");
@@ -618,11 +806,12 @@ export class AiService {
       this.requestConsent();
       return this.localError("consentRequired");
     }
-    this.stop();
+    this.stopPanelRequest();
     // Relire depuis l'état : `??=` rendrait le tableau brut, pas le proxy réactif.
     if (!this.conversations[W]) this.conversations[W] = [];
     const list = this.conversations[W];
     list.push(this.newMessage({ ...user, pageId: req.pageId, state: "done" }));
+    if (!user.attachments?.length) delete list[list.length - 1].attachments;
     list.push(this.newMessage({ role: "assistant", text: "", action: user.action, scope: user.scope, pageId: req.pageId, state: "streaming" }));
     // Lire l'élément depuis le tableau : c'est le proxy réactif.
     const message = list[list.length - 1];
@@ -632,7 +821,7 @@ export class AiService {
     return null;
   }
 
-  private newMessage(m: Pick<AiChatMessage, "role" | "text" | "action" | "scope" | "pageId" | "state">): AiChatMessage {
+  private newMessage(m: Pick<AiChatMessage, "role" | "text" | "action" | "scope" | "pageId" | "state" | "attachments">): AiChatMessage {
     return { id: uuid(), sources: [], error: null, requestId: null, ...m };
   }
 
@@ -641,12 +830,12 @@ export class AiService {
     // Paires question → réponse terminée (les réponses annulées ou en erreur,
     // et les explications de la pilule, ne font pas partie de l'échange).
     const msgs = this.messages;
-    const pairs: [string, string][] = [];
+    const pairs: [AiChatMessage, string][] = [];
     for (let i = 0; i + 1 < msgs.length; i++) {
       const q = msgs[i];
       const a = msgs[i + 1];
       if (q.role === "user" && a.role === "assistant" && a.action === "chat" && a.state === "done" && a.text.trim()) {
-        pairs.push([q.text, a.text]);
+        pairs.push([q, a.text]);
         i++;
       }
     }
@@ -654,8 +843,10 @@ export class AiService {
     // derniers tours (messages), du plus récent au plus ancien, chacun tronqué
     // (fin gardée) à la place restante : un tour trop long est raccourci, il
     // ne fait pas perdre tout l'historique.
+    // Pièces jointes : seulement leur mention (nom, nature), jamais le contenu ;
+    // Rust écrit la ligne « [image jointe : nom] » dans le tour.
     const flat: AiTurn[] = pairs.flatMap(([q, a]) => [
-      { role: "user" as const, text: q },
+      q.attachments?.length ? { role: "user" as const, text: q.text, attachments: q.attachments.map(refOf) } : { role: "user" as const, text: q.text },
       { role: "assistant" as const, text: a },
     ]);
     const turns: AiTurn[] = [];
@@ -665,7 +856,7 @@ export class AiService {
       if (room <= 0) break;
       const text = tailChars(flat[k].text, room);
       chars += Array.from(text).length;
-      turns.unshift({ role: flat[k].role, text });
+      turns.unshift({ ...flat[k], text });
     }
     return turns;
   }
@@ -698,8 +889,10 @@ export class AiService {
 
   private launch(W: string, req: AiRunRequest, handlers: AiRunHandlers, message: AiChatMessage | null): AiRun {
     const id = uuid();
+    const { attachments, ...rest } = req;
     const request: AiRequest = {
-      ...req,
+      ...rest,
+      ...(attachments?.length ? { attachments } : {}),
       requestId: id,
       scope: req.scope ?? "note",
       history: req.history ?? [],
@@ -953,6 +1146,9 @@ export class AiService {
 }
 
 // -------------------------------------------------------------- utilitaires
+
+/** Consigne envoyée quand la question est vide mais que des pièces sont jointes. */
+export const DEFAULT_ATTACH_QUESTION = "Que contiennent les pièces jointes ?";
 
 /** Appelle un rappel de l'interface sans laisser son exception casser le service. */
 function safe(fn: () => void): void {
