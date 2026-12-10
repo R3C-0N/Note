@@ -102,6 +102,7 @@ async function hover(elExpr) {
 }
 
 const KEYS = {
+  Backspace: { code: "Backspace", vk: 8 },
   Enter: { code: "Enter", vk: 13, text: "\r" }, Escape: { code: "Escape", vk: 27 }, End: { code: "End", vk: 35 },
   k: { code: "KeyK", vk: 75 }, z: { code: "KeyZ", vk: 90 }, y: { code: "KeyY", vk: 89 }, w: { code: "KeyW", vk: 87 }, a: { code: "KeyA", vk: 65 },
   PageUp: { code: "PageUp", vk: 33 }, PageDown: { code: "PageDown", vk: 34 },
@@ -154,7 +155,8 @@ async function treePoint(title, pos) {
 // Glisser à la souris (pointeur réel par CDP, comme dragSelect) : appui, seuil franchi, trajet, relâché.
 let dragAt = null;
 async function dragStart(from) {
-  const p = await treePoint(from, "middle");
+  // Point stable : juste après un dépliage animé, les lignes glissent encore (le glisser partirait d'une autre ligne).
+  const p = await stableTreePoint(from, "middle");
   if (!p) throw new Error("ligne introuvable : " + from);
   await mouse("mouseMoved", p.x, p.y, { button: "none" });
   await mouse("mousePressed", p.x, p.y);
@@ -359,14 +361,15 @@ async function scenario(child) {
   const ids = await ev(SEED);
   const q3File = path.join(WS1, "Projets", "Planning T3.md");
   await step("l'interface suit l'activation (workspace-changed) : barre latérale, arbre, récents, épinglées", async () => {
+    // Les récents arrivent par événements pendant l'amorçage : on attend l'état final (sinon on lit un état intermédiaire).
     const v = await waitFor(`(() => {
       const ws = document.querySelector('[data-testid="ws-button"]')?.textContent.trim();
       const nodes = [...document.querySelectorAll("[data-node]")].map((e) => e.dataset.node);
       const recent = [...document.querySelectorAll("[data-recent]")].map((e) => e.dataset.recent);
       const favs = [...document.querySelectorAll("[data-fav]")].map((e) => e.dataset.fav);
-      return ws === "Notes perso" && nodes.includes("Projets") && recent.length === 2 && favs.length === 1 ? { ws, nodes, recent, favs } : null;
-    })()`, 10000);
-    return { ok: v && v.recent[0] === "Liste de lecture" && v.favs[0] === "Liste de lecture", detail: v };
+      return ws === "Notes perso" && nodes.includes("Projets") && recent.length === 2 && recent[0] === "Liste de lecture" && favs.length === 1 ? { ws, nodes, recent, favs } : null;
+    })()`, 10000) ?? (await ev(`({ recent: [...document.querySelectorAll("[data-recent]")].map((e) => e.dataset.recent), favs: [...document.querySelectorAll("[data-fav]")].map((e) => e.dataset.fav) })`));
+    return { ok: v && v.ws === "Notes perso" && v.recent[0] === "Liste de lecture" && v.favs[0] === "Liste de lecture", detail: v };
   });
 
   await step("clic sur le dossier « Projets » : déplié, 3 pages", async () => {
@@ -536,6 +539,24 @@ async function scenario(child) {
 
   const APP = 'section.main[data-page="Note App"]';
   const appFile = path.join(WS1, "Projets", "Note App.md");
+  const PICKER = $('[data-testid="emoji-picker"]');
+  await step("sélecteur d'icône de l'en-tête : monté dans <body>, au-dessus de la barre de mise en forme (elementFromPoint au centre et sur la bande commune = le sélecteur) ; Échap le ferme", async () => {
+    await click($(`${APP} .bigicon`));
+    const open = await waitFor(`!!${PICKER}`);
+    await sleep(300);
+    const r = await ev(`(() => { const p = ${PICKER}; const t = document.querySelector(${J(APP + ' [data-testid="format-toolbar"]')}); if (!p) return null;
+      const a = p.getBoundingClientRect(), b = t?.getBoundingClientRect();
+      const hit = (x, y) => { const e = document.elementFromPoint(x, y); return !!e && p.contains(e); };
+      const cx = a.left + a.width / 2, cy = a.top + a.height / 2;
+      const ix = b ? [Math.max(a.left, b.left), Math.min(a.right, b.right)] : null, iy = b ? [Math.max(a.top, b.top), Math.min(a.bottom, b.bottom)] : null;
+      const overlap = !!b && ix[0] < ix[1] && iy[0] < iy[1];
+      return { inBody: p.parentElement?.parentElement === document.body || p.parentElement === document.body, toolbar: !!t, center: hit(cx, cy), overlap,
+        overlapHit: overlap ? hit((ix[0] + ix[1]) / 2, (iy[0] + iy[1]) / 2) : null, inWindow: a.left >= 0 && a.top >= 0 && a.right <= innerWidth && a.bottom <= innerHeight }; })()`);
+    await key("Escape");
+    const closed = await waitFor(`!${PICKER}`, 3000);
+    return { ok: open && r && r.inBody && r.toolbar && r.center && r.overlapHit !== false && r.inWindow && closed, detail: { ...r, closed } };
+  });
+
   await step("sélecteur d'icône (grande icône) ⇒ 🧭 dans le frontmatter", async () => {
     await click($(`${APP} .bigicon`));
     await waitFor(`!!document.querySelector('[data-testid="emoji-picker"]')`);
@@ -545,6 +566,46 @@ async function scenario(child) {
     const ok = await waitDisk(() => body(appFile).fm.includes("🧭"));
     const tab = await waitFor(`[...document.querySelectorAll('[role="tab"]')].some((t) => t.textContent.includes("🧭"))`);
     return { ok: ok && tab, detail: body(appFile).fm };
+  });
+
+  await step("arbre : clic sur l'icône d'une page (« Liste de lecture ») ⇒ sélecteur d'icône, la note ne s'ouvre pas (onglet actif inchangé) ; Échap le ferme", async () => {
+    const tabs0 = await ev(`[...document.querySelectorAll('[role="tab"]')].filter((t) => !t.closest('[data-testid="emoji-picker"]')).map((t) => t.textContent.trim() + (t.getAttribute("aria-selected") === "true" ? "*" : ""))`);
+    await click(`document.querySelector('[data-node="Liste de lecture"] .picbtn')`);
+    const open = await waitFor(`!!${PICKER}`, 3000);
+    const label = await ev(`document.querySelector('[data-node="Liste de lecture"] .picbtn')?.getAttribute("aria-label")`);
+    await sleep(400);
+    const tabs1 = await ev(`[...document.querySelectorAll('[role="tab"]')].filter((t) => !t.closest('[data-testid="emoji-picker"]')).map((t) => t.textContent.trim() + (t.getAttribute("aria-selected") === "true" ? "*" : ""))`);
+    const opened = await ev(`!!document.querySelector('section[data-page="Liste de lecture"]')`);
+    await key("Escape");
+    const closed = await waitFor(`!${PICKER}`, 3000);
+    return { ok: open && label === "Changer l'icône de Liste de lecture" && J(tabs0) === J(tabs1) && !opened && closed, detail: { open, label, tabs0, tabs1, opened, closed } };
+  });
+
+  await step("barre de mise en forme : boutons « Bloc de code », « Diagramme », « Tableau » présents (barre ou menu « Plus d'outils »), libellés accessibles", async () => {
+    const r = await ev(`(() => { const bar = document.querySelector(${J(APP + ' [data-testid="format-toolbar"]')}); if (!bar) return null;
+      return ["codeblock", "diagram", "table"].map((id) => { const b = bar.querySelector('[data-tool="' + id + '"]'); return { id, label: b?.getAttribute("aria-label") ?? null, visible: !!b && b.getBoundingClientRect().width > 0 }; }); })()`);
+    const more = await ev(`!!document.querySelector(${J(APP + ' [data-testid="toolbar-more"]')})`);
+    const want = { codeblock: "Bloc de code", diagram: "Diagramme", table: "Tableau" };
+    const ok = !!r && r.every((b) => b.label === want[b.id]) && (r.every((b) => b.visible) || more);
+    return { ok, detail: { r, more } };
+  });
+
+  await step("clic bien sous le texte (blanc de la page) ⇒ curseur dans l'éditeur, sur la dernière ligne", async () => {
+    await ev(`(() => { document.activeElement?.blur?.(); const sc = document.querySelector(${J(APP + " .scroll")}); sc.scrollTop = sc.scrollHeight; })()`);
+    await sleep(300);
+    const pt = await ev(`(() => { const sc = document.querySelector(${J(APP + " .scroll")}); const lines = [...document.querySelectorAll(${J(APP + " .cm-line")})];
+      const last = lines.at(-1).getBoundingClientRect(), s = sc.getBoundingClientRect(), c = document.querySelector(${J(APP + " .cm-content")}).getBoundingClientRect();
+      // Sous tout le contenu de la page (texte, encadrés « Lié depuis »…) : le blanc du bas.
+      const low = Math.max(last.bottom, ...[...document.querySelectorAll(${J(APP + " article > *")})].map((e) => e.getBoundingClientRect().bottom));
+      const y = Math.min(s.bottom - 12, low + 60); const x = c.left + Math.min(200, c.width / 2);
+      const e = document.elementFromPoint(x, y);
+      return { x, y, gap: Math.round(y - last.bottom), below: Math.round(y - low), target: e ? e.tagName + "." + String(e.className).slice(0, 40) : null, onLine: !!e?.closest(".cm-line, .box, button, a") }; })()`);
+    await clickAt(pt);
+    const r = await ev(`(() => { const ed = document.querySelector(${J(APP + " .cm-editor")}); const sel = getSelection();
+      const line = sel.focusNode && (sel.focusNode.nodeType === 1 ? sel.focusNode : sel.focusNode.parentElement)?.closest(".cm-line");
+      const lines = [...ed.querySelectorAll(".cm-line")];
+      return { focused: !!document.activeElement?.closest(${J(APP + " .cm-editor")}), lastLine: !!line && line === lines.at(-1) }; })()`);
+    return { ok: pt.gap > 40 && pt.below > 20 && !pt.onLine && r.focused && r.lastLine, detail: { pt, ...r } };
   });
 
   await step("épingler (étoile) ⇒ section « Épinglées » + .note/favorites.json", async () => {
@@ -1077,11 +1138,13 @@ async function scenario(child) {
       const s = document.querySelector(${J(LL)}); if (!s || !tab) return null;
       const order = [...document.querySelectorAll('.row[data-node]')].filter((e) => !e.closest("[inert]")).map((e) => e.dataset.node);
       const i = order.indexOf("Projets");
-      return { tab, pane: true, crumb: s.querySelector(".crumb")?.textContent.trim(), text: s.querySelector(".cm-content").textContent.includes(${J(typed.trim())}), projets: order.slice(i + 1, i + 4) };
-    })()`, 6000);
+      const crumb = s.querySelector(".crumb")?.textContent.trim();
+      // Fil d'Ariane mis à jour après le déplacement (événement) : on attend « Projets / » plutôt que lire l'état de passage.
+      return crumb === "Projets /" ? { tab, pane: true, crumb, text: s.querySelector(".cm-content").textContent.includes(${J(typed.trim())}), projets: order.slice(i + 1, i + 4) } : null;
+    })()`, 6000) ?? (await ev(`document.querySelector(${J(LL)})?.querySelector(".crumb")?.textContent.trim() ?? null`));
     await click(byText('[role="tab"]', "Planning T3")); // la suite du scénario part de « Planning T3 »
     return {
-      ok: unsentAtStart && expandedAtArrival === false && unfolded && unfoldMs >= 350 && unfoldMs < 1500 && insideHint === "inside" && lineHint === "before" && !!ok && orders.join(",") === "0,1,2" && !!link && ui && ui.crumb === "Projets /" && ui.text && ui.projets.join("|") === "Planning T3|Liste de lecture|Note App",
+      ok: unsentAtStart && expandedAtArrival === false && unfolded && unfoldMs >= 350 && unfoldMs < 1500 && insideHint === "inside" && lineHint === "before" && !!ok && orders.join(",") === "0,1,2" && !!link && ui?.crumb === "Projets /" && ui.text && ui.projets.join("|") === "Planning T3|Liste de lecture|Note App",
       detail: { unsentAtStart, expandedAtArrival, unfolded, unfoldMs, insideHint, lineHint, moved: !!ok, orders, link: link || body(n18).body, ui },
     };
   });
@@ -1485,7 +1548,12 @@ async function scenario(child) {
       try { await cdp.send("Browser.grantPermissions", { permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }); } catch { /* déjà permis */ }
       await click(btn("copy"));
       const copied = await waitFor(`${btn("copy")}?.classList.contains("cm-code-toolbar-done")`, 3000);
-      const clip = await ev(`navigator.clipboard.readText().catch((e) => "ERREUR " + e)`);
+      // Presse-papiers du système : relu quelques fois (un autre programme peut l'occuper un instant).
+      let clip = null;
+      for (let i = 0; i < 10 && lf(clip ?? "") !== PY; i++) {
+        if (i) await sleep(200);
+        clip = await ev(`navigator.clipboard.readText().catch((e) => "ERREUR " + e)`);
+      }
       const clipOk = lf(clip ?? "") === PY;
 
       // Exécuter : vrai clic (isTrusted), après la fin d'une garde éventuelle.
@@ -2360,7 +2428,11 @@ async function aiScenarios(step, ids) {
   const closePanel = async () => {
     if (!(await panelShown())) return true;
     await click(aiQ('[data-testid="ai-close"]'));
-    return waitFor(`!${$(AIP)}`, 5000);
+    const closed = await waitFor(`!${$(AIP)}`, 5000);
+    // Panneau fermé : la navigation se redéplie et la page glisse (animation). Un clic calculé pendant ce
+    // glissement tomberait à côté (barre latérale repliée par erreur) : on attend une mise en page immobile.
+    await stableCenter(`document.querySelector(${J(MAIN)}) ?? document.querySelector("main")`);
+    return closed;
   };
   const ask = async (q) => {
     await click(aiQ('[data-testid="ai-input"]'));
@@ -2434,7 +2506,7 @@ async function aiScenarios(step, ids) {
     await click(`document.querySelector('[data-testid="ai-consent-accept"]')`);
     const gone = await waitFor(`!document.querySelector('[data-testid="ai-consent"]')`, 3000);
     const streaming = await waitAnswer(`a.state === "streaming" && a.text.length > 0`, 6000);
-    const done = await waitAnswer(`a.state === "done"`, 10000);
+    const done = await waitAnswer(`a.state === "done"`, 20000);
     const user = await ev(`[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-user-msg"]')})].map((e) => e.textContent)`);
     const consent1 = await waitDisk(() => settingsOnDisk()?.aiConsent === true, 4000);
     await shotPair("ia-03-panneau-reponse", "Assistant : question et réponse rendue");
@@ -2523,7 +2595,7 @@ async function aiScenarios(step, ids) {
     return { ok, detail: { motion0, motionOn, write, animOn, stopped: !!stopped, sendBack, inInput, esc1: !!esc1, motionOff, animOff, inEditor, esc2: esc2 ?? (await ev(LAST_ANSWER)), stillOpen, restored } };
   });
 
-  await step("IA : CLI absente (scénario cliMissing) ⇒ bandeau « introuvable », statut « Indisponible », champ désactivé, orbe en erreur ; CLI revenue ⇒ bandeau retiré", async () => {
+  await step("IA : CLI absente (scénario cliMissing) ⇒ bandeau « introuvable », statut « Indisponible », champ désactivé, orbe en erreur ; pilule sans bouton IA, « / » sans menu ; CLI revenue ⇒ bandeau retiré", async () => {
     fs.writeFileSync(path.join(FAKE_AI, "cliMissing"), "");
     let detail;
     try {
@@ -2532,9 +2604,30 @@ async function aiScenarios(step, ids) {
       const banner = await waitFor(`${aiQ('[data-testid="ai-cli"]')}?.dataset.cli === "missing" ? ${aiQ('[data-testid="ai-cli"]')}.textContent.trim() : null`, 5000);
       const st = await ev(`({ status: ${aiQ('[data-testid="ai-status"]')}?.textContent.trim(), disabled: ${aiQ('[data-testid="ai-input"]')}?.disabled, orb: ${HERO_ORB}?.dataset.state,
         toggle: document.querySelector('[data-testid="ai-toggle"]')?.getAttribute("aria-label") })`);
+      await ev(`(() => { const sc = ${aiQ(".scroll")}; if (sc) sc.scrollTop = 0; })()`);
+      await sleep(200);
       await shotPair("ia-09-cli-absente", "Assistant : Claude Code introuvable");
       await shotElPair("ia-10-orbe-erreur", "orbe du panneau en erreur (CLI absente)", HERO_ORB);
-      detail = { banner, ...st };
+      // Outils IA en ligne masqués (ai.inlineAvailable) : pilule sans bouton IA, « / » sans menu, fichier inchangé.
+      await closePanel();
+      const body0 = body(q3File).body;
+      await clickAt(await edPoint(MAIN, "Trois paris"));
+      await dragSelect(MAIN, "Garder une surface réduite");
+      const pill = await waitFor(`!!document.querySelector('[data-testid="format-pill"]')`, 3000);
+      const pillAiBtn = await ev(`!!document.querySelector('[data-testid="format-pill"] [data-testid="pill-ai"]')`);
+      await clickAt(await edPoint(MAIN, "Trois paris", "end"));
+      await key("End");
+      await key("Enter");
+      await type("/");
+      await sleep(700);
+      const slash = await ev(`!!document.querySelector('[data-testid="ai-slash-menu"]')`);
+      await key("Backspace");
+      await key("Backspace");
+      await sleep(1500);
+      const same = await waitDisk(() => body(q3File).body === body0, 6000);
+      detail = { banner, ...st, pill, pillAiBtn, slash, same };
+      await clickAt(await edPoint(MAIN, "Trois paris"));
+      await openPanel();
     } finally {
       fs.rmSync(path.join(FAKE_AI, "cliMissing"), { force: true });
     }
@@ -2543,7 +2636,8 @@ async function aiScenarios(step, ids) {
     await openPanel();
     const back = await waitFor(`!${aiQ('[data-testid="ai-cli"]')} && ${aiQ('[data-testid="ai-input"]')}?.disabled === false`, 5000);
     await closePanel();
-    const ok = /introuvable/.test(detail.banner ?? "") && detail.status === "Indisponible" && detail.disabled === true && detail.orb === "error" && /Indisponible/.test(detail.toggle ?? "") && back;
+    const ok = /introuvable/.test(detail.banner ?? "") && detail.status === "Indisponible" && detail.disabled === true && detail.orb === "error" && /Indisponible/.test(detail.toggle ?? "") && back
+      && detail.pill && !detail.pillAiBtn && !detail.slash && detail.same;
     return { ok, detail: { ...detail, back } };
   });
 
@@ -2558,7 +2652,8 @@ async function aiScenarios(step, ids) {
     return menu;
   };
   await step("IA : pilule ⇒ mode IA ⇒ Réécrire ⇒ réponse en flux sur place (disque inchangé pendant la génération) ⇒ Garder ⇒ disque ; un Ctrl+Z ⇒ fichier d'avant", async () => {
-    setAi("rewrite", "Conserver une surface minimale", { chunks: 3, gap: 300 });
+    // Flux assez long (≈ 6 s) pour que ia-12 (clair puis sombre) soit prise pendant la génération.
+    setAi("rewrite", "Conserver une surface minimale", { chunks: 6, gap: 1000 });
     await openQ3();
     const before = body(q3File).body;
     const raw0 = fs.readFileSync(q3File);
@@ -2567,7 +2662,10 @@ async function aiScenarios(step, ids) {
     await click(`document.querySelector('[data-testid="pill-ai-rewrite"]')`);
     const gen = await waitFor(`document.querySelector('[data-testid="pill-ai-gen"]')?.dataset.status ?? null`, 3000);
     await shotPair("ia-12-pilule-generation", "pilule en mode IA : génération sur place");
-    const done = await waitFor(`document.querySelector('[data-testid="pill-ai-gen"]')?.dataset.status === "done" ? document.querySelector(".cm-ai-out")?.textContent : null`, 8000);
+    const genAfterShot = await ev(`document.querySelector('[data-testid="pill-ai-gen"]')?.dataset.status ?? null`);
+    const done = await waitFor(`document.querySelector('[data-testid="pill-ai-gen"]')?.dataset.status === "done" ? document.querySelector(".cm-ai-out")?.textContent : null`, 20000);
+    // Si « done » n'arrive pas : toutes les pilules de génération présentes (une ancienne restée pendant son effacement ?).
+    const afterWait = done ? null : await ev(`({ all: [...document.querySelectorAll('[data-testid="pill-ai-gen"]')].map((e) => e.dataset.status + (e.querySelector('[data-testid="pill-ai-keep"]') ? "+keep" : "")), pills: document.querySelectorAll('[data-testid="format-pill"]').length, out: document.querySelector(".cm-ai-out")?.textContent ?? null })`);
     const untouched = fs.readFileSync(q3File).equals(raw0);
     await shotPair("ia-13-pilule-suggestion", "pilule en mode IA : suggestion, Garder / Abandonner");
     await click(`document.querySelector('[data-testid="pill-ai-keep"]')`);
@@ -2576,7 +2674,7 @@ async function aiScenarios(step, ids) {
     if (!(await ev(`!!document.activeElement?.closest(${J(MAIN + " .cm-editor")})`))) await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
     await key("z", CTRL);
     const undone = await waitDisk(() => body(q3File).body === before, 6000);
-    return { ok: menu && !!gen && done === "Conserver une surface minimale" && untouched && exact && undone, detail: { menu, gen, done, untouched, exact, undone } };
+    return { ok: menu && !!gen && genAfterShot !== "done" && done === "Conserver une surface minimale" && untouched && exact && undone, detail: { menu, gen, genAfterShot, done, afterWait, untouched, exact, undone } };
   });
 
   await step("IA : pilule ⇒ Réécrire ⇒ Abandonner ⇒ fichier identique à l'octet, texte d'origine affiché", async () => {

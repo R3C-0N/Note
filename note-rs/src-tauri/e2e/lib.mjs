@@ -201,7 +201,18 @@ export function configGuard(stamp, dirs = CONFIG_DIRS, { onAbort } = {}) {
     disarm();
     for (const d of deletable()) rmRetrySync(d);
     for (const { dir, backup } of backups()) {
-      try { fs.renameSync(backup, dir); log(`restauré : ${dir}`); } catch (e) { log(`RESTAURATION IMPOSSIBLE : ${backup} → ${dir} (${e}) — la sauvegarde est conservée`); }
+      try {
+        // Dossier de test pas supprimé (fichier encore tenu, ex. profil WebView2) : mis à part sous un autre nom,
+        // sinon le renommage de la sauvegarde échoue et la vraie configuration resterait en sauvegarde.
+        if (fs.existsSync(dir)) {
+          const residue = `${dir}.e2e-residu-${stamp}`;
+          for (let i = 0; i < 20 && fs.existsSync(dir); i++) {
+            try { fs.renameSync(dir, residue); log(`dossier de test non supprimé, mis à part : ${residue}`); } catch { sleepSync(500); }
+          }
+        }
+        fs.renameSync(backup, dir);
+        log(`restauré : ${dir}`);
+      } catch (e) { log(`RESTAURATION IMPOSSIBLE : ${backup} → ${dir} (${e}) — la sauvegarde est conservée`); }
     }
   };
   const onExit = () => restoreSync();
@@ -248,8 +259,9 @@ export function configGuard(stamp, dirs = CONFIG_DIRS, { onAbort } = {}) {
       }
       for (const d of deletable()) await rmRetryImpl(d);
       restoreSync();
-      const res = dirs.map((d) => ({ dir: d, before: state.get(d)?.kind, exists: fs.existsSync(d) }));
-      record?.("nettoyage", name, res.every((s) => s.exists === (s.before !== "absent")), res);
+      // Restaurée = la sauvegarde a bien été remise (elle n'existe plus sous son nom de sauvegarde), pas seulement « le dossier existe ».
+      const res = dirs.map((d) => { const s = state.get(d); return { dir: d, before: s?.kind, exists: fs.existsSync(d), backupLeft: s?.backup ? fs.existsSync(s.backup) : false }; });
+      record?.("nettoyage", name, res.every((s) => s.exists === (s.before !== "absent") && !s.backupLeft), res);
     },
   };
 }
