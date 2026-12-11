@@ -21,7 +21,7 @@ uuid = { version = "1", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 thiserror = "2"
 walkdir = "2"
-notify = "8"
+notify = "9"
 tempfile = "3"
 
 # Disque limité : debuginfo réduit (numéros de ligne seulement pour le code du
