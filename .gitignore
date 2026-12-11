@@ -20,3 +20,14 @@ Desktop.ini
 *~
 *.bak
 *.swp
+
+# Outils locaux (assistants, captures de navigateur)
+.claude/
+.playwright-mcp/
+
+# Signature : jamais de clé ni de certificat dans le dépôt
+# (clés hors dépôt, dans %USERPROFILE%\.note-signing\)
+*.pfx
+*.p12
+*.key
+.note-signing/
