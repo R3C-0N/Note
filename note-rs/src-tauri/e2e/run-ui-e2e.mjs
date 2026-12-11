@@ -11,6 +11,11 @@
 // (lib.mjs, `watchClaude`) et fait échouer l'E2E. 2e lancement (port + 1) avec
 // `--disable-gpu --disable-webgl` : orbe en repli CSS.
 //
+// 1.5.0 : collage formaté dans l'éditeur par le VRAI presse-papiers Windows (rempli par
+// PowerShell, Ctrl+V / Ctrl+Maj+V envoyés par CDP ; texte de l'utilisateur remis à la fin) ;
+// pièces jointes de l'assistant au 3e lancement (port + 2) avec le faux CLI `fake-claude.exe`
+// (`NOTEAPP_CLAUDE_PATH`), qui rapporte la ligne stream-json reçue (blocs image / document).
+//
 // La configuration de l'utilisateur (%APPDATA% / %LOCALAPPDATA%\com.noteapp.desktop)
 // est mise de côté puis restaurée ; aucun process note-app ne reste. Code 0 si tout passe.
 import crypto from "node:crypto";
@@ -27,6 +32,8 @@ const SKIP_BUILD = args.includes("--skip-build");
 // Mise au point seulement : --ai-only saute les scénarios d'avant l'assistant ; --skip-fallback, le lancement sans WebGL.
 const AI_ONLY = args.includes("--ai-only");
 const SKIP_FALLBACK = args.includes("--skip-fallback");
+// Mise au point seulement : --only-150 ne joue que les scénarios de la 1.5.0 (collage formaté, pièces jointes de l'assistant).
+const ONLY_150 = args.includes("--only-150");
 const KEEP = args.includes("--keep");
 const PORT = Number(opt("--port")) || 9343;
 const STAMP = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
@@ -393,8 +400,12 @@ async function scenario(child) {
     return { ok: v && v.crumb === "Projets /" && v.title === "Planning T3" && v.boxes === 3 && v.checked === 1 && v.wiki[0] === "Note App" && !v.stars && v.h2 && /^Modifié/.test(v.edited), detail: v };
   });
 
-  if (AI_ONLY) {
-    await aiScenarios(step, ids);
+  if (AI_ONLY || ONLY_150) {
+    if (ONLY_150) {
+      await htmlPasteScenarios(step, ids);
+      await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+      await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
+    } else await aiScenarios(step, ids);
     await ev(`document.querySelector(${J(MAIN + " .cm-content")}).focus()`);
     await key("End", CTRL);
     await type(" Fin.");
@@ -1621,6 +1632,11 @@ async function scenario(child) {
   // ---- assistant IA (1.4.0, lot 12) : panneau, consentement, pilule, menu « / »,
   // graphique, sécurité d'exécution, réglages, orbe. Scénarios rejoués (FAKE_AI).
   await aiScenarios(step, ids);
+
+  // ---- collage formaté (1.5.0) : vrai presse-papiers (Word, page web avec image data:, Ctrl+Maj+V), Markdown vérifié sur le disque.
+  await htmlPasteScenarios(step, ids);
+  await click(`document.querySelector('[data-node="Planning T3"] .name')`);
+  await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`);
 
   // ---- vue scindée : zones côte à côte (lot 5). Sélecteurs ciblant une zone :
   // [data-testid="zone"] (de gauche à droite), chacune avec sa barre d'onglets.
@@ -2960,6 +2976,565 @@ async function fallbackLaunch(exe, appPids, onChild) {
   }
 }
 
+// ---------------------------------------------------------------- presse-papiers natif (1.5.0)
+// Collages « réels » : le presse-papiers Windows est rempli (CF_HTML, texte Unicode,
+// image) par PowerShell / WinForms, puis Ctrl+V (ou Ctrl+Maj+V) est envoyé par CDP
+// (`Input.dispatchKeyEvent` avec la commande d'édition `paste` / `pasteAndMatchStyle`) :
+// l'événement `paste` est celui du navigateur (presse-papiers lu par Chromium).
+// Le texte du presse-papiers de l'utilisateur est noté au premier usage et remis à la fin.
+const CLIP_DIR = path.join(RUN_DIR, "presse-papiers");
+let clipBackup; // undefined : jamais lu ; null : rien de textuel à remettre
+function ps(script, timeout = 30000) {
+  return spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-STA", "-Command", script], { encoding: "utf8", timeout, windowsHide: true });
+}
+/** HTML au format CF_HTML (en-tête à décalages en octets UTF-8, repères de fragment). */
+function cfHtml(html) {
+  if (!/<!--StartFragment-->/.test(html)) html = `<html><body><!--StartFragment-->${html}<!--EndFragment--></body></html>`;
+  const head = (a, b, c, d) => `Version:0.9\r\nStartHTML:${a}\r\nEndHTML:${b}\r\nStartFragment:${c}\r\nEndFragment:${d}\r\n`;
+  const pad = (n) => String(n).padStart(10, "0");
+  const h0 = Buffer.byteLength(head(pad(0), pad(0), pad(0), pad(0)), "utf8");
+  const sf = h0 + Buffer.byteLength(html.slice(0, html.indexOf("<!--StartFragment-->") + "<!--StartFragment-->".length), "utf8");
+  const ef = h0 + Buffer.byteLength(html.slice(0, html.indexOf("<!--EndFragment-->")), "utf8");
+  const end = h0 + Buffer.byteLength(html, "utf8");
+  return Buffer.from(head(pad(h0), pad(end), pad(sf), pad(ef)) + html, "utf8");
+}
+/** Remplit le presse-papiers Windows : `html` (CF_HTML), `text` (Unicode), `png` (chemin d'une image, mise en bitmap). */
+function setClipboard({ html = null, text = null, png = null }) {
+  fs.mkdirSync(CLIP_DIR, { recursive: true });
+  if (clipBackup === undefined) {
+    const r = ps("$t = Get-Clipboard -Raw -Format Text -ErrorAction SilentlyContinue; if ($null -ne $t) { [Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write('T' + $t) }");
+    clipBackup = r.status === 0 && r.stdout.startsWith("T") ? r.stdout.slice(1) : null;
+  }
+  const h = path.join(CLIP_DIR, "html.bin"), t = path.join(CLIP_DIR, "texte.txt");
+  for (const f of [h, t]) fs.rmSync(f, { force: true });
+  if (html !== null) fs.writeFileSync(h, cfHtml(html));
+  if (text !== null) fs.writeFileSync(t, text, "utf8");
+  const q = (p) => `'${String(p).replace(/'/g, "''")}'`;
+  const r = ps(`Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $d = New-Object System.Windows.Forms.DataObject
+    if (Test-Path ${q(h)}) { $ms = New-Object System.IO.MemoryStream(,[System.IO.File]::ReadAllBytes(${q(h)})); $d.SetData('HTML Format', $ms) }
+    if (Test-Path ${q(t)}) { $d.SetData([System.Windows.Forms.DataFormats]::UnicodeText, [System.IO.File]::ReadAllText(${q(t)}, [System.Text.Encoding]::UTF8)) }
+    ${png ? `$img = [System.Drawing.Image]::FromFile(${q(png)}); $d.SetImage($img)` : ""}
+    [System.Windows.Forms.Clipboard]::SetDataObject($d, $true, 10, 100)
+    'ok'`);
+  if (r.status !== 0 || !/ok/.test(r.stdout)) throw new Error("presse-papiers non rempli : " + (r.stderr || r.stdout));
+}
+/** Remet le texte du presse-papiers de l'utilisateur (noté au premier usage). */
+function restoreClipboard() {
+  if (clipBackup === undefined) return { touched: false };
+  if (clipBackup === null) return { touched: true, restored: false, raison: "aucun texte avant l'E2E" };
+  const f = path.join(CLIP_DIR, "sauvegarde.txt");
+  fs.mkdirSync(CLIP_DIR, { recursive: true });
+  fs.writeFileSync(f, clipBackup, "utf8");
+  const r = ps(`Set-Clipboard -Value ([System.IO.File]::ReadAllText('${f.replace(/'/g, "''")}', [System.Text.Encoding]::UTF8))`);
+  fs.rmSync(f, { force: true });
+  return { touched: true, restored: r.status === 0, chars: clipBackup.length };
+}
+/** Ctrl+V (ou Ctrl+Maj+V si `plain`) au clavier : keydown réel puis commande d'édition du navigateur. */
+async function pasteKey(plain = false) {
+  const modifiers = plain ? CTRL | 8 : CTRL;
+  const base = { key: plain ? "V" : "v", code: "KeyV", windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, modifiers };
+  await cdp.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...base, commands: [plain ? "pasteAndMatchStyle" : "paste"] });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  await sleep(300);
+}
+/** PNG w×h en dégradé (assez lourd pour ne pas passer pour une image de substitution). */
+function pngGradient(w, h) {
+  const chunk = (type, data) => {
+    const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(td) >>> 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw.set([(x * 255 / w) | 0, (y * 255 / h) | 0, ((x ^ y) * 7) & 255], y * (w * 3 + 1) + 1 + x * 3);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+
+// ---------------------------------------------------------------- collage formaté dans l'éditeur (1.5.0)
+/** Word (Windows) : titre, gras, couleur, liste numérotée commençant à 3 avec sous-liste, tableau à cellules `<p>`. */
+const WORD_150 = `<html xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head><meta http-equiv=Content-Type content="text/html; charset=utf-8"><meta name=ProgId content=Word.Document><meta name=Generator content="Microsoft Word 15">
+<style><!-- p.MsoNormal {mso-style-parent:""; margin:0cm; font-size:11.0pt;} @list l1:level1 {mso-level-start-at:3;} --></style></head>
+<body lang=FR style='tab-interval:35.4pt;word-wrap:break-word'>
+<!--StartFragment-->
+<p class=MsoTitle><span lang=FR>Compte rendu Word<o:p></o:p></span></p>
+<h2><span lang=FR>Décisions<o:p></o:p></span></h2>
+<p class=MsoNormal><span lang=FR>Budget <b>validé</b> et délai <span style='color:#C00000'>à risque</span>.<o:p></o:p></span></p>
+<p class=MsoListParagraphCxSpFirst style='text-indent:-18.0pt;mso-list:l1 level1 lfo2'><![if !supportLists]><span lang=FR><span style='mso-list:Ignore'>3.<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp;&nbsp; </span></span></span><![endif]><span lang=FR>Troisième étape<o:p></o:p></span></p>
+<p class=MsoListParagraphCxSpMiddle style='margin-left:72.0pt;text-indent:-18.0pt;mso-list:l1 level2 lfo2'><![if !supportLists]><span lang=FR><span style='mso-list:Ignore'>a.<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp;&nbsp; </span></span></span><![endif]><span lang=FR>Sous-étape imbriquée<o:p></o:p></span></p>
+<p class=MsoListParagraphCxSpLast style='text-indent:-18.0pt;mso-list:l1 level1 lfo2'><![if !supportLists]><span lang=FR><span style='mso-list:Ignore'>4.<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp;&nbsp; </span></span></span><![endif]><span lang=FR>Quatrième étape<o:p></o:p></span></p>
+<table class=MsoTableGrid border=1 cellspacing=0 cellpadding=0 style='border-collapse:collapse;mso-yfti-tbllook:1184'>
+<tr><td width=200 valign=top><p class=MsoNormal><span lang=FR>Nom<o:p></o:p></span></p></td><td width=200 valign=top><p class=MsoNormal><span lang=FR>Valeur<o:p></o:p></span></p></td></tr>
+<tr><td width=200 valign=top><p class=MsoNormal><b><span lang=FR>Alpha<o:p></o:p></span></b></p></td><td width=200 valign=top><p class=MsoNormal><span lang=FR>42<o:p></o:p></span></p></td></tr>
+</table>
+<p class=MsoNormal><span lang=FR>Fin du compte rendu.<o:p></o:p></span></p>
+<!--EndFragment-->
+</body></html>`;
+const WORD_150_TEXT = "Compte rendu Word\r\nDécisions\r\nBudget validé et délai à risque.\r\n3.\tTroisième étape\r\na.\tSous-étape imbriquée\r\n4.\tQuatrième étape\r\nNom\tValeur\r\nAlpha\t42\r\nFin du compte rendu.\r\n";
+
+async function htmlPasteScenarios(step, ids) {
+  const TITLE = "Collage formaté";
+  const SEC = `section[data-page="${TITLE}"]`;
+  const file = path.join(WS1, `${TITLE}.md`);
+  const ed = `document.querySelector(${J(SEC + " .cm-content")})`;
+  const imgs = () => fs.readdirSync(WS1).filter((n) => /\.(png|jpe?g|gif|webp)$/i.test(n));
+  await ev(`window.__TAURI_INTERNALS__.invoke("create_page", { expectedWorkspaceId: ${J(ids.W)}, parentId: null, title: ${J(TITLE)} })`);
+  const listed = await waitFor(`!!document.querySelector('[data-node=${J(TITLE)}] .name')`, 6000);
+  if (listed) await click(`document.querySelector('[data-node=${J(TITLE)}] .name')`);
+  await waitFor(`!!${ed}`, 6000);
+  const toEnd = async () => {
+    await ev(`${ed}.focus()`);
+    await key("End", CTRL);
+  };
+
+  await step("collage formaté (1.5.0) : vrai presse-papiers Word (CF_HTML + texte) puis Ctrl+V ⇒ sur le disque : # titre, ## sous-titre, **gras**, couleur en <span style>, liste numérotée commençant à 3 avec sous-liste, tableau GFM (cellules <p>)", async () => {
+    setClipboard({ html: WORD_150, text: WORD_150_TEXT });
+    await toEnd();
+    await pasteKey();
+    const md = await waitDisk(() => { const b = lf(body(file).body); return b.includes("Fin du compte rendu.") ? b : null; }, 8000);
+    const b = md ?? lf(body(file).body);
+    const lines = b.split("\n");
+    const at = (re) => lines.findIndex((l) => re.test(l));
+    const l3 = at(/^3\. Troisième étape$/), lsub = at(/^ {2,4}(\d+\.|-) Sous-étape imbriquée$/), l4 = at(/^4\. Quatrième étape$/);
+    const checks = {
+      titre: lines.includes("# Compte rendu Word"),
+      sousTitre: lines.includes("## Décisions"),
+      gras: b.includes("Budget **validé**"),
+      couleur: /<span style="color:#c00000">à risque<\/span>/i.test(b),
+      listeA3: l3 >= 0 && l4 > l3 && lsub > l3 && lsub < l4,
+      tableau: b.includes("| Nom | Valeur |\n| --- | --- |\n| **Alpha** | 42 |"),
+      pasDeHtmlWord: !/mso-|<o:p>|MsoNormal|StartFragment/.test(b),
+    };
+    return { ok: !!md && Object.values(checks).every(Boolean), detail: { checks, body: b.slice(0, 900) } };
+  });
+
+  await step("collage formaté (1.5.0) : page web avec une image data: entre deux paragraphes, Ctrl+V ⇒ image écrite dans le dossier de la note et lien ![…] À SA PLACE (entre « Avant l'image » et « Après l'image ») sur le disque", async () => {
+    const before = imgs();
+    const data = pngGradient(160, 90).toString("base64");
+    const html = `<html><body><!--StartFragment--><h3 style="color: rgb(31, 35, 40); font-family: sans-serif;">Rapport web</h3><p style="color: rgb(31, 35, 40);">Avant l'image.</p><p><img src="data:image/png;base64,${data}" alt="Graphique web" width="160" height="90"></p><p style="color: rgb(31, 35, 40);">Après l'image.</p><!--EndFragment--></body></html>`;
+    setClipboard({ html, text: "Rapport web\r\nAvant l'image.\r\nAprès l'image.\r\n" });
+    await toEnd();
+    await key("Enter");
+    await key("Enter");
+    await pasteKey();
+    const added = await waitDisk(() => { const n = imgs().filter((x) => !before.includes(x)); return n.length ? n : null; }, 8000);
+    const md = await waitDisk(() => { const b = lf(body(file).body); const i = b.indexOf("Avant l'image."); return i >= 0 && b.includes("Après l'image.") && b.indexOf("![", i) > i ? b : null; }, 8000);
+    const b = md ?? lf(body(file).body);
+    const iA = b.indexOf("Avant l'image."), iL = b.indexOf("![", Math.max(0, iA)), iP = b.indexOf("Après l'image.");
+    const link = iL >= 0 ? b.slice(iL).split("\n")[0] : null;
+    const name = added?.[0] ?? null;
+    const bytesOk = name ? fs.readFileSync(path.join(WS1, name)).equals(Buffer.from(data, "base64")) : false;
+    const linkOk = !!link && !!name && (link.includes(name) || link.includes(encodeURI(name)));
+    const ok = !!added && added.length === 1 && iA >= 0 && iL > iA && iP > iL && b.includes("### Rapport web") && linkOk && bytesOk;
+    return { ok, detail: { added, link, bytesOk, order: { iA, iL, iP }, extrait: b.slice(Math.max(0, iA - 40), iP + 20) } };
+  });
+
+  await step("collage formaté (1.5.0) : Ctrl+Maj+V d'un presse-papiers HTML + texte ⇒ texte brut seul sur le disque (pas de « ### », HTML ignoré, aucune image créée)", async () => {
+    const before = imgs();
+    const html = `<html><body><!--StartFragment--><h3>Titre HTML ignoré</h3><p><b>gras HTML</b> <img src="data:image/png;base64,${pngGradient(64, 64).toString("base64")}" width="64" height="64"></p><!--EndFragment--></body></html>`;
+    setClipboard({ html, text: "LIGNE BRUTE un\r\nLIGNE BRUTE **deux**" });
+    await toEnd();
+    await key("Enter");
+    await key("Enter");
+    await pasteKey(true);
+    const md = await waitDisk(() => { const b = lf(body(file).body); return b.includes("LIGNE BRUTE un") ? b : null; }, 8000);
+    const b = md ?? lf(body(file).body);
+    await sleep(800);
+    const after = imgs().filter((x) => !before.includes(x));
+    const ok = !!md && b.includes("LIGNE BRUTE un\nLIGNE BRUTE **deux**") && !b.includes("Titre HTML ignoré") && !b.includes("gras HTML") && after.length === 0;
+    return { ok, detail: { tail: b.slice(-120), newImages: after } };
+  });
+  await shot("150-01-collage-formate.png", "collage formaté : Word (titres, gras, couleur, liste à 3, tableau), page web avec image à sa place, Ctrl+Maj+V brut");
+}
+
+// ---------------------------------------------------------------- pièces jointes de l'assistant (1.5.0)
+// 3e lancement : faux CLI `fake-claude.exe` (feature `test-hooks`, jamais livré) par
+// `NOTEAPP_CLAUDE_PATH` ; il écrit dans `FAKE_CLAUDE_REPORT` l'entrée standard reçue
+// (ligne stream-json : blocs texte, image, document) puis rejoue `FAKE_CLAUDE_SCENARIO`.
+// Aucune IA, aucun réseau. Le relevé des processus n'autorise fake-claude.exe que
+// pour ce lancement (claude.exe : jamais).
+let attachPid = null;
+
+/** Dimensions lues dans l'en-tête (PNG IHDR, JPEG SOF). */
+function imgDims(b) {
+  if (b[0] === 0x89 && b[1] === 0x50) return { type: "png", width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    for (let i = 2; i + 9 < b.length;) {
+      if (b[i] !== 0xff) return null;
+      const m = b[i + 1];
+      if (m === 0xd8 || (m >= 0xd0 && m <= 0xd7) || m === 0x01) { i += 2; continue; }
+      const len = b.readUInt16BE(i + 2);
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { type: "jpeg", width: b.readUInt16BE(i + 7), height: b.readUInt16BE(i + 5) };
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+/** Segments APP1 « Exif » d'un JPEG (avant le début de l'image). */
+function jpegExifCount(b) {
+  let n = 0;
+  for (let i = 2; i + 4 < b.length;) {
+    if (b[i] !== 0xff) break;
+    const m = b[i + 1];
+    if (m === 0xda) break;
+    const len = b.readUInt16BE(i + 2);
+    if (m === 0xe1 && b.subarray(i + 4, i + 10).toString("latin1") === "Exif\0\0") n++;
+    i += 2 + len;
+  }
+  return n;
+}
+/** Segment APP1 EXIF (TIFF petit-boutiste) : description repérable, orientation 1, position GPS (Lyon). */
+function exifSegment(marker) {
+  const desc = Buffer.from(marker + "\0", "latin1");
+  const descLen = desc.length + (desc.length % 2);
+  const ifd0 = 8, gps = ifd0 + 2 + 3 * 12 + 4, data = gps + 2 + 4 * 12 + 4;
+  const lat = data + descLen, lon = lat + 24;
+  const t = Buffer.alloc(lon + 24);
+  t.write("II", 0, "latin1");
+  t.writeUInt16LE(42, 2);
+  t.writeUInt32LE(ifd0, 4);
+  const entry = (at, tag, type, count, value) => { t.writeUInt16LE(tag, at); t.writeUInt16LE(type, at + 2); t.writeUInt32LE(count, at + 4); t.writeUInt32LE(value, at + 8); };
+  t.writeUInt16LE(3, ifd0);
+  entry(ifd0 + 2, 0x010e, 2, desc.length, data);
+  entry(ifd0 + 14, 0x0112, 3, 1, 1);
+  entry(ifd0 + 26, 0x8825, 4, 1, gps);
+  t.writeUInt32LE(0, ifd0 + 38);
+  t.writeUInt16LE(4, gps);
+  entry(gps + 2, 0x0001, 2, 2, 0);
+  t.write("N\0", gps + 2 + 8, "latin1");
+  entry(gps + 14, 0x0002, 5, 3, lat);
+  entry(gps + 26, 0x0003, 2, 2, 0);
+  t.write("E\0", gps + 26 + 8, "latin1");
+  entry(gps + 38, 0x0004, 5, 3, lon);
+  t.writeUInt32LE(0, gps + 50);
+  desc.copy(t, data);
+  [[45, 1], [45, 1], [5040, 100]].forEach(([n, d], k) => { t.writeUInt32LE(n, lat + 8 * k); t.writeUInt32LE(d, lat + 8 * k + 4); });
+  [[4, 1], [50, 1], [852, 100]].forEach(([n, d], k) => { t.writeUInt32LE(n, lon + 8 * k); t.writeUInt32LE(d, lon + 8 * k + 4); });
+  const seg = Buffer.concat([Buffer.from("Exif\0\0", "latin1"), t]);
+  const head = Buffer.from([0xff, 0xe1, 0, 0]);
+  head.writeUInt16BE(seg.length + 2, 2);
+  return Buffer.concat([head, seg]);
+}
+
+/** Outils de la page : images fabriquées par la WebView (OffscreenCanvas), collage d'un `File` en mémoire, décodage d'un échantillon. */
+const ATT_TOOLS = `(() => {
+  const file = async (canvas, type, name, opts) => new File([await canvas.convertToBlob({ type, ...(opts || {}) })], name, { type });
+  window.__att = {
+    files: {},
+    b64(u8) { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); },
+    fromB64(s) { const b = atob(s); const u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; },
+    async screenshot(w, h) {
+      const c = new OffscreenCanvas(w, h), x = c.getContext("2d");
+      x.fillStyle = "#f4f5f7"; x.fillRect(0, 0, w, h); x.fillStyle = "#1f2937"; x.fillRect(0, 0, w, 64);
+      x.fillStyle = "#ffffff"; x.fillRect(320, 100, w - 360, h - 140); x.fillStyle = "#e5e7eb";
+      for (let i = 0; i < 30; i++) x.fillRect(20, 100 + i * 42, 260, 26);
+      x.font = "26px Segoe UI"; x.fillStyle = "#111827";
+      for (let i = 0; i < 38; i++) x.fillText("Ligne " + i + " : tableau de bord trimestriel, chiffre d'affaires et marge par région", 360, 150 + i * 32);
+      x.fillStyle = "#2563eb"; for (let i = 0; i < 12; i++) x.fillRect(w - 760 + i * 52, 700 - i * 40, 40, 200 + i * 40);
+      return file(c, "image/png", "image.png");
+    },
+    async noisyAlpha(w, h, hole) {
+      const c = new OffscreenCanvas(w, h), x = c.getContext("2d"), d = x.createImageData(w, h), a = d.data;
+      const r = new Uint8Array(65536);
+      for (let i = 0; i < a.length; i += 65536) { crypto.getRandomValues(r); a.set(r.subarray(0, Math.min(65536, a.length - i)), i); }
+      for (let i = 3; i < a.length; i += 4) a[i] = 255;
+      for (let y = 0; y < hole; y++) for (let xx = 0; xx < hole; xx++) a[(y * w + xx) * 4 + 3] = 0;
+      x.putImageData(d, 0, 0);
+      return file(c, "image/png", "image.png");
+    },
+    async small(w, h, color) { const c = new OffscreenCanvas(w, h), x = c.getContext("2d"); x.fillStyle = color; x.fillRect(0, 0, w, h); x.fillStyle = "#fff"; x.fillRect(w / 4, h / 4, w / 2, h / 2); return file(c, "image/png", "image.png"); },
+    async jpegB64(w, h) { const c = new OffscreenCanvas(w, h), x = c.getContext("2d"), g = x.createLinearGradient(0, 0, w, h); g.addColorStop(0, "#cc3333"); g.addColorStop(1, "#3333cc"); x.fillStyle = g; x.fillRect(0, 0, w, h);
+      return this.b64(new Uint8Array(await (await c.convertToBlob({ type: "image/jpeg", quality: 0.9 })).arrayBuffer())); },
+    paste(names, text) {
+      const dt = new DataTransfer();
+      for (const n of names) dt.items.add(this.files[n]);
+      if (text) dt.setData("text/plain", text);
+      const ta = document.querySelector('[data-testid="ai-panel"] [data-testid="ai-input"]');
+      ta.focus();
+      const e = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+      ta.dispatchEvent(e);
+      return e.defaultPrevented;
+    },
+    async sample(b64, type, x0, y0, n) {
+      const bmp = await createImageBitmap(new Blob([this.fromB64(b64)], { type }));
+      const c = new OffscreenCanvas(bmp.width, bmp.height), x = c.getContext("2d"); x.drawImage(bmp, 0, 0);
+      const d = x.getImageData(x0, y0, n, n).data; let r = 0, g = 0, b = 0, sq = 0;
+      for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; sq += d[i] * d[i]; }
+      const k = d.length / 4, mr = r / k;
+      return { r: Math.round(mr), g: Math.round(g / k), b: Math.round(b / k), sdR: Math.round(Math.sqrt(Math.max(0, sq / k - mr * mr))), w: bmp.width, h: bmp.height };
+    },
+  };
+  return true;
+})()`;
+
+async function attachScenarios(step, { report, scenarioFile }) {
+  const MAIN = 'section[data-page="Planning T3"]';
+  const cards = `[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-attachment"]')})]`;
+  const cardInfo = () => ev(`${cards}.map((c) => ({ kind: c.dataset.kind, name: c.querySelector(".nm")?.textContent ?? null, meta: c.querySelector(".mt")?.textContent ?? null, busy: c.getAttribute("aria-busy") === "true",
+    thumb: (() => { const i = c.querySelector(".thumb img"); return i ? { data: i.src.startsWith("data:image/"), w: i.naturalWidth, h: i.naturalHeight } : null; })() }))`);
+  const noticeList = `[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-attach-notice"] li')})].map((x) => x.textContent)`;
+  const waitCards = (n, ms = 20000) => waitFor(`(() => { const c = ${cards}; return c.length === ${n} && c.every((x) => x.getAttribute("aria-busy") !== "true") ? c.length : null; })()`, ms);
+  const ask = async (q) => {
+    await click(aiQ('[data-testid="ai-input"]'));
+    await type(q);
+    await key("Enter");
+  };
+  const setScenario = (text, opts) => fs.writeFileSync(scenarioFile, aiScenario(text, opts));
+  /** Rapport du faux CLI pour la demande en cours (supprimé avant chaque envoi). */
+  const readReport = async (ms = 15000) => {
+    const r = await waitDisk(() => { try { return JSON.parse(fs.readFileSync(report, "utf8")); } catch { return null; } }, ms);
+    if (!r) return null;
+    const lines = lf(r.stdin).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const blocks = lines.flatMap((l) => l?.message?.content ?? []);
+    return { stdinBytes: Buffer.byteLength(r.stdin), lines: lines.length, blocks, text: blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n") };
+  };
+  const summary = (blocks) => blocks.map((b) => b.type === "text" ? { type: "text", chars: b.text.length }
+    : { type: b.type, source: b.source?.type, media: b.source?.media_type, title: b.title ?? null, dataLen: b.source?.data?.length ?? 0, ...(b.type === "image" ? imgDims(Buffer.from(b.source.data, "base64")) : {}) });
+  const doneAnswer = (ms = 15000) => waitFor(`(() => { const a = ${LAST_ANSWER}; return a && a.state === "done" ? a : null; })()`, ms);
+  const panelOpen = async () => {
+    if (await panelShown()) return true;
+    await click(`document.querySelector(${J(MAIN + " .cm-content")})`);
+    await key("j", CTRL);
+    return waitFor(`!!${$(AIP)}`, 5000);
+  };
+
+  await ev(ATT_TOOLS);
+  await click(`document.querySelector('[data-node="Planning T3"] .name')`).catch(() => {});
+  await waitFor(`document.querySelector(${J(MAIN + " .cm-content")})?.textContent.includes("Trois paris")`, 8000);
+
+  await step("pièces jointes (1.5.0) : capture PNG 2560×1440 collée dans le champ de l'assistant (File en mémoire, sans chemin) ⇒ une carte « Image collée 1.png » avec vignette data: et dimensions réduites (1568 × 882)", async () => {
+    const open = await panelOpen();
+    const srcBytes = await ev(`(async () => { window.__att.files.capture = await window.__att.screenshot(2560, 1440); return window.__att.files.capture.size; })()`);
+    const prevented = await ev(`window.__att.paste(["capture"])`);
+    const n = await waitCards(1);
+    const c = await cardInfo();
+    const ok = open && prevented && n === 1 && c[0].kind === "image" && c[0].name === "Image collée 1.png" && c[0].thumb?.data && c[0].thumb.w > 0 && /1568\s*×\s*882/.test(c[0].meta ?? "");
+    return { ok, detail: { open, srcBytes, prevented, cards: c } };
+  });
+  await shotElPair("150-02-carte-capture", "carte de la capture collée (vignette, nom, dimensions)", `document.querySelector(${J(AIP + " .foot")}) ?? document.querySelector(${J(AIP + ' [data-testid="ai-attachments"]')})`);
+
+  let first = null;
+  await step("pièces jointes (1.5.0) : envoi ⇒ le faux CLI reçoit un bloc image PNG dont l'en-tête dit 1568 × 882 (grand côté ≤ 1568) et la question ; carte retirée, mention (miniature, titre « Image collée 1.png ») au-dessus de la bulle", async () => {
+    fs.rmSync(report, { force: true });
+    setScenario("Une capture de tableau de bord.");
+    await ask("Que montre cette capture ?");
+    first = await readReport();
+    const done = await doneAnswer();
+    const left = await ev(`${cards}.length`);
+    // Mention de la question : miniature seule pour une image, nom en titre (AiMessage.svelte).
+    const mention = await ev(`[...document.querySelectorAll(${J(AIP + ' [data-testid="ai-user-attachments"] li')})].map((l) => ({ title: l.title, label: l.getAttribute("aria-label"), thumb: !!l.querySelector("img") }))`);
+    const imgs = first ? first.blocks.filter((b) => b.type === "image") : [];
+    const d = imgs[0] ? imgDims(Buffer.from(imgs[0].source.data, "base64")) : null;
+    const ok = !!first && imgs.length === 1 && imgs[0].source.media_type === "image/png" && d?.type === "png" && d.width === 1568 && Math.abs(d.height - 882) <= 1 &&
+      first.text.includes("Que montre cette capture ?") && !!done?.text?.includes("Une capture") && left === 0 && mention.length === 1 && mention[0].title === "Image collée 1.png" && mention[0].thumb;
+    return { ok, detail: { blocks: first && summary(first.blocks), stdinBytes: first?.stdinBytes, done: done && { state: done.state, text: done.text }, left, mention } };
+  });
+  await shotPair("150-03-bulle-mention", "bulle de la question avec la mention de la capture, réponse du faux CLI");
+
+  await step("pièces jointes (1.5.0) : question suivante ⇒ l'historique ne renvoie pas l'image (aucun bloc image/document), seulement la mention « [image jointe : Image collée 1.png] »", async () => {
+    fs.rmSync(report, { force: true });
+    setScenario("Suite sans pièce.");
+    await ask("Et la région la plus haute ?");
+    const r = await readReport();
+    await doneAnswer();
+    const heavy = r ? r.blocks.filter((b) => b.type !== "text") : null;
+    const ok = !!r && heavy.length === 0 && r.text.includes("[image jointe : Image collée 1.png]") && r.stdinBytes < 200_000 && r.stdinBytes < (first?.stdinBytes ?? Infinity) / 4;
+    return { ok, detail: { blocks: r && summary(r.blocks), stdinBytes: r?.stdinBytes, firstStdinBytes: first?.stdinBytes, mentions: r && r.text.match(/\[image jointe[^\]]*\]/g) } };
+  });
+
+  await step("pièces jointes (1.5.0) : Stop pendant une réponse ⇒ demande annulée, la pièce ajoutée pendant la réponse reste en attente (carte gardée)", async () => {
+    fs.rmSync(report, { force: true });
+    setScenario("Réponse qui ne finit pas", { hang: true });
+    await ask("Question qui ne finit pas");
+    const busy = await waitFor(`!!${aiQ('[data-testid="ai-stop"]')}`, 8000);
+    await ev(`(async () => { window.__att.files.petite = await window.__att.small(64, 64, "#16a34a"); return true; })()`);
+    await ev(`window.__att.paste(["petite"])`);
+    const n1 = await waitCards(1);
+    await click(aiQ('[data-testid="ai-stop"]'));
+    const stopped = await waitFor(`(() => { const a = ${LAST_ANSWER}; return a && a.state !== "streaming" ? a : null; })()`, 8000);
+    await sleep(600);
+    const c = await cardInfo();
+    const ok = busy && n1 === 1 && !!stopped?.cancelled && c.length === 1 && c[0].name === "Image collée 1.png";
+    return { ok, detail: { busy, n1, stopped: stopped && { state: stopped.state, cancelled: stopped.cancelled }, cards: c } };
+  });
+
+  // Fichiers « de l'Explorateur » : JPEG avec EXIF/GPS (fabriqué par la WebView, EXIF ajouté ici), texte, PDF, SVG.
+  const dir = path.join(RUN_DIR, "pieces-jointes");
+  fs.mkdirSync(dir, { recursive: true });
+  const GPS_MARK = "NOTE-E2E-GPS 45.7640N 4.8357E";
+  const jpgBase = Buffer.from(await ev(`window.__att.jpegB64(1200, 900)`), "base64");
+  const jpgExif = Buffer.concat([jpgBase.subarray(0, 2), exifSegment(GPS_MARK), jpgBase.subarray(2)]);
+  const F = { jpg: path.join(dir, "photo-gps.jpg"), txt: path.join(dir, "notes.txt"), pdf: path.join(dir, "rapport.pdf"), svg: path.join(dir, "schema.svg") };
+  fs.writeFileSync(F.jpg, jpgExif);
+  fs.writeFileSync(F.txt, "Notes de réunion : la ville retenue est Lyon.\n", "utf8");
+  fs.writeFileSync(F.pdf, "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n", "latin1");
+  fs.writeFileSync(F.svg, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>', "utf8");
+  const panelPoint = () => center(aiQ('[data-testid="ai-input"]'));
+
+  await step("pièces jointes (1.5.0) : PNG transparent lourd collé (2560×2560, bruit aléatoire : PNG réduit > 3,75 Mo) ⇒ 2e carte ; SVG déposé depuis le disque ⇒ refusé avec message, aucune carte ajoutée", async () => {
+    const srcBytes = await ev(`(async () => { window.__att.files.transp = await window.__att.noisyAlpha(2560, 2560, 400); return window.__att.files.transp.size; })()`);
+    await ev(`window.__att.paste(["transp"])`);
+    const n2 = await waitCards(2, 40000);
+    await dropFiles(await panelPoint(), [F.svg]);
+    const refused = await waitFor(`(() => { const l = ${noticeList}; return l.some((t) => t.includes("schema.svg")) ? l : null; })()`, 8000);
+    await sleep(400);
+    const c = await cardInfo();
+    const ok = n2 === 2 && !!refused && refused.some((t) => /SVG/i.test(t)) && c.length === 2;
+    return { ok, detail: { srcBytes, n2, refused, cards: c } };
+  });
+
+  await step("pièces jointes (1.5.0) : JPEG (EXIF + GPS), notes.txt et rapport.pdf déposés depuis le disque (note-drop, lus par Rust) ⇒ 5 cartes (image, texte, PDF) ; 6e pièce collée ⇒ refusée « 5 pièces jointes au plus »", async () => {
+    await dropFiles(await panelPoint(), [F.jpg, F.txt, F.pdf]);
+    const n5 = await waitCards(5, 20000);
+    await ev(`(async () => { window.__att.files.sixieme = await window.__att.small(48, 48, "#9333ea"); return true; })()`);
+    await ev(`window.__att.paste(["sixieme"])`);
+    const tooMany = await waitFor(`(() => { const l = ${noticeList}; return l.some((t) => t.includes("5 pièces jointes au plus")) ? l : null; })()`, 6000);
+    await sleep(400);
+    const c = await cardInfo();
+    const kinds = c.map((x) => x.kind).sort().join(",");
+    const ok = n5 === 5 && !!tooMany && c.length === 5 && kinds === "image,image,image,pdf,text" && c.some((x) => x.name === "photo-gps.jpg") && c.some((x) => x.name === "notes.txt") && c.some((x) => x.name === "rapport.pdf");
+    return { ok, detail: { n5, tooMany, cards: c } };
+  });
+  await shotPair("150-04-cinq-pieces", "panneau Assistant : 5 pièces jointes (images, texte, PDF) et refus SVG / 6e pièce");
+
+  await step("pièces jointes (1.5.0) : envoi des 5 pièces ⇒ blocs reçus : PNG 64×64 ; JPEG 1200×900 ré-encodé SANS EXIF ni GPS ; PNG transparent lourd ⇒ JPEG 1568×1568 au fond BLANC sous la zone transparente ; PDF (mêmes octets) ; texte (contenu, titre notes.txt)", async () => {
+    fs.rmSync(report, { force: true });
+    setScenario("Cinq pièces bien reçues.");
+    await ask("Analyse ces pièces jointes.");
+    const r = await readReport(20000);
+    const done = await doneAnswer();
+    if (!r) return { ok: false, detail: "aucun rapport du faux CLI" };
+    const imgs = r.blocks.filter((b) => b.type === "image").map((b) => ({ b, bytes: Buffer.from(b.source.data, "base64") })).map((x) => ({ ...x, d: imgDims(x.bytes) }));
+    const small = imgs.find((x) => x.d?.type === "png" && x.d.width === 64);
+    const photo = imgs.find((x) => x.d?.type === "jpeg" && x.d.width === 1200);
+    const transp = imgs.find((x) => x.d?.width === 1568 && x.d.height === 1568);
+    const photoClean = photo ? { exif: jpegExifCount(photo.bytes), gps: photo.bytes.includes(Buffer.from(GPS_MARK, "latin1")), media: photo.b.source.media_type, srcExif: jpegExifCount(jpgExif), height: photo.d.height } : null;
+    let hole = null, noise = null;
+    if (transp) {
+      const b64 = transp.b.source.data;
+      hole = await ev(`window.__att.sample(${J(b64)}, ${J(transp.b.source.media_type)}, 40, 40, 60)`);
+      noise = await ev(`window.__att.sample(${J(b64)}, ${J(transp.b.source.media_type)}, 900, 500, 60)`);
+    }
+    const pdf = r.blocks.find((b) => b.type === "document" && b.source?.media_type === "application/pdf");
+    const txt = r.blocks.find((b) => b.type === "document" && b.source?.type === "text");
+    const checks = {
+      cinq: r.blocks.filter((b) => b.type !== "text").length === 5,
+      petite: !!small && small.b.source.media_type === "image/png",
+      photoSansExif: !!photoClean && photoClean.srcExif === 1 && photoClean.exif === 0 && !photoClean.gps && photoClean.media === "image/jpeg" && photoClean.height === 900,
+      transparentJpeg: !!transp && transp.d.type === "jpeg" && transp.b.source.media_type === "image/jpeg" && transp.d.height === 1568,
+      fondBlanc: !!hole && hole.r >= 245 && hole.g >= 245 && hole.b >= 245 && !!noise && noise.sdR > 15,
+      pdf: !!pdf && Buffer.from(pdf.source.data, "base64").equals(fs.readFileSync(F.pdf)) && pdf.title === "rapport.pdf",
+      texte: !!txt && txt.source.data.includes("la ville retenue est Lyon") && txt.title === "notes.txt",
+      reponse: !!done?.text?.includes("Cinq pièces"),
+      cartesVidees: (await ev(`${cards}.length`)) === 0,
+    };
+    return { ok: Object.values(checks).every(Boolean), detail: { checks, blocks: summary(r.blocks), photoClean, hole, noise, stdinBytes: r.stdinBytes } };
+  });
+
+  await step("pièces jointes (1.5.0) : collage Word avec capture Office (vrai presse-papiers : CF_HTML Word + texte + bitmap, Ctrl+V) dans le champ ⇒ texte collé dans le champ, AUCUNE pièce jointe", async () => {
+    const shotPng = path.join(dir, "capture-office.png");
+    fs.writeFileSync(shotPng, pngGradient(300, 120));
+    setClipboard({ html: WORD_150, text: "Compte rendu Word : budget validé et délai à risque.", png: shotPng });
+    await click(aiQ('[data-testid="ai-input"]'));
+    await ev(`(() => { const t = document.querySelector(${J(AIP + ' [data-testid="ai-input"]')}); window.__clipFiles = null;
+      t.addEventListener("paste", (e) => { window.__clipFiles = [...(e.clipboardData?.files ?? [])].map((f) => f.name + ":" + f.type); }, { once: true, capture: true }); })()`);
+    await pasteKey();
+    const val = await waitFor(`(() => { const v = document.querySelector(${J(AIP + ' [data-testid="ai-input"]')}).value; return v.includes("Compte rendu Word") ? v : null; })()`, 5000);
+    await sleep(800);
+    const c = await cardInfo();
+    const seen = await ev(`window.__clipFiles`);
+    const ok = !!val && c.length === 0 && Array.isArray(seen) && seen.some((s) => /^image\.png:image\/png$/.test(s));
+    await ev(`document.querySelector(${J(AIP + ' [data-testid="ai-input"]')}).select()`);
+    await key("Backspace");
+    return { ok, detail: { value: val, cards: c, clipboardFiles: seen } };
+  });
+  await shotPair("150-05-panneau-final", "panneau Assistant après les échanges avec pièces jointes");
+}
+
+/**
+ * 3e lancement (pièces jointes) : faux CLI par `NOTEAPP_CLAUDE_PATH` (jamais le vrai),
+ * même configuration de test. Sans `fake-claude.exe` construit : étape en échec, rien lancé.
+ */
+async function attachLaunch(exe, appPids, onChild, fakeExe) {
+  const P = "pieces-jointes";
+  if (!fs.existsSync(fakeExe) || !/fake-claude\.exe$/i.test(fakeExe)) {
+    record(P, "faux CLI fake-claude.exe disponible (sinon la recherche du CLI irait jusqu'au vrai claude.exe : lancement annulé)", false, fakeExe);
+    return;
+  }
+  const port = PORT + 2;
+  const report = path.join(RUN_DIR, "fake-claude-report.json");
+  const scenarioFile = path.join(RUN_DIR, "fake-claude-scenario.jsonl");
+  fs.writeFileSync(scenarioFile, aiScenario("Bonjour."));
+  const saved = { NOTEAPP_FAKE_AI: process.env.NOTEAPP_FAKE_AI, NOTEAPP_CLAUDE_PATH: process.env.NOTEAPP_CLAUDE_PATH, FAKE_CLAUDE_REPORT: process.env.FAKE_CLAUDE_REPORT, FAKE_CLAUDE_SCENARIO: process.env.FAKE_CLAUDE_SCENARIO };
+  delete process.env.NOTEAPP_FAKE_AI;
+  process.env.NOTEAPP_CLAUDE_PATH = fakeExe;
+  process.env.FAKE_CLAUDE_REPORT = report;
+  process.env.FAKE_CLAUDE_SCENARIO = scenarioFile;
+  let child;
+  try {
+    child = launch(exe, port, path.join(RUN_DIR, "app-3.log"), RUN_DIR);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+  attachPid = child.pid;
+  appPids.push(child.pid);
+  onChild(child);
+  const step = async (name, fn) => {
+    try {
+      const r = await fn();
+      return record(P, name, r?.ok ?? r, r?.detail ?? r);
+    } catch (e) {
+      return record(P, name, false, String(e && e.stack ? e.stack : e));
+    }
+  };
+  try {
+    const target = await findPageTarget(port, child);
+    cdp = new Cdp(target.webSocketDebuggerUrl);
+    await cdp.ready;
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.enable");
+    await cdp.send("Log.enable");
+    let st = await waitUiReady(cdp);
+    if (st?.screen === "workspace-picker") {
+      // Lancement seul (mise au point avec --only-150) : données de démonstration.
+      await ev(SEED);
+      await sleep(800);
+    }
+    const s = await ev(`window.__TAURI_INTERNALS__.invoke("get_settings")`);
+    await ev(`window.__TAURI_INTERNALS__.invoke("set_settings", { settings: ${J({ ...s, aiConsent: true, aiEnabled: true })} })`);
+    await ev("location.reload()").catch(() => {});
+    await sleep(800);
+    st = await waitUiReady(cdp);
+    await waitFor(`!!document.querySelector('[data-node="Planning T3"]') || (document.querySelector('[data-node="Projets"] .name')?.click(), false)`, 8000);
+    const status = await ev(`window.__TAURI_INTERNALS__.invoke("ai_status").catch((e) => ({ erreur: String(e) }))`);
+    record(P, "relancé avec le faux CLI (NOTEAPP_CLAUDE_PATH = fake-claude.exe, jamais claude.exe) : interface prête, état de l'assistant lu", st?.screen === "notes" && !!status && !status.erreur, { st, status });
+    await attachScenarios(step, { report, scenarioFile });
+    const csp = cdp.log.filter((e) => /Content Security Policy|Refused to/i.test(e.text));
+    record(P, "aucune violation CSP (journal du navigateur)", csp.length === 0, csp);
+    const other = cdp.console.filter((l) => !/JSON error: expected ident/.test(l));
+    if (other.length) log("console (pièces jointes) :\n  " + other.join("\n  "));
+    cdp.close();
+    cdp = null;
+    await closeApp(child, record, P);
+  } catch (e) {
+    record(P, "exception", false, e.stack || String(e));
+    if (cdp) cdp.close();
+    cdp = null;
+    if (!child.exitInfo) { child.kill(); await sleep(1000); }
+  }
+}
+
 // ---------------------------------------------------------------- main
 async function main() {
   if (noteAppPids().length) throw new Error("un process note-app tourne déjà : fermez-le (instance unique) avant l'E2E");
@@ -2968,6 +3543,10 @@ async function main() {
   fs.mkdirSync(SHOTS, { recursive: true });
   const exe = path.join(RUN_DIR, "note-app.exe");
   fs.copyFileSync(path.join(NOTE_RS, "target", "debug", "note-app.exe"), exe);
+  // Faux CLI des pièces jointes (3e lancement) : copié dans le dossier du run, jamais le vrai claude.exe.
+  const fakeExe = path.join(RUN_DIR, "fake-claude.exe");
+  const fakeSrc = path.join(NOTE_RS, "target", "debug", "fake-claude.exe");
+  if (fs.existsSync(fakeSrc)) fs.copyFileSync(fakeSrc, fakeExe);
   log(`dossier de travail : ${RUN_DIR}\ncaptures : ${SHOTS}`);
   let child;
   let watcher = null;
@@ -3008,13 +3587,15 @@ async function main() {
     record("disque", "frappe non encore envoyée à la fermeture ⇒ enregistrée (flush via onCloseRequested)",
       q3.endsWith(" Fin.") || q3.endsWith(" Fin.\n"), { saveStateAtClose: end.pendingAtClose, tail: q3.slice(-80) });
     // Orbe sans WebGL : second lancement (même configuration de test).
-    if (!SKIP_FALLBACK) await fallbackLaunch(exe, appPids, (c) => (child = c));
+    if (!SKIP_FALLBACK && !ONLY_150) await fallbackLaunch(exe, appPids, (c) => (child = c));
+    // Pièces jointes de l'assistant (1.5.0) : 3e lancement avec le faux CLI.
+    await attachLaunch(exe, appPids, (c) => (child = c), fakeExe);
   } catch (e) {
     record("runner", "exception", false, e.stack || String(e));
   } finally {
     if (cdp) cdp.close();
     if (child && !child.exitInfo) { child.kill(); await sleep(1000); }
-    for (const f of ["app.log", "app-2.log"]) {
+    for (const f of ["app.log", "app-2.log", "app-3.log"]) {
       const lfile = path.join(RUN_DIR, f);
       if (fs.existsSync(lfile) && fs.statSync(lfile).size) log(`--- ${f}\n` + rd(lfile).trim());
     }
@@ -3024,11 +3605,19 @@ async function main() {
       await sleep(800);
       watcher.stop();
       const byApp = watcher.launchedBy(appPids);
-      record("nettoyage", "aucun claude.exe (ni fake-claude.exe) lancé par l'app pendant l'E2E (relevé des processus toutes les 300 ms)", byApp.length === 0,
-        { appPids, byApp, releves: watcher.read().length, fichier: path.join(RUN_DIR, "claude-watch.jsonl") });
+      // Le faux CLI (fake-claude.exe) n'est permis qu'au 3e lancement (pièces jointes) ; claude.exe, jamais.
+      const real = byApp.filter((x) => !/^fake-claude.exe$/i.test(x.name));
+      const fakeElsewhere = byApp.filter((x) => /^fake-claude.exe$/i.test(x.name) && x.ppid !== attachPid);
+      record("nettoyage", "aucun claude.exe lancé par l'app pendant l'E2E ; fake-claude.exe seulement par le lancement des pièces jointes (relevé des processus toutes les 300 ms)", real.length === 0 && fakeElsewhere.length === 0,
+        { appPids, attachPid, real, fakeElsewhere, fakeByAttachLaunch: byApp.length - real.length - fakeElsewhere.length, releves: watcher.read().length, fichier: path.join(RUN_DIR, "claude-watch.jsonl") });
     }
     await guard.restore(record);
+    const clip = restoreClipboard();
+    if (clip.touched) record("nettoyage", "texte du presse-papiers de l'utilisateur remis (collages réels de la 1.5.0)", clip.restored || clip.raison === "aucun texte avant l'E2E", clip);
     if (!KEEP) {
+      await rmRetry(path.join(RUN_DIR, "pieces-jointes"));
+      await rmRetry(CLIP_DIR);
+      await rmRetry(fakeExe);
       await rmRetry(WS1);
       await rmRetry(WS2);
       await rmRetry(SRC);

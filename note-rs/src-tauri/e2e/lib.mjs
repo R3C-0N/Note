@@ -23,7 +23,8 @@ export function noteAppPids() {
  * Construit le front (ui/dist, embarqué par `tauri::generate_context!`) puis
  * `note-app` avec `tauri/custom-protocol` (sert ui/dist, pas Vite) et
  * `test-hooks` (lanceur factice des blocs de code : `NOTEAPP_FAKE_LAUNCH`,
- * `NOTEAPP_FAKE_TOOLCHAIN`, src-tauri/src/lib.rs). Binaire de test seulement :
+ * `NOTEAPP_FAKE_TOOLCHAIN`, src-tauri/src/lib.rs), avec le faux CLI `fake-claude`
+ * (pièces jointes de l'assistant, run-ui-e2e.mjs). Binaires de test seulement :
  * l'installeur (build-installer.mjs, `npm run tauri build`) n'active pas
  * `test-hooks`.
  */
@@ -37,8 +38,8 @@ export function build() {
   log("== npm run build (ui)");
   const f = spawnSync(npm, ["run", "build"], { cwd: UI_DIR, stdio: "inherit", timeout: 10 * 60 * 1000, shell: true });
   if (f.status !== 0) throw new Error(`build du front a échoué (status ${f.status})`);
-  log("== cargo build -p note-app --features tauri/custom-protocol,test-hooks");
-  const r = spawnSync("cargo", ["build", "-p", "note-app", "--bin", "note-app", "--features", "tauri/custom-protocol,test-hooks"],
+  log("== cargo build -p note-app --bin note-app --bin fake-claude --features tauri/custom-protocol,test-hooks");
+  const r = spawnSync("cargo", ["build", "-p", "note-app", "--bin", "note-app", "--bin", "fake-claude", "--features", "tauri/custom-protocol,test-hooks"],
     { cwd: NOTE_RS, stdio: "inherit", timeout: 30 * 60 * 1000, shell: false });
   if (r.status !== 0) throw new Error(`cargo build a échoué (status ${r.status}, ${r.error || ""})`);
 }
