@@ -1,7 +1,7 @@
 name: Bogue
 description: Signaler un comportement incorrect de Note
 title: "[bogue] "
-labels: ["bogue"]
+labels: ["bug"]
 body:
   - type: markdown
     attributes:

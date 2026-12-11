@@ -1,7 +1,7 @@
 name: Fonctionnalité
 description: Proposer une nouveauté ou une amélioration
 title: "[idée] "
-labels: ["amélioration"]
+labels: ["enhancement"]
 body:
   - type: textarea
     id: probleme
