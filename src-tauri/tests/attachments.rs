@@ -46,13 +46,20 @@ fn env() -> Env {
     let base = tmp.path().join("workspaces");
     std::fs::create_dir_all(&base).unwrap();
     let core = Arc::new(AppCore::new(tmp.path().join("config"), Arc::new(NoopSink)));
-    Env { _tmp: tmp, base, core }
+    Env {
+        _tmp: tmp,
+        base,
+        core,
+    }
 }
 
 impl Env {
     /// Crée le workspace `name`, y écrit `files` (chemin relatif, contenu), sans l'activer.
     fn workspace(&self, name: &str, files: &[(&str, &[u8])]) -> (Uuid, PathBuf) {
-        let ws = self.core.create_workspace(&self.base.join(name).to_string_lossy(), name).unwrap();
+        let ws = self
+            .core
+            .create_workspace(&self.base.join(name).to_string_lossy(), name)
+            .unwrap();
         let root = PathBuf::from(&ws.root);
         for (rel, bytes) in files {
             let p = root.join(rel);
@@ -109,27 +116,45 @@ fn preview_serves_images_with_closed_types_and_headers() {
     let r = serve(&e.core, &url_path(w, "logo.svg"));
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()[header::CONTENT_TYPE], "image/svg+xml");
-    assert_eq!(r.headers()[header::CONTENT_SECURITY_POLICY], "sandbox; default-src 'none'");
+    assert_eq!(
+        r.headers()[header::CONTENT_SECURITY_POLICY],
+        "sandbox; default-src 'none'"
+    );
     assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
 
-    assert_eq!(serve(&e.core, &url_path(w, "anim.gif")).headers()[header::CONTENT_TYPE], "image/gif");
+    assert_eq!(
+        serve(&e.core, &url_path(w, "anim.gif")).headers()[header::CONTENT_TYPE],
+        "image/gif"
+    );
     // Casse indifférente (système de fichiers Windows), type tiré du nom réel.
     #[cfg(windows)]
-    assert_eq!(serve(&e.core, &url_path(w, "images/PHOTO.PNG")).status(), StatusCode::OK);
+    assert_eq!(
+        serve(&e.core, &url_path(w, "images/PHOTO.PNG")).status(),
+        StatusCode::OK
+    );
     e.core.shutdown();
 }
 
 #[test]
 fn preview_decodes_each_segment_once() {
     let e = env();
-    let (w, _) = e.workspace("A", &[("Été 2024/photo #1.png", PNG), ("a%23.png", b"litteral")]);
+    let (w, _) = e.workspace(
+        "A",
+        &[("Été 2024/photo #1.png", PNG), ("a%23.png", b"litteral")],
+    );
     e.core.set_active_workspace(w).unwrap();
     // encodeURIComponent("Été 2024") / encodeURIComponent("photo #1.png").
-    let r = serve(&e.core, &url_path(w, "%C3%89t%C3%A9%202024/photo%20%231.png"));
+    let r = serve(
+        &e.core,
+        &url_path(w, "%C3%89t%C3%A9%202024/photo%20%231.png"),
+    );
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.body().as_slice(), PNG);
     // `%2523` décodé une fois donne le nom littéral `a%23.png` (pas `a#.png`).
-    assert_eq!(serve(&e.core, &url_path(w, "a%2523.png")).body().as_slice(), b"litteral");
+    assert_eq!(
+        serve(&e.core, &url_path(w, "a%2523.png")).body().as_slice(),
+        b"litteral"
+    );
     assert_404(&e.core, &url_path(w, "a%23.png"));
     e.core.shutdown();
 }
@@ -154,7 +179,10 @@ fn preview_refusals_are_404() {
     let (b, _) = e.workspace("B", &[("photo.png", PNG), ("secret.png", PNG)]);
     std::fs::write(root_a.join(".note").join("x.png"), PNG).unwrap();
     e.core.set_active_workspace(a).unwrap();
-    assert_eq!(serve(&e.core, &url_path(a, "photo.png")).status(), StatusCode::OK);
+    assert_eq!(
+        serve(&e.core, &url_path(a, "photo.png")).status(),
+        StatusCode::OK
+    );
 
     for p in [
         // Autre workspace (même fichier présent chez lui), id inconnu, pas un uuid.
@@ -196,7 +224,10 @@ fn preview_refusals_are_404() {
     // Après bascule : l'ancien workspace n'est plus servi.
     e.core.set_active_workspace(b).unwrap();
     assert_404(&e.core, &url_path(a, "photo.png"));
-    assert_eq!(serve(&e.core, &url_path(b, "photo.png")).status(), StatusCode::OK);
+    assert_eq!(
+        serve(&e.core, &url_path(b, "photo.png")).status(),
+        StatusCode::OK
+    );
     // Après fermeture : plus rien.
     e.core.shutdown();
     assert_404(&e.core, &url_path(b, "photo.png"));
@@ -237,7 +268,12 @@ fn open_and_reveal_go_through_the_opener_by_id() {
     let e = env();
     let (w, root) = e.workspace(
         "A",
-        &[("Docs/rapport.PDF", b"%PDF"), ("Docs/outil.exe", b"MZ"), ("dessin.svg", b"<svg/>"), ("page.md", b"# x")],
+        &[
+            ("Docs/rapport.PDF", b"%PDF"),
+            ("Docs/outil.exe", b"MZ"),
+            ("dessin.svg", b"<svg/>"),
+            ("page.md", b"# x"),
+        ],
     );
     e.core.set_active_workspace(w).unwrap();
     let opener = RecordingOpener::default();
@@ -248,7 +284,10 @@ fn open_and_reveal_go_through_the_opener_by_id() {
     e.core.open_attachment(w, pdf, &opener).unwrap();
     e.core.reveal_attachment(w, pdf, &opener).unwrap();
     let expected = canon(&root.join("Docs").join("rapport.PDF"));
-    assert_eq!(opener.calls(), vec![("open", expected.clone()), ("reveal", expected)]);
+    assert_eq!(
+        opener.calls(),
+        vec![("open", expected.clone()), ("reveal", expected)]
+    );
 
     // Hors liste blanche : jamais ouvert, mais révélable.
     for id in [exe, svg] {
@@ -257,19 +296,45 @@ fn open_and_reveal_go_through_the_opener_by_id() {
     }
     assert_eq!(opener.calls().len(), 2);
     e.core.reveal_attachment(w, exe, &opener).unwrap();
-    assert_eq!(opener.calls()[2], ("reveal", canon(&root.join("Docs").join("outil.exe"))));
+    assert_eq!(
+        opener.calls()[2],
+        ("reveal", canon(&root.join("Docs").join("outil.exe")))
+    );
 
     // Id inconnu, id d'une page (pas une pièce jointe), autre workspace.
-    let page = e.core.tree(w).unwrap().into_iter().find(|n| n.meta.title == "page").unwrap().meta.id;
+    let page = e
+        .core
+        .tree(w)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.meta.title == "page")
+        .unwrap()
+        .meta
+        .id;
     for id in [Uuid::nil(), page] {
-        assert_eq!(e.core.open_attachment(w, id, &opener).unwrap_err().kind, ErrorKind::NotFound);
-        assert_eq!(e.core.reveal_attachment(w, id, &opener).unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(
+            e.core.open_attachment(w, id, &opener).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            e.core.reveal_attachment(w, id, &opener).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
     }
-    assert_eq!(e.core.open_attachment(Uuid::nil(), pdf, &opener).unwrap_err().kind, ErrorKind::WorkspaceChanged);
+    assert_eq!(
+        e.core
+            .open_attachment(Uuid::nil(), pdf, &opener)
+            .unwrap_err()
+            .kind,
+        ErrorKind::WorkspaceChanged
+    );
 
     // Fichier supprimé hors de l'app (cache pas encore relu) : notFound, rien d'appelé.
     std::fs::remove_file(root.join("Docs").join("rapport.PDF")).unwrap();
-    assert_eq!(e.core.open_attachment(w, pdf, &opener).unwrap_err().kind, ErrorKind::NotFound);
+    assert_eq!(
+        e.core.open_attachment(w, pdf, &opener).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
     assert_eq!(opener.calls().len(), 3);
     e.core.shutdown();
 }
@@ -286,19 +351,39 @@ fn trailing_dot_and_space_names_are_normalized() {
     std::fs::write(verbatim.join("x.exe."), b"MZ").unwrap();
     std::fs::write(verbatim.join("x.PDF "), b"%PDF").unwrap();
     e.core.set_active_workspace(w).unwrap();
-    let names: Vec<String> = e.core.tree(w).unwrap().into_iter().map(|n| n.meta.title).collect();
-    assert!(names.contains(&"x.exe.".to_string()) && names.contains(&"x.PDF ".to_string()), "{names:?}");
+    let names: Vec<String> = e
+        .core
+        .tree(w)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.meta.title)
+        .collect();
+    assert!(
+        names.contains(&"x.exe.".to_string()) && names.contains(&"x.PDF ".to_string()),
+        "{names:?}"
+    );
 
     let opener = RecordingOpener::default();
-    let err = e.core.open_attachment(w, attachment_id("x.exe."), &opener).unwrap_err();
+    let err = e
+        .core
+        .open_attachment(w, attachment_id("x.exe."), &opener)
+        .unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidInput);
     assert!(opener.calls().is_empty());
-    e.core.open_attachment(w, attachment_id("x.PDF "), &opener).unwrap();
+    e.core
+        .open_attachment(w, attachment_id("x.PDF "), &opener)
+        .unwrap();
     let calls = opener.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "open");
-    assert!(calls[0].1.to_string_lossy().ends_with(r"\x.PDF "), "{calls:?}");
-    assert!(calls[0].1.to_string_lossy().starts_with(r"\\?\"), "chemin littéral attendu : {calls:?}");
+    assert!(
+        calls[0].1.to_string_lossy().ends_with(r"\x.PDF "),
+        "{calls:?}"
+    );
+    assert!(
+        calls[0].1.to_string_lossy().starts_with(r"\\?\"),
+        "chemin littéral attendu : {calls:?}"
+    );
     e.core.shutdown();
 }
 
@@ -331,12 +416,20 @@ fn folder_with_trailing_dot_keeps_the_literal_path() {
         // Sinon : même chaîne au niveau des fonctions (`checked_canonical` → `display_path`).
         Err(err) => {
             eprintln!("`D./x.pdf` non listé ({err:?}) : vérification au niveau des fonctions");
-            let canon = note_app_lib::attachments::checked_canonical(&root, &["D.", "x.pdf"]).unwrap();
+            let canon =
+                note_app_lib::attachments::checked_canonical(&root, &["D.", "x.pdf"]).unwrap();
             note_app_lib::attachments::display_path(&canon)
         }
     };
-    assert!(path.to_string_lossy().starts_with(r"\\?\"), "chemin littéral attendu : {path:?}");
-    assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-avec-point", "{path:?}");
+    assert!(
+        path.to_string_lossy().starts_with(r"\\?\"),
+        "chemin littéral attendu : {path:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"%PDF-avec-point",
+        "{path:?}"
+    );
     // Un dossier ordinaire perd bien le préfixe.
     let canon = note_app_lib::attachments::checked_canonical(&root, &["D", "x.pdf"]).unwrap();
     let plain = note_app_lib::attachments::display_path(&canon);
@@ -352,7 +445,14 @@ fn folder_with_trailing_dot_keeps_the_literal_path() {
 #[test]
 fn hidden_attribute_file_is_refused_by_the_protocol() {
     let e = env();
-    let (w, root) = e.workspace("A", &[("visible.png", PNG), ("cache.png", PNG), ("systeme.png", PNG)]);
+    let (w, root) = e.workspace(
+        "A",
+        &[
+            ("visible.png", PNG),
+            ("cache.png", PNG),
+            ("systeme.png", PNG),
+        ],
+    );
     for (flag, name) in [("+h", "cache.png"), ("+s", "systeme.png")] {
         let ok = std::process::Command::new("attrib")
             .arg(flag)
@@ -362,12 +462,19 @@ fn hidden_attribute_file_is_refused_by_the_protocol() {
         assert!(ok, "attrib {flag} {name}");
     }
     e.core.set_active_workspace(w).unwrap();
-    assert_eq!(serve(&e.core, &url_path(w, "visible.png")).status(), StatusCode::OK);
+    assert_eq!(
+        serve(&e.core, &url_path(w, "visible.png")).status(),
+        StatusCode::OK
+    );
     assert_404(&e.core, &url_path(w, "cache.png"));
     assert_404(&e.core, &url_path(w, "systeme.png"));
     let opener = RecordingOpener::default();
     // Non listé (notFound) ou refusé (invalidInput) : jamais transmis.
-    assert!(e.core.reveal_attachment(w, attachment_id("cache.png"), &opener).is_err());
+    assert!(
+        e.core
+            .reveal_attachment(w, attachment_id("cache.png"), &opener)
+            .is_err()
+    );
     assert!(opener.calls().is_empty());
     e.core.shutdown();
 }

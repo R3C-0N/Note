@@ -10,9 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::dotnote::{
-    FAVORITES_FILE, INDEX_FILE, WORKSPACE_FILE, ensure_note_dir, note_dir,
-};
+use crate::dotnote::{FAVORITES_FILE, INDEX_FILE, WORKSPACE_FILE, ensure_note_dir, note_dir};
 use crate::error::{CoreError, Result};
 use crate::fsutil::{SelfWriteTracker, atomic_write, read_text};
 use crate::model::{DEFAULT_WORKSPACE_ICON, Workspace};
@@ -108,7 +106,11 @@ pub fn init_workspace(root: &Path, name: &str) -> Result<Workspace> {
     let now = Utc::now();
     let ws = Workspace {
         id: Uuid::new_v4(),
-        name: if name.trim().is_empty() { "My Notes".to_string() } else { name.trim().to_string() },
+        name: if name.trim().is_empty() {
+            "My Notes".to_string()
+        } else {
+            name.trim().to_string()
+        },
         icon: DEFAULT_WORKSPACE_ICON.to_string(),
         root: root.to_path_buf(),
         created_at: now,
@@ -159,8 +161,14 @@ mod tests {
         let ws = init_workspace(dir.path(), "").unwrap();
         assert_eq!(ws.name, "My Notes");
         let note = dir.path().join(".note");
-        assert_eq!(std::fs::read_to_string(note.join("favorites.json")).unwrap(), "[]");
-        assert_eq!(std::fs::read_to_string(note.join("index.json")).unwrap(), "[]");
+        assert_eq!(
+            std::fs::read_to_string(note.join("favorites.json")).unwrap(),
+            "[]"
+        );
+        assert_eq!(
+            std::fs::read_to_string(note.join("index.json")).unwrap(),
+            "[]"
+        );
         let again = init_workspace(dir.path(), "Autre").unwrap();
         assert_eq!(again.id, ws.id);
         assert_eq!(again.name, "My Notes");
@@ -186,7 +194,11 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         assert_eq!(load_workspace(&sub).name, "Mes notes");
         std::fs::create_dir(sub.join(".note")).unwrap();
-        std::fs::write(sub.join(".note/workspace.json"), "{\"id\":\"00000000-0000-0000-0000-000000000000\"}").unwrap();
+        std::fs::write(
+            sub.join(".note/workspace.json"),
+            "{\"id\":\"00000000-0000-0000-0000-000000000000\"}",
+        )
+        .unwrap();
         assert!(read_workspace(&sub).is_none());
     }
 }

@@ -7,10 +7,10 @@
 //! `PageChanged` → `store.refresh_path(path)` puis recharger l'éditeur.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -84,9 +84,13 @@ impl Drop for WorkspaceWatcher {
 }
 
 fn is_ignored(root: &Path, path: &Path, tracker: &SelfWriteTracker) -> bool {
-    let Ok(rel) = path.strip_prefix(root) else { return true };
+    let Ok(rel) = path.strip_prefix(root) else {
+        return true;
+    };
     let mut comps = rel.components();
-    let Some(first) = comps.next() else { return true };
+    let Some(first) = comps.next() else {
+        return true;
+    };
     if first.as_os_str().eq_ignore_ascii_case(NOTE_DIR) {
         return true;
     }
@@ -94,8 +98,13 @@ fn is_ignored(root: &Path, path: &Path, tracker: &SelfWriteTracker) -> bool {
     // (tous sauf le dernier) : `is_hidden_dir_name` (cachés, `~$x`, `~x.tmp`,
     // `desktop.ini`…, techniques `node_modules`, `target`, `bin`, `obj`), à tout
     // niveau : non scannés, donc aucun rechargement pour ce qui s'y passe.
-    let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    let Some((last, dirs)) = names.split_last() else { return true };
+    let names: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let Some((last, dirs)) = names.split_last() else {
+        return true;
+    };
     if dirs.iter().any(|d| is_hidden_dir_name(d)) {
         return true;
     }
@@ -153,7 +162,10 @@ impl WorkspaceWatcher {
             .spawn(move || debounce_loop(&rx, &root, &resolver, &options, &sink, &thread_stop))
             .map_err(|e| CoreError::Watch(e.to_string()))?;
 
-        Ok(Self { watcher: Some(watcher), stop })
+        Ok(Self {
+            watcher: Some(watcher),
+            stop,
+        })
     }
 }
 
@@ -198,7 +210,8 @@ fn debounce_loop<F: Fn(Vec<WatchEvent>)>(
 }
 
 fn is_md(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
 }
 
 fn rel_string(root: &Path, path: &Path) -> Option<String> {
@@ -216,10 +229,17 @@ fn classify(batch: &[Event], root: &Path, resolver: &PathResolver) -> Vec<WatchE
     let mut out = BTreeSet::new();
     for ev in batch {
         for path in &ev.paths {
-            let Some(rel) = rel_string(root, path) else { continue };
+            let Some(rel) = rel_string(root, path) else {
+                continue;
+            };
             let content_change = matches!(
                 ev.kind,
-                EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Metadata(_) | ModifyKind::Other)
+                EventKind::Modify(
+                    ModifyKind::Data(_)
+                        | ModifyKind::Any
+                        | ModifyKind::Metadata(_)
+                        | ModifyKind::Other
+                )
             );
             if path.is_dir() {
                 // Un dossier "modifié" = son contenu a bougé ; les fichiers concernés
@@ -240,7 +260,8 @@ fn classify(batch: &[Event], root: &Path, resolver: &PathResolver) -> Vec<WatchE
             }
             let id = resolver(&rel);
             let exists = path.is_file();
-            let renamed_onto_known = matches!(ev.kind, EventKind::Modify(ModifyKind::Name(_))) && exists && id.is_some();
+            let renamed_onto_known =
+                matches!(ev.kind, EventKind::Modify(ModifyKind::Name(_))) && exists && id.is_some();
             if (content_change && exists && id.is_some()) || renamed_onto_known {
                 out.insert(WatchEvent::PageChanged { id, path: rel });
             } else if !content_change || exists {
@@ -260,9 +281,16 @@ impl FsPageStore {
     {
         let weak: Weak<FsPageStore> = Arc::downgrade(self);
         let resolver: PathResolver = Box::new(move |rel: &str| {
-            weak.upgrade().and_then(|s| s.id_for_path(rel).ok().flatten())
+            weak.upgrade()
+                .and_then(|s| s.id_for_path(rel).ok().flatten())
         });
-        WorkspaceWatcher::start(self.root().to_path_buf(), self.self_write_tracker(), resolver, options, sink)
+        WorkspaceWatcher::start(
+            self.root().to_path_buf(),
+            self.self_write_tracker(),
+            resolver,
+            options,
+            sink,
+        )
     }
 }
 
@@ -295,12 +323,36 @@ mod tests {
         let root = dir.path();
         let png = root.join("photo.png");
         std::fs::write(&png, [1u8]).unwrap();
-        assert_eq!(run(root, &[ev(EventKind::Create(CreateKind::File), &png)]), [WatchEvent::TreeChanged]);
-        assert_eq!(run(root, &[ev(EventKind::Modify(ModifyKind::Name(RenameMode::To)), &png)]), [WatchEvent::TreeChanged]);
-        assert!(run(root, &[ev(EventKind::Modify(ModifyKind::Data(DataChange::Content)), &png)]).is_empty());
+        assert_eq!(
+            run(root, &[ev(EventKind::Create(CreateKind::File), &png)]),
+            [WatchEvent::TreeChanged]
+        );
+        assert_eq!(
+            run(
+                root,
+                &[ev(
+                    EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                    &png
+                )]
+            ),
+            [WatchEvent::TreeChanged]
+        );
+        assert!(
+            run(
+                root,
+                &[ev(
+                    EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                    &png
+                )]
+            )
+            .is_empty()
+        );
         assert!(run(root, &[ev(EventKind::Modify(ModifyKind::Any), &png)]).is_empty());
         std::fs::remove_file(&png).unwrap();
-        assert_eq!(run(root, &[ev(EventKind::Remove(RemoveKind::File), &png)]), [WatchEvent::TreeChanged]);
+        assert_eq!(
+            run(root, &[ev(EventKind::Remove(RemoveKind::File), &png)]),
+            [WatchEvent::TreeChanged]
+        );
     }
 
     #[test]
@@ -310,7 +362,10 @@ mod tests {
         for name in [".~note-abc.tmp", ".cache", "~$Rapport.docx", "~WRD0001.tmp"] {
             let p = root.join(name);
             std::fs::write(&p, [1u8]).unwrap();
-            for kind in [EventKind::Create(CreateKind::File), EventKind::Remove(RemoveKind::File)] {
+            for kind in [
+                EventKind::Create(CreateKind::File),
+                EventKind::Remove(RemoveKind::File),
+            ] {
                 assert!(run(root, &[ev(kind, &p)]).is_empty(), "{name} {kind:?}");
             }
         }
@@ -321,21 +376,48 @@ mod tests {
     fn technical_dirs_are_ignored_at_any_depth() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        for d in ["node_modules/pkg", "Projet/BIN", "Projet/obj/Debug", "target/release"] {
+        for d in [
+            "node_modules/pkg",
+            "Projet/BIN",
+            "Projet/obj/Debug",
+            "target/release",
+        ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
             let f = root.join(d).join("x.png");
             std::fs::write(&f, [1u8]).unwrap();
-            for kind in [EventKind::Create(CreateKind::File), EventKind::Remove(RemoveKind::File)] {
+            for kind in [
+                EventKind::Create(CreateKind::File),
+                EventKind::Remove(RemoveKind::File),
+            ] {
                 assert!(run(root, &[ev(kind, &f)]).is_empty(), "{d} {kind:?}");
             }
-            assert!(run(root, &[ev(EventKind::Create(CreateKind::Folder), &root.join(d))]).is_empty(), "{d}");
+            assert!(
+                run(
+                    root,
+                    &[ev(EventKind::Create(CreateKind::Folder), &root.join(d))]
+                )
+                .is_empty(),
+                "{d}"
+            );
         }
-        assert!(run(root, &[ev(EventKind::Remove(RemoveKind::Folder), &root.join("node_modules"))]).is_empty());
+        assert!(
+            run(
+                root,
+                &[ev(
+                    EventKind::Remove(RemoveKind::Folder),
+                    &root.join("node_modules")
+                )]
+            )
+            .is_empty()
+        );
         // Nom voisin : dossier ordinaire.
         let p = root.join("binaires").join("a.png");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, [1u8]).unwrap();
-        assert_eq!(run(root, &[ev(EventKind::Create(CreateKind::File), &p)]), [WatchEvent::TreeChanged]);
+        assert_eq!(
+            run(root, &[ev(EventKind::Create(CreateKind::File), &p)]),
+            [WatchEvent::TreeChanged]
+        );
     }
 
     /// Décision 26 : `desktop.ini`, `Thumbs.db`, `ehthumbs.db` ignorés par leur
@@ -355,11 +437,17 @@ mod tests {
                 assert!(run(root, &[ev(kind, &p)]).is_empty(), "{name} {kind:?}");
             }
             std::fs::write(&p, [1u8]).unwrap();
-            assert!(run(root, &[ev(EventKind::Create(CreateKind::File), &p)]).is_empty(), "{name} création");
+            assert!(
+                run(root, &[ev(EventKind::Create(CreateKind::File), &p)]).is_empty(),
+                "{name} création"
+            );
         }
         // Un nom voisin reste une pièce jointe.
         let p = root.join("thumbs.db.png");
-        assert_eq!(run(root, &[ev(EventKind::Remove(RemoveKind::File), &p)]), [WatchEvent::TreeChanged]);
+        assert_eq!(
+            run(root, &[ev(EventKind::Remove(RemoveKind::File), &p)]),
+            [WatchEvent::TreeChanged]
+        );
     }
 
     #[cfg(windows)]
@@ -369,7 +457,11 @@ mod tests {
         let root = dir.path();
         let ini = root.join("desktop.ini");
         std::fs::write(&ini, "[.ShellClassInfo]").unwrap();
-        let st = std::process::Command::new("attrib").args(["+h", "+s"]).arg(&ini).status().unwrap();
+        let st = std::process::Command::new("attrib")
+            .args(["+h", "+s"])
+            .arg(&ini)
+            .status()
+            .unwrap();
         assert!(st.success());
         assert!(run(root, &[ev(EventKind::Create(CreateKind::File), &ini)]).is_empty());
     }

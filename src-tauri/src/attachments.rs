@@ -17,7 +17,10 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
-use note_core::attachment::{SVG_CONTENT_TYPE, has_reserved_attributes, is_hidden_dir_name, is_hidden_file_name, normalized_name};
+use note_core::attachment::{
+    SVG_CONTENT_TYPE, has_reserved_attributes, is_hidden_dir_name, is_hidden_file_name,
+    normalized_name,
+};
 use note_core::dotnote::NOTE_DIR;
 use note_core::{image_content_type, is_svg};
 use tauri::http::{Method, Response, StatusCode, header};
@@ -35,13 +38,17 @@ pub const MAX_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 /// d'occuper un fil bloquant.
 pub const MAX_CONCURRENT_PREVIEWS: usize = 8;
 
-static PREVIEW_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_PREVIEWS));
+static PREVIEW_PERMITS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_PREVIEWS));
 
 /// Jeton de lecture d'aperçu ([`MAX_CONCURRENT_PREVIEWS`] au plus en vol) : à
 /// garder pendant toute la lecture disque d'une requête `noteatt`.
 pub async fn preview_permit() -> SemaphorePermit<'static> {
     // Le sémaphore global n'est jamais fermé : `acquire` ne peut pas échouer.
-    PREVIEW_PERMITS.acquire().await.expect("sémaphore d'aperçu jamais fermé")
+    PREVIEW_PERMITS
+        .acquire()
+        .await
+        .expect("sémaphore d'aperçu jamais fermé")
 }
 
 /// CSP d'un SVG servi par l'aperçu : aucun script, aucune ressource externe.
@@ -107,11 +114,16 @@ fn is_plain_segment(seg: &str) -> bool {
     if seg.is_empty() || seg == "." || seg == ".." {
         return false;
     }
-    if seg.chars().any(|c| matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()) {
+    if seg.chars().any(|c| {
+        matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()
+    }) {
         return false;
     }
     let mut comps = Path::new(seg).components();
-    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    )
 }
 
 /// Découpe le chemin d'une URL d'aperçu (`/<W>/<seg>/…`, encodé) en id de
@@ -123,7 +135,9 @@ pub fn parse_preview_path(path: &str) -> Option<(Uuid, Vec<String>)> {
     let mut parts = rest.split('/');
     let ws = percent_decode_once(parts.next()?)?;
     let ws = Uuid::parse_str(&ws).ok()?;
-    let segments = parts.map(percent_decode_once).collect::<Option<Vec<String>>>()?;
+    let segments = parts
+        .map(percent_decode_once)
+        .collect::<Option<Vec<String>>>()?;
     if segments.is_empty() || !segments.iter().all(|s| is_plain_segment(s)) {
         return None;
     }
@@ -133,7 +147,12 @@ pub fn parse_preview_path(path: &str) -> Option<(Uuid, Vec<String>)> {
 /// Nom de composant masqué : dossier (`dir`) ou fichier ([`is_hidden_dir_name`],
 /// [`is_hidden_file_name`]), ou `.note` quelle que soit la casse.
 fn is_masked(name: &str, dir: bool) -> bool {
-    normalized_name(name) == NOTE_DIR || if dir { is_hidden_dir_name(name) } else { is_hidden_file_name(name) }
+    normalized_name(name) == NOTE_DIR
+        || if dir {
+            is_hidden_dir_name(name)
+        } else {
+            is_hidden_file_name(name)
+        }
 }
 
 /// Refus d'un chemin de pièce jointe ([`checked_canonical`]).
@@ -172,7 +191,9 @@ pub fn checked_canonical(root: &Path, segments: &[&str]) -> Result<PathBuf, Path
 /// caché / système. Commun à [`checked_canonical`] et à la revérification par
 /// handle de [`read_preview`].
 fn check_under_root(root: &Path, canon: &Path, md: &std::fs::Metadata) -> Result<(), PathRefusal> {
-    let rel = canon.strip_prefix(root).map_err(|_| PathRefusal::Forbidden)?;
+    let rel = canon
+        .strip_prefix(root)
+        .map_err(|_| PathRefusal::Forbidden)?;
     let comps: Vec<&std::ffi::OsStr> = rel
         .components()
         .map(|c| match c {
@@ -213,14 +234,23 @@ pub fn display_path(canon: &Path) -> PathBuf {
 fn final_path(f: &std::fs::File) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
 
     let mut buf = vec![0u16; 512];
     loop {
         let cap = u32::try_from(buf.len()).ok()?;
         // SAFETY : handle valide (emprunté à `f`, vivant pendant l'appel) ;
         // `buf` est un tampon inscriptible de `cap` u16.
-        let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) };
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                f.as_raw_handle(),
+                buf.as_mut_ptr(),
+                cap,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        };
         let n = usize::try_from(n).ok()?;
         if n == 0 {
             return None;
@@ -255,7 +285,10 @@ pub struct Preview {
 /// revérifié (racine, noms masqués, attributs, type) avant toute lecture.
 pub fn read_preview(root: &Path, segments: &[String]) -> Option<Preview> {
     let (file, dirs) = segments.split_last()?;
-    if !segments.iter().all(|s| is_plain_segment(s)) || dirs.iter().any(|d| is_masked(d, true)) || is_masked(file, false) {
+    if !segments.iter().all(|s| is_plain_segment(s))
+        || dirs.iter().any(|d| is_masked(d, true))
+        || is_masked(file, false)
+    {
         return None;
     }
     let requested = preview_type(file)?;
@@ -287,14 +320,25 @@ pub fn read_preview(root: &Path, segments: &[String]) -> Option<Preview> {
     if bytes.len() as u64 > MAX_PREVIEW_BYTES {
         return None;
     }
-    Some(Preview { content_type: requested, bytes })
+    Some(Preview {
+        content_type: requested,
+        bytes,
+    })
 }
 
 /// Traite une requête du protocole : seule la méthode `GET` est servie
 /// (`preview` est appelé avec le chemin d'URL) ; toute autre méthode (`HEAD`,
 /// `POST`…) donne un 404 sans lecture.
-pub fn handle_request(method: &Method, uri_path: &str, preview: impl FnOnce(&str) -> Option<Preview>) -> Response<Vec<u8>> {
-    let p = if method == Method::GET { preview(uri_path) } else { None };
+pub fn handle_request(
+    method: &Method,
+    uri_path: &str,
+    preview: impl FnOnce(&str) -> Option<Preview>,
+) -> Response<Vec<u8>> {
+    let p = if method == Method::GET {
+        preview(uri_path)
+    } else {
+        None
+    };
     preview_response(p)
 }
 
@@ -307,7 +351,9 @@ pub fn preview_response(preview: Option<Preview>) -> Response<Vec<u8>> {
         .header(header::CACHE_CONTROL, "no-store");
     let built = match preview {
         Some(p) => {
-            let mut b = builder.status(StatusCode::OK).header(header::CONTENT_TYPE, p.content_type);
+            let mut b = builder
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, p.content_type);
             if p.content_type == SVG_CONTENT_TYPE {
                 b = b.header(header::CONTENT_SECURITY_POLICY, SVG_CSP);
             }
@@ -334,9 +380,15 @@ mod tests {
 
     #[test]
     fn segments_are_decoded_exactly_once() {
-        let (id, segs) = parse_preview_path(&format!("/{W}/Images%20de%20vacances/%C3%A9t%C3%A9%20%2399.png")).unwrap();
+        let (id, segs) = parse_preview_path(&format!(
+            "/{W}/Images%20de%20vacances/%C3%A9t%C3%A9%20%2399.png"
+        ))
+        .unwrap();
         assert_eq!(id, ws());
-        assert_eq!(segs, vec!["Images de vacances".to_string(), "été #99.png".to_string()]);
+        assert_eq!(
+            segs,
+            vec!["Images de vacances".to_string(), "été #99.png".to_string()]
+        );
         // `%2523` = `%23` encodé : décodé une fois, il reste `%23`.
         let (_, segs) = parse_preview_path(&format!("/{W}/a%2523.png")).unwrap();
         assert_eq!(segs, vec!["a%23.png".to_string()]);
@@ -373,7 +425,10 @@ mod tests {
 
     #[test]
     fn response_headers() {
-        let r = preview_response(Some(Preview { content_type: "image/png", bytes: vec![1, 2] }));
+        let r = preview_response(Some(Preview {
+            content_type: "image/png",
+            bytes: vec![1, 2],
+        }));
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()[header::CONTENT_TYPE], "image/png");
         assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
@@ -381,9 +436,15 @@ mod tests {
         assert!(r.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
         assert_eq!(r.body(), &vec![1, 2]);
 
-        let r = preview_response(Some(Preview { content_type: SVG_CONTENT_TYPE, bytes: b"<svg/>".to_vec() }));
+        let r = preview_response(Some(Preview {
+            content_type: SVG_CONTENT_TYPE,
+            bytes: b"<svg/>".to_vec(),
+        }));
         assert_eq!(r.headers()[header::CONTENT_TYPE], "image/svg+xml");
-        assert_eq!(r.headers()[header::CONTENT_SECURITY_POLICY], "sandbox; default-src 'none'");
+        assert_eq!(
+            r.headers()[header::CONTENT_SECURITY_POLICY],
+            "sandbox; default-src 'none'"
+        );
 
         let r = preview_response(None);
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
@@ -414,10 +475,31 @@ mod tests {
         std::fs::write(root.join("node_modules/n.png"), [1u8]).unwrap();
 
         let p = read_preview(root, &segs(&["Images", "a.png"])).unwrap();
-        assert_eq!(p, Preview { content_type: "image/png", bytes: vec![1, 2, 3] });
-        assert_eq!(read_preview(root, &segs(&["images", "A.PNG"])).unwrap().content_type, "image/png");
-        assert_eq!(read_preview(root, &segs(&["Images", "b.JPEG"])).unwrap().content_type, "image/jpeg");
-        assert_eq!(read_preview(root, &segs(&["logo.svg"])).unwrap().content_type, SVG_CONTENT_TYPE);
+        assert_eq!(
+            p,
+            Preview {
+                content_type: "image/png",
+                bytes: vec![1, 2, 3]
+            }
+        );
+        assert_eq!(
+            read_preview(root, &segs(&["images", "A.PNG"]))
+                .unwrap()
+                .content_type,
+            "image/png"
+        );
+        assert_eq!(
+            read_preview(root, &segs(&["Images", "b.JPEG"]))
+                .unwrap()
+                .content_type,
+            "image/jpeg"
+        );
+        assert_eq!(
+            read_preview(root, &segs(&["logo.svg"]))
+                .unwrap()
+                .content_type,
+            SVG_CONTENT_TYPE
+        );
 
         for s in [
             segs(&["notes.txt"]),
@@ -448,7 +530,10 @@ mod tests {
         assert!(read_preview(root, &segs(&["NOTE~1", "x.png"])).is_none());
         let short = root.join("NOTE~1");
         if short.exists() {
-            assert_eq!(checked_canonical(root, &["NOTE~1", "x.png"]), Err(PathRefusal::Forbidden));
+            assert_eq!(
+                checked_canonical(root, &["NOTE~1", "x.png"]),
+                Err(PathRefusal::Forbidden)
+            );
         }
     }
 
@@ -478,20 +563,37 @@ mod tests {
         }
         assert!(link.join("secret.png").exists());
         assert!(read_preview(&root, &segs(&["lien", "secret.png"])).is_none());
-        assert_eq!(checked_canonical(&root, &["lien", "secret.png"]), Err(PathRefusal::Forbidden));
-        assert_eq!(checked_canonical(&root, &["..", "dehors", "secret.png"]), Err(PathRefusal::Forbidden));
+        assert_eq!(
+            checked_canonical(&root, &["lien", "secret.png"]),
+            Err(PathRefusal::Forbidden)
+        );
+        assert_eq!(
+            checked_canonical(&root, &["..", "dehors", "secret.png"]),
+            Err(PathRefusal::Forbidden)
+        );
     }
 
     /// Seul `GET` lit : `HEAD`, `POST`… donnent un 404 sans appeler la lecture.
     #[test]
     fn only_get_is_served() {
-        let ok = || Some(Preview { content_type: "image/png", bytes: vec![7] });
+        let ok = || {
+            Some(Preview {
+                content_type: "image/png",
+                bytes: vec![7],
+            })
+        };
         let r = handle_request(&Method::GET, "/x", |p| {
             assert_eq!(p, "/x");
             ok()
         });
         assert_eq!(r.status(), StatusCode::OK);
-        for m in [Method::HEAD, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
+        for m in [
+            Method::HEAD,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ] {
             let r = handle_request(&m, "/x", |_| panic!("lecture pour {m}"));
             assert_eq!(r.status(), StatusCode::NOT_FOUND, "{m}");
             assert!(r.body().is_empty(), "{m}");
@@ -504,8 +606,9 @@ mod tests {
     fn preview_reads_are_bounded() {
         // Seul test à utiliser le sémaphore global (le protocole n'est pas
         // monté dans les tests).
-        let held: Vec<_> =
-            (0..MAX_CONCURRENT_PREVIEWS).map(|_| tauri::async_runtime::block_on(preview_permit())).collect();
+        let held: Vec<_> = (0..MAX_CONCURRENT_PREVIEWS)
+            .map(|_| tauri::async_runtime::block_on(preview_permit()))
+            .collect();
         assert_eq!(PREVIEW_PERMITS.available_permits(), 0);
         assert!(PREVIEW_PERMITS.try_acquire().is_err());
         drop(held);

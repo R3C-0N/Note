@@ -35,24 +35,27 @@ use crate::comments::{self, CommentAnchor, CommentMessage, CommentThread};
 use crate::dotnote::{self, IndexEntry};
 use crate::error::{CoreError, IoContext, Result};
 use crate::filename::{
-    INDEX_FILE, MAX_PATH_UTF16, attachment_file_name, file_name_to_title, make_unique, title_to_file_name, title_to_folder_name,
+    INDEX_FILE, MAX_PATH_UTF16, attachment_file_name, file_name_to_title, make_unique,
+    title_to_file_name, title_to_folder_name,
 };
 use crate::frontmatter::{Frontmatter, ParsedDocument, is_lossless, parse, serialize};
 use crate::fsutil::{
-    Fingerprint, SelfWriteTracker, Target, TextEncoding, atomic_write_to, cleanup_temp_files, create_dir, decode, encode,
-    fingerprint, is_vanished, read_decoded, remove_path, rename_path,
+    Fingerprint, SelfWriteTracker, Target, TextEncoding, atomic_write_to, cleanup_temp_files,
+    create_dir, decode, encode, fingerprint, is_vanished, read_decoded, remove_path, rename_path,
 };
 use crate::import::{
-    Copied, ImportControl, ImportDest, ImportFailure, ImportMode, ImportReport, ImportedItem, ImportedKind, SourceKind,
-    HeldSource, WARN_SOURCE_KEPT, attachment_link, check_top_source, classify_child, clear_readonly, copy_chunked,
-    find_index_file, is_md_name, rename_no_replace, source_name, write_tmp_bytes,
-};
-use crate::paste::{
-    FileStamp, MAX_PASTE_BYTES, STAMP_HASH_LIMIT, file_stamp, hash_bytes, mark_confirmed, paste_confirm_marker, paste_token_dir,
-    pasted_image_name, quick_stamp, sniff_image, stamp_matches, write_keep_note,
+    Copied, HeldSource, ImportControl, ImportDest, ImportFailure, ImportMode, ImportReport,
+    ImportedItem, ImportedKind, SourceKind, WARN_SOURCE_KEPT, attachment_link, check_top_source,
+    classify_child, clear_readonly, copy_chunked, find_index_file, is_md_name, rename_no_replace,
+    source_name, write_tmp_bytes,
 };
 use crate::links::{self, Backlink, LinkKind, LinkResolver, PageLink, parse_links};
 use crate::model::{AttachmentMeta, DEFAULT_PAGE_ICON, NEW_FOLDER_ICON, Page, PageMeta, TreeNode};
+use crate::paste::{
+    FileStamp, MAX_PASTE_BYTES, STAMP_HASH_LIMIT, file_stamp, hash_bytes, mark_confirmed,
+    paste_confirm_marker, paste_token_dir, pasted_image_name, quick_stamp, sniff_image,
+    stamp_matches, write_keep_note,
+};
 use crate::recent::{self, MAX_RECENT, RecentEntry, RecentPage};
 use crate::scanner::{is_page_file, is_scanned_dir, scan};
 use crate::search::{IndexDoc, SearchHit, SearchIndexer, fallback_search};
@@ -134,10 +137,33 @@ pub trait PageStore: Send + Sync {
     // --- Commentaires (`.note/comments/<pageId>.json`) ---------------------
 
     fn list_comments(&self, page: Uuid) -> Result<Vec<CommentThread>>;
-    fn add_comment_thread(&self, page: Uuid, anchor: CommentAnchor, body: &str, author: Option<&str>) -> Result<CommentThread>;
-    fn reply_comment(&self, page: Uuid, thread: Uuid, body: &str, author: Option<&str>) -> Result<CommentMessage>;
-    fn edit_comment(&self, page: Uuid, thread: Uuid, message: Uuid, body: &str) -> Result<CommentMessage>;
-    fn set_thread_resolved(&self, page: Uuid, thread: Uuid, resolved: bool) -> Result<CommentThread>;
+    fn add_comment_thread(
+        &self,
+        page: Uuid,
+        anchor: CommentAnchor,
+        body: &str,
+        author: Option<&str>,
+    ) -> Result<CommentThread>;
+    fn reply_comment(
+        &self,
+        page: Uuid,
+        thread: Uuid,
+        body: &str,
+        author: Option<&str>,
+    ) -> Result<CommentMessage>;
+    fn edit_comment(
+        &self,
+        page: Uuid,
+        thread: Uuid,
+        message: Uuid,
+        body: &str,
+    ) -> Result<CommentMessage>;
+    fn set_thread_resolved(
+        &self,
+        page: Uuid,
+        thread: Uuid,
+        resolved: bool,
+    ) -> Result<CommentThread>;
     /// Supprime un message ; le fil est supprimé s'il devient vide.
     fn delete_comment(&self, page: Uuid, thread: Uuid, message: Uuid) -> Result<()>;
     fn delete_thread(&self, page: Uuid, thread: Uuid) -> Result<()>;
@@ -331,7 +357,10 @@ pub struct FsPageStore {
 
 impl std::fmt::Debug for FsPageStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FsPageStore").field("root", &self.root).field("options", &self.options).finish()
+        f.debug_struct("FsPageStore")
+            .field("root", &self.root)
+            .field("options", &self.options)
+            .finish()
     }
 }
 
@@ -344,7 +373,11 @@ fn last_component(rel: &str) -> &str {
 }
 
 fn join_rel(dir: &str, name: &str) -> String {
-    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
 }
 
 fn normalize_rel(rel: &str) -> String {
@@ -353,7 +386,11 @@ fn normalize_rel(rel: &str) -> String {
 
 /// Chemin "noeud" : le dossier pour une page-dossier, le fichier sinon.
 fn node_rel(meta: &PageMeta) -> String {
-    if meta.is_folder { parent_rel(&meta.relative_path).to_string() } else { meta.relative_path.clone() }
+    if meta.is_folder {
+        parent_rel(&meta.relative_path).to_string()
+    } else {
+        meta.relative_path.clone()
+    }
 }
 
 /// Reste de `rel` sous le dossier `dir` (comparaison par composants, insensible
@@ -375,12 +412,22 @@ type SiblingKey = (i32, bool, String, String);
 
 /// Ordre des frères : `sortOrder`, puis fichiers avant dossiers, nom, chemin (déterministe).
 fn sibling_key(m: &PageMeta) -> SiblingKey {
-    (m.sort_order, m.is_folder, m.title.to_lowercase(), m.relative_path.clone())
+    (
+        m.sort_order,
+        m.is_folder,
+        m.title.to_lowercase(),
+        m.relative_path.clone(),
+    )
 }
 
 /// Même ordre pour une pièce jointe (traitée comme un fichier).
 fn att_sibling_key(a: &AttachmentMeta) -> SiblingKey {
-    (a.sort_order, false, a.name.to_lowercase(), a.relative_path.clone())
+    (
+        a.sort_order,
+        false,
+        a.name.to_lowercase(),
+        a.relative_path.clone(),
+    )
 }
 
 fn is_io(e: &CoreError) -> bool {
@@ -399,7 +446,10 @@ impl FsPageStore {
     pub fn open_with(root: impl Into<PathBuf>, options: StoreOptions) -> Result<Self> {
         let root = root.into();
         if !root.is_dir() {
-            return Err(CoreError::InvalidWorkspace(format!("{} n'est pas un dossier", root.display())));
+            return Err(CoreError::InvalidWorkspace(format!(
+                "{} n'est pas un dossier",
+                root.display()
+            )));
         }
         let store = Self {
             tracker: Arc::new(SelfWriteTracker::new(options.self_write_ttl)),
@@ -413,7 +463,10 @@ impl FsPageStore {
             stash_hook: Mutex::new(None),
         };
         for p in cleanup_temp_files(&store.root, Duration::from_secs(60)) {
-            store.warn(format!("temporaire orphelin non supprimé : {}", p.display()));
+            store.warn(format!(
+                "temporaire orphelin non supprimé : {}",
+                p.display()
+            ));
         }
         {
             let mut inner = store.lock();
@@ -430,7 +483,10 @@ impl FsPageStore {
     /// Dernière erreur de l'indexer (les mutations n'échouent pas pour autant :
     /// le disque fait foi). La lecture la consomme.
     pub fn take_indexer_error(&self) -> Option<String> {
-        self.indexer_error.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.indexer_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Avertissements non fatals accumulés depuis le dernier appel (id non
@@ -450,12 +506,19 @@ impl FsPageStore {
         self.ensure_loaded(&mut inner)?;
         let e = Self::entry(&inner, page)?;
         let rel = &e.meta.relative_path;
-        let dir = if e.meta.is_folder && !last_component(rel).eq_ignore_ascii_case(INDEX_FILE) { rel.as_str() } else { parent_rel(rel) };
+        let dir = if e.meta.is_folder && !last_component(rel).eq_ignore_ascii_case(INDEX_FILE) {
+            rel.as_str()
+        } else {
+            parent_rel(rel)
+        };
         Ok(self.abs(dir))
     }
 
     fn warn(&self, msg: impl Into<String>) {
-        self.warnings.lock().unwrap_or_else(|e| e.into_inner()).push(msg.into());
+        self.warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg.into());
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -463,7 +526,9 @@ impl FsPageStore {
     }
 
     fn abs(&self, rel: &str) -> PathBuf {
-        rel.split('/').filter(|c| !c.is_empty()).fold(self.root.clone(), |p, c| p.join(c))
+        rel.split('/')
+            .filter(|c| !c.is_empty())
+            .fold(self.root.clone(), |p, c| p.join(c))
     }
 
     /// Refuse un chemin trop long pour Windows sans support des chemins longs.
@@ -471,7 +536,9 @@ impl FsPageStore {
         if cfg!(windows) {
             let n = self.abs(rel).to_string_lossy().encode_utf16().count();
             if n > MAX_PATH_UTF16 {
-                return Err(CoreError::PathTooLong(format!("{rel} ({n} > {MAX_PATH_UTF16} caractères)")));
+                return Err(CoreError::PathTooLong(format!(
+                    "{rel} ({n} > {MAX_PATH_UTF16} caractères)"
+                )));
             }
         }
         Ok(())
@@ -505,7 +572,12 @@ impl FsPageStore {
         let mut to_persist = Vec::new();
         // Un dossier synthétique (id v5 calculé) cède toujours son id à une page
         // réelle qui le porterait déjà (dossier renommé hors de l'app, par ex.).
-        let real_ids: HashSet<Uuid> = result.pages.iter().filter(|p| !p.synthetic).map(|p| p.meta.id).collect();
+        let real_ids: HashSet<Uuid> = result
+            .pages
+            .iter()
+            .filter(|p| !p.synthetic)
+            .map(|p| p.meta.id)
+            .collect();
         for sp in result.pages {
             let mut meta = sp.meta;
             let mut generated = sp.generated_id;
@@ -542,14 +614,17 @@ impl FsPageStore {
             let node = node_rel(&e.meta).to_lowercase();
             e.meta.parent_id = folder_by_dir.get(parent_rel(&node)).copied();
         }
-        let mut attachments: HashMap<Uuid, AttachmentMeta> = HashMap::with_capacity(result.attachments.len());
+        let mut attachments: HashMap<Uuid, AttachmentMeta> =
+            HashMap::with_capacity(result.attachments.len());
         for sa in result.attachments {
             let mut id = sa.id;
             if pages.contains_key(&id) || attachments.contains_key(&id) {
                 // Collision (casse différente sur un disque sensible à la casse…).
                 id = Uuid::new_v4();
             }
-            let parent_id = folder_by_dir.get(parent_rel(&sa.relative_path.to_lowercase())).copied();
+            let parent_id = folder_by_dir
+                .get(parent_rel(&sa.relative_path.to_lowercase()))
+                .copied();
             attachments.insert(
                 id,
                 AttachmentMeta {
@@ -576,7 +651,10 @@ impl FsPageStore {
                     }
                     known.insert(key);
                 }
-                orphans = order.into_iter().filter(|(k, _)| !known.contains(k)).collect();
+                orphans = order
+                    .into_iter()
+                    .filter(|(k, _)| !known.contains(k))
+                    .collect();
                 inner.att_unreadable = false;
             }
             Err(e) => {
@@ -596,7 +674,9 @@ impl FsPageStore {
                 inner.favorites_unreadable = false;
             }
             Err(e) => {
-                self.warn(format!("favoris illisibles ({e}) : ignorés, sauvegardés en .bak avant toute réécriture"));
+                self.warn(format!(
+                    "favoris illisibles ({e}) : ignorés, sauvegardés en .bak avant toute réécriture"
+                ));
                 inner.favorites = Vec::new();
                 inner.favorites_unreadable = true;
             }
@@ -607,29 +687,42 @@ impl FsPageStore {
                 inner.recent_unreadable = false;
             }
             Err(e) => {
-                self.warn(format!("récents illisibles ({e}) : ignorés, sauvegardés en .bak avant toute réécriture"));
+                self.warn(format!(
+                    "récents illisibles ({e}) : ignorés, sauvegardés en .bak avant toute réécriture"
+                ));
                 inner.recent = Vec::new();
                 inner.recent_unreadable = true;
             }
         }
-        inner.links = inner.pages.iter().map(|(id, e)| (*id, parse_links(&e.content))).collect();
+        inner.links = inner
+            .pages
+            .iter()
+            .map(|(id, e)| (*id, parse_links(&e.content)))
+            .collect();
         Self::relink_all(inner);
         inner.loaded = true;
 
         if persist && self.options.persist_missing_ids {
             to_persist.sort_by_key(|id| inner.pages.get(id).map(|e| e.meta.relative_path.clone()));
             for id in to_persist {
-                let Some(e) = inner.pages.get_mut(&id) else { continue };
+                let Some(e) = inner.pages.get_mut(&id) else {
+                    continue;
+                };
                 let orig = e.clone();
                 match self.write_background(&orig, e, true) {
                     Ok(true) => e.generated_id = false,
                     Ok(false) => inner.skipped.push(orig.meta.relative_path),
-                    Err(err) => self.warn(format!("id non persisté pour {} : {err}", e.meta.relative_path)),
+                    Err(err) => self.warn(format!(
+                        "id non persisté pour {} : {err}",
+                        e.meta.relative_path
+                    )),
                 }
             }
             self.flush_skipped(inner);
         }
-        if self.options.sync_index_json && (self.root.join(dotnote::NOTE_DIR).is_dir() || !inner.pages.is_empty()) {
+        if self.options.sync_index_json
+            && (self.root.join(dotnote::NOTE_DIR).is_dir() || !inner.pages.is_empty())
+        {
             self.sync_index(inner);
         }
         self.sync_att_order(inner);
@@ -641,7 +734,11 @@ impl FsPageStore {
     }
 
     fn ensure_loaded(&self, inner: &mut Inner) -> Result<()> {
-        if inner.loaded { Ok(()) } else { self.load(inner, false) }
+        if inner.loaded {
+            Ok(())
+        } else {
+            self.load(inner, false)
+        }
     }
 
     /// Sur erreur d'E/S (disque peut-être modifié à moitié), resynchronise le cache
@@ -687,13 +784,19 @@ impl FsPageStore {
     /// Octets que [`write_entry`](Self::write_entry) écrirait pour `e`.
     fn render(&self, e: &Entry, strict: bool) -> Result<Vec<u8>> {
         if !e.encoding.is_writable() {
-            return Err(CoreError::UnsafeWrite(format!("{} : encodage non reconnu, fichier jamais réécrit", e.meta.relative_path)));
+            return Err(CoreError::UnsafeWrite(format!(
+                "{} : encodage non reconnu, fichier jamais réécrit",
+                e.meta.relative_path
+            )));
         }
         let mut fm = e.fm.clone();
         fm.set("id", &e.meta.id.to_string());
         fm.set("icon", &e.meta.icon);
         fm.set("sortOrder", &e.meta.sort_order.to_string());
-        for (key, value) in [("createdAt", e.meta.created_at), ("updatedAt", e.meta.updated_at)] {
+        for (key, value) in [
+            ("createdAt", e.meta.created_at),
+            ("updatedAt", e.meta.updated_at),
+        ] {
             // Conserve la chaîne d'origine si elle désigne le même instant.
             if fm.get(key).and_then(parse_dotnet) != Some(value) {
                 fm.set(key, &format_dotnet(&value));
@@ -711,9 +814,13 @@ impl FsPageStore {
             again.closed && again.frontmatter == fm
         };
         if !ok {
-            return Err(CoreError::UnsafeWrite(format!("{} : la réécriture perdrait des données", e.meta.relative_path)));
+            return Err(CoreError::UnsafeWrite(format!(
+                "{} : la réécriture perdrait des données",
+                e.meta.relative_path
+            )));
         }
-        encode(&serialize(&fm, &e.content), e.encoding).ok_or_else(|| CoreError::UnsafeWrite(e.meta.relative_path.clone()))
+        encode(&serialize(&fm, &e.content), e.encoding)
+            .ok_or_else(|| CoreError::UnsafeWrite(e.meta.relative_path.clone()))
     }
 
     /// Écriture « de fond » (non demandée pour cette page : id manquant,
@@ -736,7 +843,9 @@ impl FsPageStore {
                         self.render(orig, false).is_ok_and(|r| r == bytes)
                             || read_decoded(&path).is_ok_and(|(text, enc)| {
                                 let doc = parse(&text);
-                                enc == orig.encoding && doc.body == orig.content && doc.frontmatter == orig.fm
+                                enc == orig.encoding
+                                    && doc.body == orig.content
+                                    && doc.frontmatter == orig.fm
                             })
                     });
                 if !same {
@@ -780,7 +889,8 @@ impl FsPageStore {
             })
             .collect();
         entries.sort_by(|a, b| {
-            (a.relative_path.to_lowercase(), &a.relative_path).cmp(&(b.relative_path.to_lowercase(), &b.relative_path))
+            (a.relative_path.to_lowercase(), &a.relative_path)
+                .cmp(&(b.relative_path.to_lowercase(), &b.relative_path))
         });
         dotnote::ensure_note_dir(&self.root)?;
         dotnote::write_index(&self.root, &entries, &self.tracker)?;
@@ -799,7 +909,10 @@ impl FsPageStore {
         if inner.favorites_unreadable {
             let path = dotnote::note_dir(&self.root).join(dotnote::FAVORITES_FILE);
             if let Some(bak) = dotnote::backup_file(&path)? {
-                self.warn(format!("favorites.json illisible sauvegardé dans {}", bak.display()));
+                self.warn(format!(
+                    "favorites.json illisible sauvegardé dans {}",
+                    bak.display()
+                ));
             }
             inner.favorites_unreadable = false;
         }
@@ -808,7 +921,11 @@ impl FsPageStore {
 
     /// Ordre courant de toutes les pièces jointes, clé = chemin en minuscules.
     fn att_order_map(inner: &Inner) -> BTreeMap<String, i32> {
-        inner.attachments.values().map(|a| (a.relative_path.to_lowercase(), a.sort_order)).collect()
+        inner
+            .attachments
+            .values()
+            .map(|a| (a.relative_path.to_lowercase(), a.sort_order))
+            .collect()
     }
 
     /// Écrit `attachments.json` (une écriture atomique).
@@ -817,14 +934,19 @@ impl FsPageStore {
         if inner.att_unreadable {
             let path = dotnote::note_dir(&self.root).join(dotnote::ATTACHMENTS_FILE);
             if let Some(bak) = dotnote::backup_file(&path)? {
-                self.warn(format!("attachments.json illisible sauvegardé dans {}", bak.display()));
+                self.warn(format!(
+                    "attachments.json illisible sauvegardé dans {}",
+                    bak.display()
+                ));
             }
             inner.att_unreadable = false;
         }
         let mut map = Self::att_order_map(inner);
         // Orphelines : gardées si leur fichier est revenu entre-temps (le prochain
         // rescan les rattachera), purgées sinon.
-        inner.att_orphans.retain(|k, _| !map.contains_key(k) && self.abs(k).is_file());
+        inner
+            .att_orphans
+            .retain(|k, _| !map.contains_key(k) && self.abs(k).is_file());
         map.extend(inner.att_orphans.iter().map(|(k, v)| (k.clone(), *v)));
         dotnote::write_attachment_order(&self.root, &map, &self.tracker)?;
         inner.att_dirty = false;
@@ -837,7 +959,9 @@ impl FsPageStore {
         if inner.att_dirty
             && let Err(e) = self.write_att_order(inner)
         {
-            self.warn(format!("attachments.json non écrit : {e} (ordre des pièces jointes gardé en mémoire)"));
+            self.warn(format!(
+                "attachments.json non écrit : {e} (ordre des pièces jointes gardé en mémoire)"
+            ));
         }
     }
 
@@ -845,7 +969,10 @@ impl FsPageStore {
         if inner.recent_unreadable {
             let path = dotnote::note_dir(&self.root).join(recent::RECENT_FILE);
             if let Some(bak) = dotnote::backup_file(&path)? {
-                self.warn(format!("recent.json illisible sauvegardé dans {}", bak.display()));
+                self.warn(format!(
+                    "recent.json illisible sauvegardé dans {}",
+                    bak.display()
+                ));
             }
             inner.recent_unreadable = false;
         }
@@ -886,10 +1013,16 @@ impl FsPageStore {
     fn children_index(inner: &Inner) -> HashMap<Option<Uuid>, Vec<Uuid>> {
         let mut by_parent: HashMap<Option<Uuid>, Vec<(SiblingKey, Uuid)>> = HashMap::new();
         for e in inner.pages.values() {
-            by_parent.entry(e.meta.parent_id).or_default().push((sibling_key(&e.meta), e.meta.id));
+            by_parent
+                .entry(e.meta.parent_id)
+                .or_default()
+                .push((sibling_key(&e.meta), e.meta.id));
         }
         for a in inner.attachments.values() {
-            by_parent.entry(a.parent_id).or_default().push((att_sibling_key(a), a.id));
+            by_parent
+                .entry(a.parent_id)
+                .or_default()
+                .push((att_sibling_key(a), a.id));
         }
         by_parent
             .into_iter()
@@ -907,7 +1040,13 @@ impl FsPageStore {
             .values()
             .filter(|e| e.meta.parent_id == parent)
             .map(|e| (sibling_key(&e.meta), e.meta.id))
-            .chain(inner.attachments.values().filter(|a| a.parent_id == parent).map(|a| (att_sibling_key(a), a.id)))
+            .chain(
+                inner
+                    .attachments
+                    .values()
+                    .filter(|a| a.parent_id == parent)
+                    .map(|a| (att_sibling_key(a), a.id)),
+            )
             .collect();
         v.sort();
         v.into_iter().map(|(_, id)| id).collect()
@@ -920,7 +1059,13 @@ impl FsPageStore {
             .values()
             .filter(|e| e.meta.parent_id == parent)
             .map(|e| e.meta.sort_order)
-            .chain(inner.attachments.values().filter(|a| a.parent_id == parent).map(|a| a.sort_order))
+            .chain(
+                inner
+                    .attachments
+                    .values()
+                    .filter(|a| a.parent_id == parent)
+                    .map(|a| a.sort_order),
+            )
             .max()
             .map_or(0, |m| m.saturating_add(1))
     }
@@ -941,7 +1086,12 @@ impl FsPageStore {
         }
         let dir = normalize_rel(dir_rel).to_lowercase();
         let reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
-        set.extend(reserved.iter().filter(|r| parent_rel(r) == dir).map(|r| last_component(r).to_string()));
+        set.extend(
+            reserved
+                .iter()
+                .filter(|r| parent_rel(r) == dir)
+                .map(|r| last_component(r).to_string()),
+        );
         set
     }
 
@@ -964,8 +1114,12 @@ impl FsPageStore {
     /// et les pièces jointes reçoivent l'id v5 de leur nouveau chemin ; parents,
     /// favoris et récents suivent. Renvoie les ids (à jour) des pages déplacées.
     fn rewrite_prefix(&self, inner: &mut Inner, old: &str, new: &str, except: Uuid) -> Vec<Uuid> {
-        let ids: Vec<Uuid> =
-            inner.pages.values().filter(|e| under(&e.meta.relative_path, old).is_some()).map(|e| e.meta.id).collect();
+        let ids: Vec<Uuid> = inner
+            .pages
+            .values()
+            .filter(|e| under(&e.meta.relative_path, old).is_some())
+            .map(|e| e.meta.id)
+            .collect();
         for id in &ids {
             if let Some(e) = inner.pages.get_mut(id)
                 && let Some(rest) = under(&e.meta.relative_path, old)
@@ -975,7 +1129,9 @@ impl FsPageStore {
         }
         let mut remap: HashMap<Uuid, Uuid> = HashMap::new();
         for id in &ids {
-            let Some(e) = inner.pages.get(id) else { continue };
+            let Some(e) = inner.pages.get(id) else {
+                continue;
+            };
             if e.synthetic && *id != except {
                 let v5 = synthetic_dir_id(parent_rel(&e.meta.relative_path));
                 if v5 != *id && !inner.pages.contains_key(&v5) {
@@ -998,10 +1154,16 @@ impl FsPageStore {
                 e.meta.parent_id = Some(*p);
             }
         }
-        let att_ids: Vec<Uuid> =
-            inner.attachments.values().filter(|a| under(&a.relative_path, old).is_some()).map(|a| a.id).collect();
+        let att_ids: Vec<Uuid> = inner
+            .attachments
+            .values()
+            .filter(|a| under(&a.relative_path, old).is_some())
+            .map(|a| a.id)
+            .collect();
         for aid in att_ids {
-            let Some(mut a) = inner.attachments.remove(&aid) else { continue };
+            let Some(mut a) = inner.attachments.remove(&aid) else {
+                continue;
+            };
             if let Some(rest) = under(&a.relative_path, old) {
                 a.relative_path = join_rel(new, &rest);
             }
@@ -1048,7 +1210,11 @@ impl FsPageStore {
             return self.check_path_len(new);
         }
         self.check_path_len(&join_rel(new, INDEX_FILE))?;
-        let paths = inner.pages.values().map(|e| &e.meta.relative_path).chain(inner.attachments.values().map(|a| &a.relative_path));
+        let paths = inner
+            .pages
+            .values()
+            .map(|e| &e.meta.relative_path)
+            .chain(inner.attachments.values().map(|a| &a.relative_path));
         for rel in paths {
             if let Some(rest) = under(rel, old) {
                 self.check_path_len(&join_rel(new, &rest))?;
@@ -1089,7 +1255,9 @@ impl FsPageStore {
                 }
                 continue;
             }
-            let Some(cur) = inner.pages.get(id) else { continue };
+            let Some(cur) = inner.pages.get(id) else {
+                continue;
+            };
             if cur.meta.sort_order == i {
                 continue;
             }
@@ -1105,7 +1273,10 @@ impl FsPageStore {
                     }
                     Ok(false) => inner.skipped.push(e.meta.relative_path.clone()),
                     Err(err) if !is_io(&err) => {
-                        self.warn(format!("ordre non enregistré pour {} : {err}", e.meta.relative_path));
+                        self.warn(format!(
+                            "ordre non enregistré pour {} : {err}",
+                            e.meta.relative_path
+                        ));
                     }
                     Err(err) => return Err(err),
                 }
@@ -1121,7 +1292,10 @@ impl FsPageStore {
     // ------------------------------------------------------------------- liens
 
     fn resolver(inner: &Inner) -> LinkResolver {
-        LinkResolver::new(inner.pages.values().map(|e| &e.meta), inner.attachments.values())
+        LinkResolver::new(
+            inner.pages.values().map(|e| &e.meta),
+            inner.attachments.values(),
+        )
     }
 
     fn reparse(inner: &mut Inner, id: Uuid) {
@@ -1145,7 +1319,10 @@ impl FsPageStore {
     /// des pièces jointes déplacées (`att_moved`).
     fn snapshot(inner: &mut Inner) -> LinkSnapshot {
         inner.att_moved.clear();
-        LinkSnapshot { links: inner.links.clone(), resolver: Self::resolver(inner) }
+        LinkSnapshot {
+            links: inner.links.clone(),
+            resolver: Self::resolver(inner),
+        }
     }
 
     /// Après un renommage/déplacement : réécrit (au mieux) les liens qui ne
@@ -1183,14 +1360,17 @@ impl FsPageStore {
                         LinkKind::Wiki => r.resolve(*src, &l.target_text),
                         LinkKind::Markdown => {
                             // Un lien Markdown n'est réécrit que s'il était valide par chemin.
-                            if before.resolver.resolve_md_path(*src, &l.target_text) != Some(old_t) {
+                            if before.resolver.resolve_md_path(*src, &l.target_text) != Some(old_t)
+                            {
                                 continue;
                             }
                             r.resolve_md_path(*src, &l.target_text)
                         }
                         // Toujours par chemin : comme un lien Markdown.
                         LinkKind::Attachment => {
-                            if before.resolver.resolve_attachment(*src, &l.target_text) != Some(old_t) {
+                            if before.resolver.resolve_attachment(*src, &l.target_text)
+                                != Some(old_t)
+                            {
                                 continue;
                             }
                             r.resolve_attachment(*src, &l.target_text)
@@ -1213,9 +1393,14 @@ impl FsPageStore {
             let mut any = false;
             for (src, mut page_edits) in edits {
                 page_edits.sort_by(|a, b| b.0.cmp(&a.0));
-                let Some(orig) = inner.pages.get(&src) else { continue };
+                let Some(orig) = inner.pages.get(&src) else {
+                    continue;
+                };
                 if !orig.encoding.is_writable() {
-                    self.warn(format!("liens non réécrits dans {} (encodage non reconnu)", orig.meta.relative_path));
+                    self.warn(format!(
+                        "liens non réécrits dans {} (encodage non reconnu)",
+                        orig.meta.relative_path
+                    ));
                     continue;
                 }
                 let mut e = orig.clone();
@@ -1231,7 +1416,10 @@ impl FsPageStore {
                 }
                 e.meta.updated_at = now;
                 match self.write_background(orig, &mut e, false) {
-                    Err(err) => self.warn(format!("liens non réécrits dans {} : {err}", e.meta.relative_path)),
+                    Err(err) => self.warn(format!(
+                        "liens non réécrits dans {} : {err}",
+                        e.meta.relative_path
+                    )),
                     Ok(false) => inner.skipped.push(e.meta.relative_path),
                     Ok(true) => {
                         e.synthetic = false;
@@ -1255,7 +1443,11 @@ impl FsPageStore {
 
     // ---------------------------------------------------------- commentaires
 
-    fn with_threads<T>(&self, page: Uuid, f: impl FnOnce(&mut Vec<CommentThread>) -> Result<T>) -> Result<T> {
+    fn with_threads<T>(
+        &self,
+        page: Uuid,
+        f: impl FnOnce(&mut Vec<CommentThread>) -> Result<T>,
+    ) -> Result<T> {
         let mut inner = self.lock();
         self.ensure_loaded(&mut inner)?;
         Self::entry(&inner, page)?;
@@ -1265,7 +1457,12 @@ impl FsPageStore {
         Ok(out)
     }
 
-    fn build_tree(inner: &Inner, index: &HashMap<Option<Uuid>, Vec<Uuid>>, parent: Option<Uuid>, depth: usize) -> Vec<TreeNode> {
+    fn build_tree(
+        inner: &Inner,
+        index: &HashMap<Option<Uuid>, Vec<Uuid>>,
+        parent: Option<Uuid>,
+        depth: usize,
+    ) -> Vec<TreeNode> {
         if depth > 1_000 {
             return Vec::new();
         }
@@ -1319,15 +1516,35 @@ impl FsPageStore {
         id
     }
 
-    fn create_op(&self, inner: &mut Inner, parent: Option<Uuid>, title: &str, is_folder: bool, content: &str) -> Result<Page> {
+    fn create_op(
+        &self,
+        inner: &mut Inner,
+        parent: Option<Uuid>,
+        title: &str,
+        is_folder: bool,
+        content: &str,
+    ) -> Result<Page> {
         let container = Self::container_rel(inner, parent)?;
         let now = Utc::now();
         let (rel, title, icon, dir_to_create) = if is_folder {
-            let name = make_unique(&title_to_folder_name(title), &self.existing_names(&container, None), false);
+            let name = make_unique(
+                &title_to_folder_name(title),
+                &self.existing_names(&container, None),
+                false,
+            );
             let dir_rel = join_rel(&container, &name);
-            (join_rel(&dir_rel, INDEX_FILE), name, NEW_FOLDER_ICON, Some(dir_rel))
+            (
+                join_rel(&dir_rel, INDEX_FILE),
+                name,
+                NEW_FOLDER_ICON,
+                Some(dir_rel),
+            )
         } else {
-            let name = make_unique(&title_to_file_name(title), &self.existing_names(&container, None), true);
+            let name = make_unique(
+                &title_to_file_name(title),
+                &self.existing_names(&container, None),
+                true,
+            );
             let t = file_name_to_title(&name);
             (join_rel(&container, &name), t, DEFAULT_PAGE_ICON, None)
         };
@@ -1398,7 +1615,9 @@ impl FsPageStore {
             f(&mut e);
             e.meta.updated_at = Utc::now();
             // Dossier-page : le répertoire suffit (`_index.md` absent recréé).
-            let target = Target::Existing { file: !e.meta.is_folder };
+            let target = Target::Existing {
+                file: !e.meta.is_folder,
+            };
             match self.write_entry(&mut e, false, target) {
                 Ok(()) => return Ok(self.commit_entry(&mut inner, e)),
                 // Disparue pendant l'écriture : jamais recréée ; relire le disque.
@@ -1423,7 +1642,11 @@ impl FsPageStore {
         let node = node_rel(&meta);
         let container = parent_rel(&node).to_string();
         let current = last_component(&node).to_string();
-        let desired = if meta.is_folder { title_to_folder_name(title) } else { title_to_file_name(title) };
+        let desired = if meta.is_folder {
+            title_to_folder_name(title)
+        } else {
+            title_to_file_name(title)
+        };
         let mut moved = Vec::new();
         if desired != current {
             let names = self.existing_names(&container, Some(&current));
@@ -1463,16 +1686,26 @@ impl FsPageStore {
         }
         self.sync_att_order(inner);
         self.rewrite_after_structure(inner, &before);
-        Ok(Self::entry(inner, id).map(|e| Self::meta_out(inner, e)).unwrap_or(out))
+        Ok(Self::entry(inner, id)
+            .map(|e| Self::meta_out(inner, e))
+            .unwrap_or(out))
     }
 
-    fn move_op(&self, inner: &mut Inner, id: Uuid, new_parent: Option<Uuid>, index: usize) -> Result<PageMeta> {
+    fn move_op(
+        &self,
+        inner: &mut Inner,
+        id: Uuid,
+        new_parent: Option<Uuid>,
+        index: usize,
+    ) -> Result<PageMeta> {
         if inner.attachments.contains_key(&id) {
             return self.move_att_op(inner, id, new_parent, index);
         }
         let meta = Self::entry(inner, id)?.meta.clone();
         if Self::is_descendant_or_self(inner, new_parent, id) {
-            return Err(CoreError::InvalidMove("une page ne peut pas être déplacée dans elle-même ou un descendant".into()));
+            return Err(CoreError::InvalidMove(
+                "une page ne peut pas être déplacée dans elle-même ou un descendant".into(),
+            ));
         }
         let new_container = Self::container_rel(inner, new_parent)?;
         let before = Self::snapshot(inner);
@@ -1508,7 +1741,10 @@ impl FsPageStore {
             self.renumber(inner, &old_siblings, None)?;
         }
 
-        let mut siblings: Vec<Uuid> = Self::children_sorted(inner, new_parent).into_iter().filter(|s| *s != id).collect();
+        let mut siblings: Vec<Uuid> = Self::children_sorted(inner, new_parent)
+            .into_iter()
+            .filter(|s| *s != id)
+            .collect();
         siblings.insert(index.min(siblings.len()), id);
         self.renumber(inner, &siblings, Some(id))?;
         let mut e = Self::entry(inner, id)?.clone();
@@ -1530,8 +1766,18 @@ impl FsPageStore {
     /// Déplacement d'une pièce jointe : physique si le parent change (nom rendu
     /// unique parmi **toutes** les entrées du dossier cible, nouvel id v5, clé de
     /// `attachments.json` déplacée), puis renumérotation des deux fratries.
-    fn move_att_op(&self, inner: &mut Inner, id: Uuid, new_parent: Option<Uuid>, index: usize) -> Result<PageMeta> {
-        let a = inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?;
+    fn move_att_op(
+        &self,
+        inner: &mut Inner,
+        id: Uuid,
+        new_parent: Option<Uuid>,
+        index: usize,
+    ) -> Result<PageMeta> {
+        let a = inner
+            .attachments
+            .get(&id)
+            .cloned()
+            .ok_or(CoreError::NotFound(id))?;
         let new_container = Self::container_rel(inner, new_parent)?;
         let old_parent = a.parent_id;
         // Simple réordonnancement (même parent) : chemin inchangé, aucun lien à
@@ -1542,7 +1788,11 @@ impl FsPageStore {
             let new_name = make_unique(&a.name, &self.existing_names(&new_container, None), true);
             let new_rel = join_rel(&new_container, &new_name);
             self.check_path_len(&new_rel)?;
-            rename_path(&self.abs(&a.relative_path), &self.abs(&new_rel), &self.tracker)?;
+            rename_path(
+                &self.abs(&a.relative_path),
+                &self.abs(&new_rel),
+                &self.tracker,
+            )?;
             inner.attachments.remove(&id);
             cur = attachment_id(&new_rel);
             if cur != id {
@@ -1550,7 +1800,13 @@ impl FsPageStore {
             }
             inner.attachments.insert(
                 cur,
-                AttachmentMeta { id: cur, name: new_name, parent_id: new_parent, relative_path: new_rel, ..a },
+                AttachmentMeta {
+                    id: cur,
+                    name: new_name,
+                    parent_id: new_parent,
+                    relative_path: new_rel,
+                    ..a
+                },
             );
             inner.att_dirty = true;
             // Clé déplacée avant les écritures de pages de `renumber`.
@@ -1558,23 +1814,35 @@ impl FsPageStore {
             let old_siblings = Self::children_sorted(inner, old_parent);
             self.renumber(inner, &old_siblings, None)?;
         }
-        let mut siblings: Vec<Uuid> = Self::children_sorted(inner, new_parent).into_iter().filter(|s| *s != cur).collect();
+        let mut siblings: Vec<Uuid> = Self::children_sorted(inner, new_parent)
+            .into_iter()
+            .filter(|s| *s != cur)
+            .collect();
         siblings.insert(index.min(siblings.len()), cur);
         self.renumber(inner, &siblings, None)?;
         // Liens vers la pièce jointe (chemin changé) réécrits dans les pages.
         if let Some(before) = before {
             self.rewrite_after_structure(inner, &before);
         }
-        inner.attachments.get(&cur).map(AttachmentMeta::to_page_meta).ok_or(CoreError::NotFound(cur))
+        inner
+            .attachments
+            .get(&cur)
+            .map(AttachmentMeta::to_page_meta)
+            .ok_or(CoreError::NotFound(cur))
     }
 
     fn rename_att_op(&self, inner: &mut Inner, id: Uuid, name: &str) -> Result<AttachmentMeta> {
-        let a = inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?;
+        let a = inner
+            .attachments
+            .get(&id)
+            .cloned()
+            .ok_or(CoreError::NotFound(id))?;
         let wanted = name.trim();
         if wanted.trim_end_matches(['.', ' ']).is_empty() {
             return Err(CoreError::InvalidName("nom de fichier vide".into()));
         }
-        let desired = attachment_file_name(wanted).ok_or_else(|| CoreError::InvalidName("nom de fichier vide".into()))?;
+        let desired = attachment_file_name(wanted)
+            .ok_or_else(|| CoreError::InvalidName("nom de fichier vide".into()))?;
         if is_hidden_file_name(&desired) {
             return Err(CoreError::InvalidName(format!(
                 "« {desired} » : nom réservé (« .x », « ~$x », « ~x.tmp », « desktop.ini », « Thumbs.db »), il serait masqué"
@@ -1589,7 +1857,11 @@ impl FsPageStore {
             return Ok(a);
         }
         let container = parent_rel(&a.relative_path).to_string();
-        let new_name = make_unique(&desired, &self.existing_names(&container, Some(&a.name)), true);
+        let new_name = make_unique(
+            &desired,
+            &self.existing_names(&container, Some(&a.name)),
+            true,
+        );
         if new_name == a.name {
             // Chemin inchangé : ni instantané ni réécriture de liens.
             return Ok(a);
@@ -1597,13 +1869,23 @@ impl FsPageStore {
         let new_rel = join_rel(&container, &new_name);
         self.check_path_len(&new_rel)?;
         let before = Self::snapshot(inner);
-        rename_path(&self.abs(&a.relative_path), &self.abs(&new_rel), &self.tracker)?;
+        rename_path(
+            &self.abs(&a.relative_path),
+            &self.abs(&new_rel),
+            &self.tracker,
+        )?;
         inner.attachments.remove(&id);
         let new_id = attachment_id(&new_rel);
         if new_id != id {
             inner.att_moved.insert(id, new_id);
         }
-        let out = AttachmentMeta { id: new_id, name: new_name, relative_path: new_rel, updated_at: Utc::now(), ..a };
+        let out = AttachmentMeta {
+            id: new_id,
+            name: new_name,
+            relative_path: new_rel,
+            updated_at: Utc::now(),
+            ..a
+        };
         inner.attachments.insert(new_id, out.clone());
         inner.att_dirty = true;
         self.sync_att_order(inner);
@@ -1613,7 +1895,11 @@ impl FsPageStore {
     }
 
     fn delete_att_op(&self, inner: &mut Inner, id: Uuid) -> Result<()> {
-        let a = inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?;
+        let a = inner
+            .attachments
+            .get(&id)
+            .cloned()
+            .ok_or(CoreError::NotFound(id))?;
         remove_path(&self.abs(&a.relative_path), false, &self.tracker)?;
         inner.attachments.remove(&id);
         inner.att_dirty = true;
@@ -1631,7 +1917,9 @@ impl FsPageStore {
         let current = Self::children_sorted(inner, parent);
         let known: HashSet<Uuid> = current.iter().copied().collect();
         if let Some(id) = ordered.iter().find(|id| !known.contains(id)) {
-            return Err(CoreError::InvalidMove(format!("{id} n'est pas un enfant du parent indiqué")));
+            return Err(CoreError::InvalidMove(format!(
+                "{id} n'est pas un enfant du parent indiqué"
+            )));
         }
         let mut seen: HashSet<Uuid> = HashSet::with_capacity(ordered.len());
         let mut order: Vec<Uuid> = Vec::with_capacity(current.len());
@@ -1748,7 +2036,10 @@ struct ImportRun<'a> {
 
 impl ImportRun<'_> {
     fn fail(&mut self, name: &str, error: CoreError) -> Step {
-        self.report.failed.push(ImportFailure { name: name.to_string(), error });
+        self.report.failed.push(ImportFailure {
+            name: name.to_string(),
+            error,
+        });
         Step::default()
     }
 
@@ -1763,14 +2054,36 @@ impl ImportRun<'_> {
         )
     }
 
-    fn done(&mut self, id: Uuid, name: String, kind: ImportedKind, warning: Option<String>) -> Step {
+    fn done(
+        &mut self,
+        id: Uuid,
+        name: String,
+        kind: ImportedKind,
+        warning: Option<String>,
+    ) -> Step {
         self.done_hashed(id, name, kind, warning, None)
     }
 
     /// Comme [`Self::done`], avec le hachage du contenu écrit (pièce jointe copiée).
-    fn done_hashed(&mut self, id: Uuid, name: String, kind: ImportedKind, warning: Option<String>, content_hash: Option<u64>) -> Step {
-        self.report.imported.push(ImportedItem { id, name, kind, warning, content_hash });
-        Step { id: Some(id), cancelled: false }
+    fn done_hashed(
+        &mut self,
+        id: Uuid,
+        name: String,
+        kind: ImportedKind,
+        warning: Option<String>,
+        content_hash: Option<u64>,
+    ) -> Step {
+        self.report.imported.push(ImportedItem {
+            id,
+            name,
+            kind,
+            warning,
+            content_hash,
+        });
+        Step {
+            id: Some(id),
+            cancelled: false,
+        }
     }
 
     /// Maj : supprime la source `src` d'un fichier importé (par le handle tenu
@@ -1778,7 +2091,13 @@ impl ImportRun<'_> {
     /// attendue, si l'import n'est ni annulé ni arrêté, et si la source n'a pas
     /// changé ni été ouverte en écriture ailleurs ([`HeldSource::remove`]).
     /// `None` si supprimée (ou en mode copie), sinon « source non supprimée ».
-    fn remove_source(&self, held: HeldSource, src: &Path, dst: &Path, expected: Option<u64>) -> Option<String> {
+    fn remove_source(
+        &self,
+        held: HeldSource,
+        src: &Path,
+        dst: &Path,
+        expected: Option<u64>,
+    ) -> Option<String> {
         if self.mode != ImportMode::Move {
             return None;
         }
@@ -1809,7 +2128,8 @@ impl FsPageStore {
     /// (chemin d'un import entre deux volumes).
     #[doc(hidden)]
     pub fn set_import_move_by_copy(&self, on: bool) {
-        self.move_by_copy.store(on, std::sync::atomic::Ordering::SeqCst);
+        self.move_by_copy
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Dossier relatif qui reçoit les enfants de `parent`, recalculé sous le
@@ -1817,7 +2137,9 @@ impl FsPageStore {
     /// plus un dossier, ou si son dossier n'existe plus sur le disque : jamais
     /// recréé par l'import.
     fn import_container(&self, inner: &Inner, parent: Option<Uuid>) -> Option<String> {
-        Self::container_rel(inner, parent).ok().filter(|c| self.abs(c).is_dir())
+        Self::container_rel(inner, parent)
+            .ok()
+            .filter(|c| self.abs(c).is_dir())
     }
 
     /// Importe des fichiers et dossiers déposés depuis l'Explorateur (chemins
@@ -1834,7 +2156,13 @@ impl FsPageStore {
     /// En fin de lot : une renumérotation, une écriture de `index.json` et de
     /// `attachments.json`. Toutes les écritures sont enregistrées dans le
     /// [`SelfWriteTracker`] : le watcher ne les signale pas.
-    pub fn import(&self, sources: &[PathBuf], dest: ImportDest, mode: ImportMode, ctl: &ImportControl<'_>) -> Result<ImportReport> {
+    pub fn import(
+        &self,
+        sources: &[PathBuf],
+        dest: ImportDest,
+        mode: ImportMode,
+        ctl: &ImportControl<'_>,
+    ) -> Result<ImportReport> {
         let root = fs::canonicalize(&self.root).at(&self.root)?;
         let (parent, index, base, beside) = {
             let mut inner = self.lock();
@@ -1842,18 +2170,38 @@ impl FsPageStore {
             match dest {
                 ImportDest::Tree { parent, index } => {
                     Self::container_rel(&inner, parent)?;
-                    (parent, index, i32::try_from(index).unwrap_or(i32::MAX), None)
+                    (
+                        parent,
+                        index,
+                        i32::try_from(index).unwrap_or(i32::MAX),
+                        None,
+                    )
                 }
                 ImportDest::Beside { page } => {
                     let e = Self::entry(&inner, page)?;
                     // Dossier du `.md` réel : celui de la page (dossier de son
                     // parent), ou le dossier d'une page-dossier.
-                    let parent = if e.meta.is_folder { Some(page) } else { e.meta.parent_id };
-                    (parent, usize::MAX, Self::next_sort_order(&inner, parent), Some(page))
+                    let parent = if e.meta.is_folder {
+                        Some(page)
+                    } else {
+                        e.meta.parent_id
+                    };
+                    (
+                        parent,
+                        usize::MAX,
+                        Self::next_sort_order(&inner, parent),
+                        Some(page),
+                    )
                 }
             }
         };
-        let mut run = ImportRun { mode, ctl, report: ImportReport::default(), att_orders: Vec::new(), stopped: false };
+        let mut run = ImportRun {
+            mode,
+            ctl,
+            report: ImportReport::default(),
+            att_orders: Vec::new(),
+            stopped: false,
+        };
         let mut top: Vec<(Uuid, ImportedKind, String)> = Vec::new();
         for src in sources {
             if ctl.is_cancelled() {
@@ -1865,7 +2213,9 @@ impl FsPageStore {
                 Ok(SourceKind::Dir) if beside.is_some() => {
                     run.fail(
                         &label,
-                        CoreError::InvalidImport(format!("« {label} » : un dossier se dépose dans l'arbre, pas dans une page")),
+                        CoreError::InvalidImport(format!(
+                            "« {label} » : un dossier se dépose dans l'arbre, pas dans une page"
+                        )),
                     );
                     continue;
                 }
@@ -1926,7 +2276,10 @@ impl FsPageStore {
         }
         if !top.is_empty() {
             let ids: HashSet<Uuid> = top.iter().map(|t| t.0).collect();
-            let mut order: Vec<Uuid> = Self::children_sorted(&inner, parent).into_iter().filter(|c| !ids.contains(c)).collect();
+            let mut order: Vec<Uuid> = Self::children_sorted(&inner, parent)
+                .into_iter()
+                .filter(|c| !ids.contains(c))
+                .collect();
             let at = index.min(order.len());
             order.splice(at..at, top.iter().map(|t| t.0));
             if let Err(e) = self.renumber(&mut inner, &order, None) {
@@ -1948,7 +2301,8 @@ impl FsPageStore {
                 // formes) : lien Markdown relatif.
                 ImportedKind::Page => links::page_link_for(&r, from, *id).or_else(|| {
                     let text = file_name_to_title(name).replace('[', "(").replace(']', ")");
-                    r.md_relative(from, *id).map(|rel| format!("[{text}](<{rel}>)"))
+                    r.md_relative(from, *id)
+                        .map(|rel| format!("[{text}](<{rel}>)"))
                 }),
                 ImportedKind::Attachment | ImportedKind::Folder => Some(attachment_link(name)),
             };
@@ -1962,16 +2316,31 @@ impl FsPageStore {
     /// Entrée d'une page importée : en-tête source relu (clés inconnues
     /// gardées), id repris s'il est libre dans le workspace (sinon nouveau),
     /// icône et date de création reprises, `updatedAt` = maintenant.
-    fn imported_entry(inner: &Inner, doc: ParsedDocument, encoding: TextEncoding, p: NewPage) -> Entry {
+    fn imported_entry(
+        inner: &Inner,
+        doc: ParsedDocument,
+        encoding: TextEncoding,
+        p: NewPage,
+    ) -> Entry {
         let fm = doc.frontmatter;
         let id = fm
             .get("id")
             .and_then(|s| Uuid::parse_str(s.trim()).ok())
-            .filter(|u| !u.is_nil() && !inner.pages.contains_key(u) && !inner.attachments.contains_key(u))
+            .filter(|u| {
+                !u.is_nil() && !inner.pages.contains_key(u) && !inner.attachments.contains_key(u)
+            })
             .unwrap_or_else(Uuid::new_v4);
         let now = Utc::now();
-        let default_icon = if p.is_folder { NEW_FOLDER_ICON } else { DEFAULT_PAGE_ICON };
-        let icon = fm.get("icon").filter(|i| !i.trim().is_empty()).unwrap_or(default_icon).to_string();
+        let default_icon = if p.is_folder {
+            NEW_FOLDER_ICON
+        } else {
+            DEFAULT_PAGE_ICON
+        };
+        let icon = fm
+            .get("icon")
+            .filter(|i| !i.trim().is_empty())
+            .unwrap_or(default_icon)
+            .to_string();
         let created_at = fm.get("createdAt").and_then(parse_dotnet).unwrap_or(now);
         Entry {
             meta: PageMeta {
@@ -1997,12 +2366,18 @@ impl FsPageStore {
 
     /// Lit une page source (`.md`) par un handle tenu jusqu'à sa suppression
     /// (Maj) : `(handle, texte décodé, encodage)`.
-    fn read_source_page(run: &ImportRun<'_>, src: &Path, label: &str) -> Result<(HeldSource, String, TextEncoding)> {
+    fn read_source_page(
+        run: &ImportRun<'_>,
+        src: &Path,
+        label: &str,
+    ) -> Result<(HeldSource, String, TextEncoding)> {
         let held = HeldSource::open(src, run.mode == ImportMode::Move)?;
         let bytes = held.read_all(src)?;
         let (text, encoding) = decode(&bytes);
         if !encoding.is_writable() {
-            return Err(CoreError::UnsafeWrite(format!("« {label} » : encodage non reconnu, la page perdrait des caractères")));
+            return Err(CoreError::UnsafeWrite(format!(
+                "« {label} » : encodage non reconnu, la page perdrait des caractères"
+            )));
         }
         Ok((held, text, encoding))
     }
@@ -2010,7 +2385,13 @@ impl FsPageStore {
     /// `.md` ⇒ page : lu hors verrou (handle gardé jusqu'à la suppression en
     /// Maj), encodage conservé (non décodable : `unsafeWrite`), écrit sous le
     /// verrou avec son en-tête complété.
-    fn import_page_file(&self, run: &mut ImportRun<'_>, src: &Path, label: &str, place: &Place) -> Step {
+    fn import_page_file(
+        &self,
+        run: &mut ImportRun<'_>,
+        src: &Path,
+        label: &str,
+        place: &Place,
+    ) -> Step {
         let (held, text, encoding) = match Self::read_source_page(run, src, label) {
             Ok(r) => r,
             Err(e) => return run.fail(label, e),
@@ -2035,7 +2416,13 @@ impl FsPageStore {
         if let Err(e) = self.check_path_len(&rel) {
             return run.fail(label, e);
         }
-        let new = NewPage { title: file_name_to_title(&final_name), rel, parent: place.parent, sort: place.sort, is_folder: false };
+        let new = NewPage {
+            title: file_name_to_title(&final_name),
+            rel,
+            parent: place.parent,
+            sort: place.sort,
+            is_folder: false,
+        };
         let mut entry = Self::imported_entry(&inner, doc, encoding, new);
         if let Err(e) = self.write_entry(&mut entry, false, Target::Create) {
             return run.fail(label, e);
@@ -2049,7 +2436,13 @@ impl FsPageStore {
     }
 
     /// Met en cache une pièce jointe posée à `rel` (sous le verrou).
-    fn cache_attachment(&self, inner: &mut Inner, run: &mut ImportRun<'_>, rel: &str, place: &Place) -> Uuid {
+    fn cache_attachment(
+        &self,
+        inner: &mut Inner,
+        run: &mut ImportRun<'_>,
+        rel: &str,
+        place: &Place,
+    ) -> Uuid {
         let id = attachment_id(rel);
         let now = Utc::now();
         inner.attachments.insert(
@@ -2073,7 +2466,13 @@ impl FsPageStore {
     /// (même volume) ; s'il échoue (autre volume, source verrouillée, nom pris
     /// entre-temps), copie depuis un handle qui interdit l'écriture, puis
     /// suppression de la source par ce même handle ([`HeldSource`]).
-    fn import_att_file(&self, run: &mut ImportRun<'_>, src: &Path, label: &str, place: &Place) -> Step {
+    fn import_att_file(
+        &self,
+        run: &mut ImportRun<'_>,
+        src: &Path,
+        label: &str,
+        place: &Place,
+    ) -> Step {
         let name = source_name(src);
         let reservation = {
             let mut inner = self.lock();
@@ -2088,7 +2487,9 @@ impl FsPageStore {
             if let Err(e) = self.check_path_len(&rel) {
                 return run.fail(label, e);
             }
-            if run.mode == ImportMode::Move && !self.move_by_copy.load(std::sync::atomic::Ordering::SeqCst) {
+            if run.mode == ImportMode::Move
+                && !self.move_by_copy.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 let dst = self.abs(&rel);
                 self.tracker.begin_write(&dst);
                 if rename_no_replace(src, &dst).is_ok() {
@@ -2112,13 +2513,24 @@ impl FsPageStore {
         // renommé, déplacé ou supprimé ; il est relu ci-dessous.
         let (tmp, len, hash) = match copy_chunked(&held, src, &self.root, label, run.ctl) {
             Ok(Copied::Done { tmp, len, hash }) => (tmp, len, hash),
-            Ok(Copied::Cancelled) => return Step { id: None, cancelled: true },
+            Ok(Copied::Cancelled) => {
+                return Step {
+                    id: None,
+                    cancelled: true,
+                };
+            }
             Err(e) => return run.fail(label, e),
         };
         match self.place_att_tmp(run, tmp, reservation, label, place) {
             Ok((id, final_name, dst)) => {
                 let warning = run.remove_source(held, src, &dst, Some(len));
-                run.done_hashed(id, final_name, ImportedKind::Attachment, warning, Some(hash))
+                run.done_hashed(
+                    id,
+                    final_name,
+                    ImportedKind::Attachment,
+                    warning,
+                    Some(hash),
+                )
             }
             Err(step) => step,
         }
@@ -2156,7 +2568,11 @@ impl FsPageStore {
         let mut last_err = None;
         for _ in 0..3 {
             let names = self.existing_names(&container, None);
-            let final_name = if names.contains(&wanted.to_lowercase()) { make_unique(&wanted, &names, true) } else { wanted.clone() };
+            let final_name = if names.contains(&wanted.to_lowercase()) {
+                make_unique(&wanted, &names, true)
+            } else {
+                wanted.clone()
+            };
             let rel = join_rel(&container, &final_name);
             if let Err(e) = self.check_path_len(&rel) {
                 return Err(run.fail(label, e));
@@ -2173,14 +2589,22 @@ impl FsPageStore {
                 Err(e) => {
                     self.tracker.cancel_write(&dst);
                     let exists = e.kind() == std::io::ErrorKind::AlreadyExists;
-                    last_err = Some(CoreError::Io { path: dst, source: e });
+                    last_err = Some(CoreError::Io {
+                        path: dst,
+                        source: e,
+                    });
                     if !exists {
                         break;
                     }
                 }
             }
         }
-        Err(run.fail(label, last_err.unwrap_or_else(|| CoreError::InvalidImport(format!("« {label} » : nom indisponible")))))
+        Err(run.fail(
+            label,
+            last_err.unwrap_or_else(|| {
+                CoreError::InvalidImport(format!("« {label} » : nom indisponible"))
+            }),
+        ))
     }
 
     /// Image collée sans chemin (capture d'écran…), posée comme un dépôt sur
@@ -2228,26 +2652,49 @@ impl FsPageStore {
                 MAX_PASTE_BYTES / (1024 * 1024)
             )));
         }
-        if attachment_file_name(name).as_deref() != Some(name) || is_hidden_file_name(name) || is_md_name(name) {
-            return Err(CoreError::InvalidImport(format!("« {name} » : nom de pièce jointe refusé")));
+        if attachment_file_name(name).as_deref() != Some(name)
+            || is_hidden_file_name(name)
+            || is_md_name(name)
+        {
+            return Err(CoreError::InvalidImport(format!(
+                "« {name} » : nom de pièce jointe refusé"
+            )));
         }
         let (parent, base) = {
             let mut inner = self.lock();
             self.ensure_loaded(&mut inner)?;
             let e = Self::entry(&inner, page)?;
-            let parent = if e.meta.is_folder { Some(page) } else { e.meta.parent_id };
+            let parent = if e.meta.is_folder {
+                Some(page)
+            } else {
+                e.meta.parent_id
+            };
             (parent, Self::next_sort_order(&inner, parent))
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let progress = |_: &str, _: u64, _: u64| {};
-        let ctl = ImportControl { cancel: &cancel, progress: &progress };
-        let mut run =
-            ImportRun { mode: ImportMode::Copy, ctl: &ctl, report: ImportReport::default(), att_orders: Vec::new(), stopped: false };
+        let ctl = ImportControl {
+            cancel: &cancel,
+            progress: &progress,
+        };
+        let mut run = ImportRun {
+            mode: ImportMode::Copy,
+            ctl: &ctl,
+            report: ImportReport::default(),
+            att_orders: Vec::new(),
+            stopped: false,
+        };
         let place = Place { parent, sort: base };
         let step = self.import_att_bytes(&mut run, data, name, &place);
         let top: Vec<(Uuid, ImportedKind, String)> = step
             .id
-            .and_then(|id| run.report.imported.iter().find(|i| i.id == id).map(|i| (id, i.kind, i.name.clone())))
+            .and_then(|id| {
+                run.report
+                    .imported
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| (id, i.kind, i.name.clone()))
+            })
             .into_iter()
             .collect();
         self.finish_import(&mut run, parent, usize::MAX, &top, Some(page));
@@ -2260,7 +2707,13 @@ impl FsPageStore {
     }
 
     /// Octets ⇒ pièce jointe nommée `name` dans le dossier de `place`.
-    fn import_att_bytes(&self, run: &mut ImportRun<'_>, data: &[u8], name: &str, place: &Place) -> Step {
+    fn import_att_bytes(
+        &self,
+        run: &mut ImportRun<'_>,
+        data: &[u8],
+        name: &str,
+        place: &Place,
+    ) -> Step {
         let reservation = {
             let mut inner = self.lock();
             if let Err(e) = self.ensure_loaded(&mut inner) {
@@ -2282,7 +2735,13 @@ impl FsPageStore {
             Err(e) => return run.fail(name, e),
         };
         match self.place_att_tmp(run, tmp, reservation, name, place) {
-            Ok((id, final_name, _)) => run.done_hashed(id, final_name, ImportedKind::Attachment, None, Some(hash_bytes(data))),
+            Ok((id, final_name, _)) => run.done_hashed(
+                id,
+                final_name,
+                ImportedKind::Attachment,
+                None,
+                Some(hash_bytes(data)),
+            ),
             Err(step) => step,
         }
     }
@@ -2302,15 +2761,26 @@ impl FsPageStore {
     /// calculé pendant l'écriture (octets collés, copie par blocs) ; sinon le
     /// fichier est relu, hors du verrou du store. Au-delà de
     /// [`crate::paste::STAMP_HASH_LIMIT`], taille et date seulement.
-    pub fn attachment_stamp(&self, id: Uuid, known_hash: Option<u64>) -> Result<(AttachmentMeta, FileStamp)> {
+    pub fn attachment_stamp(
+        &self,
+        id: Uuid,
+        known_hash: Option<u64>,
+    ) -> Result<(AttachmentMeta, FileStamp)> {
         let a = {
             let mut inner = self.lock();
             self.ensure_loaded(&mut inner)?;
-            inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))?
+            inner
+                .attachments
+                .get(&id)
+                .cloned()
+                .ok_or(CoreError::NotFound(id))?
         };
         let path = self.abs(&a.relative_path);
         let mut stamp = match known_hash {
-            Some(h) => FileStamp { hash: Some(h), ..quick_stamp(&path).at(&path)? },
+            Some(h) => FileStamp {
+                hash: Some(h),
+                ..quick_stamp(&path).at(&path)?
+            },
             None => file_stamp(&path).at(&path)?,
         };
         if stamp.len > STAMP_HASH_LIMIT {
@@ -2333,13 +2803,23 @@ impl FsPageStore {
     /// reste de côté **sans** marqueur positif (jamais purgé, voir
     /// [`crate::paste::paste_confirm_marker`]) : `Kept`,
     /// `pinned`, avec son emplacement.
-    pub fn stash_pasted(&self, page: Uuid, id: Uuid, rel: &str, stamp: &FileStamp, token: Uuid) -> Result<PasteUndoOutcome> {
+    pub fn stash_pasted(
+        &self,
+        page: Uuid,
+        id: Uuid,
+        rel: &str,
+        stamp: &FileStamp,
+        token: Uuid,
+    ) -> Result<PasteUndoOutcome> {
         let kept = |code: KeptCode, why: String| Ok(PasteUndoOutcome::Kept { code, reason: why });
         let (meta, abs, dir, dst) = {
             let mut inner = self.lock();
             self.ensure_loaded(&mut inner)?;
             let Some(a) = inner.attachments.get(&id).cloned() else {
-                return kept(KeptCode::Missing, "le fichier a été renommé, déplacé ou supprimé depuis".into());
+                return kept(
+                    KeptCode::Missing,
+                    "le fichier a été renommé, déplacé ou supprimé depuis".into(),
+                );
             };
             if a.relative_path != rel {
                 return kept(KeptCode::Missing, "le fichier a été renommé depuis".into());
@@ -2352,7 +2832,13 @@ impl FsPageStore {
                 .collect();
             if !others.is_empty() {
                 others.sort_by_key(|t| t.to_lowercase());
-                return kept(KeptCode::LinkedElsewhere, format!("d'autres pages pointent vers ce fichier ({})", others.join(", ")));
+                return kept(
+                    KeptCode::LinkedElsewhere,
+                    format!(
+                        "d'autres pages pointent vers ce fichier ({})",
+                        others.join(", ")
+                    ),
+                );
             }
             let abs = self.abs(rel);
             match quick_stamp(&abs) {
@@ -2376,7 +2862,11 @@ impl FsPageStore {
             self.sync_att_order(&mut inner);
             (a, abs, dir, dst)
         };
-        let hook = self.stash_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let hook = self
+            .stash_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(h) = hook {
             h(&dst);
         }
@@ -2386,7 +2876,10 @@ impl FsPageStore {
             // le marqueur ne peut pas être écrit, le fichier ne sera jamais
             // purgé (et le rétablissement reste possible).
             if let Err(e) = mark_confirmed(&self.root, token) {
-                self.warn(format!("« {} » mis de côté, mais ne sera pas purgé (marqueur non écrit : {e})", meta.name));
+                self.warn(format!(
+                    "« {} » mis de côté, mais ne sera pas purgé (marqueur non écrit : {e})",
+                    meta.name
+                ));
             }
             return Ok(PasteUndoOutcome::Stashed);
         }
@@ -2399,14 +2892,20 @@ impl FsPageStore {
                 self.tracker.end_write(&abs);
                 let _ = fs::remove_dir(&dir);
                 if let Err(e) = self.ensure_loaded(&mut inner) {
-                    self.warn(format!("« {} » remis en place, cache non relu : {e}", meta.name));
+                    self.warn(format!(
+                        "« {} » remis en place, cache non relu : {e}",
+                        meta.name
+                    ));
                 } else {
                     inner.attachments.insert(id, meta);
                     inner.att_dirty = true;
                     Self::relink_all(&mut inner);
                     self.sync_att_order(&mut inner);
                 }
-                kept(KeptCode::Modified, "le fichier a été modifié pendant l'annulation".into())
+                kept(
+                    KeptCode::Modified,
+                    "le fichier a été modifié pendant l'annulation".into(),
+                )
             }
             Err(e) => {
                 self.tracker.cancel_write(&abs);
@@ -2428,28 +2927,50 @@ impl FsPageStore {
     /// verrou) et si le nom est libre (jamais d'écrasement, jamais de nom changé
     /// en silence : le lien rétabli ne correspondrait plus). Sinon `Kept`,
     /// fichier gardé de côté.
-    pub fn unstash_pasted(&self, page: Uuid, token: Uuid, name: &str, stamp: &FileStamp) -> Result<PasteUndoOutcome> {
+    pub fn unstash_pasted(
+        &self,
+        page: Uuid,
+        token: Uuid,
+        name: &str,
+        stamp: &FileStamp,
+    ) -> Result<PasteUndoOutcome> {
         let kept = |code: KeptCode, why: String| Ok(PasteUndoOutcome::Kept { code, reason: why });
         let dir = paste_token_dir(&self.root, token);
         let src = dir.join(name);
         if !src.is_file() {
-            return kept(KeptCode::StashMissing, "le fichier mis de côté a disparu".into());
+            return kept(
+                KeptCode::StashMissing,
+                "le fichier mis de côté a disparu".into(),
+            );
         }
         if !stamp_matches(&src, stamp) {
-            return kept(KeptCode::Modified, "le fichier mis de côté a été modifié".into());
+            return kept(
+                KeptCode::Modified,
+                "le fichier mis de côté a été modifié".into(),
+            );
         }
         let mut inner = self.lock();
         self.ensure_loaded(&mut inner)?;
         // Contrôle rapide sous le verrou : rien n'a bougé depuis la relecture.
         if !quick_stamp(&src).is_ok_and(|q| q.quick_eq(stamp)) {
-            return kept(KeptCode::Modified, "le fichier mis de côté a été modifié".into());
+            return kept(
+                KeptCode::Modified,
+                "le fichier mis de côté a été modifié".into(),
+            );
         }
         let Ok(e) = Self::entry(&inner, page) else {
             return kept(KeptCode::PageMissing, "la page n'existe plus".into());
         };
-        let parent = if e.meta.is_folder { Some(page) } else { e.meta.parent_id };
+        let parent = if e.meta.is_folder {
+            Some(page)
+        } else {
+            e.meta.parent_id
+        };
         let Some(container) = self.import_container(&inner, parent) else {
-            return kept(KeptCode::PageMissing, "le dossier de la page n'existe plus".into());
+            return kept(
+                KeptCode::PageMissing,
+                "le dossier de la page n'existe plus".into(),
+            );
         };
         let rel = join_rel(&container, name);
         self.check_path_len(&rel)?;
@@ -2458,7 +2979,10 @@ impl FsPageStore {
         if let Err(e) = rename_no_replace(&src, &dst) {
             self.tracker.cancel_write(&dst);
             return if e.kind() == std::io::ErrorKind::AlreadyExists {
-                kept(KeptCode::NameTaken, format!("un fichier « {name} » existe déjà à cet endroit"))
+                kept(
+                    KeptCode::NameTaken,
+                    format!("un fichier « {name} » existe déjà à cet endroit"),
+                )
             } else {
                 kept(KeptCode::Io, format!("remise en place impossible ({e})"))
             };
@@ -2503,7 +3027,9 @@ impl FsPageStore {
                 Err(CoreError::UnsafeWrite(_)) => {
                     run.fail(
                         &index_label,
-                        CoreError::UnsafeWrite(format!("« {index_label} » : encodage non reconnu, texte du dossier non repris")),
+                        CoreError::UnsafeWrite(format!(
+                            "« {index_label} » : encodage non reconnu, texte du dossier non repris"
+                        )),
                     );
                 }
                 Err(e) => {
@@ -2532,7 +3058,13 @@ impl FsPageStore {
             if let Err(e) = create_dir(&self.abs(&dir_rel), &self.tracker) {
                 return run.fail(label, e);
             }
-            let new = NewPage { title: unique.clone(), rel: index_rel, parent: place.parent, sort: place.sort, is_folder: true };
+            let new = NewPage {
+                title: unique.clone(),
+                rel: index_rel,
+                parent: place.parent,
+                sort: place.sort,
+                is_folder: true,
+            };
             let mut entry = Self::imported_entry(&inner, doc, encoding, new);
             if let Err(e) = self.write_entry(&mut entry, false, Target::Create) {
                 let _ = fs::remove_dir(self.abs(&dir_rel));
@@ -2547,9 +3079,15 @@ impl FsPageStore {
             _ => None,
         };
         run.done(id, final_name, ImportedKind::Folder, warning);
-        let imported = Step { id: Some(id), cancelled: false };
+        let imported = Step {
+            id: Some(id),
+            cancelled: false,
+        };
         let mut children: Vec<(String, PathBuf)> = match fs::read_dir(src).at(src) {
-            Ok(rd) => rd.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect(),
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .collect(),
             Err(e) => {
                 run.fail(label, e);
                 return imported;
@@ -2559,7 +3097,10 @@ impl FsPageStore {
         let mut sort = 0i32;
         for (child_name, path) in children {
             if run.ctl.is_cancelled() {
-                return Step { id: Some(id), cancelled: true };
+                return Step {
+                    id: Some(id),
+                    cancelled: true,
+                };
             }
             let child_label = format!("{label}/{child_name}");
             let kind = match classify_child(&path, &child_name) {
@@ -2575,7 +3116,10 @@ impl FsPageStore {
                 continue;
             }
             // Dossier des enfants recalculé à chaque fichier depuis l'id du dossier importé.
-            let child = Place { parent: Some(id), sort };
+            let child = Place {
+                parent: Some(id),
+                sort,
+            };
             let step = match kind {
                 SourceKind::Page => self.import_page_file(run, &path, &child_label, &child),
                 SourceKind::Attachment => self.import_att_file(run, &path, &child_label, &child),
@@ -2585,7 +3129,10 @@ impl FsPageStore {
                 sort = sort.saturating_add(1);
             }
             if step.cancelled {
-                return Step { id: Some(id), cancelled: true };
+                return Step {
+                    id: Some(id),
+                    cancelled: true,
+                };
             }
         }
         if run.mode == ImportMode::Move && !run.ctl.is_cancelled() && !run.stopped {
@@ -2686,12 +3233,21 @@ impl PageStore for FsPageStore {
         let mut orphans: Vec<&Entry> = inner
             .pages
             .values()
-            .filter(|e| e.meta.parent_id.is_some_and(|p| !inner.pages.contains_key(&p)))
+            .filter(|e| {
+                e.meta
+                    .parent_id
+                    .is_some_and(|p| !inner.pages.contains_key(&p))
+            })
             .collect();
         orphans.sort_by(|a, b| a.meta.relative_path.cmp(&b.meta.relative_path));
         for e in orphans {
             let children = Self::build_tree(&inner, &index, Some(e.meta.id), 1);
-            tree.push(TreeNode { meta: Self::meta_out(&inner, e), child_count: children.len(), children, attachment: None });
+            tree.push(TreeNode {
+                meta: Self::meta_out(&inner, e),
+                child_count: children.len(),
+                children,
+                attachment: None,
+            });
         }
         Ok(tree)
     }
@@ -2706,7 +3262,10 @@ impl PageStore for FsPageStore {
         let mut inner = self.lock();
         self.ensure_loaded(&mut inner)?;
         let e = Self::entry(&inner, id)?;
-        Ok(Page { meta: Self::meta_out(&inner, e), content: e.content.clone() })
+        Ok(Page {
+            meta: Self::meta_out(&inner, e),
+            content: e.content.clone(),
+        })
     }
 
     fn create_page(&self, parent: Option<Uuid>, title: &str, is_folder: bool) -> Result<Page> {
@@ -2764,24 +3323,41 @@ impl PageStore for FsPageStore {
         let mut inner = self.lock();
         self.ensure_loaded(&mut inner)?;
         if inner.attachments.contains_key(&id) {
-            return Ok(DeletePreview { pages: vec![id], attachments: vec![id], other_files: 0 });
+            return Ok(DeletePreview {
+                pages: vec![id],
+                attachments: vec![id],
+                other_files: 0,
+            });
         }
         let meta = Self::entry(&inner, id)?.meta.clone();
         let pages = Self::removal_set(&inner, &meta);
-        let attachments = pages.iter().copied().filter(|p| inner.attachments.contains_key(p)).collect();
+        let attachments = pages
+            .iter()
+            .copied()
+            .filter(|p| inner.attachments.contains_key(p))
+            .collect();
         let other_files = if meta.is_folder {
             let known: HashSet<String> = inner
                 .pages
                 .values()
                 .map(|e| e.meta.relative_path.to_lowercase())
-                .chain(inner.attachments.values().map(|a| a.relative_path.to_lowercase()))
+                .chain(
+                    inner
+                        .attachments
+                        .values()
+                        .map(|a| a.relative_path.to_lowercase()),
+                )
                 .collect();
             let dir = node_rel(&meta);
             count_other_files(&self.abs(&dir), &dir, &known)
         } else {
             0
         };
-        Ok(DeletePreview { pages, attachments, other_files })
+        Ok(DeletePreview {
+            pages,
+            attachments,
+            other_files,
+        })
     }
 
     fn favorites(&self) -> Result<Vec<PageMeta>> {
@@ -2793,7 +3369,10 @@ impl PageStore for FsPageStore {
             .filter_map(|id| inner.pages.get(id))
             .map(|e| Self::meta_out(&inner, e))
             .collect();
-        v.sort_by(|a, b| (a.title.to_lowercase(), &a.relative_path).cmp(&(b.title.to_lowercase(), &b.relative_path)));
+        v.sort_by(|a, b| {
+            (a.title.to_lowercase(), &a.relative_path)
+                .cmp(&(b.title.to_lowercase(), &b.relative_path))
+        });
         Ok(v)
     }
 
@@ -2872,7 +3451,10 @@ impl PageStore for FsPageStore {
             return self.id_for_path(&rel);
         };
         let doc = parse(&text);
-        let file_id = doc.frontmatter.get("id").and_then(|s| Uuid::parse_str(s.trim()).ok());
+        let file_id = doc
+            .frontmatter
+            .get("id")
+            .and_then(|s| Uuid::parse_str(s.trim()).ok());
         if file_id.is_some_and(|f| f != id) {
             drop(inner);
             self.reload()?;
@@ -2883,7 +3465,11 @@ impl PageStore for FsPageStore {
         if let Some(icon) = doc.frontmatter.get("icon") {
             e.meta.icon = icon.to_string();
         }
-        if let Some(so) = doc.frontmatter.get("sortOrder").and_then(|s| s.trim().parse().ok()) {
+        if let Some(so) = doc
+            .frontmatter
+            .get("sortOrder")
+            .and_then(|s| s.trim().parse().ok())
+        {
             e.meta.sort_order = so;
         }
         if let Some(d) = doc.frontmatter.get("updatedAt").and_then(parse_dotnet) {
@@ -2929,7 +3515,9 @@ impl PageStore for FsPageStore {
             if *src == id {
                 continue;
             }
-            let Some(e) = inner.pages.get(src) else { continue };
+            let Some(e) = inner.pages.get(src) else {
+                continue;
+            };
             for l in links.iter().filter(|l| l.target == Some(id)) {
                 out.push(Backlink {
                     source: Self::meta_out(&inner, e),
@@ -2939,11 +3527,16 @@ impl PageStore for FsPageStore {
             }
         }
         out.sort_by(|a, b| {
-            (a.source.title.to_lowercase(), a.source.relative_path.to_lowercase(), a.link.start).cmp(&(
-                b.source.title.to_lowercase(),
-                b.source.relative_path.to_lowercase(),
-                b.link.start,
-            ))
+            (
+                a.source.title.to_lowercase(),
+                a.source.relative_path.to_lowercase(),
+                a.link.start,
+            )
+                .cmp(&(
+                    b.source.title.to_lowercase(),
+                    b.source.relative_path.to_lowercase(),
+                    b.link.start,
+                ))
         });
         Ok(out)
     }
@@ -2954,20 +3547,36 @@ impl PageStore for FsPageStore {
         Self::entry(&inner, from)?;
         let raw = raw.trim();
         // Image `![t](…)` : le lien analysé commence au `[`.
-        let raw = raw.strip_prefix('!').filter(|r| r.starts_with('[') && !r.starts_with("[[")).unwrap_or(raw);
+        let raw = raw
+            .strip_prefix('!')
+            .filter(|r| r.starts_with('[') && !r.starts_with("[["))
+            .unwrap_or(raw);
         let parsed = parse_links(raw);
         let (kind, target) = match parsed.first() {
             Some(l) if l.start == 0 && l.end == raw.len() => (l.kind, l.target_text.clone()),
             _ => {
                 let wiki = raw.starts_with("[[");
-                let text = raw.strip_prefix("[[").and_then(|r| r.strip_suffix("]]")).unwrap_or(raw);
+                let text = raw
+                    .strip_prefix("[[")
+                    .and_then(|r| r.strip_suffix("]]"))
+                    .unwrap_or(raw);
                 // Destination cliquée sous la forme `<…>`.
-                let text = if wiki { text } else { text.strip_prefix('<').and_then(|r| r.strip_suffix('>')).unwrap_or(text) };
+                let text = if wiki {
+                    text
+                } else {
+                    text.strip_prefix('<')
+                        .and_then(|r| r.strip_suffix('>'))
+                        .unwrap_or(text)
+                };
                 let no_alias = text.split('|').next().unwrap_or("");
                 let no_anchor = no_alias.split('#').next().unwrap_or("");
                 let t = links::percent_decode(no_anchor.trim());
                 // Une destination `....md` cliquée suit la sémantique Markdown (relative).
-                let kind = if t.to_ascii_lowercase().ends_with(".md") { LinkKind::Markdown } else { LinkKind::Wiki };
+                let kind = if t.to_ascii_lowercase().ends_with(".md") {
+                    LinkKind::Markdown
+                } else {
+                    LinkKind::Wiki
+                };
                 let r = Self::resolver(&inner);
                 let found = r.resolve_kind(from, kind, &t);
                 // Destination cliquée hors `[[…]]` qui n'est pas une page : pièce jointe ?
@@ -2989,7 +3598,13 @@ impl PageStore for FsPageStore {
         self.ensure_loaded(&mut inner)?;
         Self::entry(&inner, id)?;
         inner.recent.retain(|r| r.id != id);
-        inner.recent.insert(0, RecentEntry { id, opened_at: Utc::now() });
+        inner.recent.insert(
+            0,
+            RecentEntry {
+                id,
+                opened_at: Utc::now(),
+            },
+        );
         inner.recent.truncate(MAX_RECENT);
         self.write_recent(&mut inner)
     }
@@ -3001,7 +3616,10 @@ impl PageStore for FsPageStore {
             .recent
             .iter()
             .filter_map(|r| {
-                inner.pages.get(&r.id).map(|e| RecentPage { meta: Self::meta_out(&inner, e), opened_at: Some(r.opened_at) })
+                inner.pages.get(&r.id).map(|e| RecentPage {
+                    meta: Self::meta_out(&inner, e),
+                    opened_at: Some(r.opened_at),
+                })
             })
             .take(limit)
             .collect();
@@ -3018,7 +3636,10 @@ impl PageStore for FsPageStore {
                     .then_with(|| a.meta.relative_path.cmp(&b.meta.relative_path))
             });
             let missing = limit - out.len();
-            out.extend(rest.into_iter().take(missing).map(|e| RecentPage { meta: Self::meta_out(&inner, e), opened_at: None }));
+            out.extend(rest.into_iter().take(missing).map(|e| RecentPage {
+                meta: Self::meta_out(&inner, e),
+                opened_at: None,
+            }));
         }
         Ok(out)
     }
@@ -3029,7 +3650,9 @@ impl PageStore for FsPageStore {
         let mut cur = Self::entry(&inner, id)?.meta.parent_id;
         let mut out = Vec::new();
         while let Some(pid) = cur {
-            let Some(e) = inner.pages.get(&pid) else { break };
+            let Some(e) = inner.pages.get(&pid) else {
+                break;
+            };
             if out.len() > 10_000 {
                 break;
             }
@@ -3051,7 +3674,13 @@ impl PageStore for FsPageStore {
         comments::read_threads(&self.root, page)
     }
 
-    fn add_comment_thread(&self, page: Uuid, anchor: CommentAnchor, body: &str, author: Option<&str>) -> Result<CommentThread> {
+    fn add_comment_thread(
+        &self,
+        page: Uuid,
+        anchor: CommentAnchor,
+        body: &str,
+        author: Option<&str>,
+    ) -> Result<CommentThread> {
         self.with_threads(page, |threads| {
             let now = Utc::now();
             let thread = CommentThread {
@@ -3072,9 +3701,18 @@ impl PageStore for FsPageStore {
         })
     }
 
-    fn reply_comment(&self, page: Uuid, thread: Uuid, body: &str, author: Option<&str>) -> Result<CommentMessage> {
+    fn reply_comment(
+        &self,
+        page: Uuid,
+        thread: Uuid,
+        body: &str,
+        author: Option<&str>,
+    ) -> Result<CommentMessage> {
         self.with_threads(page, |threads| {
-            let t = threads.iter_mut().find(|t| t.id == thread).ok_or(CoreError::NotFound(thread))?;
+            let t = threads
+                .iter_mut()
+                .find(|t| t.id == thread)
+                .ok_or(CoreError::NotFound(thread))?;
             let msg = CommentMessage {
                 id: Uuid::new_v4(),
                 author: author.map(str::to_string),
@@ -3087,19 +3725,40 @@ impl PageStore for FsPageStore {
         })
     }
 
-    fn edit_comment(&self, page: Uuid, thread: Uuid, message: Uuid, body: &str) -> Result<CommentMessage> {
+    fn edit_comment(
+        &self,
+        page: Uuid,
+        thread: Uuid,
+        message: Uuid,
+        body: &str,
+    ) -> Result<CommentMessage> {
         self.with_threads(page, |threads| {
-            let t = threads.iter_mut().find(|t| t.id == thread).ok_or(CoreError::NotFound(thread))?;
-            let m = t.messages.iter_mut().find(|m| m.id == message).ok_or(CoreError::NotFound(message))?;
+            let t = threads
+                .iter_mut()
+                .find(|t| t.id == thread)
+                .ok_or(CoreError::NotFound(thread))?;
+            let m = t
+                .messages
+                .iter_mut()
+                .find(|m| m.id == message)
+                .ok_or(CoreError::NotFound(message))?;
             m.body = body.to_string();
             m.edited_at = Some(Utc::now());
             Ok(m.clone())
         })
     }
 
-    fn set_thread_resolved(&self, page: Uuid, thread: Uuid, resolved: bool) -> Result<CommentThread> {
+    fn set_thread_resolved(
+        &self,
+        page: Uuid,
+        thread: Uuid,
+        resolved: bool,
+    ) -> Result<CommentThread> {
         self.with_threads(page, |threads| {
-            let t = threads.iter_mut().find(|t| t.id == thread).ok_or(CoreError::NotFound(thread))?;
+            let t = threads
+                .iter_mut()
+                .find(|t| t.id == thread)
+                .ok_or(CoreError::NotFound(thread))?;
             t.resolved = resolved;
             Ok(t.clone())
         })
@@ -3107,7 +3766,10 @@ impl PageStore for FsPageStore {
 
     fn delete_comment(&self, page: Uuid, thread: Uuid, message: Uuid) -> Result<()> {
         self.with_threads(page, |threads| {
-            let t = threads.iter_mut().find(|t| t.id == thread).ok_or(CoreError::NotFound(thread))?;
+            let t = threads
+                .iter_mut()
+                .find(|t| t.id == thread)
+                .ok_or(CoreError::NotFound(thread))?;
             let before = t.messages.len();
             t.messages.retain(|m| m.id != message);
             if t.messages.len() == before {
@@ -3132,7 +3794,11 @@ impl PageStore for FsPageStore {
     fn get_attachment(&self, id: Uuid) -> Result<AttachmentMeta> {
         let mut inner = self.lock();
         self.ensure_loaded(&mut inner)?;
-        inner.attachments.get(&id).cloned().ok_or(CoreError::NotFound(id))
+        inner
+            .attachments
+            .get(&id)
+            .cloned()
+            .ok_or(CoreError::NotFound(id))
     }
 
     fn rename_attachment(&self, id: Uuid, name: &str) -> Result<AttachmentMeta> {

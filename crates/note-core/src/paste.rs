@@ -107,7 +107,11 @@ fn is_avif(data: &[u8]) -> bool {
 
 /// « Image collée AAAA-MM-JJ HH-MM-SS.<ext> » (heure locale fournie par l'appelant).
 pub fn pasted_image_name(at: NaiveDateTime, kind: ImageKind) -> String {
-    format!("Image collée {}.{}", at.format("%Y-%m-%d %H-%M-%S"), kind.ext())
+    format!(
+        "Image collée {}.{}",
+        at.format("%Y-%m-%d %H-%M-%S"),
+        kind.ext()
+    )
 }
 
 /// Hachage du contenu d'un fichier, calculé par morceaux (copie par blocs,
@@ -162,7 +166,11 @@ pub fn quick_stamp(path: &Path) -> std::io::Result<FileStamp> {
     if !md.is_file() {
         return Err(std::io::Error::other("ce n'est pas un fichier"));
     }
-    Ok(FileStamp { len: md.len(), modified: md.modified().ok(), hash: None })
+    Ok(FileStamp {
+        len: md.len(),
+        modified: md.modified().ok(),
+        hash: None,
+    })
 }
 
 /// Empreinte de `path` : [`quick_stamp`], plus le hachage du contenu si la
@@ -251,7 +259,11 @@ pub fn write_keep_note(root: &Path, token: Uuid, what: &str) -> std::io::Result<
 /// fichier passe par `discard` (corbeille dans l'app) ; le dossier vide puis le
 /// marqueur sont retirés. Tout autre dossier est laissé tel quel. Renvoie les
 /// erreurs (fichiers gardés, à retenter plus tard), sans s'arrêter à la première.
-pub fn purge_paste_stash(root: &Path, token: Option<Uuid>, discard: &dyn Fn(&Path) -> std::io::Result<()>) -> Vec<String> {
+pub fn purge_paste_stash(
+    root: &Path,
+    token: Option<Uuid>,
+    discard: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Vec<String> {
     let base = paste_stash_dir(root);
     let tokens: Vec<Uuid> = match token {
         Some(t) => vec![t],
@@ -268,7 +280,9 @@ pub fn purge_paste_stash(root: &Path, token: Option<Uuid>, discard: &dyn Fn(&Pat
     for t in tokens {
         let dir = paste_token_dir(root, t);
         let marker = paste_confirm_marker(root, t);
-        let Ok(meta) = fs::symlink_metadata(&dir) else { continue };
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
         if !meta.is_dir() || !marker.is_file() {
             // Non confirmé (ou pas un dossier de l'app) : jamais purgé.
             continue;
@@ -297,8 +311,14 @@ mod tests {
 
     #[test]
     fn sniff_closed_list() {
-        assert_eq!(sniff_image(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]), Some(ImageKind::Png));
-        assert_eq!(sniff_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0]), Some(ImageKind::Jpeg));
+        assert_eq!(
+            sniff_image(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]),
+            Some(ImageKind::Png)
+        );
+        assert_eq!(
+            sniff_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0]),
+            Some(ImageKind::Jpeg)
+        );
         assert_eq!(sniff_image(b"GIF89a....."), Some(ImageKind::Gif));
         let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
         webp.extend([0u8; 8]);
@@ -310,23 +330,44 @@ mod tests {
         assert_eq!(sniff_image(&bmp), Some(ImageKind::Bmp));
         bmp[14] = 41;
         assert_eq!(sniff_image(&bmp), None);
-        assert_eq!(sniff_image(b"\0\0\0\x1cftypavif\0\0\0\0"), Some(ImageKind::Avif));
+        assert_eq!(
+            sniff_image(b"\0\0\0\x1cftypavif\0\0\0\0"),
+            Some(ImageKind::Avif)
+        );
         assert_eq!(sniff_image(b"\0\0\0\x1cftypmp42\0\0\0\0"), None);
         // Marque majeure `mif1`, `avif` parmi les marques compatibles.
-        assert_eq!(sniff_image(b"\0\0\0\x1cftypmif1\0\0\0\0mif1avifmiaf"), Some(ImageKind::Avif));
+        assert_eq!(
+            sniff_image(b"\0\0\0\x1cftypmif1\0\0\0\0mif1avifmiaf"),
+            Some(ImageKind::Avif)
+        );
         // `avif` hors de la boîte `ftyp` (taille 16) : refusé.
         assert_eq!(sniff_image(b"\0\0\0\x10ftypmif1\0\0\0\0avif"), None);
         assert_eq!(sniff_image(b"\0\0\0\x1cftypmif1\0\0\0\0mif1miafMA1B"), None);
-        for bad in [&b"<svg xmlns='http://www.w3.org/2000/svg'/>"[..], b"MZ\x90\0", b"", b"\x89PNG", b"hello"] {
+        for bad in [
+            &b"<svg xmlns='http://www.w3.org/2000/svg'/>"[..],
+            b"MZ\x90\0",
+            b"",
+            b"\x89PNG",
+            b"hello",
+        ] {
             assert_eq!(sniff_image(bad), None, "{bad:?}");
         }
     }
 
     #[test]
     fn pasted_name_is_timestamped() {
-        let at = chrono::NaiveDate::from_ymd_opt(2026, 11, 27).unwrap().and_hms_opt(9, 5, 7).unwrap();
-        assert_eq!(pasted_image_name(at, ImageKind::Png), "Image collée 2026-11-27 09-05-07.png");
-        assert_eq!(pasted_image_name(at, ImageKind::Jpeg), "Image collée 2026-11-27 09-05-07.jpg");
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 11, 27)
+            .unwrap()
+            .and_hms_opt(9, 5, 7)
+            .unwrap();
+        assert_eq!(
+            pasted_image_name(at, ImageKind::Png),
+            "Image collée 2026-11-27 09-05-07.png"
+        );
+        assert_eq!(
+            pasted_image_name(at, ImageKind::Jpeg),
+            "Image collée 2026-11-27 09-05-07.jpg"
+        );
     }
 
     #[test]
@@ -339,7 +380,12 @@ mod tests {
         let mtime = fs::metadata(&p).unwrap().modified().unwrap();
         fs::write(&p, b"abce").unwrap();
         // Même taille, même date forcée : seul le hachage voit la différence.
-        fs::File::options().write(true).open(&p).unwrap().set_modified(mtime).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
         let b = file_stamp(&p).unwrap();
         assert_eq!((a.len, a.modified), (b.len, b.modified));
         assert_ne!(a, b);
@@ -350,7 +396,9 @@ mod tests {
 
     #[test]
     fn hash_is_split_invariant_and_matches_file_stamp() {
-        let data: Vec<u8> = (0..(3 * 1024 * 1024 + 17)).map(|i| (i * 31 % 251) as u8).collect();
+        let data: Vec<u8> = (0..(3 * 1024 * 1024 + 17))
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
         let mut h = ContentHasher::default();
         for chunk in data.chunks(777_777) {
             h.update(chunk);
@@ -382,10 +430,17 @@ mod tests {
             fs::remove_file(p)
         });
         assert!(errors.is_empty());
-        assert_eq!(seen.lock().unwrap().len(), 2, "les deux fichiers du dossier confirmé");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "les deux fichiers du dossier confirmé"
+        );
         assert!(!paste_token_dir(tmp.path(), confirmed).exists());
         assert!(!paste_confirm_marker(tmp.path(), confirmed).exists());
-        assert!(paste_token_dir(tmp.path(), kept).join("x.png").is_file(), "non confirmé : gardé");
+        assert!(
+            paste_token_dir(tmp.path(), kept).join("x.png").is_file(),
+            "non confirmé : gardé"
+        );
         assert!(purge_paste_stash(tmp.path(), Some(kept), &|_| panic!("jamais appelé")).is_empty());
         assert!(paste_stash_dir(tmp.path()).join("autre").is_dir());
     }

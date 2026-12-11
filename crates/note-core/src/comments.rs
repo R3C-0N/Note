@@ -51,7 +51,9 @@ pub struct CommentThread {
 }
 
 pub fn comments_path(root: &Path, page: Uuid) -> PathBuf {
-    note_dir(root).join(COMMENTS_DIR).join(format!("{page}.json"))
+    note_dir(root)
+        .join(COMMENTS_DIR)
+        .join(format!("{page}.json"))
 }
 
 /// Fils d'une page (fichier absent ou vide : aucun).
@@ -68,12 +70,20 @@ pub fn read_threads(root: &Path, page: Uuid) -> Result<Vec<CommentThread>> {
 }
 
 /// Écrit les fils ; supprime le fichier s'il n'en reste aucun.
-pub fn write_threads(root: &Path, page: Uuid, threads: &[CommentThread], tracker: &SelfWriteTracker) -> Result<()> {
+pub fn write_threads(
+    root: &Path,
+    page: Uuid,
+    threads: &[CommentThread],
+    tracker: &SelfWriteTracker,
+) -> Result<()> {
     let path = comments_path(root, page);
     if threads.is_empty() {
         return remove_path(&path, false, tracker);
     }
-    let json = serde_json::to_string_pretty(threads).map_err(|source| CoreError::Json { path: path.clone(), source })?;
+    let json = serde_json::to_string_pretty(threads).map_err(|source| CoreError::Json {
+        path: path.clone(),
+        source,
+    })?;
     atomic_write(&path, json.as_bytes(), tracker)
 }
 

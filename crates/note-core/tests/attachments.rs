@@ -5,7 +5,8 @@ use std::fs;
 use std::path::Path;
 
 use note_core::{
-    CoreError, FsPageStore, LinkKind, PageStore, TreeNode, Uuid, attachment_id, init_workspace, synthetic_dir_id,
+    CoreError, FsPageStore, LinkKind, PageStore, TreeNode, Uuid, attachment_id, init_workspace,
+    synthetic_dir_id,
 };
 
 fn setup() -> (tempfile::TempDir, FsPageStore) {
@@ -20,14 +21,24 @@ fn titles(nodes: &[TreeNode]) -> Vec<String> {
 }
 
 fn find<'a>(nodes: &'a [TreeNode], title: &str) -> &'a TreeNode {
-    nodes.iter().find(|n| n.meta.title == title).unwrap_or_else(|| panic!("{title} absent de {:?}", titles(nodes)))
+    nodes
+        .iter()
+        .find(|n| n.meta.title == title)
+        .unwrap_or_else(|| panic!("{title} absent de {:?}", titles(nodes)))
 }
 
 /// Projection comparable d'un arbre (sans les dates).
 fn shape(nodes: &[TreeNode]) -> Vec<(Uuid, String, String, Option<Uuid>, i32, usize)> {
     let mut out = Vec::new();
     for n in nodes {
-        out.push((n.meta.id, n.meta.title.clone(), n.meta.relative_path.clone(), n.meta.parent_id, n.meta.sort_order, n.child_count));
+        out.push((
+            n.meta.id,
+            n.meta.title.clone(),
+            n.meta.relative_path.clone(),
+            n.meta.parent_id,
+            n.meta.sort_order,
+            n.child_count,
+        ));
         out.extend(shape(&n.children));
     }
     out
@@ -40,7 +51,11 @@ fn att_json(root: &Path) -> serde_json::Value {
 
 #[cfg(windows)]
 fn hide_system(p: &Path) {
-    let st = std::process::Command::new("attrib").args(["+h", "+s"]).arg(p).status().unwrap();
+    let st = std::process::Command::new("attrib")
+        .args(["+h", "+s"])
+        .arg(p)
+        .status()
+        .unwrap();
     assert!(st.success());
 }
 
@@ -53,11 +68,21 @@ fn synthetic_folder_id_is_v5_and_stable_across_reload() {
     let tree = s.tree().unwrap();
     let images = find(&tree, "Images");
     assert_eq!(images.meta.id, synthetic_dir_id("images"));
-    assert_eq!(images.children[0].meta.id, synthetic_dir_id("Images/Vacances"));
+    assert_eq!(
+        images.children[0].meta.id,
+        synthetic_dir_id("Images/Vacances")
+    );
     s.reload().unwrap();
     let again = s.tree().unwrap();
-    assert_eq!(find(&again, "Images").meta.id, images.meta.id, "l'état déplié survit au rescan");
-    assert!(!dir.path().join("Images/_index.md").exists(), "le scanner n'écrit rien");
+    assert_eq!(
+        find(&again, "Images").meta.id,
+        images.meta.id,
+        "l'état déplié survit au rescan"
+    );
+    assert!(
+        !dir.path().join("Images/_index.md").exists(),
+        "le scanner n'écrit rien"
+    );
 }
 
 #[test]
@@ -77,7 +102,10 @@ fn attachment_id_is_v5_of_lowercase_path() {
     let a = s.get_attachment(node.meta.id).unwrap();
     assert_eq!(a.name, "Photo.PNG");
     // Table séparée : ni page, ni résultat de recherche, ni favori.
-    assert!(matches!(s.get_page(node.meta.id), Err(CoreError::NotFound(_))));
+    assert!(matches!(
+        s.get_page(node.meta.id),
+        Err(CoreError::NotFound(_))
+    ));
     assert!(s.list_pages().unwrap().iter().all(|p| p.id != node.meta.id));
     assert!(s.toggle_favorite(node.meta.id).is_err());
     assert!(s.index_docs().unwrap().iter().all(|d| d.id != node.meta.id));
@@ -124,10 +152,22 @@ fn mixed_order_is_stored_reread_and_orphans_purged_by_app_writes_only() {
     // (un chargement n'écrit jamais attachments.json).
     let mut json = att_json(dir.path());
     json["disparu.pdf"] = serde_json::json!({ "sortOrder": 7 });
-    fs::write(dir.path().join(".note/attachments.json"), serde_json::to_string(&json).unwrap()).unwrap();
+    fs::write(
+        dir.path().join(".note/attachments.json"),
+        serde_json::to_string(&json).unwrap(),
+    )
+    .unwrap();
     let s2 = FsPageStore::open(dir.path()).unwrap();
-    assert_eq!(titles(&s2.tree().unwrap()), ["B", "c.png", "A"], "ordre relu");
-    assert_eq!(att_json(dir.path())["disparu.pdf"]["sortOrder"], 7, "purgée par un simple chargement");
+    assert_eq!(
+        titles(&s2.tree().unwrap()),
+        ["B", "c.png", "A"],
+        "ordre relu"
+    );
+    assert_eq!(
+        att_json(dir.path())["disparu.pdf"]["sortOrder"],
+        7,
+        "purgée par un simple chargement"
+    );
     // Purgée à la première écriture due à une opération de l'app (fichier toujours absent).
     s2.reorder(None, &[c, b, a]).unwrap();
     let after = att_json(dir.path());
@@ -153,7 +193,10 @@ fn unreadable_order_file_is_backed_up_before_rewrite() {
     assert!(s.take_warnings().iter().any(|w| w.contains("illisible")));
     let p = s.create_page(None, "P", false).unwrap().meta.id;
     s.reorder(None, &[p, attachment_id("c.png")]).unwrap();
-    assert_eq!(fs::read_to_string(dir.path().join(".note/attachments.json.bak")).unwrap(), "{ pas du json");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".note/attachments.json.bak")).unwrap(),
+        "{ pas du json"
+    );
     assert_eq!(att_json(dir.path())["c.png"]["sortOrder"], 1);
 }
 
@@ -166,14 +209,20 @@ fn order_write_failure_is_io_and_order_reread_from_disk() {
     s.reload().unwrap();
     // attachments.json remplacé par un dossier : écriture impossible.
     fs::create_dir_all(dir.path().join(".note/attachments.json/bloque")).unwrap();
-    let err = s.reorder(None, &[attachment_id("c.png"), attachment_id("b.png"), a]).unwrap_err();
+    let err = s
+        .reorder(None, &[attachment_id("c.png"), attachment_id("b.png"), a])
+        .unwrap_err();
     assert!(matches!(err, CoreError::Io { .. }), "{err:?}");
     // Cache relu depuis le disque : identique à un nouveau chargement.
     let now = titles(&s.tree().unwrap());
     let fresh = titles(&FsPageStore::open(dir.path()).unwrap().tree().unwrap());
     assert_eq!(now, fresh);
     // La page déjà renumérotée garde son nouvel ordre (2) sur le disque.
-    assert!(fs::read_to_string(dir.path().join("A.md")).unwrap().contains("sortOrder: 2"));
+    assert!(
+        fs::read_to_string(dir.path().join("A.md"))
+            .unwrap()
+            .contains("sortOrder: 2")
+    );
 }
 
 #[test]
@@ -190,7 +239,10 @@ fn move_attachment_between_folders_renames_on_collision_and_rekeys() {
     assert_eq!(moved.relative_path, "Dossier/c (2).png");
     assert_eq!(moved.id, attachment_id("Dossier/c (2).png"));
     assert_eq!(moved.parent_id, Some(f));
-    assert_eq!(fs::read(dir.path().join("Dossier/c (2).png")).unwrap(), [1u8]);
+    assert_eq!(
+        fs::read(dir.path().join("Dossier/c (2).png")).unwrap(),
+        [1u8]
+    );
     assert!(!dir.path().join("c.png").exists());
     let tree = s.tree().unwrap();
     let folder = find(&tree, "Dossier");
@@ -203,7 +255,10 @@ fn move_attachment_between_folders_renames_on_collision_and_rekeys() {
     assert_eq!(back.id, attachment_id("c (2).png"));
     assert_eq!(titles(&s.tree().unwrap()), ["Dossier", "c (2).png"]);
     // Un dossier ne peut pas être une pièce jointe.
-    assert!(matches!(s.move_page(p, Some(back.id), 0), Err(CoreError::NotAFolder(_))));
+    assert!(matches!(
+        s.move_page(p, Some(back.id), 0),
+        Err(CoreError::NotAFolder(_))
+    ));
 }
 
 #[test]
@@ -224,10 +279,27 @@ fn rename_attachment_takes_full_name() {
     let r2 = s.rename_attachment(r.id, "Image.jpg").unwrap();
     assert_eq!(r2.name, "Image (2).jpg");
     // Refus : vide, réservé, .md.
-    for bad in ["", "  ", "...", ".cache", "~$x.docx", "note.md", "_index.md"] {
-        assert!(matches!(s.rename_attachment(r2.id, bad), Err(CoreError::InvalidName(_))), "{bad}");
+    for bad in [
+        "",
+        "  ",
+        "...",
+        ".cache",
+        "~$x.docx",
+        "note.md",
+        "_index.md",
+    ] {
+        assert!(
+            matches!(
+                s.rename_attachment(r2.id, bad),
+                Err(CoreError::InvalidName(_))
+            ),
+            "{bad}"
+        );
     }
-    assert!(matches!(s.rename_attachment(Uuid::new_v4(), "x.png"), Err(CoreError::NotFound(_))));
+    assert!(matches!(
+        s.rename_attachment(Uuid::new_v4(), "x.png"),
+        Err(CoreError::NotFound(_))
+    ));
 }
 
 #[test]
@@ -240,7 +312,8 @@ fn renaming_or_moving_a_folder_carries_attachment_keys() {
     fs::write(dir.path().join("Dossier/Photos/b.png"), [1u8]).unwrap();
     s.reload().unwrap();
     let photos = synthetic_dir_id("Dossier/Photos");
-    s.reorder(Some(f), &[attachment_id("Dossier/a.pdf"), photos, p]).unwrap();
+    s.reorder(Some(f), &[attachment_id("Dossier/a.pdf"), photos, p])
+        .unwrap();
     s.rename(f, "Archive").unwrap();
     let tree = s.tree().unwrap();
     let folder = find(&tree, "Archive");
@@ -251,7 +324,10 @@ fn renaming_or_moving_a_folder_carries_attachment_keys() {
     assert!(json.get("dossier/a.pdf").is_none());
     // « Photos » a reçu un _index.md à la renumérotation : id conservé.
     assert_eq!(folder.children[1].meta.id, photos);
-    assert_eq!(folder.children[1].children[0].meta.id, attachment_id("Archive/Photos/b.png"));
+    assert_eq!(
+        folder.children[1].children[0].meta.id,
+        attachment_id("Archive/Photos/b.png")
+    );
     // Nouveau sous-dossier synthétique, puis déplacement du dossier parent :
     // l'id du synthétique suit son chemin, comme après un rescan.
     fs::create_dir_all(dir.path().join("Archive/Scans")).unwrap();
@@ -262,13 +338,20 @@ fn renaming_or_moving_a_folder_carries_attachment_keys() {
     let before = shape(&s.tree().unwrap());
     s.reload().unwrap();
     let after_tree = s.tree().unwrap();
-    assert_eq!(before, shape(&after_tree), "cache identique au disque après déplacement");
+    assert_eq!(
+        before,
+        shape(&after_tree),
+        "cache identique au disque après déplacement"
+    );
     let scans = find(&find(&after_tree, "Parent").children[0].children, "Scans");
     assert_eq!(scans.meta.id, synthetic_dir_id("Parent/Archive/Scans"));
     // Ordre relu tel quel par une nouvelle instance.
     let s2 = FsPageStore::open(dir.path()).unwrap();
     let tree2 = s2.tree().unwrap();
-    assert_eq!(titles(&find(&tree2, "Parent").children[0].children), ["a.pdf", "Scans", "Photos", "Page"]);
+    assert_eq!(
+        titles(&find(&tree2, "Parent").children[0].children),
+        ["a.pdf", "Scans", "Photos", "Page"]
+    );
 }
 
 #[test]
@@ -288,7 +371,10 @@ fn delete_attachment_and_folder_with_attachments() {
     assert!(!dir.path().join("x.pdf").exists());
     assert!(att_json(dir.path()).get("x.pdf").is_none());
     assert!(matches!(s.get_attachment(x), Err(CoreError::NotFound(_))));
-    assert!(matches!(s.delete_attachment(x), Err(CoreError::NotFound(_))));
+    assert!(matches!(
+        s.delete_attachment(x),
+        Err(CoreError::NotFound(_))
+    ));
     let removed = s.delete(f).unwrap();
     assert_eq!(removed, [f, y]);
     assert!(s.tree().unwrap().is_empty());
@@ -305,7 +391,11 @@ fn child_count_counts_displayed_nodes() {
     s.reload().unwrap();
     let tree = s.tree().unwrap();
     assert_eq!(tree[0].child_count, 3);
-    assert_eq!(s.delete_preview(f).unwrap().other_files, 1, ".cache seul n'est pas affiché");
+    assert_eq!(
+        s.delete_preview(f).unwrap().other_files,
+        1,
+        ".cache seul n'est pas affiché"
+    );
 }
 
 #[test]
@@ -329,7 +419,11 @@ fn synthetic_folder_yields_its_v5_id_to_a_real_page() {
     // un nouveau dossier « A » à pièces jointes seules reprend le même chemin.
     let v5 = synthetic_dir_id("a");
     fs::create_dir_all(root.join("B")).unwrap();
-    fs::write(root.join("B/_index.md"), format!("---\nid: {v5}\nisFolder: true\n---\n\n")).unwrap();
+    fs::write(
+        root.join("B/_index.md"),
+        format!("---\nid: {v5}\nisFolder: true\n---\n\n"),
+    )
+    .unwrap();
     fs::create_dir_all(root.join("A")).unwrap();
     fs::write(root.join("A/x.png"), [1u8]).unwrap();
     let s = FsPageStore::open(root).unwrap();
@@ -355,21 +449,49 @@ fn transiently_missing_attachment_keeps_its_place_across_reloads() {
     assert_eq!(att_json(dir.path())["rapport.docx"]["sortOrder"], 2);
 
     // Absent pendant un rescan, puis revenu : sa place est conservée.
-    fs::rename(dir.path().join("rapport.docx"), dir.path().join("~WRD0001.tmp")).unwrap();
+    fs::rename(
+        dir.path().join("rapport.docx"),
+        dir.path().join("~WRD0001.tmp"),
+    )
+    .unwrap();
     s.reload().unwrap();
-    assert_eq!(titles(&s.tree().unwrap()), ["A", "x.png"], "temporaire Office masqué");
-    assert_eq!(att_json(dir.path())["rapport.docx"]["sortOrder"], 2, "clé conservée : un rescan ne réécrit pas attachments.json");
-    fs::rename(dir.path().join("~WRD0001.tmp"), dir.path().join("rapport.docx")).unwrap();
+    assert_eq!(
+        titles(&s.tree().unwrap()),
+        ["A", "x.png"],
+        "temporaire Office masqué"
+    );
+    assert_eq!(
+        att_json(dir.path())["rapport.docx"]["sortOrder"],
+        2,
+        "clé conservée : un rescan ne réécrit pas attachments.json"
+    );
+    fs::rename(
+        dir.path().join("~WRD0001.tmp"),
+        dir.path().join("rapport.docx"),
+    )
+    .unwrap();
     s.reload().unwrap();
     assert_eq!(titles(&s.tree().unwrap()), ["A", "x.png", "rapport.docx"]);
     assert_eq!(s.get_attachment(doc).unwrap().sort_order, 2);
 
     // Revenu sur le disque mais pas encore rescanné quand l'app écrit : gardée.
-    fs::rename(dir.path().join("rapport.docx"), dir.path().join("~WRD0002.tmp")).unwrap();
+    fs::rename(
+        dir.path().join("rapport.docx"),
+        dir.path().join("~WRD0002.tmp"),
+    )
+    .unwrap();
     s.reload().unwrap();
-    fs::rename(dir.path().join("~WRD0002.tmp"), dir.path().join("rapport.docx")).unwrap();
+    fs::rename(
+        dir.path().join("~WRD0002.tmp"),
+        dir.path().join("rapport.docx"),
+    )
+    .unwrap();
     s.reorder(None, &[x, a]).unwrap();
-    assert_eq!(att_json(dir.path())["rapport.docx"]["sortOrder"], 2, "fichier présent : clé gardée");
+    assert_eq!(
+        att_json(dir.path())["rapport.docx"]["sortOrder"],
+        2,
+        "fichier présent : clé gardée"
+    );
 
     // Toujours absent lors d'une opération de l'app : purgée.
     fs::remove_file(dir.path().join("rapport.docx")).unwrap();
@@ -400,9 +522,15 @@ fn rename_attachment_keeps_extension_with_reserved_windows_names() {
         assert!(dir.path().join(expected).is_file(), "{expected}");
         id = r.id;
     }
-    assert!(s.get_attachment(id).unwrap().info().can_open, "extension .pdf gardée");
+    assert!(
+        s.get_attachment(id).unwrap().info().can_open,
+        "extension .pdf gardée"
+    );
     // Temporaire Office : réservé, refusé (il serait masqué).
-    assert!(matches!(s.rename_attachment(id, "~WRD0001.tmp"), Err(CoreError::InvalidName(_))));
+    assert!(matches!(
+        s.rename_attachment(id, "~WRD0001.tmp"),
+        Err(CoreError::InvalidName(_))
+    ));
 }
 
 /// Point 2 : échec d'E/S simulé (`_index.md` en lecture seule) **après** le
@@ -424,8 +552,15 @@ fn attachment_order_survives_io_failure_after_folder_rename_or_move() {
     fs::write(dir.path().join("Dossier/b.png"), [1u8]).unwrap();
     fs::write(dir.path().join("Dossier/c.txt"), [1u8]).unwrap();
     s.reload().unwrap();
-    s.reorder(Some(f), &[attachment_id("Dossier/c.txt"), attachment_id("Dossier/b.png"), attachment_id("Dossier/a.pdf")])
-        .unwrap();
+    s.reorder(
+        Some(f),
+        &[
+            attachment_id("Dossier/c.txt"),
+            attachment_id("Dossier/b.png"),
+            attachment_id("Dossier/a.pdf"),
+        ],
+    )
+    .unwrap();
     let expected = ["c.txt", "b.png", "a.pdf"];
 
     // Renommage : le dossier est renommé, puis l'écriture de `_index.md` échoue.
@@ -433,10 +568,21 @@ fn attachment_order_survives_io_failure_after_folder_rename_or_move() {
     let err = s.rename(f, "Archive").unwrap_err();
     set_readonly(&dir.path().join("Archive/_index.md"), false);
     assert!(matches!(err, CoreError::Io { .. }), "{err:?}");
-    assert!(dir.path().join("Archive").is_dir(), "renommage physique fait");
-    assert_eq!(titles(&find(&s.tree().unwrap(), "Archive").children), expected, "après recover");
+    assert!(
+        dir.path().join("Archive").is_dir(),
+        "renommage physique fait"
+    );
+    assert_eq!(
+        titles(&find(&s.tree().unwrap(), "Archive").children),
+        expected,
+        "après recover"
+    );
     s.reload().unwrap();
-    assert_eq!(titles(&find(&s.tree().unwrap(), "Archive").children), expected, "après reload");
+    assert_eq!(
+        titles(&find(&s.tree().unwrap(), "Archive").children),
+        expected,
+        "après reload"
+    );
     assert_eq!(att_json(dir.path())["archive/c.txt"]["sortOrder"], 0);
 
     // Déplacement : même échec après le déplacement physique.
@@ -445,10 +591,18 @@ fn attachment_order_survives_io_failure_after_folder_rename_or_move() {
     set_readonly(&dir.path().join("Parent/Archive/_index.md"), false);
     assert!(matches!(err, CoreError::Io { .. }), "{err:?}");
     let tree = s.tree().unwrap();
-    assert_eq!(titles(&find(&find(&tree, "Parent").children, "Archive").children), expected, "après recover");
+    assert_eq!(
+        titles(&find(&find(&tree, "Parent").children, "Archive").children),
+        expected,
+        "après recover"
+    );
     s.reload().unwrap();
     let tree = s.tree().unwrap();
-    assert_eq!(titles(&find(&find(&tree, "Parent").children, "Archive").children), expected, "après reload");
+    assert_eq!(
+        titles(&find(&find(&tree, "Parent").children, "Archive").children),
+        expected,
+        "après reload"
+    );
     let json = att_json(dir.path());
     assert_eq!(json["parent/archive/b.png"]["sortOrder"], 1, "{json}");
     assert!(json.get("archive/b.png").is_none(), "{json}");
@@ -475,9 +629,13 @@ fn attachments_only_folder_never_gets_index_on_display_or_rescan() {
     s.tree().unwrap();
     assert_eq!(s.refresh_path("Images/a.png").unwrap(), None);
     // Opérations sur ses seules pièces jointes.
-    s.reorder(Some(images), &[attachment_id("Images/b.png")]).unwrap();
-    let r = s.rename_attachment(attachment_id("Images/a.png"), "z.png").unwrap();
-    s.move_page(attachment_id("c.png"), Some(images), 0).unwrap();
+    s.reorder(Some(images), &[attachment_id("Images/b.png")])
+        .unwrap();
+    let r = s
+        .rename_attachment(attachment_id("Images/a.png"), "z.png")
+        .unwrap();
+    s.move_page(attachment_id("c.png"), Some(images), 0)
+        .unwrap();
     s.delete_attachment(r.id).unwrap();
     drop(s);
     FsPageStore::open(dir.path()).unwrap().tree().unwrap();
@@ -504,8 +662,14 @@ fn pure_synthetic_folder_renamed_then_moved_keeps_id_and_children() {
     assert_eq!(titles(&n.children), ["s1.pdf", "Vieux"]);
     assert_eq!(n.children[0].meta.id, attachment_id("Numérisations/s1.pdf"));
     assert_eq!(n.children[0].meta.parent_id, Some(scans));
-    assert_eq!(n.children[1].meta.id, synthetic_dir_id("Numérisations/Vieux"));
-    assert_eq!(n.children[1].children[0].meta.id, attachment_id("Numérisations/Vieux/s0.pdf"));
+    assert_eq!(
+        n.children[1].meta.id,
+        synthetic_dir_id("Numérisations/Vieux")
+    );
+    assert_eq!(
+        n.children[1].children[0].meta.id,
+        attachment_id("Numérisations/Vieux/s0.pdf")
+    );
 
     let dest = s.create_page(None, "Archives", true).unwrap().meta.id;
     let m = s.move_page(scans, Some(dest), 0).unwrap();
@@ -518,9 +682,18 @@ fn pure_synthetic_folder_renamed_then_moved_keeps_id_and_children() {
     assert_eq!(n.meta.id, scans);
     assert_eq!(n.meta.parent_id, Some(dest));
     assert_eq!(titles(&n.children), ["s1.pdf", "Vieux"]);
-    assert_eq!(n.children[0].meta.id, attachment_id("Archives/Numérisations/s1.pdf"));
-    assert_eq!(n.children[1].meta.id, synthetic_dir_id("Archives/Numérisations/Vieux"));
-    assert_eq!(n.children[1].children[0].meta.parent_id, Some(n.children[1].meta.id));
+    assert_eq!(
+        n.children[0].meta.id,
+        attachment_id("Archives/Numérisations/s1.pdf")
+    );
+    assert_eq!(
+        n.children[1].meta.id,
+        synthetic_dir_id("Archives/Numérisations/Vieux")
+    );
+    assert_eq!(
+        n.children[1].children[0].meta.parent_id,
+        Some(n.children[1].meta.id)
+    );
     assert!(dir.path().join("Archives/Numérisations/s1.pdf").is_file());
 }
 
@@ -531,7 +704,13 @@ fn pure_synthetic_folder_renamed_then_moved_keeps_id_and_children() {
 fn technical_folders_are_hidden_with_their_content() {
     let (dir, s) = setup();
     let root = dir.path();
-    for d in ["node_modules", "BIN", "Projet/obj", "Projet/Target/debug", ".git"] {
+    for d in [
+        "node_modules",
+        "BIN",
+        "Projet/obj",
+        "Projet/Target/debug",
+        ".git",
+    ] {
         fs::create_dir_all(root.join(d)).unwrap();
     }
     fs::write(root.join("node_modules/x.png"), [1u8]).unwrap();
@@ -565,7 +744,12 @@ fn delete_preview_lists_attachments_separately() {
     assert_eq!(preview.pages.len(), 4, "{preview:?}");
     assert!(preview.pages.contains(&f));
     assert_eq!(preview.attachments, [attachment_id("Dossier/plan.pdf")]);
-    assert!(preview.attachments.iter().all(|a| preview.pages.contains(a)));
+    assert!(
+        preview
+            .attachments
+            .iter()
+            .all(|a| preview.pages.contains(a))
+    );
     assert!(s.delete_preview(p1).unwrap().attachments.is_empty());
 }
 
@@ -594,7 +778,15 @@ fn page_and_folder_names_hidden_by_the_scan_are_prefixed() {
     t.sort();
     assert_eq!(
         t,
-        ["_.cachée", "_bin", "_desktop.ini", "_node_modules", "_~$50 budget", "_~$50 budget (2)", "_~x.tmp"],
+        [
+            "_.cachée",
+            "_bin",
+            "_desktop.ini",
+            "_node_modules",
+            "_~$50 budget",
+            "_~$50 budget (2)",
+            "_~x.tmp"
+        ],
         "tous visibles après reload"
     );
 }
@@ -608,7 +800,10 @@ fn rename_attachment_to_shell_metadata_name_is_refused() {
     s.reload().unwrap();
     let id = attachment_id("a.txt");
     for bad in ["desktop.ini", "Thumbs.db", "EHTHUMBS.DB", "desktop.ini. "] {
-        assert!(matches!(s.rename_attachment(id, bad), Err(CoreError::InvalidName(_))), "{bad}");
+        assert!(
+            matches!(s.rename_attachment(id, bad), Err(CoreError::InvalidName(_))),
+            "{bad}"
+        );
     }
     assert!(dir.path().join("a.txt").is_file());
     // Un fichier sans extension au nom de dossier technique reste permis.
@@ -655,7 +850,10 @@ fn page_inside_technical_folder_is_not_shown() {
     let tree = s.tree().unwrap();
     assert_eq!(titles(&tree), ["Projet"]);
     assert_eq!(titles(&find(&tree, "Projet").children), ["Visible"]);
-    assert!(s.search("Note", 10).unwrap().is_empty(), "ni dans la recherche");
+    assert!(
+        s.search("Note", 10).unwrap().is_empty(),
+        "ni dans la recherche"
+    );
 }
 
 // ---------------------------------------------------------------- lot 2 : liens
@@ -680,7 +878,14 @@ fn links_to_attachment_follow_its_rename_and_move() {
     .unwrap();
     let out = s.outgoing_links(src).unwrap();
     let kinds: Vec<(LinkKind, Option<Uuid>)> = out.iter().map(|l| (l.kind, l.target)).collect();
-    assert_eq!(kinds, [(LinkKind::Attachment, Some(a)), (LinkKind::Attachment, Some(a)), (LinkKind::Wiki, None)]);
+    assert_eq!(
+        kinds,
+        [
+            (LinkKind::Attachment, Some(a)),
+            (LinkKind::Attachment, Some(a)),
+            (LinkKind::Wiki, None)
+        ]
+    );
     s.take_changed_pages();
 
     // Renommage : `!`, `<…>`, ancre et lien externe conservés ; `<…>` pris pour une espace.
@@ -690,7 +895,11 @@ fn links_to_attachment_follow_its_rename_and_move() {
         "![i](<Images/b c.png>) [doc](<Images/b c.png#x>) [ext](https://e.x/Images/a.png) [[a.png]] `[c](Images/a.png)`"
     );
     assert_eq!(s.take_changed_pages(), [src]);
-    assert!(s.outgoing_links(src).unwrap()[..2].iter().all(|l| l.target == Some(r.id)));
+    assert!(
+        s.outgoing_links(src).unwrap()[..2]
+            .iter()
+            .all(|l| l.target == Some(r.id))
+    );
 
     // Déplacement dans un autre dossier (nouvel id).
     let moved = s.move_page(r.id, Some(f), 0).unwrap();
@@ -715,22 +924,34 @@ fn links_to_attachment_follow_folder_rename_and_move() {
     let src = s.create_page(None, "Source", false).unwrap().meta.id;
     fs::write(dir.path().join("Dossier/plan.pdf"), [1u8]).unwrap();
     s.reload().unwrap();
-    s.update_content(src, "[p](Dossier/plan.pdf) et ![q](/Dossier/plan.pdf)").unwrap();
+    s.update_content(src, "[p](Dossier/plan.pdf) et ![q](/Dossier/plan.pdf)")
+        .unwrap();
     // Lien relatif depuis une page du même dossier : intact quand le dossier bouge.
     s.update_content(inner, "[p](plan.pdf)").unwrap();
     s.take_changed_pages();
 
     s.rename(f, "Archive").unwrap();
-    assert_eq!(body(&s, src), "[p](Archive/plan.pdf) et ![q](Archive/plan.pdf)");
+    assert_eq!(
+        body(&s, src),
+        "[p](Archive/plan.pdf) et ![q](Archive/plan.pdf)"
+    );
     assert_eq!(body(&s, inner), "[p](plan.pdf)");
     assert_eq!(s.take_changed_pages(), [src]);
 
     let parent = s.create_page(None, "Parent", true).unwrap().meta.id;
     s.move_page(f, Some(parent), 0).unwrap();
-    assert_eq!(body(&s, src), "[p](Parent/Archive/plan.pdf) et ![q](Parent/Archive/plan.pdf)");
+    assert_eq!(
+        body(&s, src),
+        "[p](Parent/Archive/plan.pdf) et ![q](Parent/Archive/plan.pdf)"
+    );
     assert_eq!(body(&s, inner), "[p](plan.pdf)");
     let id = attachment_id("Parent/Archive/plan.pdf");
-    assert!(s.outgoing_links(inner).unwrap().iter().all(|l| l.target == Some(id)));
+    assert!(
+        s.outgoing_links(inner)
+            .unwrap()
+            .iter()
+            .all(|l| l.target == Some(id))
+    );
 }
 
 #[test]
@@ -740,12 +961,19 @@ fn moving_the_source_page_rewrites_its_relative_attachment_links() {
     let src = s.create_page(None, "Source", false).unwrap().meta.id;
     fs::write(dir.path().join("photo (1).jpg"), [1u8]).unwrap();
     s.reload().unwrap();
-    s.update_content(src, "![x](photo%20%281%29.jpg) [y](/photo%20%281%29.jpg)").unwrap();
+    s.update_content(src, "![x](photo%20%281%29.jpg) [y](/photo%20%281%29.jpg)")
+        .unwrap();
     s.take_changed_pages();
     let moved = s.move_page(src, Some(f), 0).unwrap();
     // Relatif réécrit (`<…>` pour l'espace) ; depuis la racine, toujours valide.
-    assert_eq!(body(&s, moved.id), "![x](<../photo (1).jpg>) [y](/photo%20%281%29.jpg)");
-    assert_eq!(s.outgoing_links(moved.id).unwrap()[0].target, Some(attachment_id("photo (1).jpg")));
+    assert_eq!(
+        body(&s, moved.id),
+        "![x](<../photo (1).jpg>) [y](/photo%20%281%29.jpg)"
+    );
+    assert_eq!(
+        s.outgoing_links(moved.id).unwrap()[0].target,
+        Some(attachment_id("photo (1).jpg"))
+    );
 }
 
 #[test]
@@ -755,7 +983,14 @@ fn resolve_link_returns_attachment_ids() {
     fs::write(dir.path().join("a b.png"), [1u8]).unwrap();
     s.reload().unwrap();
     let a = attachment_id("a b.png");
-    for raw in ["a b.png", "a%20b.png", "<a b.png>", "[t](<a b.png>)", "![t](a%20b.png)", "A B.PNG#x"] {
+    for raw in [
+        "a b.png",
+        "a%20b.png",
+        "<a b.png>",
+        "[t](<a b.png>)",
+        "![t](a%20b.png)",
+        "A B.PNG#x",
+    ] {
         assert_eq!(s.resolve_link(src, raw).unwrap(), Some(a), "{raw}");
     }
     // Pas de `[[…]]` vers une pièce jointe.

@@ -181,8 +181,16 @@ pub struct RunHandle {
 }
 
 impl RunHandle {
-    pub(crate) fn new(tx: SyncSender<Msg>, cancel: Arc<AtomicBool>, thread: JoinHandle<()>) -> Self {
-        RunHandle { tx, cancel, thread: Some(thread) }
+    pub(crate) fn new(
+        tx: SyncSender<Msg>,
+        cancel: Arc<AtomicBool>,
+        thread: JoinHandle<()>,
+    ) -> Self {
+        RunHandle {
+            tx,
+            cancel,
+            thread: Some(thread),
+        }
     }
 
     /// Demande l'arrêt (sans attendre, sans jamais bloquer) : l'arbre de
@@ -241,7 +249,11 @@ pub struct LineSplitter {
 
 impl LineSplitter {
     pub fn new(max: usize) -> Self {
-        LineSplitter { buf: Vec::new(), max, overflow: false }
+        LineSplitter {
+            buf: Vec::new(),
+            max,
+            overflow: false,
+        }
     }
 
     /// Consomme un morceau ; ajoute à `out` les lignes qu'il termine.
@@ -256,7 +268,11 @@ impl LineSplitter {
 
     /// Fin du flux : dernière ligne sans `\n`.
     pub fn finish(&mut self) -> Option<RawLine> {
-        if self.buf.is_empty() && !self.overflow { None } else { Some(self.take()) }
+        if self.buf.is_empty() && !self.overflow {
+            None
+        } else {
+            Some(self.take())
+        }
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -305,17 +321,26 @@ pub enum LineKind {
 /// préalable sur la sous-chaîne brute : un `tool\u005fuse` échappé est
 /// reconnu). Lecture tolérante : une ligne illisible est `Other`.
 pub fn classify(line: &str) -> LineKind {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return LineKind::Other };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return LineKind::Other;
+    };
     let is_tool = |b: &serde_json::Value| {
-        matches!(b.get("type").and_then(|t| t.as_str()), Some("tool_use" | "server_tool_use" | "mcp_tool_use"))
+        matches!(
+            b.get("type").and_then(|t| t.as_str()),
+            Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+        )
     };
     match v.get("type").and_then(|t| t.as_str()) {
         Some("assistant")
-            if v.pointer("/message/content").and_then(|c| c.as_array()).is_some_and(|b| b.iter().any(is_tool)) =>
+            if v.pointer("/message/content")
+                .and_then(|c| c.as_array())
+                .is_some_and(|b| b.iter().any(is_tool)) =>
         {
             LineKind::ToolRequest
         }
-        Some("stream_event") if v.pointer("/event/content_block").is_some_and(is_tool) => LineKind::ToolRequest,
+        Some("stream_event") if v.pointer("/event/content_block").is_some_and(is_tool) => {
+            LineKind::ToolRequest
+        }
         Some("result") => LineKind::Result,
         _ => LineKind::Other,
     }
@@ -360,7 +385,10 @@ pub(crate) struct Tail {
 
 impl Tail {
     pub(crate) fn new(max: usize) -> Self {
-        Tail { buf: VecDeque::new(), max }
+        Tail {
+            buf: VecDeque::new(),
+            max,
+        }
     }
 
     fn push(&mut self, bytes: &[u8]) {
@@ -398,27 +426,28 @@ pub(crate) fn supervise<H: StreamHandler>(
     let mut next_tick = start + TICK;
 
     // `Some(Ok(()))` : ligne `result` reçue ; `Some(Err(r))` : arrêt.
-    let handle_lines = |lines: &mut VecDeque<RawLine>, handler: &mut H| -> Option<Result<(), StopReason>> {
-        while let Some(l) = lines.pop_front() {
-            match l {
-                RawLine::TooLong => return Some(Err(StopReason::TooLarge(TooLargeKind::Line))),
-                RawLine::Line(s) if s.trim().is_empty() => {}
-                RawLine::Line(s) => {
-                    let kind = classify(&s);
-                    if kind == LineKind::ToolRequest {
-                        return Some(Err(StopReason::ToolRefused));
-                    }
-                    if let Flow::Stop(r) = handler.on_line(&s) {
-                        return Some(Err(r));
-                    }
-                    if kind == LineKind::Result {
-                        return Some(Ok(()));
+    let handle_lines =
+        |lines: &mut VecDeque<RawLine>, handler: &mut H| -> Option<Result<(), StopReason>> {
+            while let Some(l) = lines.pop_front() {
+                match l {
+                    RawLine::TooLong => return Some(Err(StopReason::TooLarge(TooLargeKind::Line))),
+                    RawLine::Line(s) if s.trim().is_empty() => {}
+                    RawLine::Line(s) => {
+                        let kind = classify(&s);
+                        if kind == LineKind::ToolRequest {
+                            return Some(Err(StopReason::ToolRefused));
+                        }
+                        if let Flow::Stop(r) = handler.on_line(&s) {
+                            return Some(Err(r));
+                        }
+                        if kind == LineKind::Result {
+                            return Some(Ok(()));
+                        }
                     }
                 }
             }
-        }
-        None
-    };
+            None
+        };
 
     // `None` : fin du flux sans `result`.
     let end: Option<Result<(), StopReason>> = loop {
@@ -427,7 +456,11 @@ pub(crate) fn supervise<H: StreamHandler>(
         }
         let now = Instant::now();
         let total_at = start + limits.total;
-        let idle_at = if first_byte.is_none() { start + limits.first_byte } else { last + limits.silence };
+        let idle_at = if first_byte.is_none() {
+            start + limits.first_byte
+        } else {
+            last + limits.silence
+        };
         let deadline = total_at.min(idle_at);
         if now >= deadline {
             break Some(Err(StopReason::Timeout(if now >= total_at {
@@ -482,8 +515,12 @@ pub(crate) fn supervise<H: StreamHandler>(
             let _ = proc_.wait(limits.exit_grace);
             Outcome::Stopped(reason)
         }
-        Some(Ok(())) => Outcome::Completed { code: finish(proc_) },
-        None => Outcome::Exited { code: finish(proc_) },
+        Some(Ok(())) => Outcome::Completed {
+            code: finish(proc_),
+        },
+        None => Outcome::Exited {
+            code: finish(proc_),
+        },
     };
     handler.on_tick();
     let report = RunReport {
@@ -586,7 +623,9 @@ pub fn default_temp_root() -> PathBuf {
 pub fn make_work_dir(root: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(root)?;
     if !crate::run::is_plain_dir(root) {
-        return Err(std::io::Error::other("dossier temporaire de l'assistant refusé (lien ou jonction)"));
+        return Err(std::io::Error::other(
+            "dossier temporaire de l'assistant refusé (lien ou jonction)",
+        ));
     }
     crate::run::purge_old(root, SystemTime::now());
     let dir = root.join(Uuid::new_v4().to_string());
@@ -628,7 +667,12 @@ impl CliBackend {
         parent_env: Option<Vec<(OsString, OsString)>>,
         extra_env: Vec<(OsString, OsString)>,
     ) -> Self {
-        CliBackend { exe, temp_root, parent_env, extra_env }
+        CliBackend {
+            exe,
+            temp_root,
+            parent_env,
+            extra_env,
+        }
     }
 
     /// Chemin de l'exécutable lancé.
@@ -639,7 +683,10 @@ impl CliBackend {
     fn env(&self) -> Vec<(OsString, OsString)> {
         #[cfg(any(test, feature = "test-hooks"))]
         {
-            let parent = self.parent_env.clone().unwrap_or_else(|| std::env::vars_os().collect());
+            let parent = self
+                .parent_env
+                .clone()
+                .unwrap_or_else(|| std::env::vars_os().collect());
             spawn::child_env(parent, &self.extra_env)
         }
         #[cfg(not(any(test, feature = "test-hooks")))]
@@ -656,7 +703,8 @@ impl CliBackend {
         mut handler: H,
         done: impl FnOnce(H, RunReport) + Send + 'static,
     ) -> Result<RunHandle, StartError> {
-        let args = spawn::build_args(launch.model, launch.system_prompt).map_err(StartError::Invalid)?;
+        let args =
+            spawn::build_args(launch.model, launch.system_prompt).map_err(StartError::Invalid)?;
         let cwd = make_work_dir(&self.temp_root).map_err(StartError::Io)?;
         let env = self.env();
         let spawned = match spawn::spawn_in_job(&self.exe, &args, &cwd, &env, true) {
@@ -706,14 +754,23 @@ impl CliBackend {
                     if n == 0 {
                         break;
                     }
-                    tail.lock().unwrap_or_else(|e| e.into_inner()).push(&buf[..n]);
+                    tail.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(&buf[..n]);
                 }
             })
         });
 
         // `ChildProc` tue l'arbre et supprime le dossier à sa destruction :
         // aussi si le fil superviseur ne peut pas démarrer.
-        let mut proc_ = ChildProc { child, job: Some(spawned.job), tail, stderr_thread, cwd, cleaned: false };
+        let mut proc_ = ChildProc {
+            child,
+            job: Some(spawned.job),
+            tail,
+            stderr_thread,
+            cwd,
+            cleaned: false,
+        };
         let limits = launch.limits;
         let flag = cancel.clone();
         let thread = std::thread::Builder::new()
@@ -813,7 +870,11 @@ pub struct DeltaBatcher {
 
 impl DeltaBatcher {
     pub fn new(every: Duration) -> Self {
-        DeltaBatcher { buf: String::new(), last: Instant::now(), every }
+        DeltaBatcher {
+            buf: String::new(),
+            last: Instant::now(),
+            every,
+        }
     }
 
     /// Ajoute un delta ; rend le lot si l'intervalle est écoulé.
@@ -824,13 +885,21 @@ impl DeltaBatcher {
 
     /// Rend le lot en attente si l'intervalle est écoulé.
     pub fn tick(&mut self) -> Option<String> {
-        if !self.buf.is_empty() && self.last.elapsed() >= self.every { self.flush() } else { None }
+        if !self.buf.is_empty() && self.last.elapsed() >= self.every {
+            self.flush()
+        } else {
+            None
+        }
     }
 
     /// Rend le lot en attente, quel que soit l'intervalle.
     pub fn flush(&mut self) -> Option<String> {
         self.last = Instant::now();
-        if self.buf.is_empty() { None } else { Some(std::mem::take(&mut self.buf)) }
+        if self.buf.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.buf))
+        }
     }
 }
 
@@ -854,14 +923,20 @@ mod tests {
 
     #[test]
     fn splitter_handles_crlf_utf8_and_caps() {
-        assert_eq!(split(&[b"a\r\n\r\nb\n", b"c"], 100), vec![l("a"), l(""), l("b"), l("c")]);
+        assert_eq!(
+            split(&[b"a\r\n\r\nb\n", b"c"], 100),
+            vec![l("a"), l(""), l("b"), l("c")]
+        );
         let s = "é€😀".as_bytes();
         for cut in 1..s.len() {
             let (a, b) = s.split_at(cut);
             assert_eq!(split(&[a, b, b"\n"], 100), vec![l("é€😀")]);
         }
         let long = [b'x'; 30];
-        assert_eq!(split(&[b"ok\n", &long[..10], &long[10..], b"\nsuite\n"], 20), vec![l("ok"), RawLine::TooLong, l("suite")]);
+        assert_eq!(
+            split(&[b"ok\n", &long[..10], &long[10..], b"\nsuite\n"], 20),
+            vec![l("ok"), RawLine::TooLong, l("suite")]
+        );
         assert_eq!(split(&[&long[..20], b"\r\n"], 20), vec![l(&"x".repeat(20))]);
         assert_eq!(split(&[&long[..21], b"\n"], 20), vec![RawLine::TooLong]);
     }
@@ -880,11 +955,15 @@ mod tests {
         // Échappement JSON : la sous-chaîne brute « tool_use » est absente.
         // `_` (« _ ») écrit en séquence d'échappement JSON.
         let u5f: String = ['\\', 'u', '0', '0', '5', 'f'].iter().collect();
-        let escaped = format!(r#"{{"type":"stream_event","event":{{"content_block":{{"type":"tool{u5f}use","name":"Bash"}}}}}}"#);
+        let escaped = format!(
+            r#"{{"type":"stream_event","event":{{"content_block":{{"type":"tool{u5f}use","name":"Bash"}}}}}}"#
+        );
         assert!(!escaped.contains("tool_use"), "{escaped}");
         assert!(is_tool_request(&escaped));
         let u61: String = ['\\', 'u', '0', '0', '6', '1'].iter().collect();
-        let escaped_type = format!(r#"{{"type":"assist{u61}nt","message":{{"content":[{{"type":"server{u5f}tool{u5f}use"}}]}}}}"#);
+        let escaped_type = format!(
+            r#"{{"type":"assist{u61}nt","message":{{"content":[{{"type":"server{u5f}tool{u5f}use"}}]}}}}"#
+        );
         assert!(!escaped_type.contains("tool_use") && !escaped_type.contains("assistant"));
         assert!(is_tool_request(&escaped_type));
         assert_eq!(classify(result), LineKind::Result);
@@ -893,7 +972,10 @@ mod tests {
 
     #[test]
     fn stderr_is_cleaned_and_tail_bounded() {
-        assert_eq!(clean_stderr(b"\x1b[31mErreur\x1b[0m : \x07non connect\xc3\xa9\r\n"), "Erreur : non connecté");
+        assert_eq!(
+            clean_stderr(b"\x1b[31mErreur\x1b[0m : \x07non connect\xc3\xa9\r\n"),
+            "Erreur : non connecté"
+        );
         let mut t = Tail::new(8);
         t.push(b"0123456789");
         t.push(b"ab");

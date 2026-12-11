@@ -29,10 +29,20 @@ fn sanitize(title: &str) -> Option<String> {
     }
     let replaced: String = title
         .chars()
-        .map(|c| if INVALID_CHARS.contains(&c) || c.is_control() { '_' } else { c })
+        .map(|c| {
+            if INVALID_CHARS.contains(&c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     // Windows retire silencieusement les points et espaces finaux.
-    let mut s = replaced.trim().trim_end_matches(['.', ' ']).trim().to_string();
+    let mut s = replaced
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .trim()
+        .to_string();
     if s.encode_utf16().count() > MAX_STEM_UTF16 {
         // Windows limite un composant à 255 unités UTF-16 : on coupe à 200.
         s = cut_utf16(&s, MAX_STEM_UTF16);
@@ -73,20 +83,35 @@ fn cut_utf16(s: &str, max: usize) -> String {
 /// Une « extension » de plus de 32 unités UTF-16 n'en est pas une (nom entier
 /// traité comme radical). `None` si le nom est vide après nettoyage.
 pub fn attachment_file_name(name: &str) -> Option<String> {
-    let replaced: String =
-        name.chars().map(|c| if INVALID_CHARS.contains(&c) || c.is_control() { '_' } else { c }).collect();
+    let replaced: String = name
+        .chars()
+        .map(|c| {
+            if INVALID_CHARS.contains(&c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
     // Windows retire silencieusement les points et espaces finaux.
     let s = replaced.trim().trim_end_matches(['.', ' ']).trim();
     if s.is_empty() {
         return None;
     }
     let (stem, ext) = match s.rsplit_once('.') {
-        Some((stem, ext)) if !stem.trim_end_matches(['.', ' ']).is_empty() && ext.encode_utf16().count() <= MAX_EXT_UTF16 => {
+        Some((stem, ext))
+            if !stem.trim_end_matches(['.', ' ']).is_empty()
+                && ext.encode_utf16().count() <= MAX_EXT_UTF16 =>
+        {
             (stem.trim_end_matches(['.', ' ']).to_string(), Some(ext))
         }
         _ => (s.to_string(), None),
     };
-    let mut stem = if stem.encode_utf16().count() > MAX_STEM_UTF16 { cut_utf16(&stem, MAX_STEM_UTF16) } else { stem };
+    let mut stem = if stem.encode_utf16().count() > MAX_STEM_UTF16 {
+        cut_utf16(&stem, MAX_STEM_UTF16)
+    } else {
+        stem
+    };
     if stem.is_empty() {
         return None;
     }
@@ -119,7 +144,10 @@ pub fn title_to_file_name(title: &str) -> String {
 /// Un nom de dossier masqué au scan (`~$x`, `~x.tmp`, `desktop.ini`, `bin`,
 /// `node_modules`… : voir [`unmask_name`]) est préfixé par `_`.
 pub fn title_to_folder_name(title: &str) -> String {
-    unmask_name(sanitize(title).unwrap_or_else(|| "New Folder".to_string()), true)
+    unmask_name(
+        sanitize(title).unwrap_or_else(|| "New Folder".to_string()),
+        true,
+    )
 }
 
 /// `FileNameToTitle` = `Path.GetFileNameWithoutExtension` (FileNameHelper.cs:15-18).
@@ -163,7 +191,10 @@ mod tests {
     #[test]
     fn dotnet_rules() {
         assert_eq!(title_to_file_name("Ma page"), "Ma page.md");
-        assert_eq!(title_to_file_name("a/b:c*d?e\"f<g>h|i\\j"), "a_b_c_d_e_f_g_h_i_j.md");
+        assert_eq!(
+            title_to_file_name("a/b:c*d?e\"f<g>h|i\\j"),
+            "a_b_c_d_e_f_g_h_i_j.md"
+        );
         assert_eq!(title_to_file_name("   "), "Untitled.md");
         assert_eq!(title_to_file_name("  x  "), "x.md");
         assert_eq!(title_to_folder_name(""), "New Folder");
@@ -208,11 +239,26 @@ mod tests {
         assert_eq!(attachment_file_name("con.png").as_deref(), Some("con_.png"));
         assert_eq!(attachment_file_name("nul.txt").as_deref(), Some("nul_.txt"));
         assert_eq!(attachment_file_name("COM1").as_deref(), Some("COM1_"));
-        assert_eq!(attachment_file_name("Lpt9.tar.gz").as_deref(), Some("Lpt9_.tar.gz"));
-        assert_eq!(attachment_file_name("console.png").as_deref(), Some("console.png"));
-        assert_eq!(attachment_file_name("sans extension").as_deref(), Some("sans extension"));
-        assert_eq!(attachment_file_name("Rapport.PDF. . ").as_deref(), Some("Rapport.PDF"));
-        assert_eq!(attachment_file_name("a/b:c.png").as_deref(), Some("a_b_c.png"));
+        assert_eq!(
+            attachment_file_name("Lpt9.tar.gz").as_deref(),
+            Some("Lpt9_.tar.gz")
+        );
+        assert_eq!(
+            attachment_file_name("console.png").as_deref(),
+            Some("console.png")
+        );
+        assert_eq!(
+            attachment_file_name("sans extension").as_deref(),
+            Some("sans extension")
+        );
+        assert_eq!(
+            attachment_file_name("Rapport.PDF. . ").as_deref(),
+            Some("Rapport.PDF")
+        );
+        assert_eq!(
+            attachment_file_name("a/b:c.png").as_deref(),
+            Some("a_b_c.png")
+        );
         assert_eq!(attachment_file_name("  ").as_deref(), None);
         assert_eq!(attachment_file_name("...").as_deref(), None);
         // Radical trop long : coupé à 200 unités, extension gardée.
@@ -230,7 +276,10 @@ mod tests {
     #[test]
     fn unique_names() {
         let existing = set(&["Untitled.md", "untitled (2).md"]);
-        assert_eq!(make_unique("Untitled.md", &existing, true), "Untitled (3).md");
+        assert_eq!(
+            make_unique("Untitled.md", &existing, true),
+            "Untitled (3).md"
+        );
         assert_eq!(make_unique("Autre.md", &existing, true), "Autre.md");
         let dirs = set(&["v1.2"]);
         assert_eq!(make_unique("V1.2", &dirs, false), "V1.2 (2)");

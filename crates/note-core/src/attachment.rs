@@ -19,8 +19,8 @@ pub const OFFICE_LOCK_PREFIX: &str = "~$";
 
 /// Extensions ouvertes avec l'application système (décision 15, liste blanche).
 const OPENABLE: [&str; 21] = [
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "pdf", "txt", "csv", "docx", "xlsx", "pptx", "odt", "ods", "odp", "mp3",
-    "wav", "m4a", "mp4", "webm",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "pdf", "txt", "csv", "docx", "xlsx",
+    "pptx", "odt", "ods", "odp", "mp3", "wav", "m4a", "mp4", "webm",
 ];
 
 /// `FILE_ATTRIBUTE_HIDDEN` / `FILE_ATTRIBUTE_SYSTEM`.
@@ -47,13 +47,19 @@ pub fn synthetic_dir_id(rel: &str) -> Uuid {
 /// Office (`~$xxx`) ou temporaire Office (`~xxx.tmp`, ex. `~WRD0001.tmp`, que
 /// Word crée et supprime à chaque enregistrement). Ces noms ne sont jamais affichés.
 pub fn is_reserved(name: &str) -> bool {
-    name.starts_with('.') || name.starts_with(TMP_PREFIX) || name.starts_with(OFFICE_LOCK_PREFIX) || is_office_temp(name)
+    name.starts_with('.')
+        || name.starts_with(TMP_PREFIX)
+        || name.starts_with(OFFICE_LOCK_PREFIX)
+        || is_office_temp(name)
 }
 
 /// Temporaire Office : `~` + nom + `.tmp` (casse indifférente).
 fn is_office_temp(name: &str) -> bool {
     let n = name.trim_end_matches(['.', ' ']);
-    n.len() > 5 && n.starts_with('~') && n.is_char_boundary(n.len() - 4) && n[n.len() - 4..].eq_ignore_ascii_case(".tmp")
+    n.len() > 5
+        && n.starts_with('~')
+        && n.is_char_boundary(n.len() - 4)
+        && n[n.len() - 4..].eq_ignore_ascii_case(".tmp")
 }
 
 /// Dossiers techniques jamais affichés, à tout niveau (casse indifférente),
@@ -74,7 +80,9 @@ pub fn is_technical_dir(name: &str) -> bool {
 /// celui-ci n'est plus lisible une fois le fichier supprimé ou renommé : le
 /// watcher s'appuie donc sur le nom pour ne pas recharger l'arbre pour eux.
 pub fn is_shell_metadata_file(name: &str) -> bool {
-    ["desktop.ini", "thumbs.db", "ehthumbs.db"].iter().any(|n| n.eq_ignore_ascii_case(name.trim_end_matches(['.', ' '])))
+    ["desktop.ini", "thumbs.db", "ehthumbs.db"]
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name.trim_end_matches(['.', ' '])))
 }
 
 /// Nom de **fichier** jamais affiché (décision 26), quelle que soit son
@@ -100,7 +108,11 @@ pub fn is_hidden_dir_name(name: &str) -> bool {
 /// autres noms. `dir` choisit le prédicat ([`is_hidden_dir_name`] ou
 /// [`is_hidden_file_name`]).
 pub fn unmask_name(name: String, dir: bool) -> String {
-    let hidden = if dir { is_hidden_dir_name(&name) } else { is_hidden_file_name(&name) };
+    let hidden = if dir {
+        is_hidden_dir_name(&name)
+    } else {
+        is_hidden_file_name(&name)
+    };
     if hidden { format!("_{name}") } else { name }
 }
 
@@ -172,38 +184,83 @@ mod tests {
     #[test]
     fn ids_are_stable_case_insensitive_and_distinct() {
         assert_eq!(attachment_id("Images/A.PNG"), attachment_id("images/a.png"));
-        assert_eq!(attachment_id("images\\a.png"), attachment_id("images/a.png"));
+        assert_eq!(
+            attachment_id("images\\a.png"),
+            attachment_id("images/a.png")
+        );
         assert_ne!(attachment_id("images/a.png"), attachment_id("images/b.png"));
         assert_ne!(attachment_id("images"), synthetic_dir_id("images"));
         assert_eq!(synthetic_dir_id("Images/"), synthetic_dir_id("images"));
         assert_eq!(attachment_id("a.png").get_version_num(), 5);
         assert_eq!(attachment_id("a.png"), Uuid::new_v5(&NS_NOTE, b"att:a.png"));
-        assert_eq!(synthetic_dir_id("Docs"), Uuid::new_v5(&NS_NOTE, b"dir:docs"));
+        assert_eq!(
+            synthetic_dir_id("Docs"),
+            Uuid::new_v5(&NS_NOTE, b"dir:docs")
+        );
     }
 
     #[test]
     fn reserved_names() {
-        for n in [".git", ".~note-x.tmp", "~$Rapport.docx", ".DS_Store", "~WRD0001.tmp", "~wrl3021.TMP", "~DF1234.tmp"] {
+        for n in [
+            ".git",
+            ".~note-x.tmp",
+            "~$Rapport.docx",
+            ".DS_Store",
+            "~WRD0001.tmp",
+            "~wrl3021.TMP",
+            "~DF1234.tmp",
+        ] {
             assert!(is_reserved(n), "{n}");
         }
-        for n in ["a.png", "desktop.ini", "x~$.docx", "Thumbs.db", "~.tmp", "a~x.tmp", "~x.tmp.png", "rapport.tmp"] {
+        for n in [
+            "a.png",
+            "desktop.ini",
+            "x~$.docx",
+            "Thumbs.db",
+            "~.tmp",
+            "a~x.tmp",
+            "~x.tmp.png",
+            "rapport.tmp",
+        ] {
             assert!(!is_reserved(n), "{n}");
         }
     }
 
     #[test]
     fn technical_dirs_by_name() {
-        for n in ["node_modules", "Node_Modules", ".git", "target", "TARGET", "bin", "Bin", "obj", "OBJ"] {
+        for n in [
+            "node_modules",
+            "Node_Modules",
+            ".git",
+            "target",
+            "TARGET",
+            "bin",
+            "Bin",
+            "obj",
+            "OBJ",
+        ] {
             assert!(is_technical_dir(n), "{n}");
         }
-        for n in ["binaries", "objets", "targets", "node_modules_old", "Images"] {
+        for n in [
+            "binaries",
+            "objets",
+            "targets",
+            "node_modules_old",
+            "Images",
+        ] {
             assert!(!is_technical_dir(n), "{n}");
         }
     }
 
     #[test]
     fn shell_metadata_files_by_name() {
-        for n in ["desktop.ini", "Desktop.INI", "Thumbs.db", "THUMBS.DB", "ehthumbs.db"] {
+        for n in [
+            "desktop.ini",
+            "Desktop.INI",
+            "Thumbs.db",
+            "THUMBS.DB",
+            "ehthumbs.db",
+        ] {
             assert!(is_shell_metadata_file(n), "{n}");
         }
         for n in ["desktop.ini.bak", "mythumbs.db", "thumbs.dbx", "a.png"] {
@@ -213,7 +270,14 @@ mod tests {
 
     #[test]
     fn hidden_file_and_dir_names() {
-        for n in [".x", "~$x", "~x.tmp", "desktop.ini", "Thumbs.db", "ehthumbs.db"] {
+        for n in [
+            ".x",
+            "~$x",
+            "~x.tmp",
+            "desktop.ini",
+            "Thumbs.db",
+            "ehthumbs.db",
+        ] {
             assert!(is_hidden_file_name(n), "{n}");
             assert!(is_hidden_dir_name(n), "{n}");
         }
@@ -229,7 +293,10 @@ mod tests {
 
     #[test]
     fn unmask_prefixes_hidden_names_only() {
-        assert_eq!(unmask_name("~$50 budget.md".into(), false), "_~$50 budget.md");
+        assert_eq!(
+            unmask_name("~$50 budget.md".into(), false),
+            "_~$50 budget.md"
+        );
         assert_eq!(unmask_name(".x.md".into(), false), "_.x.md");
         assert_eq!(unmask_name("~x.tmp".into(), true), "_~x.tmp");
         assert_eq!(unmask_name("desktop.ini".into(), true), "_desktop.ini");

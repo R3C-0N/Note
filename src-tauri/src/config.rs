@@ -142,7 +142,11 @@ impl Settings {
     fn normalized(mut self) -> Self {
         let lang = self.spellcheck_language.trim();
         let d = Settings::default();
-        self.spellcheck_language = if lang.is_empty() { d.spellcheck_language } else { lang.to_string() };
+        self.spellcheck_language = if lang.is_empty() {
+            d.spellcheck_language
+        } else {
+            lang.to_string()
+        };
         self.ai_enabled = self.ai_enabled.or(d.ai_enabled);
         self.ai_panel_model = self.ai_panel_model.or(d.ai_panel_model);
         self.ai_inline_model = self.ai_inline_model.or(d.ai_inline_model);
@@ -177,7 +181,10 @@ impl Settings {
     /// Modèles de l'assistant retenus.
     pub fn ai_models(&self) -> AiModels {
         let d = AiModels::default();
-        AiModels { panel: self.ai_panel_model.unwrap_or(d.panel), inline: self.ai_inline_model.unwrap_or(d.inline) }
+        AiModels {
+            panel: self.ai_panel_model.unwrap_or(d.panel),
+            inline: self.ai_inline_model.unwrap_or(d.inline),
+        }
     }
 }
 
@@ -255,7 +262,11 @@ fn clamp_index(active: Option<u32>, n: usize) -> Option<u32> {
 /// Garde les éléments qui vérifient `keep`. L'élément actif suit son élément,
 /// ou se replie sur le précédent s'il a disparu (le premier restant à défaut) ;
 /// pas d'élément actif → reste sans élément actif.
-fn retain_active<T>(items: Vec<T>, active: Option<u32>, mut keep: impl FnMut(&mut T) -> bool) -> (Vec<T>, Option<u32>) {
+fn retain_active<T>(
+    items: Vec<T>,
+    active: Option<u32>,
+    mut keep: impl FnMut(&mut T) -> bool,
+) -> (Vec<T>, Option<u32>) {
     let active = active.map(|i| i as usize);
     let mut new_active = None;
     let mut kept = Vec::with_capacity(items.len());
@@ -281,7 +292,11 @@ fn retain_active<T>(items: Vec<T>, active: Option<u32>, mut keep: impl FnMut(&mu
 /// Retire des onglets les pages qui n'existent plus : onglet fermé si sa page a
 /// disparu, panneaux disparus retirés. L'onglet actif suit son onglet (ou se
 /// replie sur le précédent s'il a disparu).
-fn filter_tabs(tabs: Vec<TabState>, active: Option<u32>, exists: &HashSet<Uuid>) -> (Vec<TabState>, Option<u32>) {
+fn filter_tabs(
+    tabs: Vec<TabState>,
+    active: Option<u32>,
+    exists: &HashSet<Uuid>,
+) -> (Vec<TabState>, Option<u32>) {
     retain_active(tabs, active, |tab| {
         if !exists.contains(&tab.page_id) {
             return false;
@@ -304,12 +319,18 @@ impl SessionState {
             .sidebar_width
             .filter(|w| w.is_finite())
             .map(|w| w.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH));
-        let (groups, active_group) = retain_active(std::mem::take(&mut self.groups), self.active_group, |g| !g.tabs.is_empty());
+        let (groups, active_group) =
+            retain_active(std::mem::take(&mut self.groups), self.active_group, |g| {
+                !g.tabs.is_empty()
+            });
         self.groups = groups;
         self.active_group = active_group;
         for g in &mut self.groups {
             g.active_tab = clamp_index(g.active_tab, g.tabs.len());
-            g.size = g.size.filter(|s| s.is_finite()).map(|s| s.clamp(MIN_GROUP_SIZE, MAX_GROUP_SIZE));
+            g.size = g
+                .size
+                .filter(|s| s.is_finite())
+                .map(|s| s.clamp(MIN_GROUP_SIZE, MAX_GROUP_SIZE));
         }
         self.fold_extra_groups();
         self.active_group = clamp_index(self.active_group, self.groups.len());
@@ -330,7 +351,9 @@ impl SessionState {
         let last = &mut self.groups[MAX_GROUPS - 1];
         for (k, g) in extra.into_iter().enumerate() {
             if focused == Some(MAX_GROUPS + k) {
-                last.active_tab = g.active_tab.and_then(|i| u32::try_from(last.tabs.len() + i as usize).ok());
+                last.active_tab = g
+                    .active_tab
+                    .and_then(|i| u32::try_from(last.tabs.len() + i as usize).ok());
             }
             last.tabs.extend(g.tabs);
         }
@@ -350,7 +373,9 @@ impl SessionState {
         let mut tabs = Vec::new();
         for (gi, g) in self.groups.iter().enumerate() {
             if gi == focused {
-                active = g.active_tab.and_then(|i| u32::try_from(tabs.len() + i as usize).ok());
+                active = g
+                    .active_tab
+                    .and_then(|i| u32::try_from(tabs.len() + i as usize).ok());
             }
             tabs.extend(g.tabs.iter().cloned());
         }
@@ -365,7 +390,8 @@ impl SessionState {
         for g in &mut self.groups {
             (g.tabs, g.active_tab) = filter_tabs(std::mem::take(&mut g.tabs), g.active_tab, exists);
         }
-        (self.open_tabs, self.active_tab) = filter_tabs(std::mem::take(&mut self.open_tabs), self.active_tab, exists);
+        (self.open_tabs, self.active_tab) =
+            filter_tabs(std::mem::take(&mut self.open_tabs), self.active_tab, exists);
         self.expanded_nodes.retain(|id| exists.contains(id));
         self.last_page_id = self.last_page_id.filter(|id| exists.contains(id));
         // Retire les zones vidées, recale la zone active et recalcule le miroir.
@@ -387,7 +413,10 @@ impl ConfigStore {
     /// Ouvre le dossier de configuration et purge les temporaires orphelins
     /// (`*.tmp-*` de plus de [`ORPHAN_TMP_AGE`], laissés par un arrêt brutal).
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        let store = Self { dir: dir.into(), write_locks: Arc::default() };
+        let store = Self {
+            dir: dir.into(),
+            write_locks: Arc::default(),
+        };
         purge_orphan_temps(&store.dir);
         purge_orphan_temps(&store.dir.join(SESSIONS_DIR));
         store
@@ -435,18 +464,28 @@ impl ConfigStore {
         let path = self.dir.join(SETTINGS_FILE);
         let file_lock = self.file_lock(&path);
         let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let settings = if settings.misses_ai() { settings.keep_missing_ai(&self.load_settings()) } else { settings };
+        let settings = if settings.misses_ai() {
+            settings.keep_missing_ai(&self.load_settings())
+        } else {
+            settings
+        };
         let settings = settings.normalized();
         write_json(&path, &settings)?;
         Ok(settings)
     }
 
     fn session_path(&self, workspace: Uuid) -> PathBuf {
-        self.dir.join(SESSIONS_DIR).join(format!("{workspace}.json"))
+        self.dir
+            .join(SESSIONS_DIR)
+            .join(format!("{workspace}.json"))
     }
 
     pub fn load_session(&self, workspace: Uuid) -> SessionState {
-        read_json_lenient::<SessionState>(&self.session_path(workspace), SessionState::OPTIONAL_KEYS).validated()
+        read_json_lenient::<SessionState>(
+            &self.session_path(workspace),
+            SessionState::OPTIONAL_KEYS,
+        )
+        .validated()
     }
 
     pub fn save_session(&self, workspace: Uuid, session: SessionState) -> AppResult<SessionState> {
@@ -484,7 +523,10 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
 /// `optional` (champs que la valeur par défaut omet à l'écriture,
 /// `skip_serializing_if`, ex. `SessionState::groups`). Une clé inconnue n'est
 /// jamais gardée (pas de travail par clé inconnue au-delà du test d'appartenance).
-fn read_json_lenient<T: Serialize + DeserializeOwned + Default>(path: &Path, optional: &[&str]) -> T {
+fn read_json_lenient<T: Serialize + DeserializeOwned + Default>(
+    path: &Path,
+    optional: &[&str],
+) -> T {
     let Some(serde_json::Value::Object(file)) = read_json::<serde_json::Value>(path) else {
         return T::default();
     };
@@ -497,7 +539,10 @@ fn read_json_lenient<T: Serialize + DeserializeOwned + Default>(path: &Path, opt
         }
         let previous = merged.insert(key.clone(), value);
         if serde_json::from_value::<T>(serde_json::Value::Object(merged.clone())).is_err() {
-            eprintln!("note-app: {} : champ « {key} » invalide, valeur par défaut", path.display());
+            eprintln!(
+                "note-app: {} : champ « {key} » invalide, valeur par défaut",
+                path.display()
+            );
             match previous {
                 Some(prev) => merged.insert(key, prev),
                 None => merged.remove(&key),
@@ -519,7 +564,9 @@ pub const ORPHAN_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(6
 const RENAME_ATTEMPTS: u32 = 5;
 
 fn purge_orphan_temps(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let old = e
@@ -539,7 +586,10 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut attempt = 0;
     loop {
         match fs::rename(from, to) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt + 1 < RENAME_ATTEMPTS => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt + 1 < RENAME_ATTEMPTS =>
+            {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20 * u64::from(attempt)));
             }
@@ -550,10 +600,16 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Écriture atomique : fichier temporaire unique, `fsync`, puis renommage.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> AppResult<()> {
-    let parent = path.parent().ok_or_else(|| AppError::internal("chemin de configuration invalide"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::internal("chemin de configuration invalide"))?;
     fs::create_dir_all(parent)?;
-    let text = serde_json::to_string_pretty(value)
-        .map_err(|e| AppError::new(ErrorKind::Internal, format!("sérialisation de {}: {e}", path.display())))?;
+    let text = serde_json::to_string_pretty(value).map_err(|e| {
+        AppError::new(
+            ErrorKind::Internal,
+            format!("sérialisation de {}: {e}", path.display()),
+        )
+    })?;
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{n}", std::process::id()));
     let result = (|| -> std::io::Result<()> {
@@ -565,7 +621,10 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> AppResult<()> {
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
-        return Err(AppError::new(ErrorKind::Io, format!("écriture de {} impossible : {e}", path.display())));
+        return Err(AppError::new(
+            ErrorKind::Io,
+            format!("écriture de {} impossible : {e}", path.display()),
+        ));
     }
     Ok(())
 }
@@ -581,7 +640,12 @@ mod tests {
         assert_eq!(cfg.load_registry(), Registry::default());
         let id = Uuid::new_v4();
         let reg = Registry {
-            workspaces: vec![WorkspaceEntry { id, name: "A".into(), icon: "📒".into(), root: dir.path().to_path_buf() }],
+            workspaces: vec![WorkspaceEntry {
+                id,
+                name: "A".into(),
+                icon: "📒".into(),
+                root: dir.path().to_path_buf(),
+            }],
             active_id: Some(id),
         };
         cfg.save_registry(&reg).unwrap();
@@ -589,7 +653,10 @@ mod tests {
         let text = fs::read_to_string(dir.path().join("cfg/workspaces.json")).unwrap();
         assert!(text.contains("\"activeId\""), "{text}");
         let upper = PathBuf::from(dir.path().to_string_lossy().to_uppercase());
-        assert!(cfg.load_registry().find_by_root(&upper).is_some(), "comparaison insensible à la casse");
+        assert!(
+            cfg.load_registry().find_by_root(&upper).is_some(),
+            "comparaison insensible à la casse"
+        );
 
         fs::write(dir.path().join("cfg/workspaces.json"), "{ pas du json").unwrap();
         assert_eq!(cfg.load_registry(), Registry::default());
@@ -632,7 +699,11 @@ mod tests {
         assert_eq!(s.theme, Theme::Light);
         assert!(s.spellcheck_enabled);
         // Champ mal typé ou inconnu → seul ce champ revient au défaut.
-        fs::write(dir.path().join("settings.json"), r#"{"theme":"sepia","spellcheckEnabled":false,"x":1}"#).unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"theme":"sepia","spellcheckEnabled":false,"x":1}"#,
+        )
+        .unwrap();
         let s = cfg.load_settings();
         assert_eq!(s.theme, Theme::System);
         assert!(!s.spellcheck_enabled);
@@ -653,14 +724,34 @@ mod tests {
         let path = dir.path().join("settings.json");
         fs::write(&path, r#"{"theme":"dark","spellcheckEnabled":false,"spellcheckLanguage":"fr-FR","sidebarCollapsed":true}"#).unwrap();
         let s = cfg.load_settings();
-        assert_eq!((s.theme, s.spellcheck_enabled, s.spellcheck_language.as_str(), s.sidebar_collapsed), (Theme::Dark, false, "fr-FR", true));
+        assert_eq!(
+            (
+                s.theme,
+                s.spellcheck_enabled,
+                s.spellcheck_language.as_str(),
+                s.sidebar_collapsed
+            ),
+            (Theme::Dark, false, "fr-FR", true)
+        );
         assert_eq!(s.ai_enabled, Some(true));
-        assert_eq!(s.ai_models(), AiModels { panel: AiModel::Sonnet, inline: AiModel::Haiku });
+        assert_eq!(
+            s.ai_models(),
+            AiModels {
+                panel: AiModel::Sonnet,
+                inline: AiModel::Haiku
+            }
+        );
         assert_eq!(s.ai_consent, Some(false));
         assert_eq!(s.ai_default_scope, Some(AiScope::Note));
         // Sortie : tous les champs présents.
         let json = serde_json::to_value(&s).unwrap();
-        for k in ["aiEnabled", "aiPanelModel", "aiInlineModel", "aiConsent", "aiDefaultScope"] {
+        for k in [
+            "aiEnabled",
+            "aiPanelModel",
+            "aiInlineModel",
+            "aiConsent",
+            "aiDefaultScope",
+        ] {
             assert!(json.get(k).is_some(), "{k} absent : {json}");
         }
 
@@ -673,7 +764,13 @@ mod tests {
         let s = cfg.load_settings();
         assert_eq!(s.theme, Theme::Light);
         assert_eq!(s.ai_enabled, Some(true));
-        assert_eq!(s.ai_models(), AiModels { panel: AiModel::Sonnet, inline: AiModel::Opus });
+        assert_eq!(
+            s.ai_models(),
+            AiModels {
+                panel: AiModel::Sonnet,
+                inline: AiModel::Opus
+            }
+        );
         assert_eq!(s.ai_consent, Some(true));
         assert_eq!(s.ai_default_scope, Some(AiScope::Note));
         // `null` : défaut.
@@ -697,10 +794,21 @@ mod tests {
         assert_eq!(partial.ai_consent, None);
         let saved = cfg.save_settings(partial).unwrap();
         assert_eq!(saved.theme, Theme::Dark);
-        assert_eq!(saved, Settings { theme: Theme::Dark, ..full.clone() });
+        assert_eq!(
+            saved,
+            Settings {
+                theme: Theme::Dark,
+                ..full.clone()
+            }
+        );
         assert_eq!(cfg.load_settings(), saved);
         // Un champ explicite l'emporte.
-        let revoked = cfg.save_settings(Settings { ai_consent: Some(false), ..saved }).unwrap();
+        let revoked = cfg
+            .save_settings(Settings {
+                ai_consent: Some(false),
+                ..saved
+            })
+            .unwrap();
         assert_eq!(revoked.ai_consent, Some(false));
         assert_eq!(cfg.load_settings().ai_enabled, Some(false));
     }
@@ -717,7 +825,10 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut errors = 0;
                     for i in 0..300 {
-                        let s = Settings { spellcheck_language: format!("t{t}-{i}"), ..Settings::default() };
+                        let s = Settings {
+                            spellcheck_language: format!("t{t}-{i}"),
+                            ..Settings::default()
+                        };
                         if cfg.save_settings(s).is_err() {
                             errors += 1;
                         }
@@ -751,11 +862,22 @@ mod tests {
         }
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for f in [&old, &old_session, &keep] {
-            fs::File::options().write(true).open(f).unwrap().set_modified(past).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
         }
         let _cfg = ConfigStore::new(dir.path());
-        assert!(!old.exists() && !old_session.exists(), "orphelins anciens supprimés");
-        assert!(fresh.exists(), "temporaire récent (écriture en cours ailleurs) gardé");
+        assert!(
+            !old.exists() && !old_session.exists(),
+            "orphelins anciens supprimés"
+        );
+        assert!(
+            fresh.exists(),
+            "temporaire récent (écriture en cours ailleurs) gardé"
+        );
         assert!(keep.exists());
     }
 
@@ -765,12 +887,26 @@ mod tests {
         let cfg = ConfigStore::new(dir.path());
         let ws = Uuid::new_v4();
         assert_eq!(cfg.load_session(ws), SessionState::default());
-        let [a, b, c, gone] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let [a, b, c, gone] = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
         let session = SessionState {
             open_tabs: vec![
-                TabState { page_id: a, panes: vec![b, gone] },
-                TabState { page_id: gone, panes: vec![] },
-                TabState { page_id: c, panes: vec![] },
+                TabState {
+                    page_id: a,
+                    panes: vec![b, gone],
+                },
+                TabState {
+                    page_id: gone,
+                    panes: vec![],
+                },
+                TabState {
+                    page_id: c,
+                    panes: vec![],
+                },
             ],
             active_tab: Some(9),
             sidebar_collapsed: Some(true),
@@ -787,14 +923,29 @@ mod tests {
 
         let exists: HashSet<Uuid> = [a, b, c].into_iter().collect();
         let f = loaded.filtered(&exists);
-        assert_eq!(f.open_tabs, vec![TabState { page_id: a, panes: vec![b] }, TabState { page_id: c, panes: vec![] }]);
+        assert_eq!(
+            f.open_tabs,
+            vec![
+                TabState {
+                    page_id: a,
+                    panes: vec![b]
+                },
+                TabState {
+                    page_id: c,
+                    panes: vec![]
+                }
+            ]
+        );
         assert_eq!(f.active_tab, Some(1), "l'onglet actif (c) suit son onglet");
         assert_eq!(f.expanded_nodes, vec![a]);
         assert_eq!(f.last_page_id, None);
 
         // Pas d'onglet actif : reste `None` (non-régression : ne pas inventer Some(0)).
         let none_active = SessionState {
-            open_tabs: vec![TabState { page_id: a, panes: vec![] }],
+            open_tabs: vec![TabState {
+                page_id: a,
+                panes: vec![],
+            }],
             active_tab: None,
             ..Default::default()
         };
@@ -802,7 +953,16 @@ mod tests {
 
         // Onglet actif supprimé → replie sur le précédent.
         let s = SessionState {
-            open_tabs: vec![TabState { page_id: a, panes: vec![] }, TabState { page_id: gone, panes: vec![] }],
+            open_tabs: vec![
+                TabState {
+                    page_id: a,
+                    panes: vec![],
+                },
+                TabState {
+                    page_id: gone,
+                    panes: vec![],
+                },
+            ],
             active_tab: Some(1),
             ..Default::default()
         };
@@ -824,11 +984,18 @@ mod tests {
     }
 
     fn tab(page_id: Uuid) -> TabState {
-        TabState { page_id, panes: vec![] }
+        TabState {
+            page_id,
+            panes: vec![],
+        }
     }
 
     fn group(tabs: Vec<TabState>, active_tab: Option<u32>, size: Option<f64>) -> TabGroupState {
-        TabGroupState { tabs, active_tab, size }
+        TabGroupState {
+            tabs,
+            active_tab,
+            size,
+        }
     }
 
     #[test]
@@ -847,15 +1014,30 @@ mod tests {
         )
         .unwrap();
         let s = cfg.load_session(ws);
-        assert!(s.groups.is_empty(), "ancienne session : pas de zone (le front en fait une seule)");
+        assert!(
+            s.groups.is_empty(),
+            "ancienne session : pas de zone (le front en fait une seule)"
+        );
         assert_eq!(s.active_group, None);
-        assert_eq!(s.open_tabs, vec![TabState { page_id: a, panes: vec![b] }, tab(b)]);
+        assert_eq!(
+            s.open_tabs,
+            vec![
+                TabState {
+                    page_id: a,
+                    panes: vec![b]
+                },
+                tab(b)
+            ]
+        );
         assert_eq!(s.active_tab, Some(1));
         assert_eq!(s.sidebar_width, Some(250.0));
 
         // Sans zone, la session garde sa forme d'avant (ni `groups` ni `activeGroup`).
         let json = serde_json::to_value(&s).unwrap();
-        assert!(json.get("groups").is_none() && json.get("activeGroup").is_none(), "{json}");
+        assert!(
+            json.get("groups").is_none() && json.get("activeGroup").is_none(),
+            "{json}"
+        );
         let back: SessionState = serde_json::from_value(json).unwrap();
         assert_eq!(back, s);
 
@@ -889,12 +1071,19 @@ mod tests {
             // Miroir faux exprès : recalculé depuis les zones.
             open_tabs: vec![tab(c)],
             active_tab: Some(0),
-            groups: vec![group(vec![tab(a), tab(b)], Some(0), Some(0.6)), group(vec![tab(c), tab(a)], Some(1), Some(0.4))],
+            groups: vec![
+                group(vec![tab(a), tab(b)], Some(0), Some(0.6)),
+                group(vec![tab(c), tab(a)], Some(1), Some(0.4)),
+            ],
             active_group: Some(1),
             ..Default::default()
         };
         let saved = cfg.save_session(ws, session).unwrap();
-        assert_eq!(saved.open_tabs, vec![tab(a), tab(b), tab(c), tab(a)], "onglets de toutes les zones à la suite");
+        assert_eq!(
+            saved.open_tabs,
+            vec![tab(a), tab(b), tab(c), tab(a)],
+            "onglets de toutes les zones à la suite"
+        );
         assert_eq!(saved.active_tab, Some(3), "onglet actif de la zone active");
         assert_eq!(cfg.load_session(ws), saved);
 
@@ -905,7 +1094,8 @@ mod tests {
             open_tabs: Vec<TabState>,
             active_tab: Option<u32>,
         }
-        let text = fs::read_to_string(dir.path().join(SESSIONS_DIR).join(format!("{ws}.json"))).unwrap();
+        let text =
+            fs::read_to_string(dir.path().join(SESSIONS_DIR).join(format!("{ws}.json"))).unwrap();
         let old: OldSession = serde_json::from_str(&text).unwrap();
         assert_eq!(old.open_tabs.len(), 4);
         assert_eq!(old.active_tab, Some(3));
@@ -939,7 +1129,10 @@ mod tests {
         // la dernière, sur le même onglet.
         let pages: Vec<Uuid> = (0..12).map(|_| Uuid::new_v4()).collect();
         let many = SessionState {
-            groups: pages.iter().map(|&p| group(vec![tab(a), tab(p)], Some(1), None)).collect(),
+            groups: pages
+                .iter()
+                .map(|&p| group(vec![tab(a), tab(p)], Some(1), None))
+                .collect(),
             active_group: Some(10),
             ..Default::default()
         }
@@ -948,24 +1141,56 @@ mod tests {
         assert_eq!(many.open_tabs.len(), 24, "aucun onglet perdu");
         let last = &many.groups[MAX_GROUPS - 1];
         assert_eq!(last.tabs.len(), 10, "zones 8 à 12 rabattues dans la 8e");
-        assert_eq!(many.active_group, Some(u32::try_from(MAX_GROUPS - 1).unwrap()));
-        assert_eq!(last.active_tab, Some(7), "onglet actif de l'ancienne zone 11");
+        assert_eq!(
+            many.active_group,
+            Some(u32::try_from(MAX_GROUPS - 1).unwrap())
+        );
+        assert_eq!(
+            last.active_tab,
+            Some(7),
+            "onglet actif de l'ancienne zone 11"
+        );
         assert_eq!(last.tabs[7].page_id, pages[10]);
-        let kept = SessionState { active_group: Some(2), ..many.clone() }.validated();
+        let kept = SessionState {
+            active_group: Some(2),
+            ..many.clone()
+        }
+        .validated();
         assert_eq!(kept.active_group, Some(2));
 
-        let empty = SessionState { groups: vec![group(vec![], None, None)], active_group: Some(0), ..Default::default() }.validated();
+        let empty = SessionState {
+            groups: vec![group(vec![], None, None)],
+            active_group: Some(0),
+            ..Default::default()
+        }
+        .validated();
         assert!(empty.groups.is_empty());
         assert_eq!(empty.active_group, None);
     }
 
     #[test]
     fn groups_are_filtered_one_by_one() {
-        let [a, b, c, gone] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let [a, b, c, gone] = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
         let exists: HashSet<Uuid> = [a, b, c].into_iter().collect();
         let s = SessionState {
             groups: vec![
-                group(vec![TabState { page_id: a, panes: vec![gone, b] }, tab(gone), tab(b)], Some(1), Some(0.5)),
+                group(
+                    vec![
+                        TabState {
+                            page_id: a,
+                            panes: vec![gone, b],
+                        },
+                        tab(gone),
+                        tab(b),
+                    ],
+                    Some(1),
+                    Some(0.5),
+                ),
                 group(vec![tab(c)], Some(0), Some(0.5)),
             ],
             active_group: Some(0),
@@ -973,9 +1198,20 @@ mod tests {
         }
         .validated()
         .filtered(&exists);
-        let a_b = TabState { page_id: a, panes: vec![b] };
-        assert_eq!(s.groups[0].tabs, vec![a_b.clone(), tab(b)], "onglet disparu fermé, panneau disparu retiré");
-        assert_eq!(s.groups[0].active_tab, Some(0), "onglet actif disparu : replié sur le précédent");
+        let a_b = TabState {
+            page_id: a,
+            panes: vec![b],
+        };
+        assert_eq!(
+            s.groups[0].tabs,
+            vec![a_b.clone(), tab(b)],
+            "onglet disparu fermé, panneau disparu retiré"
+        );
+        assert_eq!(
+            s.groups[0].active_tab,
+            Some(0),
+            "onglet actif disparu : replié sur le précédent"
+        );
         assert_eq!(s.groups[1].tabs, vec![tab(c)]);
         assert_eq!(s.open_tabs, vec![a_b, tab(b), tab(c)]);
         assert_eq!(s.active_tab, Some(0));
@@ -983,7 +1219,11 @@ mod tests {
 
         // Zone vidée : retirée, la zone active suit sa zone.
         let s = SessionState {
-            groups: vec![group(vec![tab(gone)], Some(0), None), group(vec![tab(a)], Some(0), None), group(vec![tab(b), tab(c)], Some(1), None)],
+            groups: vec![
+                group(vec![tab(gone)], Some(0), None),
+                group(vec![tab(a)], Some(0), None),
+                group(vec![tab(b), tab(c)], Some(1), None),
+            ],
             active_group: Some(2),
             ..Default::default()
         }
@@ -996,7 +1236,10 @@ mod tests {
 
         // Zone active vidée : repli sur la précédente.
         let s = SessionState {
-            groups: vec![group(vec![tab(a)], Some(0), None), group(vec![tab(gone)], Some(0), None)],
+            groups: vec![
+                group(vec![tab(a)], Some(0), None),
+                group(vec![tab(gone)], Some(0), None),
+            ],
             active_group: Some(1),
             ..Default::default()
         }
@@ -1007,9 +1250,13 @@ mod tests {
         assert_eq!(s.active_tab, Some(0));
 
         // Toutes les zones vidées : plus de zone ni d'onglet.
-        let s = SessionState { groups: vec![group(vec![tab(gone)], Some(0), None)], active_group: Some(0), ..Default::default() }
-            .validated()
-            .filtered(&exists);
+        let s = SessionState {
+            groups: vec![group(vec![tab(gone)], Some(0), None)],
+            active_group: Some(0),
+            ..Default::default()
+        }
+        .validated()
+        .filtered(&exists);
         assert!(s.groups.is_empty() && s.open_tabs.is_empty());
         assert_eq!((s.active_group, s.active_tab), (None, None));
     }
@@ -1026,16 +1273,26 @@ mod tests {
         for i in 0..50_000 {
             file.insert(format!("inconnu{i}"), serde_json::Value::from(i));
         }
-        file.insert("openTabs".into(), serde_json::json!([{ "pageId": a, "panes": [] }]));
+        file.insert(
+            "openTabs".into(),
+            serde_json::json!([{ "pageId": a, "panes": [] }]),
+        );
         file.insert("activeTab".into(), serde_json::json!(0));
         fs::create_dir_all(dir.path().join(SESSIONS_DIR)).unwrap();
-        fs::write(dir.path().join(SESSIONS_DIR).join(format!("{ws}.json")), serde_json::Value::Object(file).to_string()).unwrap();
+        fs::write(
+            dir.path().join(SESSIONS_DIR).join(format!("{ws}.json")),
+            serde_json::Value::Object(file).to_string(),
+        )
+        .unwrap();
         let start = std::time::Instant::now();
         let s = cfg.load_session(ws);
         let took = start.elapsed();
         assert_eq!(s.open_tabs, vec![tab(a)]);
         assert_eq!(s.active_tab, Some(0));
-        assert!(took < std::time::Duration::from_secs(2), "lecture trop lente : {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "lecture trop lente : {took:?}"
+        );
     }
 
     #[test]
@@ -1051,7 +1308,10 @@ mod tests {
         cfg.save_session(
             ws,
             SessionState {
-                groups: vec![group(vec![tab(a), tab(b)], Some(0), Some(0.5)), group(vec![tab(c)], Some(0), Some(0.5))],
+                groups: vec![
+                    group(vec![tab(a), tab(b)], Some(0), Some(0.5)),
+                    group(vec![tab(c)], Some(0), Some(0.5)),
+                ],
                 active_group: Some(1),
                 ..Default::default()
             },
@@ -1069,16 +1329,24 @@ mod tests {
             last_page_id: Option<Uuid>,
         }
         let path = dir.path().join(SESSIONS_DIR).join(format!("{ws}.json"));
-        let mut old: OldSession = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let mut old: OldSession =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(old.open_tabs, vec![tab(a), tab(b), tab(c)]);
         old.open_tabs.remove(1); // l'ancienne app ferme b
         old.active_tab = Some(1);
         fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
 
         let s = cfg.load_session(ws);
-        assert!(s.groups.is_empty(), "plus de zone : le front en fait une seule");
+        assert!(
+            s.groups.is_empty(),
+            "plus de zone : le front en fait une seule"
+        );
         assert_eq!(s.active_group, None);
-        assert_eq!(s.open_tabs, vec![tab(a), tab(c)], "b reste fermé, a et c gardés");
+        assert_eq!(
+            s.open_tabs,
+            vec![tab(a), tab(c)],
+            "b reste fermé, a et c gardés"
+        );
         assert_eq!(s.active_tab, Some(1));
     }
 }

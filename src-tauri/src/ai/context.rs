@@ -45,15 +45,17 @@ pub trait ContextSource {
 
 const STOPWORDS: &[&str] = &[
     // français
-    "les", "des", "une", "est", "sont", "que", "qui", "quoi", "quel", "quelle", "quels", "quelles", "dans", "pour", "par", "sur", "avec",
-    "sans", "aux", "du", "de", "la", "le", "un", "et", "ou", "où", "mais", "donc", "car", "pas", "plus", "moins", "tout", "tous", "toute",
-    "toutes", "ces", "ses", "mes", "tes", "nos", "vos", "leur", "leurs", "cette", "cet", "ce", "ça", "cela", "il", "elle", "ils", "elles",
-    "nous", "vous", "je", "tu", "on", "me", "te", "se", "en", "y", "a", "à", "été", "être", "avoir", "fait", "faire", "comment",
-    "pourquoi", "quand", "combien", "dit", "dis", "moi", "mon", "ma", "notes", "note", "selon", "entre", "comme", "aussi", "très",
-    "peux", "peut", "veux", "dont", "lors", "ont", "était", "suis",
-    // anglais
-    "the", "and", "for", "are", "what", "which", "who", "how", "why", "when", "where", "with", "from", "this", "that", "these",
-    "those", "about", "into", "does", "did", "can", "you", "your", "was", "were", "has", "have", "had", "not", "all", "any", "my",
+    "les", "des", "une", "est", "sont", "que", "qui", "quoi", "quel", "quelle", "quels", "quelles",
+    "dans", "pour", "par", "sur", "avec", "sans", "aux", "du", "de", "la", "le", "un", "et", "ou",
+    "où", "mais", "donc", "car", "pas", "plus", "moins", "tout", "tous", "toute", "toutes", "ces",
+    "ses", "mes", "tes", "nos", "vos", "leur", "leurs", "cette", "cet", "ce", "ça", "cela", "il",
+    "elle", "ils", "elles", "nous", "vous", "je", "tu", "on", "me", "te", "se", "en", "y", "a",
+    "à", "été", "être", "avoir", "fait", "faire", "comment", "pourquoi", "quand", "combien", "dit",
+    "dis", "moi", "mon", "ma", "notes", "note", "selon", "entre", "comme", "aussi", "très", "peux",
+    "peut", "veux", "dont", "lors", "ont", "était", "suis", // anglais
+    "the", "and", "for", "are", "what", "which", "who", "how", "why", "when", "where", "with",
+    "from", "this", "that", "these", "those", "about", "into", "does", "did", "can", "you", "your",
+    "was", "were", "has", "have", "had", "not", "all", "any", "my",
 ];
 
 /// Mots utiles de la question : minuscules, 3 caractères au moins (chiffres
@@ -65,7 +67,8 @@ pub fn keywords(question: &str) -> Vec<String> {
         .map(str::to_lowercase)
         .filter(|w| {
             let n = w.chars().count();
-            (n >= 3 || (n >= 2 && w.chars().any(|c| c.is_ascii_digit()))) && !STOPWORDS.contains(&w.as_str())
+            (n >= 3 || (n >= 2 && w.chars().any(|c| c.is_ascii_digit())))
+                && !STOPWORDS.contains(&w.as_str())
         })
         .filter(|w| seen.insert(w.clone()))
         .take(MAX_KEYWORDS)
@@ -96,7 +99,10 @@ pub fn search_pages(src: &dyn ContextSource, question: &str, exclude: Uuid) -> V
     if words.is_empty() {
         return Vec::new();
     }
-    add(src.search(&words.join(" "), SEARCH_HITS + 1), ALL_TERMS_WEIGHT);
+    add(
+        src.search(&words.join(" "), SEARCH_HITS + 1),
+        ALL_TERMS_WEIGHT,
+    );
     if words.len() > 1 {
         for w in &words {
             add(src.search(w, SEARCH_HITS + 1), 1.0);
@@ -104,8 +110,17 @@ pub fn search_pages(src: &dyn ContextSource, question: &str, exclude: Uuid) -> V
     }
     // Tri stable : à score égal, ordre de première apparition.
     let mut ranked: Vec<(usize, Uuid)> = order.iter().copied().enumerate().collect();
-    ranked.sort_by(|(ia, a), (ib, b)| scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal).then(ia.cmp(ib)));
-    ranked.into_iter().map(|(_, id)| id).take(SEARCH_HITS).collect()
+    ranked.sort_by(|(ia, a), (ib, b)| {
+        scores[b]
+            .partial_cmp(&scores[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(ia.cmp(ib))
+    });
+    ranked
+        .into_iter()
+        .map(|(_, id)| id)
+        .take(SEARCH_HITS)
+        .collect()
 }
 
 /// Notes de l'espace pour une question posée depuis `page`.
@@ -119,13 +134,22 @@ pub fn gather(src: &dyn ContextSource, page: Uuid, question: &str) -> Vec<Contex
     let (mut a, mut b) = (found.into_iter(), linked.into_iter());
     let mut from_search = true;
     while notes.len() < MAX_SOURCES {
-        let next = if from_search { a.next().or_else(|| b.next()) } else { b.next().or_else(|| a.next()) };
+        let next = if from_search {
+            a.next().or_else(|| b.next())
+        } else {
+            b.next().or_else(|| a.next())
+        };
         let Some(id) = next else { break };
         if !seen.insert(id) {
             continue;
         }
         if let Some((title, content)) = src.read(id) {
-            notes.push(ContextNote { n: notes.len() as u32 + 1, page_id: id, title, content: head_chars(&content, MAX_SOURCE_CHARS) });
+            notes.push(ContextNote {
+                n: notes.len() as u32 + 1,
+                page_id: id,
+                title,
+                content: head_chars(&content, MAX_SOURCE_CHARS),
+            });
             // L'autre liste prend la main après chaque note retenue.
             from_search = !from_search;
         }
@@ -179,22 +203,37 @@ mod tests {
 
     #[test]
     fn keywords_drop_stopwords_and_short_words() {
-        assert_eq!(keywords("Quelles sont les dates du projet Atlas ?"), ["dates", "projet", "atlas"]);
-        assert_eq!(keywords("What is the budget for Q3, Q3 ?"), ["budget", "q3"]);
+        assert_eq!(
+            keywords("Quelles sont les dates du projet Atlas ?"),
+            ["dates", "projet", "atlas"]
+        );
+        assert_eq!(
+            keywords("What is the budget for Q3, Q3 ?"),
+            ["budget", "q3"]
+        );
         assert!(keywords("et ou ?").is_empty());
-        assert_eq!(keywords("mot a1 b2 c3 d4 e5 f6 g7 h8 i9").len(), MAX_KEYWORDS);
+        assert_eq!(
+            keywords("mot a1 b2 c3 d4 e5 f6 g7 h8 i9").len(),
+            MAX_KEYWORDS
+        );
     }
 
     #[test]
     fn words_are_searched_together_then_alone() {
         let mut f = Fake::default();
-        f.pages.insert(id(1), ("Atlas".into(), "projet atlas, dates : mars".into()));
-        f.pages.insert(id(2), ("Budget".into(), "dates de paiement".into()));
-        f.pages.insert(id(3), ("Courante".into(), "atlas dates".into()));
+        f.pages
+            .insert(id(1), ("Atlas".into(), "projet atlas, dates : mars".into()));
+        f.pages
+            .insert(id(2), ("Budget".into(), "dates de paiement".into()));
+        f.pages
+            .insert(id(3), ("Courante".into(), "atlas dates".into()));
         let found = search_pages(&f, "Quelles dates pour Atlas ?", id(3));
         // id(1) contient les deux mots (bonus), id(2) un seul ; la note ouverte est exclue.
         assert_eq!(found, [id(1), id(2)]);
-        assert_eq!(f.queries.borrow().as_slice(), ["dates atlas", "dates", "atlas"]);
+        assert_eq!(
+            f.queries.borrow().as_slice(),
+            ["dates atlas", "dates", "atlas"]
+        );
     }
 
     /// Question sans mot utile : rien n'est cherché (la question brute ne part
@@ -203,7 +242,8 @@ mod tests {
     #[test]
     fn question_without_useful_words_searches_nothing() {
         let mut f = Fake::default();
-        f.pages.insert(id(1), ("Atlas".into(), "et ou ? \"a".into()));
+        f.pages
+            .insert(id(1), ("Atlas".into(), "et ou ? \"a".into()));
         f.pages.insert(id(2), ("Liée".into(), "texte".into()));
         f.links.insert(id(9), vec![id(2)]);
         for q in ["?", "\"a", "et ou", "  ", "a:b -c", "(", "\"\""] {
@@ -224,7 +264,10 @@ mod tests {
         let cur = id(100);
         f.pages.insert(cur, ("Courante".into(), "x".into()));
         for n in 1..=8 {
-            f.pages.insert(id(n), (format!("S{n}"), format!("{} zèbre", "y".repeat(n as usize))));
+            f.pages.insert(
+                id(n),
+                (format!("S{n}"), format!("{} zèbre", "y".repeat(n as usize))),
+            );
         }
         for n in 20..=22 {
             f.pages.insert(id(n), (format!("L{n}"), "lié".into()));
@@ -234,8 +277,14 @@ mod tests {
         f.back.insert(cur, vec![id(22), cur]);
         let notes = gather(&f, cur, "zèbre");
         let titles: Vec<&str> = notes.iter().map(|n| n.title.as_str()).collect();
-        assert_eq!(titles, ["S8", "L20", "S7", "L21", "S6", "L22", "S5", "S4", "S3"]);
-        assert_eq!(notes.iter().map(|n| n.n).collect::<Vec<_>>(), (1..=9).collect::<Vec<_>>());
+        assert_eq!(
+            titles,
+            ["S8", "L20", "S7", "L21", "S6", "L22", "S5", "S4", "S3"]
+        );
+        assert_eq!(
+            notes.iter().map(|n| n.n).collect::<Vec<_>>(),
+            (1..=9).collect::<Vec<_>>()
+        );
         assert!(notes.iter().all(|n| n.page_id != cur));
     }
 
@@ -244,11 +293,16 @@ mod tests {
         let mut f = Fake::default();
         let cur = id(100);
         for n in 1..=30 {
-            f.pages.insert(id(n), (format!("N{n}"), "§".repeat(MAX_SOURCE_CHARS * 2)));
+            f.pages
+                .insert(id(n), (format!("N{n}"), "§".repeat(MAX_SOURCE_CHARS * 2)));
         }
         f.links.insert(cur, (1..=30).map(id).collect());
         let notes = gather(&f, cur, "rien");
         assert_eq!(notes.len(), MAX_SOURCES);
-        assert!(notes.iter().all(|n| n.content.chars().count() == MAX_SOURCE_CHARS));
+        assert!(
+            notes
+                .iter()
+                .all(|n| n.content.chars().count() == MAX_SOURCE_CHARS)
+        );
     }
 }

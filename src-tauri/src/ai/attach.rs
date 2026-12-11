@@ -24,7 +24,9 @@ use note_core::paste::{ImageKind, sniff_image};
 use serde::{Deserialize, Serialize};
 
 use super::prompt::escape_content;
-use crate::dto::{AiAttachment, AiAttachmentKind, AiAttachmentPick, AiAttachmentRef, AiAttachmentRefusal};
+use crate::dto::{
+    AiAttachment, AiAttachmentKind, AiAttachmentPick, AiAttachmentRef, AiAttachmentRefusal,
+};
 
 /// Pièces jointes par question (et mentions par tour de l'historique), au plus.
 pub const MAX_ATTACHMENTS: usize = 5;
@@ -81,12 +83,24 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 pub fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -147,10 +161,14 @@ fn b64_decoded_upper_bound(len: usize) -> usize {
 // --------------------------------------------------------------- dimensions
 
 fn be16(d: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from(u16::from_be_bytes(d.get(i..i + 2)?.try_into().ok()?)))
+    Some(u32::from(u16::from_be_bytes(
+        d.get(i..i + 2)?.try_into().ok()?,
+    )))
 }
 fn le16(d: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from(u16::from_le_bytes(d.get(i..i + 2)?.try_into().ok()?)))
+    Some(u32::from(u16::from_le_bytes(
+        d.get(i..i + 2)?.try_into().ok()?,
+    )))
 }
 fn be32(d: &[u8], i: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(i..i + 4)?.try_into().ok()?))
@@ -267,7 +285,11 @@ pub fn sanitize_name(raw: &str) -> String {
     }
     let out: String = out.trim().chars().take(MAX_NAME_CHARS).collect();
     let out = out.trim_end().to_string();
-    if out.is_empty() { DEFAULT_NAME.to_string() } else { out }
+    if out.is_empty() {
+        DEFAULT_NAME.to_string()
+    } else {
+        out
+    }
 }
 
 /// Mention d'une pièce dans l'historique (et dans le bloc `<attachments>` de
@@ -292,7 +314,10 @@ pub fn mention_ref(r: &AiAttachmentRef) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content<'a> {
     /// Image : type lu dans la signature.
-    Image { media_type: &'static str, base64: &'a str },
+    Image {
+        media_type: &'static str,
+        base64: &'a str,
+    },
     /// PDF.
     Pdf { base64: &'a str },
     /// Texte (UTF-8, converti si besoin) neutralisé.
@@ -342,17 +367,23 @@ pub fn validate(list: &[AiAttachment]) -> Result<CheckedAttachments<'_>, String>
         return Err(too_many());
     }
     // Borne avant tout décodage : rien de plus de 20 Mo n'est décodé.
-    let upper: usize = list.iter().map(|a| b64_decoded_upper_bound(a.data.len())).sum();
+    let upper: usize = list
+        .iter()
+        .map(|a| b64_decoded_upper_bound(a.data.len()))
+        .sum();
     if upper > MAX_TOTAL_BYTES + 2 * list.len() {
         return Err(too_heavy());
     }
     let mut out = CheckedAttachments::default();
     for a in list {
         let name = sanitize_name(&a.name);
-        if a.kind == AiAttachmentKind::Image && b64_decoded_upper_bound(a.data.len()) > MAX_IMAGE_BYTES + 2 {
+        if a.kind == AiAttachmentKind::Image
+            && b64_decoded_upper_bound(a.data.len()) > MAX_IMAGE_BYTES + 2
+        {
             return Err(image_too_heavy(&name));
         }
-        let bytes = b64_decode(&a.data).ok_or_else(|| format!("« {name} » : contenu illisible."))?;
+        let bytes =
+            b64_decode(&a.data).ok_or_else(|| format!("« {name} » : contenu illisible."))?;
         if bytes.is_empty() {
             return Err(format!("« {name} » est vide."));
         }
@@ -363,36 +394,55 @@ pub fn validate(list: &[AiAttachment]) -> Result<CheckedAttachments<'_>, String>
         let content = match a.kind {
             AiAttachmentKind::Image => {
                 let kind = match sniff_image(&bytes) {
-                    Some(k @ (ImageKind::Png | ImageKind::Jpeg | ImageKind::Gif | ImageKind::Webp)) => k,
+                    Some(
+                        k @ (ImageKind::Png | ImageKind::Jpeg | ImageKind::Gif | ImageKind::Webp),
+                    ) => k,
                     Some(ImageKind::Bmp | ImageKind::Avif) => {
-                        return Err(format!("« {name} » : image BMP ou AVIF à convertir avant l'envoi (PNG, JPEG, GIF ou WebP)."));
+                        return Err(format!(
+                            "« {name} » : image BMP ou AVIF à convertir avant l'envoi (PNG, JPEG, GIF ou WebP)."
+                        ));
                     }
-                    None => return Err(format!("« {name} » n'est pas une image PNG, JPEG, GIF ou WebP.")),
+                    None => {
+                        return Err(format!(
+                            "« {name} » n'est pas une image PNG, JPEG, GIF ou WebP."
+                        ));
+                    }
                 };
                 let media_type = image_mime(kind);
                 if !a.mime.eq_ignore_ascii_case(media_type) {
-                    return Err(format!("« {name} » : le contenu ({media_type}) ne correspond pas au type annoncé."));
+                    return Err(format!(
+                        "« {name} » : le contenu ({media_type}) ne correspond pas au type annoncé."
+                    ));
                 }
                 if bytes.len() > MAX_IMAGE_BYTES {
                     return Err(image_too_heavy(&name));
                 }
                 match image_dimensions(kind, &bytes) {
                     None => return Err(format!("« {name} » : dimensions de l'image illisibles.")),
-                    Some((w, h)) if w == 0 || h == 0 => return Err(format!("« {name} » : image vide (0 pixel).")),
+                    Some((w, h)) if w == 0 || h == 0 => {
+                        return Err(format!("« {name} » : image vide (0 pixel)."));
+                    }
                     Some((w, h)) if w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE => {
-                        return Err(format!("« {name} » : image trop grande ({w} × {h} px ; 8 000 px de côté au plus)."));
+                        return Err(format!(
+                            "« {name} » : image trop grande ({w} × {h} px ; 8 000 px de côté au plus)."
+                        ));
                     }
                     Some(_) => {}
                 }
                 out.stats.images += 1;
-                Content::Image { media_type, base64: &a.data }
+                Content::Image {
+                    media_type,
+                    base64: &a.data,
+                }
             }
             AiAttachmentKind::Pdf => {
                 if !bytes.starts_with(b"%PDF-") {
                     return Err(format!("« {name} » n'est pas un PDF."));
                 }
                 if !a.mime.eq_ignore_ascii_case("application/pdf") {
-                    return Err(format!("« {name} » : le contenu (PDF) ne correspond pas au type annoncé."));
+                    return Err(format!(
+                        "« {name} » : le contenu (PDF) ne correspond pas au type annoncé."
+                    ));
                 }
                 out.stats.pdfs += 1;
                 Content::Pdf { base64: &a.data }
@@ -403,7 +453,11 @@ pub fn validate(list: &[AiAttachment]) -> Result<CheckedAttachments<'_>, String>
                 Content::Text(escape_content(&text))
             }
         };
-        out.items.push(Checked { name, kind: a.kind, content });
+        out.items.push(Checked {
+            name,
+            kind: a.kind,
+            content,
+        });
     }
     out.stats.count = out.items.len();
     Ok(out)
@@ -421,8 +475,17 @@ fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>, &'static str> {
         if !rest.len().is_multiple_of(2) {
             return Err(NOT_TEXT);
         }
-        let units = rest.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
-        char::decode_utf16(units).collect::<Result<String, _>>().map(Cow::Owned).map_err(|_| NOT_TEXT)
+        let units = rest.chunks_exact(2).map(|c| {
+            if le {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        });
+        char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .map(Cow::Owned)
+            .map_err(|_| NOT_TEXT)
     };
     let text = if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
         utf16(rest, true)?
@@ -484,14 +547,39 @@ pub fn user_message_line(text: &str, attachments: &[Checked<'_>]) -> String {
     content.push(Block::Text { text });
     for a in attachments {
         content.push(match &a.content {
-            Content::Image { media_type, base64 } => Block::Image { source: Source { kind: "base64", media_type, data: base64 } },
-            Content::Pdf { base64 } => {
-                Block::Document { source: Source { kind: "base64", media_type: "application/pdf", data: base64 }, title: &a.name }
-            }
-            Content::Text(t) => Block::Document { source: Source { kind: "text", media_type: "text/plain", data: t }, title: &a.name },
+            Content::Image { media_type, base64 } => Block::Image {
+                source: Source {
+                    kind: "base64",
+                    media_type,
+                    data: base64,
+                },
+            },
+            Content::Pdf { base64 } => Block::Document {
+                source: Source {
+                    kind: "base64",
+                    media_type: "application/pdf",
+                    data: base64,
+                },
+                title: &a.name,
+            },
+            Content::Text(t) => Block::Document {
+                source: Source {
+                    kind: "text",
+                    media_type: "text/plain",
+                    data: t,
+                },
+                title: &a.name,
+            },
         });
     }
-    let line = Line { kind: "user", message: Message { role: "user", content }, parent_tool_use_id: None };
+    let line = Line {
+        kind: "user",
+        message: Message {
+            role: "user",
+            content,
+        },
+        parent_tool_use_id: None,
+    };
     let mut out = serde_json::to_string(&line).expect("sérialisation d'une ligne stream-json");
     out.push('\n');
     out
@@ -528,13 +616,23 @@ fn batch_too_heavy(name: &str, what: &str) -> String {
 /// images BMP / AVIF sont acceptées ici (le front les ré-encode) ; SVG,
 /// images aux dimensions démesurées et types inconnus refusés.
 pub fn read_path(path: &Path, budget: &mut ReadBudget) -> Result<AiAttachment, String> {
-    let name = sanitize_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let name = sanitize_name(
+        &path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
     let meta = std::fs::metadata(path).map_err(|e| open_error(&name, &e))?;
     if !meta.is_file() {
         return Err(format!("« {name} » n'est pas un fichier."));
     }
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz")) {
-        return Err(format!("« {name} » : les images SVG ne sont pas prises en charge."));
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"))
+    {
+        return Err(format!(
+            "« {name} » : les images SVG ne sont pas prises en charge."
+        ));
     }
     let size = meta.len();
     if size == 0 {
@@ -546,27 +644,53 @@ pub fn read_path(path: &Path, budget: &mut ReadBudget) -> Result<AiAttachment, S
     let mut file = std::fs::File::open(path).map_err(|e| open_error(&name, &e))?;
     // En-tête : nature du fichier, avant toute lecture complète.
     let mut head = Vec::with_capacity(512);
-    (&mut file).take(512).read_to_end(&mut head).map_err(|e| open_error(&name, &e))?;
+    (&mut file)
+        .take(512)
+        .read_to_end(&mut head)
+        .map_err(|e| open_error(&name, &e))?;
     let image = sniff_image(&head);
     let pdf = image.is_none() && head.starts_with(b"%PDF-");
     let (cap, batch_cap, used) = match (image, pdf) {
-        (Some(_), _) => (MAX_READ_IMAGE_BYTES, MAX_READ_BATCH_IMAGE_BYTES, &mut budget.images),
-        (None, true) => (MAX_READ_BYTES, MAX_READ_BATCH_OTHER_BYTES, &mut budget.others),
-        (None, false) => (MAX_READ_TEXT_BYTES, MAX_READ_BATCH_OTHER_BYTES, &mut budget.others),
+        (Some(_), _) => (
+            MAX_READ_IMAGE_BYTES,
+            MAX_READ_BATCH_IMAGE_BYTES,
+            &mut budget.images,
+        ),
+        (None, true) => (
+            MAX_READ_BYTES,
+            MAX_READ_BATCH_OTHER_BYTES,
+            &mut budget.others,
+        ),
+        (None, false) => (
+            MAX_READ_TEXT_BYTES,
+            MAX_READ_BATCH_OTHER_BYTES,
+            &mut budget.others,
+        ),
     };
     if size > cap {
         return Err(match (image, pdf) {
             (Some(_), _) => format!("« {name} » est trop lourd (40 Mo au plus)."),
             (None, true) => format!("« {name} » est trop lourd (20 Mo au plus)."),
-            (None, false) => format!("« {name} » est trop lourd pour un fichier texte (400 Ko au plus)."),
+            (None, false) => {
+                format!("« {name} » est trop lourd pour un fichier texte (400 Ko au plus).")
+            }
         });
     }
     if *used + size > batch_cap {
-        return Err(batch_too_heavy(&name, if image.is_some() { "les images" } else { "les PDF et textes" }));
+        return Err(batch_too_heavy(
+            &name,
+            if image.is_some() {
+                "les images"
+            } else {
+                "les PDF et textes"
+            },
+        ));
     }
     let mut bytes = head;
     bytes.reserve(size.saturating_sub(bytes.len() as u64) as usize);
-    file.take(cap + 1 - bytes.len() as u64).read_to_end(&mut bytes).map_err(|e| open_error(&name, &e))?;
+    file.take(cap + 1 - bytes.len() as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| open_error(&name, &e))?;
     if bytes.len() as u64 > cap {
         return Err(format!("« {name} » est trop lourd."));
     }
@@ -577,27 +701,53 @@ pub fn read_path(path: &Path, budget: &mut ReadBudget) -> Result<AiAttachment, S
             return Err(format!("« {name} » : image démesurée ({w} × {h} px)."));
         }
         *used += bytes.len() as u64;
-        return Ok(AiAttachment { name, mime: image_mime(kind).to_string(), kind: AiAttachmentKind::Image, data: b64_encode(&bytes) });
+        return Ok(AiAttachment {
+            name,
+            mime: image_mime(kind).to_string(),
+            kind: AiAttachmentKind::Image,
+            data: b64_encode(&bytes),
+        });
     }
     if pdf {
         *used += bytes.len() as u64;
-        return Ok(AiAttachment { name, mime: "application/pdf".into(), kind: AiAttachmentKind::Pdf, data: b64_encode(&bytes) });
+        return Ok(AiAttachment {
+            name,
+            mime: "application/pdf".into(),
+            kind: AiAttachmentKind::Pdf,
+            data: b64_encode(&bytes),
+        });
     }
     match decode_text(&bytes) {
-        Ok(text) if looks_like_svg(&text) => Err(format!("« {name} » : les images SVG ne sont pas prises en charge.")),
+        Ok(text) if looks_like_svg(&text) => Err(format!(
+            "« {name} » : les images SVG ne sont pas prises en charge."
+        )),
         Ok(text) => {
             *used += bytes.len() as u64;
-            Ok(AiAttachment { name, mime: "text/plain".into(), kind: AiAttachmentKind::Text, data: b64_encode(text.as_bytes()) })
+            Ok(AiAttachment {
+                name,
+                mime: "text/plain".into(),
+                kind: AiAttachmentKind::Text,
+                data: b64_encode(text.as_bytes()),
+            })
         }
         Err(why) if why.starts_with("est trop long") => Err(format!("« {name} » {why}")),
-        Err(_) => Err(format!("« {name} » : type de fichier non pris en charge (images, PDF et textes seulement).")),
+        Err(_) => Err(format!(
+            "« {name} » : type de fichier non pris en charge (images, PDF et textes seulement)."
+        )),
     }
 }
 
 /// Document SVG (prologue XML ou `<svg` en tête) : refusé comme image.
 fn looks_like_svg(text: &str) -> bool {
-    let head: String = text.trim_start().chars().take(1024).collect::<String>().to_ascii_lowercase();
-    head.starts_with("<svg") || ((head.starts_with("<?xml") || head.starts_with("<!doctype svg")) && head.contains("<svg"))
+    let head: String = text
+        .trim_start()
+        .chars()
+        .take(1024)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    head.starts_with("<svg")
+        || ((head.starts_with("<?xml") || head.starts_with("<!doctype svg"))
+            && head.contains("<svg"))
 }
 
 /// Lit les fichiers d'un dépôt ou d'un choix, dans l'ordre : les
@@ -607,14 +757,27 @@ pub fn read_paths(paths: &[std::path::PathBuf]) -> AiAttachmentPick {
     let mut pick = AiAttachmentPick::default();
     let mut budget = ReadBudget::default();
     for path in paths {
-        let name = || sanitize_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let name = || {
+            sanitize_name(
+                &path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        };
         if pick.attachments.len() >= MAX_ATTACHMENTS {
-            pick.refused.push(AiAttachmentRefusal { name: name(), message: too_many() });
+            pick.refused.push(AiAttachmentRefusal {
+                name: name(),
+                message: too_many(),
+            });
             continue;
         }
         match read_path(path, &mut budget) {
             Ok(a) => pick.attachments.push(a),
-            Err(message) => pick.refused.push(AiAttachmentRefusal { name: name(), message }),
+            Err(message) => pick.refused.push(AiAttachmentRefusal {
+                name: name(),
+                message,
+            }),
         }
     }
     pick
@@ -696,39 +859,92 @@ mod tests {
     use super::*;
 
     fn att(name: &str, mime: &str, kind: AiAttachmentKind, data: &[u8]) -> AiAttachment {
-        AiAttachment { name: name.into(), mime: mime.into(), kind, data: b64_encode(data) }
+        AiAttachment {
+            name: name.into(),
+            mime: mime.into(),
+            kind,
+            data: b64_encode(data),
+        }
     }
 
     #[test]
     fn base64_round_trip_and_strictness() {
-        for data in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", &[0, 255, 128, 7, 9]] {
+        for data in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            &[0, 255, 128, 7, 9],
+        ] {
             assert_eq!(b64_decode(&b64_encode(data)).unwrap(), data);
         }
         assert_eq!(b64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(b64_encode(b"fo"), "Zm8=");
         // « Zm9= » et « Zg== » décodent les mêmes octets que « Zm8= » / « Zg== »
         // seulement si les bits de remplissage sont nuls.
-        for bad in ["Zm8", "Zm9v YmFy", "Zm==Zm9v", "Zm8===", "Z===", "Zm9v\n", "Zm-_", "Zm9=", "Zh=="] {
+        for bad in [
+            "Zm8",
+            "Zm9v YmFy",
+            "Zm==Zm9v",
+            "Zm8===",
+            "Z===",
+            "Zm9v\n",
+            "Zm-_",
+            "Zm9=",
+            "Zh==",
+        ] {
             assert!(b64_decode(bad).is_none(), "{bad:?}");
         }
     }
 
     #[test]
     fn dimensions_are_read_from_headers() {
-        assert_eq!(image_dimensions(ImageKind::Png, &png(640, 480)), Some((640, 480)));
-        assert_eq!(image_dimensions(ImageKind::Jpeg, &jpeg(1024, 768)), Some((1024, 768)));
+        assert_eq!(
+            image_dimensions(ImageKind::Png, &png(640, 480)),
+            Some((640, 480))
+        );
+        assert_eq!(
+            image_dimensions(ImageKind::Jpeg, &jpeg(1024, 768)),
+            Some((1024, 768))
+        );
         assert_eq!(image_dimensions(ImageKind::Gif, &gif(16, 9)), Some((16, 9)));
-        assert_eq!(image_dimensions(ImageKind::Webp, &webp_vp8(300, 200)), Some((300, 200)));
-        assert_eq!(image_dimensions(ImageKind::Webp, &webp_vp8l(9000, 3)), Some((9000, 3)));
-        assert_eq!(image_dimensions(ImageKind::Webp, &webp_vp8x(30_000, 2)), Some((30_000, 2)));
-        for (k, d) in [(ImageKind::Png, png(1, 1)), (ImageKind::Jpeg, jpeg(1, 1)), (ImageKind::Gif, gif(1, 1)), (ImageKind::Webp, webp_vp8(1, 1))] {
+        assert_eq!(
+            image_dimensions(ImageKind::Webp, &webp_vp8(300, 200)),
+            Some((300, 200))
+        );
+        assert_eq!(
+            image_dimensions(ImageKind::Webp, &webp_vp8l(9000, 3)),
+            Some((9000, 3))
+        );
+        assert_eq!(
+            image_dimensions(ImageKind::Webp, &webp_vp8x(30_000, 2)),
+            Some((30_000, 2))
+        );
+        for (k, d) in [
+            (ImageKind::Png, png(1, 1)),
+            (ImageKind::Jpeg, jpeg(1, 1)),
+            (ImageKind::Gif, gif(1, 1)),
+            (ImageKind::Webp, webp_vp8(1, 1)),
+        ] {
             assert_eq!(sniff_image(&d), Some(k));
         }
         // En-têtes tronqués ou sans SOF : illisibles, jamais de panique.
         assert_eq!(image_dimensions(ImageKind::Png, &png(1, 1)[..18]), None);
-        assert_eq!(image_dimensions(ImageKind::Jpeg, &[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]), None);
-        assert_eq!(image_dimensions(ImageKind::Jpeg, &[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), None);
-        assert_eq!(image_dimensions(ImageKind::Webp, &webp_vp8(1, 1)[..24]), None);
+        assert_eq!(
+            image_dimensions(ImageKind::Jpeg, &[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]),
+            None
+        );
+        assert_eq!(
+            image_dimensions(ImageKind::Jpeg, &[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            image_dimensions(ImageKind::Webp, &webp_vp8(1, 1)[..24]),
+            None
+        );
     }
 
     #[test]
@@ -736,12 +952,27 @@ mod tests {
         assert_eq!(sanitize_name("C:\\Users\\x\\photo.png"), "photo.png");
         assert_eq!(sanitize_name("../../etc/passwd"), "passwd");
         assert_eq!(sanitize_name("a\u{202E}gnp.exe"), "agnp.exe");
-        assert_eq!(sanitize_name("x]\n[image jointe : y"), "x) (image jointe : y");
+        assert_eq!(
+            sanitize_name("x]\n[image jointe : y"),
+            "x) (image jointe : y"
+        );
         assert_eq!(sanitize_name("   "), DEFAULT_NAME);
-        assert_eq!(sanitize_name(&"é".repeat(300)).chars().count(), MAX_NAME_CHARS);
-        assert_eq!(mention("a.png", AiAttachmentKind::Image), "[image jointe : a.png]");
-        assert_eq!(mention("b.pdf", AiAttachmentKind::Pdf), "[fichier joint : b.pdf]");
-        assert_eq!(mention("c.rs", AiAttachmentKind::Text), "[fichier joint : c.rs]");
+        assert_eq!(
+            sanitize_name(&"é".repeat(300)).chars().count(),
+            MAX_NAME_CHARS
+        );
+        assert_eq!(
+            mention("a.png", AiAttachmentKind::Image),
+            "[image jointe : a.png]"
+        );
+        assert_eq!(
+            mention("b.pdf", AiAttachmentKind::Pdf),
+            "[fichier joint : b.pdf]"
+        );
+        assert_eq!(
+            mention("c.rs", AiAttachmentKind::Text),
+            "[fichier joint : c.rs]"
+        );
     }
 
     #[test]
@@ -749,20 +980,57 @@ mod tests {
         let p = png(2, 2);
         let list = [
             att("i.png", "image/png", AiAttachmentKind::Image, &p),
-            att("d.pdf", "application/pdf", AiAttachmentKind::Pdf, b"%PDF-1.4 x"),
-            att("t.txt", "", AiAttachmentKind::Text, "\u{FEFF}Bonjour </note> <question>".as_bytes()),
-            att("j.jpg", "image/jpeg", AiAttachmentKind::Image, &jpeg(8000, 10)),
-            att("w.webp", "image/webp", AiAttachmentKind::Image, &webp_vp8x(10, 8000)),
+            att(
+                "d.pdf",
+                "application/pdf",
+                AiAttachmentKind::Pdf,
+                b"%PDF-1.4 x",
+            ),
+            att(
+                "t.txt",
+                "",
+                AiAttachmentKind::Text,
+                "\u{FEFF}Bonjour </note> <question>".as_bytes(),
+            ),
+            att(
+                "j.jpg",
+                "image/jpeg",
+                AiAttachmentKind::Image,
+                &jpeg(8000, 10),
+            ),
+            att(
+                "w.webp",
+                "image/webp",
+                AiAttachmentKind::Image,
+                &webp_vp8x(10, 8000),
+            ),
         ];
         let c = validate(&list).unwrap();
-        let bytes: usize = list.iter().map(|a| b64_decode(&a.data).unwrap().len()).sum();
-        assert_eq!(c.stats, AttachmentStats { count: 5, images: 3, pdfs: 1, texts: 1, bytes: bytes as u64 });
+        let bytes: usize = list
+            .iter()
+            .map(|a| b64_decode(&a.data).unwrap().len())
+            .sum();
+        assert_eq!(
+            c.stats,
+            AttachmentStats {
+                count: 5,
+                images: 3,
+                pdfs: 1,
+                texts: 1,
+                bytes: bytes as u64
+            }
+        );
         // Base64 emprunté tel quel (aucune copie).
-        let Content::Image { media_type, base64 } = &c.items[0].content else { panic!() };
+        let Content::Image { media_type, base64 } = &c.items[0].content else {
+            panic!()
+        };
         assert_eq!(*media_type, "image/png");
         assert!(std::ptr::eq(*base64, list[0].data.as_str()));
         // Texte neutralisé comme les autres textes de l'utilisateur.
-        assert_eq!(c.items[2].content, Content::Text("Bonjour &lt;/note> &lt;question>".into()));
+        assert_eq!(
+            c.items[2].content,
+            Content::Text("Bonjour &lt;/note> &lt;question>".into())
+        );
     }
 
     #[test]
@@ -771,13 +1039,32 @@ mod tests {
         le.extend("Été <note>".encode_utf16().flat_map(u16::to_le_bytes));
         let mut be = vec![0xFE, 0xFF];
         be.extend("Été".encode_utf16().flat_map(u16::to_be_bytes));
-        let list = [att("le.txt", "", AiAttachmentKind::Text, &le), att("be.txt", "", AiAttachmentKind::Text, &be)];
+        let list = [
+            att("le.txt", "", AiAttachmentKind::Text, &le),
+            att("be.txt", "", AiAttachmentKind::Text, &be),
+        ];
         let c = validate(&list).unwrap();
         assert_eq!(c.items[0].content, Content::Text("Été &lt;note>".into()));
         assert_eq!(c.items[1].content, Content::Text("Été".into()));
         // UTF-16 impair ou surrogate isolé : refus.
-        assert!(validate(&[att("x.txt", "", AiAttachmentKind::Text, &[0xFF, 0xFE, 0x41])]).is_err());
-        assert!(validate(&[att("x.txt", "", AiAttachmentKind::Text, &[0xFF, 0xFE, 0x00, 0xD8])]).is_err());
+        assert!(
+            validate(&[att(
+                "x.txt",
+                "",
+                AiAttachmentKind::Text,
+                &[0xFF, 0xFE, 0x41]
+            )])
+            .is_err()
+        );
+        assert!(
+            validate(&[att(
+                "x.txt",
+                "",
+                AiAttachmentKind::Text,
+                &[0xFF, 0xFE, 0x00, 0xD8]
+            )])
+            .is_err()
+        );
     }
 
     #[test]
@@ -785,22 +1072,53 @@ mod tests {
         let png = || att("i.png", "image/png", AiAttachmentKind::Image, &png(4, 4));
         let many: Vec<_> = (0..6).map(|_| png()).collect();
         assert_eq!(validate(&many).unwrap_err(), too_many());
-        let big = att("g.pdf", "application/pdf", AiAttachmentKind::Pdf, &vec![b'%'; MAX_TOTAL_BYTES + 1]);
+        let big = att(
+            "g.pdf",
+            "application/pdf",
+            AiAttachmentKind::Pdf,
+            &vec![b'%'; MAX_TOTAL_BYTES + 1],
+        );
         assert_eq!(validate(&[big]).unwrap_err(), too_heavy());
         let mut half = b"%PDF-".to_vec();
         half.resize(MAX_TOTAL_BYTES / 2 + 1, b'a');
-        let two = [att("a.pdf", "application/pdf", AiAttachmentKind::Pdf, &half), att("b.pdf", "application/pdf", AiAttachmentKind::Pdf, &half)];
+        let two = [
+            att("a.pdf", "application/pdf", AiAttachmentKind::Pdf, &half),
+            att("b.pdf", "application/pdf", AiAttachmentKind::Pdf, &half),
+        ];
         assert_eq!(validate(&two).unwrap_err(), too_heavy());
         // PNG déguisé : un exécutable (MZ) ou un PDF annoncé image/png.
-        let exe = att("photo.png", "image/png", AiAttachmentKind::Image, b"MZ\x90\0\x03\0\0\0");
-        assert!(validate(&[exe]).unwrap_err().contains("n'est pas une image"));
-        let pdf_as_png = att("photo.png", "image/png", AiAttachmentKind::Image, b"%PDF-1.4");
+        let exe = att(
+            "photo.png",
+            "image/png",
+            AiAttachmentKind::Image,
+            b"MZ\x90\0\x03\0\0\0",
+        );
+        assert!(
+            validate(&[exe])
+                .unwrap_err()
+                .contains("n'est pas une image")
+        );
+        let pdf_as_png = att(
+            "photo.png",
+            "image/png",
+            AiAttachmentKind::Image,
+            b"%PDF-1.4",
+        );
         assert!(validate(&[pdf_as_png]).is_err());
         // Signature JPEG annoncée PNG : refus (type annoncé faux).
         let jpeg_as_png = att("p.png", "image/png", AiAttachmentKind::Image, &jpeg(2, 2));
-        assert!(validate(&[jpeg_as_png]).unwrap_err().contains("ne correspond pas"));
+        assert!(
+            validate(&[jpeg_as_png])
+                .unwrap_err()
+                .contains("ne correspond pas")
+        );
         // SVG annoncé image : pas de signature.
-        let svg = att("x.svg", "image/svg+xml", AiAttachmentKind::Image, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+        let svg = att(
+            "x.svg",
+            "image/svg+xml",
+            AiAttachmentKind::Image,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        );
         assert!(validate(&[svg]).is_err());
         let bmp = {
             let mut b = b"BM".to_vec();
@@ -811,31 +1129,82 @@ mod tests {
         };
         assert!(validate(&[bmp]).unwrap_err().contains("BMP ou AVIF"));
         // Image trop grande en pixels, trop lourde, dimensions illisibles.
-        let huge = att("h.png", "image/png", AiAttachmentKind::Image, &super::samples::png(8001, 10));
-        assert_eq!(validate(&[huge]).unwrap_err(), "« h.png » : image trop grande (8001 × 10 px ; 8 000 px de côté au plus).");
-        let tall = att("t.gif", "image/gif", AiAttachmentKind::Image, &gif(10, 9000));
+        let huge = att(
+            "h.png",
+            "image/png",
+            AiAttachmentKind::Image,
+            &super::samples::png(8001, 10),
+        );
+        assert_eq!(
+            validate(&[huge]).unwrap_err(),
+            "« h.png » : image trop grande (8001 × 10 px ; 8 000 px de côté au plus)."
+        );
+        let tall = att(
+            "t.gif",
+            "image/gif",
+            AiAttachmentKind::Image,
+            &gif(10, 9000),
+        );
         assert!(validate(&[tall]).unwrap_err().contains("trop grande"));
         let mut heavy = super::samples::png(10, 10);
         heavy.resize(MAX_IMAGE_BYTES + 1, 0);
-        assert!(validate(&[att("l.png", "image/png", AiAttachmentKind::Image, &heavy)]).unwrap_err().contains("trop lourde"));
-        let nosof = att("n.jpg", "image/jpeg", AiAttachmentKind::Image, &[0xFF, 0xD8, 0xFF, 0xDA, 0, 2, 0, 0]);
+        assert!(
+            validate(&[att("l.png", "image/png", AiAttachmentKind::Image, &heavy)])
+                .unwrap_err()
+                .contains("trop lourde")
+        );
+        let nosof = att(
+            "n.jpg",
+            "image/jpeg",
+            AiAttachmentKind::Image,
+            &[0xFF, 0xD8, 0xFF, 0xDA, 0, 2, 0, 0],
+        );
         assert!(validate(&[nosof]).unwrap_err().contains("illisibles"));
-        let zero = att("z.png", "image/png", AiAttachmentKind::Image, &super::samples::png(0, 10));
+        let zero = att(
+            "z.png",
+            "image/png",
+            AiAttachmentKind::Image,
+            &super::samples::png(0, 10),
+        );
         assert!(validate(&[zero]).is_err());
-        let not_pdf = att("d.pdf", "application/pdf", AiAttachmentKind::Pdf, b"PK\x03\x04");
-        assert!(validate(&[not_pdf]).unwrap_err().contains("n'est pas un PDF"));
+        let not_pdf = att(
+            "d.pdf",
+            "application/pdf",
+            AiAttachmentKind::Pdf,
+            b"PK\x03\x04",
+        );
+        assert!(
+            validate(&[not_pdf])
+                .unwrap_err()
+                .contains("n'est pas un PDF")
+        );
         let latin1 = att("t.txt", "text/plain", AiAttachmentKind::Text, b"caf\xE9");
         assert!(validate(&[latin1]).unwrap_err().contains("UTF-8"));
         let bin = att("t.txt", "text/plain", AiAttachmentKind::Text, b"a\0b");
         assert!(validate(&[bin]).is_err());
-        let long = att("t.txt", "text/plain", AiAttachmentKind::Text, "é".repeat(MAX_TEXT_CHARS + 1).as_bytes());
+        let long = att(
+            "t.txt",
+            "text/plain",
+            AiAttachmentKind::Text,
+            "é".repeat(MAX_TEXT_CHARS + 1).as_bytes(),
+        );
         assert!(validate(&[long]).unwrap_err().contains("100 000"));
-        let bad64 = AiAttachment { name: "x".into(), mime: "image/png".into(), kind: AiAttachmentKind::Image, data: "@@@@".into() };
+        let bad64 = AiAttachment {
+            name: "x".into(),
+            mime: "image/png".into(),
+            kind: AiAttachmentKind::Image,
+            data: "@@@@".into(),
+        };
         assert!(validate(&[bad64]).unwrap_err().contains("illisible"));
         let empty = att("v.txt", "", AiAttachmentKind::Text, b"");
         assert!(validate(&[empty]).unwrap_err().contains("vide"));
         // Le nom cité est assaini.
-        let evil = att("C:\\x\\a\u{202E}b.png", "image/png", AiAttachmentKind::Image, b"xx");
+        let evil = att(
+            "C:\\x\\a\u{202E}b.png",
+            "image/png",
+            AiAttachmentKind::Image,
+            b"xx",
+        );
         assert!(validate(&[evil]).unwrap_err().starts_with("« ab.png »"));
     }
 
@@ -844,12 +1213,20 @@ mod tests {
         let p = png(2, 2);
         let list = [
             att("i.png", "image/png", AiAttachmentKind::Image, &p),
-            att("d.pdf", "application/pdf", AiAttachmentKind::Pdf, b"%PDF-1.4"),
+            att(
+                "d.pdf",
+                "application/pdf",
+                AiAttachmentKind::Pdf,
+                b"%PDF-1.4",
+            ),
             att("n.txt", "", AiAttachmentKind::Text, b"La ville est Lyon."),
         ];
         let c = validate(&list).unwrap();
         let line = user_message_line("<question>\nQuoi ?\n</question>\n", &c.items);
-        assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'), "une seule ligne");
+        assert!(
+            line.ends_with('\n') && !line[..line.len() - 1].contains('\n'),
+            "une seule ligne"
+        );
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(
             v,
@@ -865,11 +1242,20 @@ mod tests {
             })
         );
         // Ordre des clés de la ligne vérifiée au lot 0b.
-        assert!(line.starts_with("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\""), "{line}");
+        assert!(
+            line.starts_with(
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\""
+            ),
+            "{line}"
+        );
         assert!(line.ends_with(",\"parent_tool_use_id\":null}\n"), "{line}");
         // Sans pièce : le seul bloc texte.
-        let v: serde_json::Value = serde_json::from_str(&user_message_line("Bonjour", &[])).unwrap();
-        assert_eq!(v["message"]["content"], serde_json::json!([{ "type": "text", "text": "Bonjour" }]));
+        let v: serde_json::Value =
+            serde_json::from_str(&user_message_line("Bonjour", &[])).unwrap();
+        assert_eq!(
+            v["message"]["content"],
+            serde_json::json!([{ "type": "text", "text": "Bonjour" }])
+        );
     }
 
     fn tempfile_dir() -> std::path::PathBuf {
@@ -899,7 +1285,11 @@ mod tests {
             dir.clone(),
         ];
         let pick = read_paths(&paths);
-        let got: Vec<(&str, &str, AiAttachmentKind)> = pick.attachments.iter().map(|a| (a.name.as_str(), a.mime.as_str(), a.kind)).collect();
+        let got: Vec<(&str, &str, AiAttachmentKind)> = pick
+            .attachments
+            .iter()
+            .map(|a| (a.name.as_str(), a.mime.as_str(), a.kind))
+            .collect();
         assert_eq!(
             got,
             [
@@ -908,10 +1298,16 @@ mod tests {
                 ("code.rs", "text/plain", AiAttachmentKind::Text),
             ]
         );
-        assert_eq!(b64_decode(&pick.attachments[2].data).unwrap(), b"fn main() {}");
+        assert_eq!(
+            b64_decode(&pick.attachments[2].data).unwrap(),
+            b"fn main() {}"
+        );
         let refused: Vec<&str> = pick.refused.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(refused.len(), 5, "{:?}", pick.refused);
-        assert_eq!(&refused[..4], ["dessin.svg", "dessin.txt", "prog.exe", "vide.txt"]);
+        assert_eq!(
+            &refused[..4],
+            ["dessin.svg", "dessin.txt", "prog.exe", "vide.txt"]
+        );
         assert!(pick.refused[0].message.contains("SVG") && pick.refused[1].message.contains("SVG"));
         assert!(pick.refused[2].message.contains("non pris en charge"));
         // UTF-16 avec BOM : converti en UTF-8.
@@ -948,7 +1344,14 @@ mod tests {
         let pick = read_paths(&paths);
         assert!(pick.attachments.is_empty());
         let msgs: Vec<&str> = pick.refused.iter().map(|r| r.message.as_str()).collect();
-        assert_eq!(msgs, ["« enorme.png » est trop lourd.", "« gros.log » est trop lourd pour un fichier texte (400 Ko au plus).", "« gros.pdf » est trop lourd (20 Mo au plus)."]);
+        assert_eq!(
+            msgs,
+            [
+                "« enorme.png » est trop lourd.",
+                "« gros.log » est trop lourd pour un fichier texte (400 Ko au plus).",
+                "« gros.pdf » est trop lourd (20 Mo au plus)."
+            ]
+        );
         // Cumul du lot : 30 Mo + 15 Mo d'images, 12 Mo + 12 Mo de PDF.
         let paths = [
             sized(&dir.join("a.png"), &p, 30 * 1024 * 1024),
@@ -960,18 +1363,34 @@ mod tests {
         let pick = read_paths(&paths);
         let ok: Vec<&str> = pick.attachments.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(ok, ["a.png", "a.pdf", "c.png"]);
-        let refused: Vec<(&str, &str)> = pick.refused.iter().map(|r| (r.name.as_str(), r.message.as_str())).collect();
+        let refused: Vec<(&str, &str)> = pick
+            .refused
+            .iter()
+            .map(|r| (r.name.as_str(), r.message.as_str()))
+            .collect();
         assert_eq!(
             refused,
             [
-                ("b.png", "« b.png » : les images de ce dépôt dépassent la limite ; joignez-le séparément."),
-                ("b.pdf", "« b.pdf » : les PDF et textes de ce dépôt dépassent la limite ; joignez-le séparément."),
+                (
+                    "b.png",
+                    "« b.png » : les images de ce dépôt dépassent la limite ; joignez-le séparément."
+                ),
+                (
+                    "b.pdf",
+                    "« b.pdf » : les PDF et textes de ce dépôt dépassent la limite ; joignez-le séparément."
+                ),
             ]
         );
         // Dimensions démesurées annoncées : refus sans passer par le front.
-        let pick = read_paths(&[sized(&dir.join("geant.png"), &png(30_000, 10), 64), sized(&dir.join("ok.png"), &png(8_001, 10), 64)]);
+        let pick = read_paths(&[
+            sized(&dir.join("geant.png"), &png(30_000, 10), 64),
+            sized(&dir.join("ok.png"), &png(8_001, 10), 64),
+        ]);
         assert_eq!(pick.attachments.len(), 1, "8 001 px : lu (le front réduit)");
-        assert_eq!(pick.refused[0].message, "« geant.png » : image démesurée (30000 × 10 px).");
+        assert_eq!(
+            pick.refused[0].message,
+            "« geant.png » : image démesurée (30000 × 10 px)."
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -983,9 +1402,16 @@ mod tests {
         let path = dir.join("verrou.txt");
         std::fs::write(&path, b"x").unwrap();
         // Ouvert sans partage : toute autre ouverture échoue (violation de partage).
-        let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
         let pick = read_paths(std::slice::from_ref(&path));
-        assert_eq!(pick.refused[0].message, "« verrou.txt » est verrouillé par une autre application : fermez-la puis réessayez.");
+        assert_eq!(
+            pick.refused[0].message,
+            "« verrou.txt » est verrouillé par une autre application : fermez-la puis réessayez."
+        );
         drop(hold);
         let _ = std::fs::remove_dir_all(&dir);
     }

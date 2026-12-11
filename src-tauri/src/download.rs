@@ -156,15 +156,25 @@ pub fn cancelled(why: impl Into<String>) -> DownloadFailure {
 /// identifiants, au plus [`MAX_URL_LEN`] octets ; fragment retiré (jamais envoyé).
 pub fn check_url(raw: &str) -> Result<Url, DownloadFailure> {
     if raw.len() > MAX_URL_LEN {
-        return Err(fail(Code::InvalidUrl, format!("adresse trop longue (au plus {} Kio)", MAX_URL_LEN / 1024)));
+        return Err(fail(
+            Code::InvalidUrl,
+            format!("adresse trop longue (au plus {} Kio)", MAX_URL_LEN / 1024),
+        ));
     }
-    let url = Url::parse(raw.trim()).map_err(|e| fail(Code::InvalidUrl, format!("adresse invalide : {e}")))?;
+    let url = Url::parse(raw.trim())
+        .map_err(|e| fail(Code::InvalidUrl, format!("adresse invalide : {e}")))?;
     check_parsed(url)
 }
 
 fn check_parsed(mut url: Url) -> Result<Url, DownloadFailure> {
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(fail(Code::InvalidUrl, format!("schéma « {} » refusé (http ou https seulement)", url.scheme())));
+        return Err(fail(
+            Code::InvalidUrl,
+            format!(
+                "schéma « {} » refusé (http ou https seulement)",
+                url.scheme()
+            ),
+        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(fail(Code::InvalidUrl, "adresse avec identifiants refusée"));
@@ -174,7 +184,10 @@ fn check_parsed(mut url: Url) -> Result<Url, DownloadFailure> {
     }
     url.set_fragment(None);
     if url.as_str().len() > MAX_URL_LEN {
-        return Err(fail(Code::InvalidUrl, format!("adresse trop longue (au plus {} Kio)", MAX_URL_LEN / 1024)));
+        return Err(fail(
+            Code::InvalidUrl,
+            format!("adresse trop longue (au plus {} Kio)", MAX_URL_LEN / 1024),
+        ));
     }
     Ok(url)
 }
@@ -266,12 +279,23 @@ pub fn ip_allowed(ip: IpAddr, policy: &DownloadPolicy) -> bool {
 /// adresse ([`check_url`]) ; https → http refusé (`blocked`).
 pub fn redirect_target(current: &Url, location: &str) -> Result<Url, DownloadFailure> {
     if location.len() > MAX_URL_LEN {
-        return Err(fail(Code::InvalidUrl, format!("redirection trop longue (au plus {} Kio)", MAX_URL_LEN / 1024)));
+        return Err(fail(
+            Code::InvalidUrl,
+            format!(
+                "redirection trop longue (au plus {} Kio)",
+                MAX_URL_LEN / 1024
+            ),
+        ));
     }
-    let next = current.join(location).map_err(|e| fail(Code::InvalidUrl, format!("redirection invalide : {e}")))?;
+    let next = current
+        .join(location)
+        .map_err(|e| fail(Code::InvalidUrl, format!("redirection invalide : {e}")))?;
     let next = check_parsed(next)?;
     if current.scheme() == "https" && next.scheme() == "http" {
-        return Err(fail(Code::Blocked, "redirection de https vers http refusée"));
+        return Err(fail(
+            Code::Blocked,
+            "redirection de https vers http refusée",
+        ));
     }
     Ok(next)
 }
@@ -285,7 +309,11 @@ fn is_redirect(status: u16) -> bool {
 
 /// Résout l'hôte de `url` (dans le délai `timeout`) ; **toutes** les adresses
 /// doivent être autorisées ([`ip_allowed`]), sinon refus.
-fn resolve(url: &Url, policy: &DownloadPolicy, timeout: Duration) -> Result<Vec<IpAddr>, DownloadFailure> {
+fn resolve(
+    url: &Url,
+    policy: &DownloadPolicy,
+    timeout: Duration,
+) -> Result<Vec<IpAddr>, DownloadFailure> {
     let host = url.host_str().unwrap_or_default().to_owned();
     let ips: Vec<IpAddr> = match url.host() {
         Some(Host::Ipv4(a)) => vec![IpAddr::V4(a)],
@@ -297,17 +325,25 @@ fn resolve(url: &Url, policy: &DownloadPolicy, timeout: Duration) -> Result<Vec<
         return Err(fail(Code::Unresolved, format!("« {host} » introuvable")));
     }
     if let Some(bad) = ips.iter().find(|ip| !ip_allowed(**ip, policy)) {
-        return Err(fail(Code::Blocked, format!("« {host} » désigne une adresse non publique ({bad}) : téléchargement refusé")));
+        return Err(fail(
+            Code::Blocked,
+            format!("« {host} » désigne une adresse non publique ({bad}) : téléchargement refusé"),
+        ));
     }
     Ok(ips)
 }
 
 /// Résolution DNS système, abandonnée après `timeout` (le fil de résolution
 /// finit seul).
-fn lookup(domain: &str, timeout: Duration, policy: &DownloadPolicy) -> Result<Vec<IpAddr>, DownloadFailure> {
+fn lookup(
+    domain: &str,
+    timeout: Duration,
+    policy: &DownloadPolicy,
+) -> Result<Vec<IpAddr>, DownloadFailure> {
     #[cfg(any(test, feature = "test-hooks"))]
     if let Some(hook) = &policy.lookup {
-        return hook(domain).map_err(|e| fail(Code::Unresolved, format!("« {domain} » introuvable : {e}")));
+        return hook(domain)
+            .map_err(|e| fail(Code::Unresolved, format!("« {domain} » introuvable : {e}")));
     }
     let _ = policy;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -315,13 +351,22 @@ fn lookup(domain: &str, timeout: Duration, policy: &DownloadPolicy) -> Result<Ve
     std::thread::Builder::new()
         .name("note-dns".into())
         .spawn(move || {
-            let _ = tx.send(name.to_socket_addrs().map(|it| it.map(|a| a.ip()).collect::<Vec<_>>()));
+            let _ = tx.send(
+                name.to_socket_addrs()
+                    .map(|it| it.map(|a| a.ip()).collect::<Vec<_>>()),
+            );
         })
         .map_err(|e| fail(Code::Network, format!("résolution impossible : {e}")))?;
     match rx.recv_timeout(timeout) {
         Ok(Ok(ips)) => Ok(ips),
-        Ok(Err(e)) => Err(fail(Code::Unresolved, format!("« {domain} » introuvable : {e}"))),
-        Err(_) => Err(fail(Code::Timeout, format!("« {domain} » : délai de résolution dépassé"))),
+        Ok(Err(e)) => Err(fail(
+            Code::Unresolved,
+            format!("« {domain} » introuvable : {e}"),
+        )),
+        Err(_) => Err(fail(
+            Code::Timeout,
+            format!("« {domain} » : délai de résolution dépassé"),
+        )),
     }
 }
 
@@ -336,25 +381,45 @@ pub struct PinnedResolver {
 
 impl PinnedResolver {
     pub fn new(host: &str, addrs: Vec<IpAddr>) -> Self {
-        Self { host: bare_host(host), addrs }
+        Self {
+            host: bare_host(host),
+            addrs,
+        }
     }
 }
 
 fn bare_host(h: &str) -> String {
-    h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()
+    h.trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
 }
 
 impl Resolver for PinnedResolver {
-    fn resolve(&self, uri: &Uri, _config: &Config, _timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         if uri.host().map(bare_host).as_deref() != Some(self.host.as_str()) {
             return Err(ureq::Error::HostNotFound);
         }
-        let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+        let port = uri
+            .port_u16()
+            .unwrap_or(if uri.scheme_str() == Some("https") {
+                443
+            } else {
+                80
+            });
         let mut out = self.empty();
         for ip in self.addrs.iter().take(16) {
             out.push(SocketAddr::new(*ip, port));
         }
-        if out.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(out) }
+        if out.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(out)
+        }
     }
 }
 
@@ -373,7 +438,11 @@ fn agent(policy: &DownloadPolicy, url: &Url, addrs: Vec<IpAddr>) -> Agent {
         .timeout_connect(Some(policy.connect_timeout))
         .max_idle_connections(0)
         // Magasin de certificats du système, comme le navigateur qui affichait l'image.
-        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build();
     let resolver = PinnedResolver::new(url.host_str().unwrap_or_default(), addrs);
     Agent::with_parts(config, DefaultConnector::new(), resolver)
@@ -381,13 +450,17 @@ fn agent(policy: &DownloadPolicy, url: &Url, addrs: Vec<IpAddr>) -> Agent {
 
 fn is_timeout(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::TimedOut
-        || e.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()).is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
+        || e.get_ref()
+            .and_then(|i| i.downcast_ref::<ureq::Error>())
+            .is_some_and(|u| matches!(u, ureq::Error::Timeout(_)))
 }
 
 fn map_ureq(e: ureq::Error) -> DownloadFailure {
     match e {
         ureq::Error::Timeout(t) => fail(Code::Timeout, format!("délai dépassé ({t})")),
-        ureq::Error::Io(io) if is_timeout(&io) => fail(Code::Timeout, format!("délai dépassé : {io}")),
+        ureq::Error::Io(io) if is_timeout(&io) => {
+            fail(Code::Timeout, format!("délai dépassé : {io}"))
+        }
         ureq::Error::BadUri(m) => fail(Code::InvalidUrl, format!("adresse invalide : {m}")),
         ureq::Error::HostNotFound => fail(Code::Unresolved, "hôte introuvable"),
         ureq::Error::TooManyRedirects => fail(Code::TooManyRedirects, "trop de redirections"),
@@ -396,32 +469,49 @@ fn map_ureq(e: ureq::Error) -> DownloadFailure {
 }
 
 fn too_large(max: u64) -> DownloadFailure {
-    fail(Code::TooLarge, format!("image trop volumineuse (au plus {} Mo)", max >> 20))
+    fail(
+        Code::TooLarge,
+        format!("image trop volumineuse (au plus {} Mo)", max >> 20),
+    )
 }
 
 fn not_image() -> DownloadFailure {
-    fail(Code::NotImage, "le contenu n'est pas une image reconnue (PNG, JPEG, GIF, WebP, BMP, AVIF)")
+    fail(
+        Code::NotImage,
+        "le contenu n'est pas une image reconnue (PNG, JPEG, GIF, WebP, BMP, AVIF)",
+    )
 }
 
 /// Lit le corps, au plus `max` octets (arrêt dès le dépassement), signature
 /// d'image vérifiée dès les [`SNIFF_PREFIX`] premiers octets ; `cancel` levé :
 /// arrêt au bloc suivant. Réserve : `min(announced, max)` si la taille est
 /// annoncée, sinon doublement borné à `max` (voir la note « Mémoire » du module).
-pub fn read_image_body(mut r: impl Read, max: u64, announced: Option<u64>, cancel: &AtomicBool) -> Result<Vec<u8>, DownloadFailure> {
+pub fn read_image_body(
+    mut r: impl Read,
+    max: u64,
+    announced: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, DownloadFailure> {
     let max_len = usize::try_from(max).unwrap_or(usize::MAX);
-    let initial = announced.map_or(INITIAL_CAPACITY.min(max_len), |n| usize::try_from(n.min(max)).unwrap_or(max_len));
+    let initial = announced.map_or(INITIAL_CAPACITY.min(max_len), |n| {
+        usize::try_from(n.min(max)).unwrap_or(max_len)
+    });
     let mut data: Vec<u8> = Vec::with_capacity(initial);
     let mut buf = vec![0u8; 64 * 1024];
     let mut sniffed = false;
     loop {
         if cancel.load(Ordering::SeqCst) {
-            return Err(cancelled("téléchargement annulé (bascule ou fermeture du workspace)"));
+            return Err(cancelled(
+                "téléchargement annulé (bascule ou fermeture du workspace)",
+            ));
         }
         let n = match r.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if is_timeout(&e) => return Err(fail(Code::Timeout, format!("délai dépassé : {e}"))),
+            Err(e) if is_timeout(&e) => {
+                return Err(fail(Code::Timeout, format!("délai dépassé : {e}")));
+            }
             Err(e) => return Err(fail(Code::Network, format!("lecture interrompue : {e}"))),
         };
         let need = data.len() + n;
@@ -455,14 +545,21 @@ pub fn fetch(raw: &str, policy: &DownloadPolicy) -> Result<Vec<u8>, DownloadFail
 
 /// [`fetch`] interruptible (`cancel`, vérifié avant chaque saut et à chaque
 /// bloc lu) et borné par l'échéance de la commande `until`.
-pub fn fetch_with(raw: &str, policy: &DownloadPolicy, cancel: &AtomicBool, until: Option<Instant>) -> Result<Vec<u8>, DownloadFailure> {
+pub fn fetch_with(
+    raw: &str,
+    policy: &DownloadPolicy,
+    cancel: &AtomicBool,
+    until: Option<Instant>,
+) -> Result<Vec<u8>, DownloadFailure> {
     let own = Instant::now() + policy.total_timeout;
     let deadline = until.map_or(own, |u| u.min(own));
     let mut url = check_url(raw)?;
     let mut redirects = 0;
     loop {
         if cancel.load(Ordering::SeqCst) {
-            return Err(cancelled("téléchargement annulé (bascule ou fermeture du workspace)"));
+            return Err(cancelled(
+                "téléchargement annulé (bascule ou fermeture du workspace)",
+            ));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -480,25 +577,42 @@ pub fn fetch_with(raw: &str, policy: &DownloadPolicy, cancel: &AtomicBool, until
         let status = response.status().as_u16();
         if is_redirect(status) {
             if redirects >= policy.max_redirects {
-                return Err(fail(Code::TooManyRedirects, format!("plus de {} redirections", policy.max_redirects)));
+                return Err(fail(
+                    Code::TooManyRedirects,
+                    format!("plus de {} redirections", policy.max_redirects),
+                ));
             }
             redirects += 1;
             let location = response
                 .headers()
                 .get("location")
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| fail(Code::HttpStatus, format!("redirection {status} sans destination")))?;
+                .ok_or_else(|| {
+                    fail(
+                        Code::HttpStatus,
+                        format!("redirection {status} sans destination"),
+                    )
+                })?;
             url = redirect_target(&url, location)?;
             continue;
         }
         if !(200..300).contains(&status) {
             return Err(fail(Code::HttpStatus, format!("réponse HTTP {status}")));
         }
-        let announced = response.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+        let announced = response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
         if announced.is_some_and(|n| n > policy.max_bytes) {
             return Err(too_large(policy.max_bytes));
         }
-        return read_image_body(response.into_body().into_reader(), policy.max_bytes, announced, cancel);
+        return read_image_body(
+            response.into_body().into_reader(),
+            policy.max_bytes,
+            announced,
+            cancel,
+        );
     }
 }
 
@@ -511,7 +625,10 @@ struct Permits {
     freed: Condvar,
 }
 
-static PERMITS: Permits = Permits { used: Mutex::new(0), freed: Condvar::new() };
+static PERMITS: Permits = Permits {
+    used: Mutex::new(0),
+    freed: Condvar::new(),
+};
 
 /// Jeton de téléchargement (rendu quand il est lâché, panique comprise). À
 /// garder jusqu'à la fin de l'écriture : il borne aussi la mémoire.
@@ -554,7 +671,11 @@ pub fn run_bounded<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
             });
         }
     });
-    out.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|r| r.expect("résultat de chaque indice")).collect()
+    out.into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|r| r.expect("résultat de chaque indice"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -567,7 +688,22 @@ mod tests {
 
     #[test]
     fn ipv4_rules() {
-        for ok in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0", "198.17.0.1", "198.20.0.1", "223.255.255.255", "192.0.1.1", "169.253.0.1", "192.88.98.1", "192.88.100.1"] {
+        for ok in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "198.17.0.1",
+            "198.20.0.1",
+            "223.255.255.255",
+            "192.0.1.1",
+            "169.253.0.1",
+            "192.88.98.1",
+            "192.88.100.1",
+        ] {
             assert!(public(ok), "{ok} devrait être publique");
         }
         for bad in [
@@ -600,7 +736,15 @@ mod tests {
 
     #[test]
     fn ipv6_rules() {
-        for ok in ["2606:4700:4700::1111", "2a00:1450:4007:80f::200e", "64:ff9b::808:808", "2002:808:808::1", "3fff:1000::1", "2001:3::1", "2001:2:1::1"] {
+        for ok in [
+            "2606:4700:4700::1111",
+            "2a00:1450:4007:80f::200e",
+            "64:ff9b::808:808",
+            "2002:808:808::1",
+            "3fff:1000::1",
+            "2001:3::1",
+            "2001:2:1::1",
+        ] {
             assert!(public(ok), "{ok} devrait être publique");
         }
         for bad in [
@@ -643,14 +787,24 @@ mod tests {
     #[test]
     fn loopback_only_with_test_hook() {
         let prod = DownloadPolicy::default();
-        let test = DownloadPolicy { allow_loopback: true, ..DownloadPolicy::default() };
+        let test = DownloadPolicy {
+            allow_loopback: true,
+            ..DownloadPolicy::default()
+        };
         for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(!ip_allowed(ip, &prod));
             assert!(ip_allowed(ip, &test));
         }
         // Le crochet n'ouvre que le bouclage.
-        for ip in ["10.0.0.1", "192.168.0.1", "169.254.169.254", "fe80::1", "0.0.0.0", "::"] {
+        for ip in [
+            "10.0.0.1",
+            "192.168.0.1",
+            "169.254.169.254",
+            "fe80::1",
+            "0.0.0.0",
+            "::",
+        ] {
             assert!(!ip_allowed(ip.parse().unwrap(), &test), "{ip}");
         }
     }
@@ -659,8 +813,20 @@ mod tests {
     fn url_rules() {
         assert!(check_url("https://example.com/a.png").is_ok());
         assert!(check_url("http://example.com:8080/a.png").is_ok());
-        assert_eq!(check_url("https://example.com/a.png#x").unwrap().as_str(), "https://example.com/a.png");
-        for bad in ["ftp://example.com/a.png", "file:///C:/a.png", "data:image/png;base64,AAAA", "javascript:alert(1)", "https://user:pw@example.com/a.png", "https://user@example.com/a.png", "pas une adresse", "noteatt://x/y"] {
+        assert_eq!(
+            check_url("https://example.com/a.png#x").unwrap().as_str(),
+            "https://example.com/a.png"
+        );
+        for bad in [
+            "ftp://example.com/a.png",
+            "file:///C:/a.png",
+            "data:image/png;base64,AAAA",
+            "javascript:alert(1)",
+            "https://user:pw@example.com/a.png",
+            "https://user@example.com/a.png",
+            "pas une adresse",
+            "noteatt://x/y",
+        ] {
             assert_eq!(check_url(bad).unwrap_err().code, Code::InvalidUrl, "{bad}");
         }
         let long = format!("https://example.com/{}", "a".repeat(MAX_URL_LEN));
@@ -674,7 +840,17 @@ mod tests {
     #[test]
     fn literal_and_local_hosts_are_blocked_before_any_connection() {
         let p = DownloadPolicy::default();
-        for raw in ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://10.1.2.3/a.png", "http://169.254.169.254/latest", "http://[::ffff:7f00:1]/", "http://[::ffff:8.8.8.8]/", "http://0x7f000001/", "http://2130706433/", "http://localhost/a.png"] {
+        for raw in [
+            "http://127.0.0.1/a.png",
+            "http://[::1]/a.png",
+            "http://10.1.2.3/a.png",
+            "http://169.254.169.254/latest",
+            "http://[::ffff:7f00:1]/",
+            "http://[::ffff:8.8.8.8]/",
+            "http://0x7f000001/",
+            "http://2130706433/",
+            "http://localhost/a.png",
+        ] {
             let e = fetch(raw, &p).unwrap_err();
             assert_eq!(e.code, Code::Blocked, "{raw} : {e:?}");
         }
@@ -694,52 +870,121 @@ mod tests {
 
     #[test]
     fn one_private_address_among_several_blocks_the_name() {
-        let p = hooked(&[("mixte.test", &["93.184.216.34", "10.0.0.1"]), ("mixte6.test", &["2606:4700::1", "fd00::1"]), ("rien.test", &[])]);
+        let p = hooked(&[
+            ("mixte.test", &["93.184.216.34", "10.0.0.1"]),
+            ("mixte6.test", &["2606:4700::1", "fd00::1"]),
+            ("rien.test", &[]),
+        ]);
         for raw in ["http://mixte.test/a.png", "https://mixte6.test/a.png"] {
             let e = fetch(raw, &p).unwrap_err();
             assert_eq!(e.code, Code::Blocked, "{raw} : {e:?}");
         }
-        assert_eq!(fetch("http://rien.test/a.png", &p).unwrap_err().code, Code::Unresolved);
-        assert_eq!(fetch("http://absent.test/a.png", &p).unwrap_err().code, Code::Unresolved);
+        assert_eq!(
+            fetch("http://rien.test/a.png", &p).unwrap_err().code,
+            Code::Unresolved
+        );
+        assert_eq!(
+            fetch("http://absent.test/a.png", &p).unwrap_err().code,
+            Code::Unresolved
+        );
     }
 
     fn pinned(r: &PinnedResolver, uri: &str) -> Result<Vec<SocketAddr>, ureq::Error> {
         let uri: Uri = uri.parse().unwrap();
-        r.resolve(&uri, &Config::default(), NextTimeout::default()).map(|a| a.iter().copied().collect())
+        r.resolve(&uri, &Config::default(), NextTimeout::default())
+            .map(|a| a.iter().copied().collect())
     }
 
     #[test]
     fn pinned_resolver_serves_only_the_checked_host() {
         let ip: IpAddr = "93.184.216.34".parse().unwrap();
         let r = PinnedResolver::new("Example.COM", vec![ip]);
-        assert_eq!(pinned(&r, "https://example.com/a.png").unwrap(), vec![SocketAddr::new(ip, 443)]);
-        assert_eq!(pinned(&r, "http://EXAMPLE.com:8080/a.png").unwrap(), vec![SocketAddr::new(ip, 8080)]);
-        assert!(matches!(pinned(&r, "https://autre.example/a.png"), Err(ureq::Error::HostNotFound)));
-        assert!(matches!(pinned(&r, "https://example.com.evil.test/a.png"), Err(ureq::Error::HostNotFound)));
+        assert_eq!(
+            pinned(&r, "https://example.com/a.png").unwrap(),
+            vec![SocketAddr::new(ip, 443)]
+        );
+        assert_eq!(
+            pinned(&r, "http://EXAMPLE.com:8080/a.png").unwrap(),
+            vec![SocketAddr::new(ip, 8080)]
+        );
+        assert!(matches!(
+            pinned(&r, "https://autre.example/a.png"),
+            Err(ureq::Error::HostNotFound)
+        ));
+        assert!(matches!(
+            pinned(&r, "https://example.com.evil.test/a.png"),
+            Err(ureq::Error::HostNotFound)
+        ));
         // IPv6 : hôte entre crochets dans l'adresse, comparé sans.
         let v6: IpAddr = "2606:4700::1111".parse().unwrap();
         let r6 = PinnedResolver::new("[2606:4700::1111]", vec![v6]);
-        assert_eq!(pinned(&r6, "http://[2606:4700::1111]/a.png").unwrap(), vec![SocketAddr::new(v6, 80)]);
-        assert_eq!(pinned(&r6, "https://[2606:4700::1111]:8443/a.png").unwrap(), vec![SocketAddr::new(v6, 8443)]);
-        assert!(matches!(pinned(&r6, "http://[2606:4700::1]/a.png"), Err(ureq::Error::HostNotFound)));
-        assert!(matches!(pinned(&PinnedResolver::new("x.test", vec![]), "http://x.test/"), Err(ureq::Error::HostNotFound)));
+        assert_eq!(
+            pinned(&r6, "http://[2606:4700::1111]/a.png").unwrap(),
+            vec![SocketAddr::new(v6, 80)]
+        );
+        assert_eq!(
+            pinned(&r6, "https://[2606:4700::1111]:8443/a.png").unwrap(),
+            vec![SocketAddr::new(v6, 8443)]
+        );
+        assert!(matches!(
+            pinned(&r6, "http://[2606:4700::1]/a.png"),
+            Err(ureq::Error::HostNotFound)
+        ));
+        assert!(matches!(
+            pinned(&PinnedResolver::new("x.test", vec![]), "http://x.test/"),
+            Err(ureq::Error::HostNotFound)
+        ));
     }
 
     #[test]
     fn redirect_targets() {
         let https = Url::parse("https://a.example/img/x.png").unwrap();
         let http = Url::parse("http://a.example/img/x.png").unwrap();
-        assert_eq!(redirect_target(&https, "y.png").unwrap().as_str(), "https://a.example/img/y.png");
-        assert_eq!(redirect_target(&https, "//cdn.example/z.png#f").unwrap().as_str(), "https://cdn.example/z.png");
-        assert_eq!(redirect_target(&http, "https://b.example/").unwrap().as_str(), "https://b.example/");
-        assert_eq!(redirect_target(&http, "http://b.example/").unwrap().as_str(), "http://b.example/");
+        assert_eq!(
+            redirect_target(&https, "y.png").unwrap().as_str(),
+            "https://a.example/img/y.png"
+        );
+        assert_eq!(
+            redirect_target(&https, "//cdn.example/z.png#f")
+                .unwrap()
+                .as_str(),
+            "https://cdn.example/z.png"
+        );
+        assert_eq!(
+            redirect_target(&http, "https://b.example/")
+                .unwrap()
+                .as_str(),
+            "https://b.example/"
+        );
+        assert_eq!(
+            redirect_target(&http, "http://b.example/")
+                .unwrap()
+                .as_str(),
+            "http://b.example/"
+        );
         // https → http : refusé, absolu ou relatif au schéma.
-        assert_eq!(redirect_target(&https, "http://a.example/x.png").unwrap_err().code, Code::Blocked);
-        for bad in ["ftp://a.example/x", "https://u:p@a.example/x", "file:///C:/x"] {
-            assert_eq!(redirect_target(&https, bad).unwrap_err().code, Code::InvalidUrl, "{bad}");
+        assert_eq!(
+            redirect_target(&https, "http://a.example/x.png")
+                .unwrap_err()
+                .code,
+            Code::Blocked
+        );
+        for bad in [
+            "ftp://a.example/x",
+            "https://u:p@a.example/x",
+            "file:///C:/x",
+        ] {
+            assert_eq!(
+                redirect_target(&https, bad).unwrap_err().code,
+                Code::InvalidUrl,
+                "{bad}"
+            );
         }
         let long = format!("/{}", "a".repeat(MAX_URL_LEN));
-        assert_eq!(redirect_target(&https, &long).unwrap_err().code, Code::InvalidUrl);
+        assert_eq!(
+            redirect_target(&https, &long).unwrap_err().code,
+            Code::InvalidUrl
+        );
     }
 
     #[test]
@@ -763,11 +1008,27 @@ mod tests {
         let no = AtomicBool::new(false);
         let png = png(1008);
         assert_eq!(read_image_body(&png[..], 2000, None, &no).unwrap(), png);
-        assert_eq!(read_image_body(&png[..], 1007, None, &no).unwrap_err().code, Code::TooLarge);
-        assert_eq!(read_image_body(&b"<html>"[..], 2000, None, &no).unwrap_err().code, Code::NotImage);
-        assert_eq!(read_image_body(&b""[..], 2000, None, &no).unwrap_err().code, Code::NotImage);
+        assert_eq!(
+            read_image_body(&png[..], 1007, None, &no).unwrap_err().code,
+            Code::TooLarge
+        );
+        assert_eq!(
+            read_image_body(&b"<html>"[..], 2000, None, &no)
+                .unwrap_err()
+                .code,
+            Code::NotImage
+        );
+        assert_eq!(
+            read_image_body(&b""[..], 2000, None, &no).unwrap_err().code,
+            Code::NotImage
+        );
         // Annulé : arrêt avant toute lecture.
-        assert_eq!(read_image_body(&png[..], 2000, None, &AtomicBool::new(true)).unwrap_err().code, Code::Cancelled);
+        assert_eq!(
+            read_image_body(&png[..], 2000, None, &AtomicBool::new(true))
+                .unwrap_err()
+                .code,
+            Code::Cancelled
+        );
         // HTML long : refusé dès les premiers octets, sans tout lire.
         struct Endless(usize);
         impl Read for Endless {
@@ -778,7 +1039,12 @@ mod tests {
                 Ok(buf.len())
             }
         }
-        assert_eq!(read_image_body(Endless(0), u64::MAX, None, &no).unwrap_err().code, Code::NotImage);
+        assert_eq!(
+            read_image_body(Endless(0), u64::MAX, None, &no)
+                .unwrap_err()
+                .code,
+            Code::NotImage
+        );
     }
 
     /// Lecteur qui rend des blocs de 1000 octets d'une image PNG.
@@ -806,7 +1072,11 @@ mod tests {
         let max = 300_000;
         let data = read_image_body(Chunks(png(max as usize), 0), max, None, &no).unwrap();
         assert_eq!(data.len(), max as usize);
-        assert!(data.capacity() <= max as usize, "{} > {max}", data.capacity());
+        assert!(
+            data.capacity() <= max as usize,
+            "{} > {max}",
+            data.capacity()
+        );
     }
 
     #[test]

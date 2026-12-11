@@ -57,7 +57,8 @@ pub(crate) fn fallback_search(docs: &[IndexDoc], query: &str, limit: usize) -> V
             if !in_title && content_pos.is_none() {
                 return None;
             }
-            let score = if in_title { 2.0 } else { 0.0 } + if content_pos.is_some() { 1.0 } else { 0.0 };
+            let score =
+                if in_title { 2.0 } else { 0.0 } + if content_pos.is_some() { 1.0 } else { 0.0 };
             Some(SearchHit {
                 id: d.id,
                 title: d.title.clone(),
@@ -127,7 +128,11 @@ mod tests {
 
     #[test]
     fn case_insensitive_title_first() {
-        let docs = [doc("Recette", "rien"), doc("Autre", "une RECETTE de crêpes"), doc("X", "y")];
+        let docs = [
+            doc("Recette", "rien"),
+            doc("Autre", "une RECETTE de crêpes"),
+            doc("X", "y"),
+        ];
         let hits = fallback_search(&docs, "recette", 10);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].title, "Recette");

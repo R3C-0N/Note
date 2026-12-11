@@ -39,30 +39,37 @@ use std::time::{Duration, Instant};
 
 use note_core::paste::purge_paste_stash;
 use note_core::{
-    FsPageStore, ImportControl, ImportDest, KeptCode, PageStore, PasteUndoOutcome, StoreOptions, WatchEvent, WatchOptions, Workspace,
-    WorkspaceWatcher, can_open, init_workspace, is_workspace, load_workspace, read_workspace, update_workspace,
+    FsPageStore, ImportControl, ImportDest, KeptCode, PageStore, PasteUndoOutcome, StoreOptions,
+    WatchEvent, WatchOptions, Workspace, WorkspaceWatcher, can_open, init_workspace, is_workspace,
+    load_workspace, read_workspace, update_workspace,
 };
 use uuid::Uuid;
 
 use crate::ai::{AiService, context::ContextSource};
-use crate::attachments::{Opener, PathRefusal, Preview, checked_canonical, display_path, parse_preview_path, read_preview};
+use crate::attachments::{
+    Opener, PathRefusal, Preview, checked_canonical, display_path, parse_preview_path, read_preview,
+};
 use crate::config::{ConfigStore, Registry, SessionState, Settings, WorkspaceEntry};
-use crate::download::{self, DownloadPolicy, MAX_DOWNLOAD_URLS, download_permit, fetch_with, run_bounded};
+use crate::download::{
+    self, DownloadPolicy, MAX_DOWNLOAD_URLS, download_permit, fetch_with, run_bounded,
+};
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
-    AiAttachmentPick, AiErrorCode, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink, ChartSvgReport, LinkKind, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
-    DownloadedImage, ImportMode, ImportReport,
-    Page, PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
+    AiAttachmentPick, AiErrorCode, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta,
+    Backlink, ChartSvgReport, CommentAnchor, CommentMessage, CommentThread, DeletePreview,
+    DownloadFailCode, DownloadFailure, DownloadedImage, ImportMode, ImportReport, LinkKind, Page,
+    PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage,
+    SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::run::{self, RunLanguage, RunReport, RunRequest, Runner};
 use crate::events::{
-    AppEvent, EventSink, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TreeChanged, WorkspaceChanged,
-    WorkspaceUpdated,
+    AppEvent, EventSink, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TreeChanged,
+    WorkspaceChanged, WorkspaceUpdated,
 };
 use crate::indexer::{ErrorCallback, TantivyIndexer, open_index};
 use crate::paste::{Discard, PasteEntry, PasteRegistry, begin_busy, default_discard};
 use crate::paths::{PathPolicy, is_within, normalize};
+use crate::run::{self, RunLanguage, RunReport, RunRequest, Runner};
 
 /// Nombre de résultats de recherche par défaut / maximal.
 pub const DEFAULT_SEARCH_LIMIT: u32 = 50;
@@ -146,7 +153,11 @@ impl CallbackGate {
     pub fn enter(&self) -> Option<CallbackGuard<'_>> {
         *lock(&self.in_flight) += 1;
         let guard = CallbackGuard(self);
-        if self.closed.load(Ordering::SeqCst) { None } else { Some(guard) }
+        if self.closed.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(guard)
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -164,7 +175,11 @@ impl CallbackGate {
             if left.is_zero() {
                 return false;
             }
-            n = self.idle.wait_timeout(n, left).unwrap_or_else(|e| e.into_inner()).0;
+            n = self
+                .idle
+                .wait_timeout(n, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         true
     }
@@ -213,7 +228,9 @@ impl Drop for ActiveWorkspace {
         self.gate.closed.store(true, Ordering::SeqCst);
         drop(self.watcher.take());
         if !self.gate.close_and_wait(CALLBACK_DRAIN_TIMEOUT) {
-            eprintln!("note-app: callback du watcher toujours en cours après {CALLBACK_DRAIN_TIMEOUT:?}");
+            eprintln!(
+                "note-app: callback du watcher toujours en cours après {CALLBACK_DRAIN_TIMEOUT:?}"
+            );
         }
         if let Some(ix) = &self.indexer {
             ix.shutdown();
@@ -290,29 +307,43 @@ fn require_dir(root: &Path) -> AppResult<()> {
     if root.is_dir() {
         Ok(())
     } else if root.exists() {
-        Err(AppError::new(ErrorKind::InvalidPath, format!("{} n'est pas un dossier", root.display())))
+        Err(AppError::new(
+            ErrorKind::InvalidPath,
+            format!("{} n'est pas un dossier", root.display()),
+        ))
     } else {
-        Err(AppError::new(ErrorKind::WorkspaceMissing, format!("dossier introuvable : {}", root.display())))
+        Err(AppError::new(
+            ErrorKind::WorkspaceMissing,
+            format!("dossier introuvable : {}", root.display()),
+        ))
     }
 }
 
 fn non_empty(value: &str, what: &str) -> AppResult<String> {
     let v = value.trim();
     if v.is_empty() {
-        Err(AppError::new(ErrorKind::InvalidInput, format!("{what} vide")))
+        Err(AppError::new(
+            ErrorKind::InvalidInput,
+            format!("{what} vide"),
+        ))
     } else {
         Ok(v.to_string())
     }
 }
 
 fn unknown_workspace(id: Uuid) -> AppError {
-    AppError::new(ErrorKind::UnknownWorkspace, format!("workspace inconnu : {id}"))
+    AppError::new(
+        ErrorKind::UnknownWorkspace,
+        format!("workspace inconnu : {id}"),
+    )
 }
 
 fn not_openable(name: &str) -> AppError {
     AppError::new(
         ErrorKind::InvalidInput,
-        format!("« {name} » ne s'ouvre pas depuis l'application : utiliser « Afficher dans l'Explorateur »"),
+        format!(
+            "« {name} » ne s'ouvre pas depuis l'application : utiliser « Afficher dans l'Explorateur »"
+        ),
     )
 }
 
@@ -320,18 +351,31 @@ fn workspace_changed(expected: Uuid, actual: Option<Uuid>) -> AppError {
     let now = actual.map_or_else(|| "aucun".to_string(), |a| a.to_string());
     AppError::new(
         ErrorKind::WorkspaceChanged,
-        format!("le workspace actif a changé (attendu {expected}, actif : {now}) : commande ignorée"),
+        format!(
+            "le workspace actif a changé (attendu {expected}, actif : {now}) : commande ignorée"
+        ),
     )
 }
 
 /// Jeton inconnu (fichier jamais touché) ou déjà en cours de traitement.
 fn refused_paste(token: Uuid, busy: bool) -> PasteKept {
     let (code, reason) = if busy {
-        (PasteKeptCode::Busy, "annulation déjà en cours pour ce collage")
+        (
+            PasteKeptCode::Busy,
+            "annulation déjà en cours pour ce collage",
+        )
     } else {
-        (PasteKeptCode::Unknown, "collage inconnu (application redémarrée ou historique expiré) : fichier laissé en place")
+        (
+            PasteKeptCode::Unknown,
+            "collage inconnu (application redémarrée ou historique expiré) : fichier laissé en place",
+        )
     };
-    PasteKept { token, name: String::new(), code, reason: reason.into() }
+    PasteKept {
+        token,
+        name: String::new(),
+        code,
+        reason: reason.into(),
+    }
 }
 
 fn info(entry: &WorkspaceEntry, active: Option<Uuid>) -> WorkspaceInfo {
@@ -353,9 +397,10 @@ const COMMAND_TIMEOUT_MESSAGE: &str = "délai de la commande dépassé : image n
 /// restantes) ; sinon `store`.
 fn write_failure(e: AppError) -> DownloadFailure {
     let code = match e.kind {
-        ErrorKind::WorkspaceChanged | ErrorKind::NoActiveWorkspace | ErrorKind::NotFound | ErrorKind::ShuttingDown => {
-            DownloadFailCode::Cancelled
-        }
+        ErrorKind::WorkspaceChanged
+        | ErrorKind::NoActiveWorkspace
+        | ErrorKind::NotFound
+        | ErrorKind::ShuttingDown => DownloadFailCode::Cancelled,
         _ => DownloadFailCode::Store,
     };
     DownloadFailure::new(code, e.message)
@@ -375,7 +420,11 @@ impl AppCore {
         Self::with_watch_options(config_dir, sink, WatchOptions::default())
     }
 
-    pub fn with_watch_options(config_dir: impl Into<PathBuf>, sink: Arc<dyn EventSink>, watch_options: WatchOptions) -> Self {
+    pub fn with_watch_options(
+        config_dir: impl Into<PathBuf>,
+        sink: Arc<dyn EventSink>,
+        watch_options: WatchOptions,
+    ) -> Self {
         let config = ConfigStore::new(config_dir);
         let registry = config.load_registry();
         let settings = config.load_settings();
@@ -418,7 +467,10 @@ impl AppCore {
     /// Erreur `shuttingDown` après `shutdown`.
     fn ensure_running(&self) -> AppResult<()> {
         if self.closed.load(Ordering::SeqCst) {
-            Err(AppError::new(ErrorKind::ShuttingDown, "l'application se ferme : commande ignorée"))
+            Err(AppError::new(
+                ErrorKind::ShuttingDown,
+                "l'application se ferme : commande ignorée",
+            ))
         } else {
             Ok(())
         }
@@ -434,7 +486,10 @@ impl AppCore {
 
     fn warn(&self, workspace_id: Option<Uuid>, messages: Vec<String>) {
         if !messages.is_empty() {
-            self.emit(AppEvent::StoreWarning(StoreWarning { workspace_id, messages }));
+            self.emit(AppEvent::StoreWarning(StoreWarning {
+                workspace_id,
+                messages,
+            }));
         }
     }
 
@@ -447,7 +502,10 @@ impl AppCore {
     }
 
     fn entry(&self, id: Uuid) -> AppResult<WorkspaceEntry> {
-        lock(&self.registry).get(id).cloned().ok_or_else(|| unknown_workspace(id))
+        lock(&self.registry)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| unknown_workspace(id))
     }
 
     fn info_for(&self, id: Uuid) -> AppResult<WorkspaceInfo> {
@@ -515,7 +573,12 @@ impl AppCore {
             return Ok(info(&entry, self.open_id()));
         }
         Self::check_nesting(&reg, &ws.root, None)?;
-        let entry = WorkspaceEntry { id: ws.id, name: ws.name, icon: ws.icon, root: ws.root };
+        let entry = WorkspaceEntry {
+            id: ws.id,
+            name: ws.name,
+            icon: ws.icon,
+            root: ws.root,
+        };
         reg.workspaces.push(entry.clone());
         self.commit_registry(reg)?;
         Ok(info(&entry, self.open_id()))
@@ -576,7 +639,10 @@ impl AppCore {
         self.ensure_running()?;
         let root = normalize(path, false)?;
         if root.exists() && !root.is_dir() {
-            return Err(AppError::new(ErrorKind::InvalidPath, format!("{} n'est pas un dossier", root.display())));
+            return Err(AppError::new(
+                ErrorKind::InvalidPath,
+                format!("{} n'est pas un dossier", root.display()),
+            ));
         }
         self.policy.check(&root)?;
         if root.is_dir() && is_workspace(&root) {
@@ -587,12 +653,20 @@ impl AppCore {
         if let Some(existing) = reg.find_by_root(&root) {
             return Err(AppError::new(
                 ErrorKind::InvalidPath,
-                format!("{} est déjà le workspace « {} »", root.display(), existing.name),
+                format!(
+                    "{} est déjà le workspace « {} »",
+                    root.display(),
+                    existing.name
+                ),
             ));
         }
         Self::check_nesting(&reg, &root, None)?;
         std::fs::create_dir_all(&root)?;
-        let name = if name.trim().is_empty() { folder_name(&root) } else { name.trim().to_string() };
+        let name = if name.trim().is_empty() {
+            folder_name(&root)
+        } else {
+            name.trim().to_string()
+        };
         let ws = init_workspace(&root, &name)?;
         self.register(reg, ws)
     }
@@ -631,7 +705,9 @@ impl AppCore {
         drop(slot);
         self.config.delete_session(id);
         if closed {
-            self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged { workspace: None }));
+            self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged {
+                workspace: None,
+            }));
         }
         Ok(())
     }
@@ -640,7 +716,11 @@ impl AppCore {
     /// sauvegarde du registre échoue, `workspace.json` est restauré à
     /// l'identique (ou supprimé s'il n'existait pas). Émet `workspace-updated`
     /// (jamais `workspace-changed` : l'actif ne change pas).
-    fn edit_workspace(&self, id: Uuid, f: impl Fn(&mut String, &mut String)) -> AppResult<WorkspaceInfo> {
+    fn edit_workspace(
+        &self,
+        id: Uuid,
+        f: impl Fn(&mut String, &mut String),
+    ) -> AppResult<WorkspaceInfo> {
         self.ensure_running()?;
         let entry = {
             let _edit = lock(&self.registry_edit);
@@ -652,7 +732,8 @@ impl AppCore {
             let mut backup: Option<Option<Vec<u8>>> = None;
             if entry.root.is_dir() {
                 backup = Some(std::fs::read(&ws_file).ok());
-                let mut ws = read_workspace(&entry.root).unwrap_or_else(|| load_workspace(&entry.root));
+                let mut ws =
+                    read_workspace(&entry.root).unwrap_or_else(|| load_workspace(&entry.root));
                 ws.id = id;
                 f(&mut ws.name, &mut ws.icon);
                 update_workspace(&mut ws)?;
@@ -672,7 +753,9 @@ impl AppCore {
             entry
         };
         let info = info(&entry, self.open_id());
-        self.emit(AppEvent::WorkspaceUpdated(WorkspaceUpdated { workspace: info.clone() }));
+        self.emit(AppEvent::WorkspaceUpdated(WorkspaceUpdated {
+            workspace: info.clone(),
+        }));
         Ok(info)
     }
 
@@ -695,7 +778,10 @@ impl AppCore {
         require_dir(&entry.root)?;
         let id = entry.id;
         let gate = Arc::new(CallbackGate::default());
-        let gated: Arc<dyn EventSink> = Arc::new(GatedSink { inner: Arc::clone(&self.sink), gate: Arc::clone(&gate) });
+        let gated: Arc<dyn EventSink> = Arc::new(GatedSink {
+            inner: Arc::clone(&self.sink),
+            gate: Arc::clone(&gate),
+        });
         let opened = open_index(&entry.root);
         let indexer = opened.index.map(|ix| {
             let sink = Arc::clone(&gated);
@@ -703,13 +789,24 @@ impl AppCore {
             let last = Mutex::new(None::<String>);
             let on_error: ErrorCallback = Arc::new(move |message| {
                 if lock(&last).replace(message.clone()).as_ref() != Some(&message) {
-                    sink.emit(AppEvent::StoreWarning(StoreWarning { workspace_id: Some(id), messages: vec![message] }));
+                    sink.emit(AppEvent::StoreWarning(StoreWarning {
+                        workspace_id: Some(id),
+                        messages: vec![message],
+                    }));
                 }
             });
             Arc::new(TantivyIndexer::spawn(ix, Some(on_error)))
         });
-        let store_indexer = indexer.as_ref().map(|ix| Arc::clone(ix) as Arc<dyn note_core::SearchIndexer>);
-        let store = match FsPageStore::open_with(&entry.root, StoreOptions { indexer: store_indexer, ..StoreOptions::default() }) {
+        let store_indexer = indexer
+            .as_ref()
+            .map(|ix| Arc::clone(ix) as Arc<dyn note_core::SearchIndexer>);
+        let store = match FsPageStore::open_with(
+            &entry.root,
+            StoreOptions {
+                indexer: store_indexer,
+                ..StoreOptions::default()
+            },
+        ) {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 gate.closed.store(true, Ordering::SeqCst);
@@ -723,7 +820,9 @@ impl AppCore {
         let watcher = match store.watch(self.watch_options.clone(), move |events| {
             // Refusé si le workspace est en cours de fermeture ; sinon compté
             // jusqu'à la fin (la fermeture l'attend).
-            let Some(_in_flight) = cb_gate.enter() else { return };
+            let Some(_in_flight) = cb_gate.enter() else {
+                return;
+            };
             handle_watch_events(&weak, sink.as_ref(), id, &events);
         }) {
             Ok(w) => Some(w),
@@ -740,7 +839,19 @@ impl AppCore {
         messages.extend(purge_paste_stash(store.root(), None, &*discard));
         let pastes = Mutex::new(PasteRegistry::default());
         let purge_warned = Mutex::new(HashSet::new());
-        Ok((ActiveWorkspace { id, store, indexer, watcher, gate, pastes, discard, purge_warned }, messages))
+        Ok((
+            ActiveWorkspace {
+                id,
+                store,
+                indexer,
+                watcher,
+                gate,
+                pastes,
+                discard,
+                purge_warned,
+            },
+            messages,
+        ))
     }
 
     /// Mémorise l'actif dans le registre. L'état en mémoire fait foi : en cas
@@ -786,7 +897,9 @@ impl AppCore {
                 drop(slot);
                 let persisted = self.persist_active(Some(id));
                 let info = self.info_for(id)?;
-                self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged { workspace: Some(info.clone()) }));
+                self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged {
+                    workspace: Some(info.clone()),
+                }));
                 self.warn(Some(id), messages);
                 if let Err(e) = persisted {
                     self.warn(
@@ -797,7 +910,9 @@ impl AppCore {
                 Ok(info)
             }
             Err(e) => {
-                let back = previous.and_then(|p| self.entry(p).ok()).and_then(|p| self.open(&p).ok());
+                let back = previous
+                    .and_then(|p| self.entry(p).ok())
+                    .and_then(|p| self.open(&p).ok());
                 let mut reopened = None;
                 if let Some((ws, messages)) = back {
                     let pid = ws.id;
@@ -825,14 +940,18 @@ impl AppCore {
         if slot.is_some() {
             return Ok(());
         }
-        let id = lock(&self.registry).active_id.ok_or_else(AppError::no_active)?;
+        let id = lock(&self.registry)
+            .active_id
+            .ok_or_else(AppError::no_active)?;
         let entry = self.entry(id)?;
         let (ws, messages) = self.open(&entry)?;
         *slot = Some(ws);
         *lock(&self.active_id) = Some(id);
         drop(slot);
         let info = self.info_for(id)?;
-        self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged { workspace: Some(info) }));
+        self.emit(AppEvent::WorkspaceChanged(WorkspaceChanged {
+            workspace: Some(info),
+        }));
         self.warn(Some(id), messages);
         Ok(())
     }
@@ -840,7 +959,11 @@ impl AppCore {
     /// Exécute `f` sur le workspace actif, qui doit être `expected`. Le verrou
     /// de lecture est tenu pendant tout `f` (une seule acquisition : `f` ne
     /// doit pas rappeler une méthode publique d'`AppCore`).
-    pub fn with_active<T>(&self, expected: Uuid, f: impl FnOnce(&ActiveWorkspace) -> AppResult<T>) -> AppResult<T> {
+    pub fn with_active<T>(
+        &self,
+        expected: Uuid,
+        f: impl FnOnce(&ActiveWorkspace) -> AppResult<T>,
+    ) -> AppResult<T> {
         self.ensure_running()?;
         for attempt in 0..2 {
             {
@@ -921,7 +1044,15 @@ impl AppCore {
             Some(s) if !s.running && s.ws == ws => Arc::clone(&s.cancel),
             _ => Arc::new(AtomicBool::new(false)),
         };
-        imports.insert(drop_id.to_string(), ImportSlot { ws, cancel: Arc::clone(&cancel), running: true, at: now });
+        imports.insert(
+            drop_id.to_string(),
+            ImportSlot {
+                ws,
+                cancel: Arc::clone(&cancel),
+                running: true,
+                at: now,
+            },
+        );
         drop(imports);
         if self.closing.load(Ordering::SeqCst) {
             cancel.store(true, Ordering::SeqCst);
@@ -937,7 +1068,10 @@ impl AppCore {
     /// `drop_id` (`None` s'il n'est pas en cours).
     #[doc(hidden)]
     pub fn import_cancel_requested(&self, drop_id: &str) -> Option<bool> {
-        lock(&self.imports).get(drop_id).filter(|s| s.running).map(|s| s.cancel.load(Ordering::SeqCst))
+        lock(&self.imports)
+            .get(drop_id)
+            .filter(|s| s.running)
+            .map(|s| s.cancel.load(Ordering::SeqCst))
     }
 
     /// Demande l'arrêt de l'import `drop_id` du workspace `ws` : le fichier en
@@ -950,7 +1084,10 @@ impl AppCore {
     pub fn cancel_import(&self, ws: Uuid, drop_id: &str) -> AppResult<bool> {
         self.ensure_running()?;
         if !is_valid_drop_id(drop_id) {
-            return Err(AppError::new(ErrorKind::InvalidInput, format!("dropId invalide : « {drop_id} »")));
+            return Err(AppError::new(
+                ErrorKind::InvalidInput,
+                format!("dropId invalide : « {drop_id} »"),
+            ));
         }
         let now = Instant::now();
         let mut imports = lock(&self.imports);
@@ -964,7 +1101,15 @@ impl AppCore {
         imports.retain(|_, s| s.running || now.saturating_duration_since(s.at) <= DROP_TTL);
         if imports.len() < MAX_IMPORT_SLOTS {
             let cancel = Arc::new(AtomicBool::new(true));
-            imports.insert(drop_id.to_string(), ImportSlot { ws, cancel, running: false, at: now });
+            imports.insert(
+                drop_id.to_string(),
+                ImportSlot {
+                    ws,
+                    cancel,
+                    running: false,
+                    at: now,
+                },
+            );
         }
         Ok(false)
     }
@@ -973,10 +1118,19 @@ impl AppCore {
     /// être l'actif ; le dépôt n'est consommé qu'ensuite). Progression émise
     /// (`import-progress`, ~10/s par fichier + fin de fichier), puis un seul
     /// `tree-changed` si quelque chose a été importé.
-    fn run_import(&self, ws: Uuid, drop_id: &str, dest: ImportDest, mode: ImportMode) -> AppResult<note_core::ImportReport> {
+    fn run_import(
+        &self,
+        ws: Uuid,
+        drop_id: &str,
+        dest: ImportDest,
+        mode: ImportMode,
+    ) -> AppResult<note_core::ImportReport> {
         self.with_active(ws, |a| {
             let paths = self.drops.take(drop_id).ok_or_else(|| {
-                AppError::new(ErrorKind::InvalidInput, format!("dépôt « {drop_id} » inconnu, expiré ou déjà utilisé"))
+                AppError::new(
+                    ErrorKind::InvalidInput,
+                    format!("dépôt « {drop_id} » inconnu, expiré ou déjà utilisé"),
+                )
             })?;
             let cancel = self.begin_import(a.id, drop_id);
             let last: Mutex<Option<(String, Instant)>> = Mutex::new(None);
@@ -985,7 +1139,9 @@ impl AppCore {
                 {
                     let mut last = lock(&last);
                     let due = last.as_ref().is_none_or(|(f, at)| {
-                        f != file || done >= total || now.saturating_duration_since(*at) >= PROGRESS_INTERVAL
+                        f != file
+                            || done >= total
+                            || now.saturating_duration_since(*at) >= PROGRESS_INTERVAL
                     });
                     if !due {
                         return;
@@ -1001,8 +1157,19 @@ impl AppCore {
                 }));
             };
             // Garde : l'entrée de `imports` est retirée même si l'import panique.
-            let slot = ImportSlotGuard { state: self, drop_id };
-            let res = a.store.import(&paths, dest, mode.into(), &ImportControl { cancel: &cancel, progress: &progress });
+            let slot = ImportSlotGuard {
+                state: self,
+                drop_id,
+            };
+            let res = a.store.import(
+                &paths,
+                dest,
+                mode.into(),
+                &ImportControl {
+                    cancel: &cancel,
+                    progress: &progress,
+                },
+            );
             drop(slot);
             self.after_mutation(a, res.as_ref().is_ok_and(|r| !r.imported.is_empty()));
             Ok(res?)
@@ -1012,15 +1179,37 @@ impl AppCore {
     /// Dépôt dans l'arbre : `.md` ⇒ pages, autres fichiers ⇒ pièces jointes,
     /// dossiers ⇒ import récursif, sous `parent` à la position `index`, dans
     /// l'ordre du dépôt. `drop_id` inconnu, expiré ou déjà consommé : `invalidInput`.
-    pub fn import_files(&self, ws: Uuid, drop_id: &str, parent: Option<Uuid>, index: u32, mode: ImportMode) -> AppResult<ImportReport> {
-        self.run_import(ws, drop_id, ImportDest::Tree { parent, index: index as usize }, mode).map(Into::into)
+    pub fn import_files(
+        &self,
+        ws: Uuid,
+        drop_id: &str,
+        parent: Option<Uuid>,
+        index: u32,
+        mode: ImportMode,
+    ) -> AppResult<ImportReport> {
+        self.run_import(
+            ws,
+            drop_id,
+            ImportDest::Tree {
+                parent,
+                index: index as usize,
+            },
+            mode,
+        )
+        .map(Into::into)
     }
 
     /// Dépôt sur l'éditeur de `page` : fichiers dans le dossier de son `.md`
     /// réel, `.md` ⇒ pages sœurs ; renvoie les liens à insérer (ordre du dépôt).
     /// En copie, un jeton d'annulation par pièce jointe importée (`undoTokens`) ;
     /// en Maj, aucun (l'annulation ne retire que le lien).
-    pub fn attach_files(&self, ws: Uuid, drop_id: &str, page: Uuid, mode: ImportMode) -> AppResult<AttachReport> {
+    pub fn attach_files(
+        &self,
+        ws: Uuid,
+        drop_id: &str,
+        page: Uuid,
+        mode: ImportMode,
+    ) -> AppResult<AttachReport> {
         let r = self.run_import(ws, drop_id, ImportDest::Beside { page }, mode)?;
         // Seulement les fichiers DE PREMIER NIVEAU qui ont reçu un lien (jamais
         // une page, un dossier ni le contenu d'un dossier), avec le hachage
@@ -1036,7 +1225,12 @@ impl AppCore {
         if mode == ImportMode::Copy && !atts.is_empty() {
             // Workspace changé entre-temps : pas de jeton (lien seul à l'annulation).
             report.undo_tokens = self
-                .with_active(ws, |a| Ok(atts.iter().filter_map(|&(id, hash)| self.register_paste(a, page, id, hash)).collect()))
+                .with_active(ws, |a| {
+                    Ok(atts
+                        .iter()
+                        .filter_map(|&(id, hash)| self.register_paste(a, page, id, hash))
+                        .collect())
+                })
                 .unwrap_or_default();
         }
         Ok(report)
@@ -1057,7 +1251,13 @@ impl AppCore {
     /// format lu dans la signature, au plus 256 Mo ; un jeton d'annulation est
     /// enregistré (empreinte tirée des octets reçus, sans relire le fichier).
     /// `tree-changed` émis.
-    pub fn paste_image(&self, ws: Uuid, page: Uuid, data: &[u8], at: chrono::NaiveDateTime) -> AppResult<PasteReport> {
+    pub fn paste_image(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        data: &[u8],
+        at: chrono::NaiveDateTime,
+    ) -> AppResult<PasteReport> {
         self.with_active(ws, |a| {
             let res = a.store.import_bytes(page, data, at);
             self.after_mutation(a, res.is_ok());
@@ -1066,7 +1266,12 @@ impl AppCore {
                 return Err(AppError::internal("image collée sans élément importé"));
             };
             let undo_token = self.register_paste(a, page, item.id, item.content_hash);
-            Ok(PasteReport { id: item.id, name: item.name.clone(), link: link.clone(), undo_token })
+            Ok(PasteReport {
+                id: item.id,
+                name: item.name.clone(),
+                link: link.clone(),
+                undo_token,
+            })
         })
     }
 
@@ -1103,9 +1308,20 @@ impl AppCore {
     ///   résolution, connexion et attente des en-têtes ne sont pas
     ///   interruptibles : bornées par les délais (10 s, 30 s). Aucune commande
     ///   front ne l'annule (`cancel_import` vise un `dropId` qu'elle n'expose pas).
-    pub fn download_images(&self, ws: Uuid, page: Uuid, urls: &[String]) -> AppResult<Vec<DownloadedImage>> {
+    pub fn download_images(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        urls: &[String],
+    ) -> AppResult<Vec<DownloadedImage>> {
         if urls.len() > MAX_DOWNLOAD_URLS {
-            return Err(AppError::new(ErrorKind::InvalidInput, format!("trop d'images à télécharger ({}, au plus {MAX_DOWNLOAD_URLS})", urls.len())));
+            return Err(AppError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "trop d'images à télécharger ({}, au plus {MAX_DOWNLOAD_URLS})",
+                    urls.len()
+                ),
+            ));
         }
         // Workspace et page vérifiés avant d'occuper le réseau.
         self.breadcrumb(ws, page)?;
@@ -1129,25 +1345,47 @@ impl AppCore {
                 }
                 let _permit = download_permit();
                 // Revérifié juste avant le réseau (le jeton a pu se faire attendre).
-                self.download_precheck(ws, page, &cancel, until).inspect_err(halt)?;
+                self.download_precheck(ws, page, &cancel, until)
+                    .inspect_err(halt)?;
                 let data = fetch_with(&url, &policy, &cancel, Some(until)).inspect_err(halt)?;
                 // `data` est lâché avant `_permit` : tampon libéré avant de rendre le jeton.
-                self.paste_image(ws, page, &data, chrono::Local::now().naive_local()).map_err(write_failure).inspect_err(halt)
+                self.paste_image(ws, page, &data, chrono::Local::now().naive_local())
+                    .map_err(write_failure)
+                    .inspect_err(halt)
             })();
             match result {
-                Ok(pasted) => DownloadedImage { url, pasted: Some(pasted), failure: None },
-                Err(failure) => DownloadedImage { url, pasted: None, failure: Some(failure) },
+                Ok(pasted) => DownloadedImage {
+                    url,
+                    pasted: Some(pasted),
+                    failure: None,
+                },
+                Err(failure) => DownloadedImage {
+                    url,
+                    pasted: None,
+                    failure: Some(failure),
+                },
             }
         }))
     }
 
     /// Contrôles avant chaque adresse de [`Self::download_images`].
-    fn download_precheck(&self, ws: Uuid, page: Uuid, cancel: &AtomicBool, until: Instant) -> Result<(), DownloadFailure> {
+    fn download_precheck(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        cancel: &AtomicBool,
+        until: Instant,
+    ) -> Result<(), DownloadFailure> {
         if cancel.load(Ordering::SeqCst) {
-            return Err(download::cancelled("téléchargement annulé (bascule ou fermeture du workspace)"));
+            return Err(download::cancelled(
+                "téléchargement annulé (bascule ou fermeture du workspace)",
+            ));
         }
         if Instant::now() >= until {
-            return Err(DownloadFailure::new(DownloadFailCode::Timeout, COMMAND_TIMEOUT_MESSAGE));
+            return Err(DownloadFailure::new(
+                DownloadFailCode::Timeout,
+                COMMAND_TIMEOUT_MESSAGE,
+            ));
         }
         self.breadcrumb(ws, page).map(|_| ()).map_err(write_failure)
     }
@@ -1156,11 +1394,25 @@ impl AppCore {
     /// `known_hash` : hachage calculé pendant l'écriture (sinon fichier relu).
     /// `None` (avertissement) si l'empreinte ne peut pas être prise :
     /// l'annulation ne retirera alors que le lien.
-    fn register_paste(&self, a: &ActiveWorkspace, page: Uuid, att: Uuid, known_hash: Option<u64>) -> Option<Uuid> {
+    fn register_paste(
+        &self,
+        a: &ActiveWorkspace,
+        page: Uuid,
+        att: Uuid,
+        known_hash: Option<u64>,
+    ) -> Option<Uuid> {
         match a.store.attachment_stamp(att, known_hash) {
             Ok((meta, stamp)) => {
-                let entry =
-                    PasteEntry { page, att, name: meta.name, rel: meta.relative_path, stamp, stashed: false, pinned: false, busy: false };
+                let entry = PasteEntry {
+                    page,
+                    att,
+                    name: meta.name,
+                    rel: meta.relative_path,
+                    stamp,
+                    stashed: false,
+                    pinned: false,
+                    busy: false,
+                };
                 let (token, evicted) = lock(&a.pastes).insert(entry);
                 for (old, e) in evicted {
                     if e.purgeable() {
@@ -1170,7 +1422,12 @@ impl AppCore {
                 Some(token)
             }
             Err(e) => {
-                self.warn(Some(a.id), vec![format!("annulation du collage indisponible (empreinte du fichier impossible) : {e}")]);
+                self.warn(
+                    Some(a.id),
+                    vec![format!(
+                        "annulation du collage indisponible (empreinte du fichier impossible) : {e}"
+                    )],
+                );
                 None
             }
         }
@@ -1183,7 +1440,10 @@ impl AppCore {
         let errors = purge_paste_stash(a.store.root(), Some(token), &*a.discard);
         let fresh: Vec<String> = {
             let mut warned = lock(&a.purge_warned);
-            errors.into_iter().filter(|e| warned.insert(e.clone())).collect()
+            errors
+                .into_iter()
+                .filter(|e| warned.insert(e.clone()))
+                .collect()
         };
         self.warn(Some(a.id), fresh);
     }
@@ -1210,7 +1470,9 @@ impl AppCore {
                     report.done.push(token);
                     continue;
                 }
-                let res = a.store.stash_pasted(entry.page, entry.att, &entry.rel, &entry.stamp, token);
+                let res =
+                    a.store
+                        .stash_pasted(entry.page, entry.att, &entry.rel, &entry.stamp, token);
                 match res {
                     Ok(PasteUndoOutcome::Stashed) => {
                         guard.on_release(|e| e.stashed = true);
@@ -1229,7 +1491,12 @@ impl AppCore {
                             // Remis en place après un aller-retour : arbre relu.
                             changed = true;
                         }
-                        report.kept.push(PasteKept { token, name: entry.name, code: code.into(), reason });
+                        report.kept.push(PasteKept {
+                            token,
+                            name: entry.name,
+                            code: code.into(),
+                            reason,
+                        });
                     }
                     Ok(PasteUndoOutcome::Restored { .. }) => report.done.push(token),
                     Err(e) => report.kept.push(PasteKept {
@@ -1271,11 +1538,14 @@ impl AppCore {
                         token,
                         name: entry.name,
                         code: PasteKeptCode::Pinned,
-                        reason: "fichier modifié pendant l'annulation, gardé dans .note/paste-undo".into(),
+                        reason: "fichier modifié pendant l'annulation, gardé dans .note/paste-undo"
+                            .into(),
                     });
                     continue;
                 }
-                let res = a.store.unstash_pasted(entry.page, token, &entry.name, &entry.stamp);
+                let res = a
+                    .store
+                    .unstash_pasted(entry.page, token, &entry.name, &entry.stamp);
                 match res {
                     Ok(PasteUndoOutcome::Restored { id, rel }) => {
                         guard.on_release(move |e| {
@@ -1287,7 +1557,12 @@ impl AppCore {
                         changed = true;
                     }
                     Ok(PasteUndoOutcome::Kept { code, reason }) => {
-                        report.kept.push(PasteKept { token, name: entry.name, code: code.into(), reason });
+                        report.kept.push(PasteKept {
+                            token,
+                            name: entry.name,
+                            code: code.into(),
+                            reason,
+                        });
                     }
                     Ok(PasteUndoOutcome::Stashed) => report.done.push(token),
                     Err(e) => report.kept.push(PasteKept {
@@ -1325,11 +1600,17 @@ impl AppCore {
     fn after_mutation(&self, ws: &ActiveWorkspace, tree_changed: bool) {
         let rewritten = ws.store.take_changed_pages();
         if !rewritten.is_empty() {
-            self.emit(AppEvent::PagesRewritten(PagesRewritten { workspace_id: ws.id, ids: rewritten }));
+            self.emit(AppEvent::PagesRewritten(PagesRewritten {
+                workspace_id: ws.id,
+                ids: rewritten,
+            }));
         }
         self.warn(Some(ws.id), drain_warnings(&ws.store));
         if tree_changed {
-            self.emit(AppEvent::TreeChanged(TreeChanged { workspace_id: ws.id, external: false }));
+            self.emit(AppEvent::TreeChanged(TreeChanged {
+                workspace_id: ws.id,
+                external: false,
+            }));
         }
     }
 
@@ -1359,18 +1640,29 @@ impl AppCore {
             let res = f(&ws.store);
             self.after_mutation(ws, tree_changed && res.is_ok());
             if matches!(res, Err(note_core::CoreError::NotFound(_))) {
-                self.emit(AppEvent::TreeChanged(TreeChanged { workspace_id: ws.id, external: true }));
+                self.emit(AppEvent::TreeChanged(TreeChanged {
+                    workspace_id: ws.id,
+                    external: true,
+                }));
             }
             Ok(res?)
         })
     }
 
-    fn query<T>(&self, expected: Uuid, f: impl FnOnce(&FsPageStore) -> note_core::Result<T>) -> AppResult<T> {
+    fn query<T>(
+        &self,
+        expected: Uuid,
+        f: impl FnOnce(&FsPageStore) -> note_core::Result<T>,
+    ) -> AppResult<T> {
         self.with_active(expected, |ws| Ok(f(&ws.store)?))
     }
 
     pub fn tree(&self, ws: Uuid) -> AppResult<Vec<TreeNode>> {
-        Ok(self.query(ws, |s| s.tree())?.into_iter().map(Into::into).collect())
+        Ok(self
+            .query(ws, |s| s.tree())?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn get_page(&self, ws: Uuid, id: Uuid) -> AppResult<Page> {
@@ -1378,28 +1670,40 @@ impl AppCore {
     }
 
     pub fn create_page(&self, ws: Uuid, parent: Option<Uuid>, title: &str) -> AppResult<Page> {
-        self.mutate(ws, true, |s| s.create_page(parent, title, false)).map(Into::into)
+        self.mutate(ws, true, |s| s.create_page(parent, title, false))
+            .map(Into::into)
     }
 
     pub fn create_folder(&self, ws: Uuid, parent: Option<Uuid>, title: &str) -> AppResult<Page> {
-        self.mutate(ws, true, |s| s.create_page(parent, title, true)).map(Into::into)
+        self.mutate(ws, true, |s| s.create_page(parent, title, true))
+            .map(Into::into)
     }
 
     pub fn update_content(&self, ws: Uuid, id: Uuid, content: &str) -> AppResult<PageMeta> {
-        self.write_existing(ws, false, |s| s.update_content(id, content)).map(Into::into)
+        self.write_existing(ws, false, |s| s.update_content(id, content))
+            .map(Into::into)
     }
 
     pub fn update_icon(&self, ws: Uuid, id: Uuid, icon: &str) -> AppResult<PageMeta> {
         let icon = non_empty(icon, "icône")?;
-        self.write_existing(ws, true, |s| s.update_icon(id, &icon)).map(Into::into)
+        self.write_existing(ws, true, |s| s.update_icon(id, &icon))
+            .map(Into::into)
     }
 
     pub fn rename_page(&self, ws: Uuid, id: Uuid, title: &str) -> AppResult<PageMeta> {
-        self.mutate(ws, true, |s| s.rename(id, title)).map(Into::into)
+        self.mutate(ws, true, |s| s.rename(id, title))
+            .map(Into::into)
     }
 
-    pub fn move_page(&self, ws: Uuid, id: Uuid, new_parent: Option<Uuid>, index: u32) -> AppResult<PageMeta> {
-        self.mutate(ws, true, |s| s.move_page(id, new_parent, index as usize)).map(Into::into)
+    pub fn move_page(
+        &self,
+        ws: Uuid,
+        id: Uuid,
+        new_parent: Option<Uuid>,
+        index: u32,
+    ) -> AppResult<PageMeta> {
+        self.mutate(ws, true, |s| s.move_page(id, new_parent, index as usize))
+            .map(Into::into)
     }
 
     pub fn reorder(&self, ws: Uuid, parent: Option<Uuid>, ordered: &[Uuid]) -> AppResult<()> {
@@ -1417,7 +1721,8 @@ impl AppCore {
 
     /// Renomme une pièce jointe : `name` = nom complet, extension comprise.
     pub fn rename_attachment(&self, ws: Uuid, id: Uuid, name: &str) -> AppResult<AttachmentMeta> {
-        self.mutate(ws, true, |s| s.rename_attachment(id, name)).map(Into::into)
+        self.mutate(ws, true, |s| s.rename_attachment(id, name))
+            .map(Into::into)
     }
 
     pub fn delete_attachment(&self, ws: Uuid, id: Uuid) -> AppResult<()> {
@@ -1436,14 +1741,26 @@ impl AppCore {
             if open && !can_open(&att.name) {
                 return Err(not_openable(&att.name));
             }
-            let segments: Vec<&str> = att.relative_path.split('/').filter(|c| !c.is_empty()).collect();
+            let segments: Vec<&str> = att
+                .relative_path
+                .split('/')
+                .filter(|c| !c.is_empty())
+                .collect();
             let canon = checked_canonical(active.store.root(), &segments).map_err(|r| match r {
-                PathRefusal::Missing => AppError::new(ErrorKind::NotFound, format!("pièce jointe introuvable : {}", att.relative_path)),
-                PathRefusal::Forbidden => {
-                    AppError::new(ErrorKind::InvalidInput, format!("chemin refusé pour la pièce jointe : {}", att.relative_path))
-                }
+                PathRefusal::Missing => AppError::new(
+                    ErrorKind::NotFound,
+                    format!("pièce jointe introuvable : {}", att.relative_path),
+                ),
+                PathRefusal::Forbidden => AppError::new(
+                    ErrorKind::InvalidInput,
+                    format!("chemin refusé pour la pièce jointe : {}", att.relative_path),
+                ),
             })?;
-            if open && !canon.file_name().is_some_and(|n| can_open(&n.to_string_lossy())) {
+            if open
+                && !canon
+                    .file_name()
+                    .is_some_and(|n| can_open(&n.to_string_lossy()))
+            {
                 return Err(not_openable(&att.name));
             }
             Ok(display_path(&canon))
@@ -1455,14 +1772,21 @@ impl AppCore {
     /// L'appel à `opener` se fait hors du verrou du workspace.
     pub fn open_attachment(&self, ws: Uuid, id: Uuid, opener: &dyn Opener) -> AppResult<()> {
         let path = self.attachment_path(ws, id, true)?;
-        opener.open(&path).map_err(|e| AppError::new(ErrorKind::Io, format!("ouverture impossible : {e}")))
+        opener
+            .open(&path)
+            .map_err(|e| AppError::new(ErrorKind::Io, format!("ouverture impossible : {e}")))
     }
 
     /// Ouvre l'Explorateur sur le dossier de la pièce jointe `id`, fichier
     /// sélectionné (toute extension).
     pub fn reveal_attachment(&self, ws: Uuid, id: Uuid, opener: &dyn Opener) -> AppResult<()> {
         let path = self.attachment_path(ws, id, false)?;
-        opener.reveal(&path).map_err(|e| AppError::new(ErrorKind::Io, format!("affichage dans l'Explorateur impossible : {e}")))
+        opener.reveal(&path).map_err(|e| {
+            AppError::new(
+                ErrorKind::Io,
+                format!("affichage dans l'Explorateur impossible : {e}"),
+            )
+        })
     }
 
     /// Exécute `code` (bloc `language` de la page `page`) dans un terminal
@@ -1475,9 +1799,22 @@ impl AppCore {
     /// (calculé ici, jamais reçu). Un refus est inscrit au journal
     /// ([`Runner::log_refusal`]). Détection, fichiers temporaires, lancement
     /// et journal hors du verrou ([`Runner::execute`]).
-    pub fn run_code_block(&self, ws: Uuid, page: Uuid, language: RunLanguage, code: &str, runner: &Runner) -> AppResult<RunReport> {
+    pub fn run_code_block(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        language: RunLanguage,
+        code: &str,
+        runner: &Runner,
+    ) -> AppResult<RunReport> {
         match self.run_checks(ws, page, language, code) {
-            Ok(cwd) => runner.execute(&RunRequest { workspace_id: ws, page_id: page, language, code, cwd: &cwd }),
+            Ok(cwd) => runner.execute(&RunRequest {
+                workspace_id: ws,
+                page_id: page,
+                language,
+                code,
+                cwd: &cwd,
+            }),
             Err(e) => {
                 runner.log_refusal(ws, page, language, code, &e);
                 Err(e)
@@ -1486,7 +1823,13 @@ impl AppCore {
     }
 
     /// Contrôles de [`Self::run_code_block`] ; dossier de travail.
-    fn run_checks(&self, ws: Uuid, page: Uuid, language: RunLanguage, code: &str) -> AppResult<PathBuf> {
+    fn run_checks(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        language: RunLanguage,
+        code: &str,
+    ) -> AppResult<PathBuf> {
         if !run::platform_supported() {
             return Err(AppError::new(
                 ErrorKind::Unavailable,
@@ -1527,13 +1870,22 @@ impl AppCore {
         }
         let root = {
             let guard = read(&self.active);
-            guard.as_ref().filter(|a| a.id == ws)?.store.root().to_path_buf()
+            guard
+                .as_ref()
+                .filter(|a| a.id == ws)?
+                .store
+                .root()
+                .to_path_buf()
         };
         read_preview(&root, &segments)
     }
 
     pub fn favorites(&self, ws: Uuid) -> AppResult<Vec<PageMeta>> {
-        Ok(self.query(ws, |s| s.favorites())?.into_iter().map(Into::into).collect())
+        Ok(self
+            .query(ws, |s| s.favorites())?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn toggle_favorite(&self, ws: Uuid, id: Uuid) -> AppResult<bool> {
@@ -1545,15 +1897,27 @@ impl AppCore {
     /// casse, sans surlignage) ; l'échec n'est signalé (`store-warning`) que
     /// lorsqu'il change, pas à chaque frappe.
     pub fn search(&self, ws: Uuid, query: &str, limit: Option<u32>) -> AppResult<Vec<SearchHit>> {
-        let limit = limit.unwrap_or(DEFAULT_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT) as usize;
+        let limit = limit
+            .unwrap_or(DEFAULT_SEARCH_LIMIT)
+            .clamp(1, MAX_SEARCH_LIMIT) as usize;
         self.with_active(ws, |a| self.search_in(a, query, limit))
     }
 
     /// Corps de [`Self::search`] sur le workspace déjà verrouillé.
-    fn search_in(&self, a: &ActiveWorkspace, query: &str, limit: usize) -> AppResult<Vec<SearchHit>> {
+    fn search_in(
+        &self,
+        a: &ActiveWorkspace,
+        query: &str,
+        limit: usize,
+    ) -> AppResult<Vec<SearchHit>> {
         let Some(ix) = &a.indexer else {
             // Store ouvert sans indexer : `PageStore::search` est la recherche de repli du coeur.
-            return Ok(a.store.search(query, limit)?.into_iter().map(Into::into).collect());
+            return Ok(a
+                .store
+                .search(query, limit)?
+                .into_iter()
+                .map(Into::into)
+                .collect());
         };
         match ix.search_hits(query, limit) {
             Ok(hits) => {
@@ -1562,7 +1926,10 @@ impl AppCore {
             }
             Err(message) => {
                 let message = format!("recherche simplifiée (index indisponible : {message})");
-                let new = lock(&self.last_search_warning).replace(message.clone()).as_ref() != Some(&message);
+                let new = lock(&self.last_search_warning)
+                    .replace(message.clone())
+                    .as_ref()
+                    != Some(&message);
                 if new {
                     self.warn(Some(a.id), vec![message]);
                 }
@@ -1574,11 +1941,19 @@ impl AppCore {
     // ------------------------------------------------- liens, récents, navigation
 
     pub fn outgoing_links(&self, ws: Uuid, id: Uuid) -> AppResult<Vec<PageLink>> {
-        Ok(self.query(ws, |s| s.outgoing_links(id))?.into_iter().map(Into::into).collect())
+        Ok(self
+            .query(ws, |s| s.outgoing_links(id))?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn backlinks(&self, ws: Uuid, id: Uuid) -> AppResult<Vec<Backlink>> {
-        Ok(self.query(ws, |s| s.backlinks(id))?.into_iter().map(Into::into).collect())
+        Ok(self
+            .query(ws, |s| s.backlinks(id))?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn resolve_link(&self, ws: Uuid, from: Uuid, raw: &str) -> AppResult<Option<Uuid>> {
@@ -1590,22 +1965,37 @@ impl AppCore {
     }
 
     pub fn recent(&self, ws: Uuid, limit: Option<u32>) -> AppResult<Vec<RecentPage>> {
-        let limit = limit.unwrap_or(DEFAULT_RECENT_LIMIT).clamp(1, MAX_SEARCH_LIMIT) as usize;
-        Ok(self.query(ws, |s| s.recent(limit))?.into_iter().map(Into::into).collect())
+        let limit = limit
+            .unwrap_or(DEFAULT_RECENT_LIMIT)
+            .clamp(1, MAX_SEARCH_LIMIT) as usize;
+        Ok(self
+            .query(ws, |s| s.recent(limit))?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn breadcrumb(&self, ws: Uuid, id: Uuid) -> AppResult<Vec<PageMeta>> {
-        Ok(self.query(ws, |s| s.breadcrumb(id))?.into_iter().map(Into::into).collect())
+        Ok(self
+            .query(ws, |s| s.breadcrumb(id))?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn create_quick_note(&self, ws: Uuid, parent: Option<Uuid>) -> AppResult<Page> {
-        self.mutate(ws, true, |s| s.create_quick_note(parent)).map(Into::into)
+        self.mutate(ws, true, |s| s.create_quick_note(parent))
+            .map(Into::into)
     }
 
     // ---------------------------------------------------------- commentaires
 
     pub fn list_comments(&self, ws: Uuid, page: Uuid) -> AppResult<Vec<CommentThread>> {
-        Ok(self.query(ws, |s| s.list_comments(page))?.into_iter().map(Into::into).collect())
+        Ok(self
+            .query(ws, |s| s.list_comments(page))?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn add_comment_thread(
@@ -1617,24 +2007,56 @@ impl AppCore {
         author: Option<&str>,
     ) -> AppResult<CommentThread> {
         let body = non_empty(body, "commentaire")?;
-        self.mutate(ws, false, |s| s.add_comment_thread(page, anchor.into(), &body, author)).map(Into::into)
+        self.mutate(ws, false, |s| {
+            s.add_comment_thread(page, anchor.into(), &body, author)
+        })
+        .map(Into::into)
     }
 
-    pub fn reply_comment(&self, ws: Uuid, page: Uuid, thread: Uuid, body: &str, author: Option<&str>) -> AppResult<CommentMessage> {
+    pub fn reply_comment(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        thread: Uuid,
+        body: &str,
+        author: Option<&str>,
+    ) -> AppResult<CommentMessage> {
         let body = non_empty(body, "commentaire")?;
-        self.mutate(ws, false, |s| s.reply_comment(page, thread, &body, author)).map(Into::into)
+        self.mutate(ws, false, |s| s.reply_comment(page, thread, &body, author))
+            .map(Into::into)
     }
 
-    pub fn edit_comment(&self, ws: Uuid, page: Uuid, thread: Uuid, message: Uuid, body: &str) -> AppResult<CommentMessage> {
+    pub fn edit_comment(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        thread: Uuid,
+        message: Uuid,
+        body: &str,
+    ) -> AppResult<CommentMessage> {
         let body = non_empty(body, "commentaire")?;
-        self.mutate(ws, false, |s| s.edit_comment(page, thread, message, &body)).map(Into::into)
+        self.mutate(ws, false, |s| s.edit_comment(page, thread, message, &body))
+            .map(Into::into)
     }
 
-    pub fn set_thread_resolved(&self, ws: Uuid, page: Uuid, thread: Uuid, resolved: bool) -> AppResult<CommentThread> {
-        self.mutate(ws, false, |s| s.set_thread_resolved(page, thread, resolved)).map(Into::into)
+    pub fn set_thread_resolved(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        thread: Uuid,
+        resolved: bool,
+    ) -> AppResult<CommentThread> {
+        self.mutate(ws, false, |s| s.set_thread_resolved(page, thread, resolved))
+            .map(Into::into)
     }
 
-    pub fn delete_comment(&self, ws: Uuid, page: Uuid, thread: Uuid, message: Uuid) -> AppResult<()> {
+    pub fn delete_comment(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        thread: Uuid,
+        message: Uuid,
+    ) -> AppResult<()> {
         self.mutate(ws, false, |s| s.delete_comment(page, thread, message))
     }
 
@@ -1674,7 +2096,9 @@ impl AppCore {
             let page = a.store.get_page(request.page_id)?;
             let question = request.question.clone().unwrap_or_default();
             let src = WsContext { core: self, ws: a };
-            self.ai.start(a.id, &request, &page.meta.title, cli, || crate::ai::context::gather(&src, page.meta.id, &question))
+            self.ai.start(a.id, &request, &page.meta.title, cli, || {
+                crate::ai::context::gather(&src, page.meta.id, &question)
+            })
         })
     }
 
@@ -1688,14 +2112,23 @@ impl AppCore {
     /// `tree-changed`, jeton d'annulation ([`FsPageStore::import_named_bytes`]).
     /// Refus : workspace changé (`workspaceChanged`), page inconnue ou pièce
     /// jointe (`notFound`).
-    pub fn ai_save_chart_svg(&self, ws: Uuid, page: Uuid, svg: &str, at: chrono::NaiveDateTime) -> AppResult<ChartSvgReport> {
+    pub fn ai_save_chart_svg(
+        &self,
+        ws: Uuid,
+        page: Uuid,
+        svg: &str,
+        at: chrono::NaiveDateTime,
+    ) -> AppResult<ChartSvgReport> {
         self.ensure_running()?;
-        let clean = crate::ai::svg::sanitize_svg(svg).map_err(|e| AppError::new(ErrorKind::InvalidInput, e.to_string()))?;
+        let clean = crate::ai::svg::sanitize_svg(svg)
+            .map_err(|e| AppError::new(ErrorKind::InvalidInput, e.to_string()))?;
         self.with_active(ws, |a| {
             // Page (jamais une pièce jointe) : `notFound` sinon.
             a.store.get_page(page)?;
             let name = format!("Graphique {}.svg", at.format("%Y-%m-%d %H-%M-%S"));
-            let res = a.store.import_named_bytes(page, clean.svg.as_bytes(), &name);
+            let res = a
+                .store
+                .import_named_bytes(page, clean.svg.as_bytes(), &name);
             self.after_mutation(a, res.as_ref().is_ok_and(|r| !r.imported.is_empty()));
             let mut r = res?;
             let (Some(item), Some(link)) = (r.imported.first(), r.links.first()) else {
@@ -1723,7 +2156,10 @@ impl AppCore {
     pub fn ai_read_dropped_attachments(&self, drop_id: &str) -> AppResult<AiAttachmentPick> {
         self.ensure_running()?;
         let paths = self.drops.take(drop_id).ok_or_else(|| {
-            AppError::new(ErrorKind::InvalidInput, format!("dépôt « {drop_id} » inconnu, expiré ou déjà utilisé"))
+            AppError::new(
+                ErrorKind::InvalidInput,
+                format!("dépôt « {drop_id} » inconnu, expiré ou déjà utilisé"),
+            )
         })?;
         Ok(crate::ai::attach::read_paths(&paths))
     }
@@ -1785,27 +2221,49 @@ struct WsContext<'a> {
 
 impl ContextSource for WsContext<'_> {
     fn search(&self, query: &str, limit: usize) -> Vec<(Uuid, f32)> {
-        self.core.search_in(self.ws, query, limit).map(|hits| hits.into_iter().map(|h| (h.id, h.score)).collect()).unwrap_or_default()
+        self.core
+            .search_in(self.ws, query, limit)
+            .map(|hits| hits.into_iter().map(|h| (h.id, h.score)).collect())
+            .unwrap_or_default()
     }
 
     fn outgoing(&self, page: Uuid) -> Vec<Uuid> {
         let links = self.ws.store.outgoing_links(page).unwrap_or_default();
-        links.into_iter().map(PageLink::from).filter(|l| l.kind != LinkKind::Attachment).filter_map(|l| l.target).collect()
+        links
+            .into_iter()
+            .map(PageLink::from)
+            .filter(|l| l.kind != LinkKind::Attachment)
+            .filter_map(|l| l.target)
+            .collect()
     }
 
     fn backlinks(&self, page: Uuid) -> Vec<Uuid> {
-        self.ws.store.backlinks(page).unwrap_or_default().into_iter().map(|b| b.source.id).collect()
+        self.ws
+            .store
+            .backlinks(page)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| b.source.id)
+            .collect()
     }
 
     fn read(&self, page: Uuid) -> Option<(String, String)> {
-        self.ws.store.get_page(page).ok().map(|p| (p.meta.title, p.content))
+        self.ws
+            .store
+            .get_page(page)
+            .ok()
+            .map(|p| (p.meta.title, p.content))
     }
 }
 
 /// Avertissements du store et erreur d'indexer synchrone éventuelle (consommés).
 fn drain_warnings(store: &FsPageStore) -> Vec<String> {
     let mut messages = store.take_warnings();
-    messages.extend(store.take_indexer_error().map(|e| format!("index de recherche : {e}")));
+    messages.extend(
+        store
+            .take_indexer_error()
+            .map(|e| format!("index de recherche : {e}")),
+    );
     messages
 }
 
@@ -1820,7 +2278,10 @@ fn substring_search(docs: &[note_core::IndexDoc], query: &str, limit: usize) -> 
         .iter()
         .filter_map(|d| {
             let in_title = d.title.to_lowercase().contains(&needle);
-            let line = d.content.lines().find(|l| l.to_lowercase().contains(&needle));
+            let line = d
+                .content
+                .lines()
+                .find(|l| l.to_lowercase().contains(&needle));
             if !in_title && line.is_none() {
                 return None;
             }
@@ -1836,14 +2297,23 @@ fn substring_search(docs: &[note_core::IndexDoc], query: &str, limit: usize) -> 
             })
         })
         .collect();
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
     hits.truncate(limit);
     hits
 }
 
 /// Réaction aux changements disque (thread du watcher) : resynchronise le store
 /// puis prévient le front. Ne prend aucun verrou d'`AppCore`.
-pub(crate) fn handle_watch_events(store: &Weak<FsPageStore>, sink: &dyn EventSink, workspace_id: Uuid, events: &[WatchEvent]) {
+pub(crate) fn handle_watch_events(
+    store: &Weak<FsPageStore>,
+    sink: &dyn EventSink,
+    workspace_id: Uuid,
+    events: &[WatchEvent],
+) {
     let Some(store) = store.upgrade() else { return };
     let tree_changed = events.iter().any(|e| matches!(e, WatchEvent::TreeChanged));
     let mut emit_tree = tree_changed;
@@ -1853,7 +2323,9 @@ pub(crate) fn handle_watch_events(store: &Weak<FsPageStore>, sink: &dyn EventSin
     }
     let mut pages = Vec::new();
     for ev in events {
-        let WatchEvent::PageChanged { id, path } = ev else { continue };
+        let WatchEvent::PageChanged { id, path } = ev else {
+            continue;
+        };
         let resolved = if tree_changed {
             store.id_for_path(path).ok().flatten()
         } else {
@@ -1869,17 +2341,27 @@ pub(crate) fn handle_watch_events(store: &Weak<FsPageStore>, sink: &dyn EventSin
             // Id changé ou fichier inconnu : `refresh_path` a tout rechargé.
             emit_tree = true;
         }
-        pages.push(PageChanged { workspace_id, id: resolved.or(*id), path: path.clone() });
+        pages.push(PageChanged {
+            workspace_id,
+            id: resolved.or(*id),
+            path: path.clone(),
+        });
     }
     if emit_tree {
-        sink.emit(AppEvent::TreeChanged(TreeChanged { workspace_id, external: true }));
+        sink.emit(AppEvent::TreeChanged(TreeChanged {
+            workspace_id,
+            external: true,
+        }));
     }
     for p in pages {
         sink.emit(AppEvent::PageChanged(p));
     }
     messages.extend(drain_warnings(&store));
     if !messages.is_empty() {
-        sink.emit(AppEvent::StoreWarning(StoreWarning { workspace_id: Some(workspace_id), messages }));
+        sink.emit(AppEvent::StoreWarning(StoreWarning {
+            workspace_id: Some(workspace_id),
+            messages,
+        }));
     }
 }
 
@@ -1909,7 +2391,10 @@ mod tests {
         assert!(gate.close_and_wait(Duration::from_secs(5)));
         let closed_at = Instant::now();
         let cb_done_at = cb.join().unwrap();
-        assert!(cb_done_at <= closed_at, "fermeture terminée après la fin du callback");
+        assert!(
+            cb_done_at <= closed_at,
+            "fermeture terminée après la fin du callback"
+        );
         assert!(gate.enter().is_none(), "plus de callback après fermeture");
         assert!(!gate.is_open());
 

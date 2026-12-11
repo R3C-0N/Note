@@ -33,7 +33,8 @@ use tauri_specta::{Builder, ErrorHandlingMode, collect_commands, collect_events}
 
 use crate::commands::AppState;
 use crate::events::{
-    AiStream, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TauriSink, TreeChanged, WorkspaceChanged, WorkspaceUpdated,
+    AiStream, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TauriSink, TreeChanged,
+    WorkspaceChanged, WorkspaceUpdated,
 };
 use crate::state::AppCore;
 
@@ -127,7 +128,13 @@ pub fn invoke_handler<R: Runtime>(
     typed: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     let raw: fn(tauri::ipc::Invoke<R>) -> bool = tauri::generate_handler![commands::paste_image];
-    move |invoke: tauri::ipc::Invoke<R>| if invoke.message.command() == paste::PASTE_IMAGE_COMMAND { raw(invoke) } else { typed(invoke) }
+    move |invoke: tauri::ipc::Invoke<R>| {
+        if invoke.message.command() == paste::PASTE_IMAGE_COMMAND {
+            raw(invoke)
+        } else {
+            typed(invoke)
+        }
+    }
 }
 
 const BINDINGS_HEADER: &str = "// Fichier généré par `cargo run -p note-app --features export-bindings --bin export-bindings` — ne pas modifier à la main.\n";
@@ -138,13 +145,19 @@ pub fn export_bindings(path: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     specta_builder::<tauri::Wry>()
-        .export(specta_typescript::Typescript::default().header(BINDINGS_HEADER), path)
+        .export(
+            specta_typescript::Typescript::default().header(BINDINGS_HEADER),
+            path,
+        )
         .map_err(|e| e.to_string())
 }
 
 /// Emplacement versionné des bindings : `bindings/bindings.ts`.
 pub fn default_bindings_path() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("bindings").join("bindings.ts")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("bindings")
+        .join("bindings.ts")
 }
 
 /// Exécuteur des blocs de code de production. **Tests de bout en bout
@@ -182,7 +195,9 @@ fn ai_provider() -> Arc<dyn ai::Provider> {
         }
         if std::env::var_os("NOTEAPP_CLAUDE_PATH").is_some() {
             let mut cli = ai::SystemCli::new();
-            cli.extra_env = std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("FAKE_CLAUDE_")).collect();
+            cli.extra_env = std::env::vars_os()
+                .filter(|(k, _)| k.to_string_lossy().starts_with("FAKE_CLAUDE_"))
+                .collect();
             return Arc::new(cli);
         }
     }
@@ -207,29 +222,44 @@ pub fn run() {
         // lecture disque hors du fil de l'interface, au plus
         // `MAX_CONCURRENT_PREVIEWS` à la fois (le jeton est obtenu avant
         // d'occuper un fil bloquant) ; GET seulement, tout refus donne un 404.
-        .register_asynchronous_uri_scheme_protocol(attachments::SCHEME, |ctx, request, responder| {
-            let app = ctx.app_handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let _permit = attachments::preview_permit().await;
-                let response = tauri::async_runtime::spawn_blocking(move || {
-                    attachments::handle_request(request.method(), request.uri().path(), |path| {
-                        app.try_state::<AppState>().and_then(|state| state.core.preview_attachment(path))
+        .register_asynchronous_uri_scheme_protocol(
+            attachments::SCHEME,
+            |ctx, request, responder| {
+                let app = ctx.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _permit = attachments::preview_permit().await;
+                    let response = tauri::async_runtime::spawn_blocking(move || {
+                        attachments::handle_request(
+                            request.method(),
+                            request.uri().path(),
+                            |path| {
+                                app.try_state::<AppState>()
+                                    .and_then(|state| state.core.preview_attachment(path))
+                            },
+                        )
                     })
-                })
-                .await
-                .unwrap_or_else(|_| attachments::preview_response(None));
-                responder.respond(response);
-            });
-        })
+                    .await
+                    .unwrap_or_else(|_| attachments::preview_response(None));
+                    responder.respond(response);
+                });
+            },
+        )
         .invoke_handler(invoke_handler(builder.invoke_handler()))
         .setup(move |app| {
             builder.mount_events(app);
             let config_dir = app.path().app_config_dir()?;
-            let core = Arc::new(AppCore::new(config_dir, Arc::new(TauriSink::new(app.handle().clone()))));
+            let core = Arc::new(AppCore::new(
+                config_dir,
+                Arc::new(TauriSink::new(app.handle().clone())),
+            ));
             let handle = app.handle().clone();
             let picker: commands::FolderPicker = Arc::new(move || {
                 use tauri_plugin_dialog::DialogExt;
-                handle.dialog().file().blocking_pick_folder().and_then(|p| p.into_path().ok())
+                handle
+                    .dialog()
+                    .file()
+                    .blocking_pick_folder()
+                    .and_then(|p| p.into_path().ok())
             });
             // Ouverture / révélation des pièces jointes : `tauri-plugin-opener`
             // appelé côté Rust seulement (plugin non enregistré, aucune permission front).
@@ -239,7 +269,8 @@ pub fn run() {
             let runner = Arc::new(code_runner(&local_data));
             // Assistant : CLI Claude Code, journal `ai-log.jsonl` (sans texte).
             core.ai().set_provider(ai_provider());
-            core.ai().set_journal(Some(ai::journal::Journal::new(&local_data)));
+            core.ai()
+                .set_journal(Some(ai::journal::Journal::new(&local_data)));
             let temp_root = runner.temp_root.clone();
             // « Joindre » du panneau Assistant : plusieurs fichiers, choisis
             // dans la boîte native ouverte par Rust (aucune permission front).
@@ -250,14 +281,28 @@ pub fn run() {
                     .dialog()
                     .file()
                     .set_title("Joindre à la question")
-                    .add_filter("Images, PDF et textes", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "pdf", "txt", "md", "csv", "json", "log", "xml", "html", "css", "js", "ts", "py", "rs", "cs", "java", "c", "cpp", "h", "sql", "yaml", "yml", "toml", "ini", "ps1", "sh"])
+                    .add_filter(
+                        "Images, PDF et textes",
+                        &[
+                            "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "pdf", "txt", "md",
+                            "csv", "json", "log", "xml", "html", "css", "js", "ts", "py", "rs",
+                            "cs", "java", "c", "cpp", "h", "sql", "yaml", "yml", "toml", "ini",
+                            "ps1", "sh",
+                        ],
+                    )
                     .add_filter("Tous les fichiers", &["*"])
                     .blocking_pick_files()
                     .map(|v| v.into_iter().filter_map(|p| p.into_path().ok()).collect())
                     .unwrap_or_default()
             });
             app.manage(
-                AppState::new(Arc::clone(&core), picker, Arc::new(attachments::SystemOpener), runner).with_files_picker(files_picker),
+                AppState::new(
+                    Arc::clone(&core),
+                    picker,
+                    Arc::new(attachments::SystemOpener),
+                    runner,
+                )
+                .with_files_picker(files_picker),
             );
             // Dossiers temporaires d'exécution de plus de 24 h : purgés au démarrage (au mieux).
             std::thread::spawn(move || run::purge_old(&temp_root, std::time::SystemTime::now()));

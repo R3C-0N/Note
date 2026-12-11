@@ -17,10 +17,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Instant;
 use std::time::Duration;
+use std::time::Instant;
 
-use super::run::{Backend, Done, Launch, Msg, Proc, RunHandle, RunReport, StartError, StreamHandler, channel, supervise};
+use super::run::{
+    Backend, Done, Launch, Msg, Proc, RunHandle, RunReport, StartError, StreamHandler, channel,
+    supervise,
+};
 use super::spawn;
 
 /// Une étape de scénario.
@@ -115,7 +118,8 @@ pub const ERROR: &str = r#"{"type":"system","subtype":"init","tools":[],"model":
 pub const HANG: &str = "#hang\n";
 
 /// Init puis silence.
-pub const SILENT_AFTER_INIT: &str = "{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[]}\n#hang\n";
+pub const SILENT_AFTER_INIT: &str =
+    "{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[]}\n#hang\n";
 
 /// [`Backend`] qui rejoue un scénario sans processus. `#child` est ignoré.
 #[derive(Clone, Debug)]
@@ -125,7 +129,9 @@ pub struct ScriptedBackend {
 
 impl ScriptedBackend {
     pub fn new(text: &str) -> Self {
-        ScriptedBackend { scenario: Scenario::parse(text) }
+        ScriptedBackend {
+            scenario: Scenario::parse(text),
+        }
     }
 
     /// Même contrôle des arguments que le vrai CLI, puis rejeu.
@@ -193,7 +199,12 @@ fn sleep_unless(stop: &AtomicBool, d: Duration) -> bool {
     !stop.load(Ordering::SeqCst)
 }
 
-fn play(steps: Vec<Step>, tx: mpsc::SyncSender<Msg>, stop: Arc<AtomicBool>, shared: Arc<std::sync::Mutex<ScriptState>>) {
+fn play(
+    steps: Vec<Step>,
+    tx: mpsc::SyncSender<Msg>,
+    stop: Arc<AtomicBool>,
+    shared: Arc<std::sync::Mutex<ScriptState>>,
+) {
     let send = |bytes: Vec<u8>| tx.send(Msg::Out(bytes)).is_ok();
     let mut code = 0;
     for step in steps {
@@ -272,7 +283,13 @@ impl Proc for ScriptProc {
     }
 
     fn stderr_tail(&self) -> String {
-        super::run::clean_stderr(self.shared.lock().unwrap_or_else(|e| e.into_inner()).stderr.as_bytes())
+        super::run::clean_stderr(
+            self.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stderr
+                .as_bytes(),
+        )
     }
 }
 
@@ -297,7 +314,9 @@ impl StreamHandler for Recorder {
             self.text.push_str(t);
         }
         match self.max_text {
-            Some(max) if self.text.chars().count() > max => Flow::Stop(StopReason::TooLarge(TooLargeKind::Text)),
+            Some(max) if self.text.chars().count() > max => {
+                Flow::Stop(StopReason::TooLarge(TooLargeKind::Text))
+            }
             _ => Flow::Continue,
         }
     }
@@ -315,7 +334,12 @@ mod tests {
     use super::*;
 
     fn launch(limits: Limits) -> Launch {
-        Launch { model: "haiku", system_prompt: "Réécris.", stdin: "Le chat".into(), limits }
+        Launch {
+            model: "haiku",
+            system_prompt: "Réécris.",
+            stdin: "Le chat".into(),
+            limits,
+        }
     }
 
     fn run(text: &str, limits: Limits, rec: Recorder) -> (Recorder, RunReport) {
@@ -341,7 +365,9 @@ mod tests {
 
     #[test]
     fn parse_directives() {
-        let s = Scenario::parse("## c\n{\"a\":1}\r\n#sleep 5\n#exit 2\n#stderr x y\n#flood 10\n#longline 3\n#child\n#hang\n#bad\n#sleep z\n");
+        let s = Scenario::parse(
+            "## c\n{\"a\":1}\r\n#sleep 5\n#exit 2\n#stderr x y\n#flood 10\n#longline 3\n#child\n#hang\n#bad\n#sleep z\n",
+        );
         assert_eq!(
             s.0,
             vec![
@@ -385,34 +411,74 @@ mod tests {
     #[test]
     fn timeouts() {
         let (_, r) = run(HANG, fast(), Recorder::default());
-        assert_eq!(r.outcome, Outcome::Stopped(StopReason::Timeout(TimeoutKind::FirstByte)));
+        assert_eq!(
+            r.outcome,
+            Outcome::Stopped(StopReason::Timeout(TimeoutKind::FirstByte))
+        );
         let (_, r) = run(SILENT_AFTER_INIT, fast(), Recorder::default());
-        assert_eq!(r.outcome, Outcome::Stopped(StopReason::Timeout(TimeoutKind::Silence)));
+        assert_eq!(
+            r.outcome,
+            Outcome::Stopped(StopReason::Timeout(TimeoutKind::Silence))
+        );
         let chatty = format!("{}\n#sleep 100\n", text_delta("a")).repeat(50);
-        let (_, r) = run(&chatty, Limits { total: Duration::from_millis(500), ..fast() }, Recorder::default());
-        assert_eq!(r.outcome, Outcome::Stopped(StopReason::Timeout(TimeoutKind::Total)));
+        let (_, r) = run(
+            &chatty,
+            Limits {
+                total: Duration::from_millis(500),
+                ..fast()
+            },
+            Recorder::default(),
+        );
+        assert_eq!(
+            r.outcome,
+            Outcome::Stopped(StopReason::Timeout(TimeoutKind::Total))
+        );
         assert!(r.duration < Duration::from_secs(3));
     }
 
     #[test]
     fn caps() {
-        let small = Limits { max_output_bytes: 50_000, max_line_bytes: 10_000, ..fast() };
+        let small = Limits {
+            max_output_bytes: 50_000,
+            max_line_bytes: 10_000,
+            ..fast()
+        };
         let (_, r) = run("#flood 200000\n", small, Recorder::default());
-        assert_eq!(r.outcome, Outcome::Stopped(StopReason::TooLarge(TooLargeKind::Output)));
+        assert_eq!(
+            r.outcome,
+            Outcome::Stopped(StopReason::TooLarge(TooLargeKind::Output))
+        );
         assert!(r.stdout_bytes <= 50_000 + 64 * 1024);
         let (_, r) = run("#longline 20000\n", small, Recorder::default());
-        assert_eq!(r.outcome, Outcome::Stopped(StopReason::TooLarge(TooLargeKind::Line)));
-        let (_, r) = run("#flood 5000\n", fast(), Recorder { max_text: Some(1500), ..Recorder::default() });
-        assert_eq!(r.outcome, Outcome::Stopped(StopReason::TooLarge(TooLargeKind::Text)));
+        assert_eq!(
+            r.outcome,
+            Outcome::Stopped(StopReason::TooLarge(TooLargeKind::Line))
+        );
+        let (_, r) = run(
+            "#flood 5000\n",
+            fast(),
+            Recorder {
+                max_text: Some(1500),
+                ..Recorder::default()
+            },
+        );
+        assert_eq!(
+            r.outcome,
+            Outcome::Stopped(StopReason::TooLarge(TooLargeKind::Text))
+        );
     }
 
     #[test]
     fn cancel_stops_a_hanging_script() {
         let (tx, rx) = channel();
         let h = ScriptedBackend::new(SILENT_AFTER_INIT)
-            .start(launch(Limits::default()), Recorder::default(), move |_, r| {
-                let _ = tx.send(r);
-            })
+            .start(
+                launch(Limits::default()),
+                Recorder::default(),
+                move |_, r| {
+                    let _ = tx.send(r);
+                },
+            )
             .unwrap();
         std::thread::sleep(Duration::from_millis(100));
         h.cancel();
@@ -423,19 +489,41 @@ mod tests {
 
     #[test]
     fn invalid_model_or_system_prompt_is_refused_before_running() {
-        let l = Launch { model: "haiku", system_prompt: "-x", stdin: String::new(), limits: Limits::default() };
-        assert!(matches!(ScriptedBackend::new(SUCCESS).start(l, Recorder::default(), |_, _| {}), Err(StartError::Invalid(_))));
-        let l = Launch { model: "Haiku", system_prompt: "Réécris.", stdin: String::new(), limits: Limits::default() };
-        assert!(matches!(ScriptedBackend::new(SUCCESS).start(l, Recorder::default(), |_, _| {}), Err(StartError::Invalid(_))));
+        let l = Launch {
+            model: "haiku",
+            system_prompt: "-x",
+            stdin: String::new(),
+            limits: Limits::default(),
+        };
+        assert!(matches!(
+            ScriptedBackend::new(SUCCESS).start(l, Recorder::default(), |_, _| {}),
+            Err(StartError::Invalid(_))
+        ));
+        let l = Launch {
+            model: "Haiku",
+            system_prompt: "Réécris.",
+            stdin: String::new(),
+            limits: Limits::default(),
+        };
+        assert!(matches!(
+            ScriptedBackend::new(SUCCESS).start(l, Recorder::default(), |_, _| {}),
+            Err(StartError::Invalid(_))
+        ));
     }
 
     #[test]
     fn result_then_hang_completes_without_error() {
         // `result` reçu puis plus rien : pas de délai de silence, arrêt sans
         // erreur après `exit_grace`.
-        let text = format!("{SUCCESS}#hang
-");
-        let limits = Limits { silence: Duration::from_secs(30), exit_grace: Duration::from_millis(200), ..Limits::default() };
+        let text = format!(
+            "{SUCCESS}#hang
+"
+        );
+        let limits = Limits {
+            silence: Duration::from_secs(30),
+            exit_grace: Duration::from_millis(200),
+            ..Limits::default()
+        };
         let (rec, r) = run(&text, limits, Recorder::default());
         assert_eq!(r.outcome, Outcome::Completed { code: None });
         assert_eq!(rec.text, "Le chat dort sur le canapé.");
@@ -453,12 +541,14 @@ mod tests {
             }
         }
         let (tx, rx) = channel();
-        let h = ScriptedBackend::new("#flood 10000000
-")
-            .start(launch(Limits::default()), Slow, move |_, r| {
-                let _ = tx.send(r);
-            })
-            .unwrap();
+        let h = ScriptedBackend::new(
+            "#flood 10000000
+",
+        )
+        .start(launch(Limits::default()), Slow, move |_, r| {
+            let _ = tx.send(r);
+        })
+        .unwrap();
         std::thread::sleep(Duration::from_millis(200));
         let t = Instant::now();
         h.cancel();

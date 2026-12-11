@@ -23,7 +23,10 @@ use std::time::SystemTime;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::attachment::{attachment_id, has_reserved_attributes, is_hidden_dir_name, is_hidden_file_name, synthetic_dir_id};
+use crate::attachment::{
+    attachment_id, has_reserved_attributes, is_hidden_dir_name, is_hidden_file_name,
+    synthetic_dir_id,
+};
 use crate::error::{IoContext, Result};
 use crate::filename::{INDEX_FILE, file_name_to_title};
 use crate::frontmatter::{Frontmatter, parse};
@@ -79,8 +82,14 @@ fn to_utc(t: std::io::Result<SystemTime>) -> Option<DateTime<Utc>> {
 
 fn file_times(path: &Path) -> (DateTime<Utc>, DateTime<Utc>) {
     let md = fs::metadata(path).ok();
-    let modified = md.as_ref().and_then(|m| to_utc(m.modified())).unwrap_or_else(Utc::now);
-    let created = md.as_ref().and_then(|m| to_utc(m.created())).unwrap_or(modified);
+    let modified = md
+        .as_ref()
+        .and_then(|m| to_utc(m.modified()))
+        .unwrap_or_else(Utc::now);
+    let created = md
+        .as_ref()
+        .and_then(|m| to_utc(m.created()))
+        .unwrap_or(modified);
     (created, modified)
 }
 
@@ -115,7 +124,11 @@ pub fn scan(root: &Path) -> Result<ScanResult> {
 }
 
 fn join_rel(dir_rel: &str, name: &str) -> String {
-    if dir_rel.is_empty() { name.to_string() } else { format!("{dir_rel}/{name}") }
+    if dir_rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir_rel}/{name}")
+    }
 }
 
 /// Pièce jointe : fichier non-page, hors `_index.md`, au nom non masqué
@@ -131,11 +144,20 @@ fn scan_dir(dir: &Path, dir_rel: &str, parent: Option<Uuid>, out: &mut ScanResul
     let mut folder_id = None;
     let mut synthetic = false;
     if !dir_rel.is_empty() {
-        let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let index_path = dir.join(INDEX_FILE);
         let index_rel = join_rel(dir_rel, INDEX_FILE);
         if index_path.is_file()
-            && let Ok(page) = build_page(&index_path, index_rel.clone(), parent, true, dir_name.clone())
+            && let Ok(page) = build_page(
+                &index_path,
+                index_rel.clone(),
+                parent,
+                true,
+                dir_name.clone(),
+            )
         {
             folder_id = Some(page.meta.id);
             out.pages.push(page);
@@ -195,7 +217,9 @@ fn scan_dir(dir: &Path, dir_rel: &str, parent: Option<Uuid>, out: &mut ScanResul
         for name in files {
             let path = dir.join(&name);
             let title = file_name_to_title(&name);
-            if let Ok(page) = build_page(&path, join_rel(dir_rel, &name), child_parent, false, title) {
+            if let Ok(page) =
+                build_page(&path, join_rel(dir_rel, &name), child_parent, false, title)
+            {
                 out.pages.push(page);
             }
         }
@@ -212,7 +236,12 @@ fn scan_dir(dir: &Path, dir_rel: &str, parent: Option<Uuid>, out: &mut ScanResul
             });
         }
         for name in dirs {
-            scan_dir(&dir.join(&name), &join_rel(dir_rel, &name), child_parent, out);
+            scan_dir(
+                &dir.join(&name),
+                &join_rel(dir_rel, &name),
+                child_parent,
+                out,
+            );
         }
     }
 
@@ -223,20 +252,42 @@ fn scan_dir(dir: &Path, dir_rel: &str, parent: Option<Uuid>, out: &mut ScanResul
 }
 
 /// `BuildPage` (WorkspaceScanner.cs:125-154).
-fn build_page(path: &Path, rel: String, parent: Option<Uuid>, is_folder: bool, title: String) -> Result<ScannedPage> {
+fn build_page(
+    path: &Path,
+    rel: String,
+    parent: Option<Uuid>,
+    is_folder: bool,
+    title: String,
+) -> Result<ScannedPage> {
     let disk = fingerprint(path);
     let (text, encoding) = read_decoded(path)?;
     let doc = parse(&text);
     let fm = doc.frontmatter;
-    let parsed_id = fm.get("id").and_then(|s| Uuid::parse_str(s.trim()).ok()).filter(|u| !u.is_nil());
+    let parsed_id = fm
+        .get("id")
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .filter(|u| !u.is_nil());
     let (fs_created, fs_updated) = file_times(path);
-    let icon = fm
-        .get("icon")
-        .map(str::to_string)
-        .unwrap_or_else(|| (if is_folder { DEFAULT_FOLDER_ICON } else { DEFAULT_PAGE_ICON }).to_string());
-    let sort_order = fm.get("sortOrder").and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
-    let created_at = fm.get("createdAt").and_then(parse_dotnet).unwrap_or(fs_created);
-    let updated_at = fm.get("updatedAt").and_then(parse_dotnet).unwrap_or(fs_updated);
+    let icon = fm.get("icon").map(str::to_string).unwrap_or_else(|| {
+        (if is_folder {
+            DEFAULT_FOLDER_ICON
+        } else {
+            DEFAULT_PAGE_ICON
+        })
+        .to_string()
+    });
+    let sort_order = fm
+        .get("sortOrder")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    let created_at = fm
+        .get("createdAt")
+        .and_then(parse_dotnet)
+        .unwrap_or(fs_created);
+    let updated_at = fm
+        .get("updatedAt")
+        .and_then(parse_dotnet)
+        .unwrap_or(fs_updated);
     Ok(ScannedPage {
         meta: PageMeta {
             id: parsed_id.unwrap_or_else(Uuid::new_v4),

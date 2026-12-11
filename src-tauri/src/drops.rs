@@ -41,7 +41,9 @@ impl Default for DropRegistry {
 
 impl std::fmt::Debug for DropRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DropRegistry").field("pending", &self.len()).finish()
+        f.debug_struct("DropRegistry")
+            .field("pending", &self.len())
+            .finish()
     }
 }
 
@@ -52,27 +54,41 @@ pub fn is_valid_drop_id(id: &str) -> bool {
 
 /// `dropId` d'un message `note-drop:<id>` (forme vérifiée), sinon `None`.
 pub fn parse_drop_message(message: &str) -> Option<&str> {
-    message.strip_prefix(DROP_MESSAGE_PREFIX).filter(|id| is_valid_drop_id(id))
+    message
+        .strip_prefix(DROP_MESSAGE_PREFIX)
+        .filter(|id| is_valid_drop_id(id))
 }
 
 /// Origine `schéma://hôte[:port]` (minuscules) d'une URL absolue ; `None` si
 /// elle n'en a pas (pas de `://`, hôte vide, identifiants `user@`).
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
-    if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains(['@', '\\']) {
         return None;
     }
-    Some(format!("{}://{}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
+    Some(format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    ))
 }
 
 /// `true` si `source` (`ICoreWebView2WebMessageReceivedEventArgs::Source`,
 /// URL du document qui a posté le message) a l'une des origines `allowed`.
 pub fn is_allowed_source(source: &str, allowed: &[String]) -> bool {
-    origin_of(source).is_some_and(|o| allowed.iter().any(|a| origin_of(a).as_deref() == Some(o.as_str())))
+    origin_of(source).is_some_and(|o| {
+        allowed
+            .iter()
+            .any(|a| origin_of(a).as_deref() == Some(o.as_str()))
+    })
 }
 
 /// Origines de l'application : `http://tauri.localhost` (`https://` si la
@@ -90,7 +106,10 @@ impl DropRegistry {
     }
 
     pub fn with_clock(clock: Clock) -> Self {
-        Self { clock: Mutex::new(clock), pending: Mutex::new(Vec::new()) }
+        Self {
+            clock: Mutex::new(clock),
+            pending: Mutex::new(Vec::new()),
+        }
     }
 
     /// **Tests uniquement** : remplace l'horloge (expiration simulée).
@@ -117,7 +136,11 @@ impl DropRegistry {
         if pending.len() >= MAX_PENDING_DROPS || pending.iter().any(|p| p.id == id) {
             return false;
         }
-        pending.push(Pending { id: id.to_string(), at: now, paths });
+        pending.push(Pending {
+            id: id.to_string(),
+            at: now,
+            paths,
+        });
         true
     }
 
@@ -158,7 +181,10 @@ mod tests {
     fn single_use_and_no_overwrite() {
         let reg = DropRegistry::new();
         assert!(reg.insert("abc-1", p("C:\\a.txt")));
-        assert!(!reg.insert("abc-1", p("C:\\autre.txt")), "id déjà présent : ignoré");
+        assert!(
+            !reg.insert("abc-1", p("C:\\autre.txt")),
+            "id déjà présent : ignoré"
+        );
         assert_eq!(reg.take("abc-1"), Some(p("C:\\a.txt")));
         assert_eq!(reg.take("abc-1"), None, "usage unique");
         assert_eq!(reg.take("inconnu"), None);
@@ -183,7 +209,11 @@ mod tests {
         assert!(reg.insert("a", p("C:\\a")));
         *t.lock().unwrap() += DROP_TTL;
         assert!(reg.insert("b", p("C:\\b")));
-        assert_eq!(reg.take("a"), Some(p("C:\\a")), "60 s pile : encore valable");
+        assert_eq!(
+            reg.take("a"),
+            Some(p("C:\\a")),
+            "60 s pile : encore valable"
+        );
         *t.lock().unwrap() += Duration::from_secs(61);
         assert_eq!(reg.take("b"), None, "expiré");
         assert!(reg.is_empty(), "purgé");
@@ -196,7 +226,10 @@ mod tests {
         for i in 0..MAX_PENDING_DROPS {
             assert!(reg.insert(&format!("d{i}"), p("C:\\x")));
         }
-        assert!(!reg.insert("en-trop", p("C:\\x")), "plafond atteint : ignoré");
+        assert!(
+            !reg.insert("en-trop", p("C:\\x")),
+            "plafond atteint : ignoré"
+        );
         assert_eq!(reg.take("en-trop"), None);
         // Les 16 expirent : un nouveau dépôt passe, les anciens sont purgés.
         *t.lock().unwrap() += Duration::from_secs(61);
@@ -219,7 +252,10 @@ mod tests {
         let prod = app_origins(false, None);
         assert_eq!(prod, vec!["http://tauri.localhost".to_string()]);
         assert!(is_allowed_source("http://tauri.localhost/", &prod));
-        assert!(is_allowed_source("http://tauri.localhost/index.html?x=1#y", &prod));
+        assert!(is_allowed_source(
+            "http://tauri.localhost/index.html?x=1#y",
+            &prod
+        ));
         assert!(is_allowed_source("HTTP://Tauri.LocalHost/", &prod));
         for bad in [
             "https://tauri.localhost/",

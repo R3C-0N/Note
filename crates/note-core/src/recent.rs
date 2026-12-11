@@ -51,9 +51,16 @@ pub fn read_recent_strict(root: &Path) -> Result<Vec<RecentEntry>> {
     serde_json::from_str(&text).map_err(|source| CoreError::Json { path, source })
 }
 
-pub fn write_recent(root: &Path, entries: &[RecentEntry], tracker: &SelfWriteTracker) -> Result<()> {
+pub fn write_recent(
+    root: &Path,
+    entries: &[RecentEntry],
+    tracker: &SelfWriteTracker,
+) -> Result<()> {
     ensure_note_dir(root)?;
     let path = note_dir(root).join(RECENT_FILE);
-    let json = serde_json::to_string_pretty(entries).map_err(|source| CoreError::Json { path: path.clone(), source })?;
+    let json = serde_json::to_string_pretty(entries).map_err(|source| CoreError::Json {
+        path: path.clone(),
+        source,
+    })?;
     atomic_write(&path, json.as_bytes(), tracker)
 }

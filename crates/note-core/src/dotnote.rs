@@ -90,11 +90,19 @@ pub fn read_attachment_order(root: &Path) -> Result<std::collections::BTreeMap<S
     if text.trim().is_empty() {
         return Ok(Default::default());
     }
-    let raw: std::collections::BTreeMap<String, AttachmentOrder> =
-        serde_json::from_str(&text).map_err(|source| CoreError::Json { path: path.clone(), source })?;
+    let raw: std::collections::BTreeMap<String, AttachmentOrder> = serde_json::from_str(&text)
+        .map_err(|source| CoreError::Json {
+            path: path.clone(),
+            source,
+        })?;
     Ok(raw
         .into_iter()
-        .map(|(k, v)| (k.replace('\\', "/").trim_matches('/').to_lowercase(), v.sort_order))
+        .map(|(k, v)| {
+            (
+                k.replace('\\', "/").trim_matches('/').to_lowercase(),
+                v.sort_order,
+            )
+        })
         .collect())
 }
 
@@ -105,9 +113,14 @@ pub fn write_attachment_order(
     tracker: &SelfWriteTracker,
 ) -> Result<()> {
     let path = note_dir(root).join(ATTACHMENTS_FILE);
-    let map: std::collections::BTreeMap<&str, AttachmentOrder> =
-        order.iter().map(|(k, v)| (k.as_str(), AttachmentOrder { sort_order: *v })).collect();
-    let json = serde_json::to_string_pretty(&map).map_err(|source| CoreError::Json { path: path.clone(), source })?;
+    let map: std::collections::BTreeMap<&str, AttachmentOrder> = order
+        .iter()
+        .map(|(k, v)| (k.as_str(), AttachmentOrder { sort_order: *v }))
+        .collect();
+    let json = serde_json::to_string_pretty(&map).map_err(|source| CoreError::Json {
+        path: path.clone(),
+        source,
+    })?;
     atomic_write(&path, json.as_bytes(), tracker)
 }
 
@@ -126,7 +139,11 @@ pub(crate) fn index_json(entries: &[IndexEntry]) -> String {
 }
 
 /// Écrit `index.json` si son contenu change. Renvoie `true` si écrit.
-pub fn write_index(root: &Path, entries: &[IndexEntry], tracker: &SelfWriteTracker) -> Result<bool> {
+pub fn write_index(
+    root: &Path,
+    entries: &[IndexEntry],
+    tracker: &SelfWriteTracker,
+) -> Result<bool> {
     let path = note_dir(root).join(INDEX_FILE);
     let json = index_json(entries);
     if std::fs::read_to_string(&path).ok().as_deref() == Some(json.as_str()) {
@@ -149,7 +166,10 @@ pub fn backup_file(path: &Path) -> Result<Option<PathBuf>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(".bak");
     let bak = path.with_file_name(name);
     std::fs::copy(path, &bak).at(&bak)?;

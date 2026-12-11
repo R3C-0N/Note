@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use note_core::{
-    CoreError, FsPageStore, ImportControl, ImportDest, ImportMode, ImportReport, ImportedKind, PageStore, TreeNode, Uuid,
-    WARN_SOURCE_KEPT, WatchOptions, attachment_id, init_workspace,
+    CoreError, FsPageStore, ImportControl, ImportDest, ImportMode, ImportReport, ImportedKind,
+    PageStore, TreeNode, Uuid, WARN_SOURCE_KEPT, WatchOptions, attachment_id, init_workspace,
 };
 
 struct Env {
@@ -29,15 +29,38 @@ fn env() -> Env {
     fs::create_dir_all(&src).unwrap();
     init_workspace(&ws, "Test").unwrap();
     let store = Arc::new(FsPageStore::open(&ws).unwrap());
-    Env { _tmp: tmp, ws, src, store }
+    Env {
+        _tmp: tmp,
+        ws,
+        src,
+        store,
+    }
 }
 
-const ROOT: ImportDest = ImportDest::Tree { parent: None, index: usize::MAX };
+const ROOT: ImportDest = ImportDest::Tree {
+    parent: None,
+    index: usize::MAX,
+};
 
-fn import(store: &FsPageStore, sources: &[PathBuf], dest: ImportDest, mode: ImportMode) -> ImportReport {
+fn import(
+    store: &FsPageStore,
+    sources: &[PathBuf],
+    dest: ImportDest,
+    mode: ImportMode,
+) -> ImportReport {
     let cancel = AtomicBool::new(false);
     let progress = |_: &str, _: u64, _: u64| {};
-    store.import(sources, dest, mode, &ImportControl { cancel: &cancel, progress: &progress }).unwrap()
+    store
+        .import(
+            sources,
+            dest,
+            mode,
+            &ImportControl {
+                cancel: &cancel,
+                progress: &progress,
+            },
+        )
+        .unwrap()
 }
 
 /// Contenu pseudo-aléatoire déterministe (octets non textuels compris).
@@ -54,7 +77,10 @@ fn bytes(len: usize, seed: u32) -> Vec<u8> {
 }
 
 fn imported(r: &ImportReport) -> Vec<(String, ImportedKind)> {
-    r.imported.iter().map(|i| (i.name.clone(), i.kind)).collect()
+    r.imported
+        .iter()
+        .map(|i| (i.name.clone(), i.kind))
+        .collect()
 }
 
 fn failed(r: &ImportReport) -> Vec<String> {
@@ -62,7 +88,9 @@ fn failed(r: &ImportReport) -> Vec<String> {
 }
 
 fn all_invalid_import(r: &ImportReport) -> bool {
-    r.failed.iter().all(|f| matches!(f.error, CoreError::InvalidImport(_)))
+    r.failed
+        .iter()
+        .all(|f| matches!(f.error, CoreError::InvalidImport(_)))
 }
 
 fn titles(nodes: &[TreeNode]) -> Vec<String> {
@@ -70,7 +98,10 @@ fn titles(nodes: &[TreeNode]) -> Vec<String> {
 }
 
 fn find<'a>(nodes: &'a [TreeNode], title: &str) -> &'a TreeNode {
-    nodes.iter().find(|n| n.meta.title == title).unwrap_or_else(|| panic!("{title} absent de {:?}", titles(nodes)))
+    nodes
+        .iter()
+        .find(|n| n.meta.title == title)
+        .unwrap_or_else(|| panic!("{title} absent de {:?}", titles(nodes)))
 }
 
 /// Temporaires `.~note-*` restant sous `dir` (dossiers cachés compris).
@@ -95,11 +126,25 @@ fn copy_is_byte_exact_and_md_becomes_page() {
     let data = bytes(2 * 1024 * 1024 + 12_345, 1);
     fs::write(e.src.join("photo.bin"), &data).unwrap();
     fs::write(e.src.join("Notes.md"), "# Titre\n\nCorps [[Notes]]\n").unwrap();
-    let r = import(&e.store, &[e.src.join("photo.bin"), e.src.join("Notes.md")], ROOT, ImportMode::Copy);
+    let r = import(
+        &e.store,
+        &[e.src.join("photo.bin"), e.src.join("Notes.md")],
+        ROOT,
+        ImportMode::Copy,
+    );
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert!(!r.cancelled);
-    assert_eq!(imported(&r), vec![("photo.bin".into(), ImportedKind::Attachment), ("Notes.md".into(), ImportedKind::Page)]);
-    assert!(r.links.is_empty(), "liens seulement pour un dépôt sur l'éditeur");
+    assert_eq!(
+        imported(&r),
+        vec![
+            ("photo.bin".into(), ImportedKind::Attachment),
+            ("Notes.md".into(), ImportedKind::Page)
+        ]
+    );
+    assert!(
+        r.links.is_empty(),
+        "liens seulement pour un dépôt sur l'éditeur"
+    );
     assert!(r.imported.iter().all(|i| i.warning.is_none()));
     // Octets intacts, sources gardées (copie).
     assert_eq!(fs::read(e.ws.join("photo.bin")).unwrap(), data);
@@ -115,14 +160,29 @@ fn copy_is_byte_exact_and_md_becomes_page() {
     // Arbre : dans l'ordre du dépôt ; `attachments.json` et `index.json` écrits.
     let tree = e.store.tree().unwrap();
     assert_eq!(titles(&tree), vec!["photo.bin", "Notes"]);
-    let att: serde_json::Value = serde_json::from_str(&fs::read_to_string(e.ws.join(".note/attachments.json")).unwrap()).unwrap();
+    let att: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(e.ws.join(".note/attachments.json")).unwrap())
+            .unwrap();
     assert_eq!(att["photo.bin"]["sortOrder"], 0);
-    assert!(fs::read_to_string(e.ws.join(".note/index.json")).unwrap().contains(&page.meta.id.to_string()));
+    assert!(
+        fs::read_to_string(e.ws.join(".note/index.json"))
+            .unwrap()
+            .contains(&page.meta.id.to_string())
+    );
     assert!(temp_files(&e.ws).is_empty());
     // Un rechargement redonne le même arbre.
-    let before: Vec<_> = tree.iter().map(|n| (n.meta.id, n.meta.sort_order)).collect();
+    let before: Vec<_> = tree
+        .iter()
+        .map(|n| (n.meta.id, n.meta.sort_order))
+        .collect();
     e.store.reload().unwrap();
-    let after: Vec<_> = e.store.tree().unwrap().iter().map(|n| (n.meta.id, n.meta.sort_order)).collect();
+    let after: Vec<_> = e
+        .store
+        .tree()
+        .unwrap()
+        .iter()
+        .map(|n| (n.meta.id, n.meta.sort_order))
+        .collect();
     assert_eq!(before, after);
 }
 
@@ -133,21 +193,46 @@ fn dropped_items_are_inserted_at_index_in_drop_order() {
     let b = e.store.create_page(None, "B", false).unwrap();
     fs::write(e.src.join("x.png"), b"x").unwrap();
     fs::write(e.src.join("y.md"), "y").unwrap();
-    let r = import(&e.store, &[e.src.join("x.png"), e.src.join("y.md")], ImportDest::Tree { parent: None, index: 1 }, ImportMode::Copy);
+    let r = import(
+        &e.store,
+        &[e.src.join("x.png"), e.src.join("y.md")],
+        ImportDest::Tree {
+            parent: None,
+            index: 1,
+        },
+        ImportMode::Copy,
+    );
     assert!(r.failed.is_empty());
     let tree = e.store.tree().unwrap();
     assert_eq!(titles(&tree), vec!["A", "x.png", "y", "B"]);
-    assert_eq!(tree.iter().map(|n| n.meta.sort_order).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    assert_eq!(
+        tree.iter().map(|n| n.meta.sort_order).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
     assert_eq!(tree[0].meta.id, a.meta.id);
     assert_eq!(tree[3].meta.id, b.meta.id);
     // Persisté : relu identique.
     e.store.reload().unwrap();
-    assert_eq!(titles(&e.store.tree().unwrap()), vec!["A", "x.png", "y", "B"]);
+    assert_eq!(
+        titles(&e.store.tree().unwrap()),
+        vec!["A", "x.png", "y", "B"]
+    );
     // Parent qui n'est pas un dossier : toute la commande échoue.
     let cancel = AtomicBool::new(false);
     let progress = |_: &str, _: u64, _: u64| {};
-    let ctl = ImportControl { cancel: &cancel, progress: &progress };
-    let err = e.store.import(&[e.src.join("x.png")], ImportDest::Tree { parent: Some(a.meta.id), index: 0 }, ImportMode::Copy, &ctl);
+    let ctl = ImportControl {
+        cancel: &cancel,
+        progress: &progress,
+    };
+    let err = e.store.import(
+        &[e.src.join("x.png")],
+        ImportDest::Tree {
+            parent: Some(a.meta.id),
+            index: 0,
+        },
+        ImportMode::Copy,
+        &ctl,
+    );
     assert!(matches!(err, Err(CoreError::NotAFolder(_))), "{err:?}");
 }
 
@@ -157,9 +242,18 @@ fn move_removes_sources_after_import() {
     let data = bytes(300_000, 2);
     fs::write(e.src.join("doc.pdf"), &data).unwrap();
     fs::write(e.src.join("Page.md"), "texte").unwrap();
-    let r = import(&e.store, &[e.src.join("doc.pdf"), e.src.join("Page.md")], ROOT, ImportMode::Move);
+    let r = import(
+        &e.store,
+        &[e.src.join("doc.pdf"), e.src.join("Page.md")],
+        ROOT,
+        ImportMode::Move,
+    );
     assert!(r.failed.is_empty(), "{:?}", r.failed);
-    assert!(r.imported.iter().all(|i| i.warning.is_none()), "{:?}", r.imported);
+    assert!(
+        r.imported.iter().all(|i| i.warning.is_none()),
+        "{:?}",
+        r.imported
+    );
     assert_eq!(fs::read(e.ws.join("doc.pdf")).unwrap(), data);
     assert_eq!(e.store.get_page(r.imported[1].id).unwrap().content, "texte");
     assert!(!e.src.join("doc.pdf").exists());
@@ -177,7 +271,11 @@ fn locked_source_is_imported_with_warning() {
     let data = bytes(1024 * 1024 + 7, 3);
     let p = e.src.join("verrou.bin");
     fs::write(&p, &data).unwrap();
-    let held = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&p).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&p)
+        .unwrap();
     let r = import(&e.store, std::slice::from_ref(&p), ROOT, ImportMode::Move);
     assert!(r.failed.is_empty(), "jamais dans failed : {:?}", r.failed);
     assert_eq!(r.imported.len(), 1);
@@ -198,34 +296,60 @@ fn collisions_get_suffix_case_insensitive_even_against_folders() {
     fs::write(e.src.join("Photo.png"), b"neuf").unwrap();
     fs::write(e.src.join("DATA.bin"), b"neuf").unwrap();
     fs::write(e.src.join("PAGE.md"), "neuve").unwrap();
-    let srcs = [e.src.join("Photo.png"), e.src.join("DATA.bin"), e.src.join("PAGE.md")];
+    let srcs = [
+        e.src.join("Photo.png"),
+        e.src.join("DATA.bin"),
+        e.src.join("PAGE.md"),
+    ];
     let r = import(&e.store, &srcs, ROOT, ImportMode::Copy);
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     let names: Vec<_> = r.imported.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, vec!["Photo (2).png", "DATA (2).bin", "PAGE (2).md"]);
-    assert_eq!(fs::read(e.ws.join("photo.PNG")).unwrap(), b"existant", "rien d'écrasé");
+    assert_eq!(
+        fs::read(e.ws.join("photo.PNG")).unwrap(),
+        b"existant",
+        "rien d'écrasé"
+    );
     assert_eq!(fs::read(e.ws.join("Photo (2).png")).unwrap(), b"neuf");
     assert!(e.ws.join("data.bin").is_dir());
-    assert_eq!(e.store.get_page(r.imported[2].id).unwrap().meta.title, "PAGE (2)");
+    assert_eq!(
+        e.store.get_page(r.imported[2].id).unwrap().meta.title,
+        "PAGE (2)"
+    );
 }
 
 #[test]
 fn index_md_dropped_directly_is_a_renamed_page() {
     let e = env();
     let folder = e.store.create_page(None, "Dossier", true).unwrap();
-    e.store.update_content(folder.meta.id, "texte du dossier").unwrap();
+    e.store
+        .update_content(folder.meta.id, "texte du dossier")
+        .unwrap();
     fs::write(e.src.join("_index.md"), "contenu déposé").unwrap();
-    let dest = ImportDest::Tree { parent: Some(folder.meta.id), index: 0 };
+    let dest = ImportDest::Tree {
+        parent: Some(folder.meta.id),
+        index: 0,
+    };
     let r = import(&e.store, &[e.src.join("_index.md")], dest, ImportMode::Copy);
     assert!(r.failed.is_empty(), "{:?}", r.failed);
-    assert_eq!(imported(&r), vec![("_index (2).md".into(), ImportedKind::Page)]);
-    assert_eq!(e.store.get_page(folder.meta.id).unwrap().content, "texte du dossier", "dossier intact");
+    assert_eq!(
+        imported(&r),
+        vec![("_index (2).md".into(), ImportedKind::Page)]
+    );
+    assert_eq!(
+        e.store.get_page(folder.meta.id).unwrap().content,
+        "texte du dossier",
+        "dossier intact"
+    );
     let page = e.store.get_page(r.imported[0].id).unwrap();
     assert_eq!(page.content, "contenu déposé");
     assert_eq!(page.meta.parent_id, Some(folder.meta.id));
     // Même à la racine (pas de `_index.md` en collision) : renommé.
     let r = import(&e.store, &[e.src.join("_index.md")], ROOT, ImportMode::Copy);
-    assert_eq!(imported(&r), vec![("_index (2).md".into(), ImportedKind::Page)]);
+    assert_eq!(
+        imported(&r),
+        vec![("_index (2).md".into(), ImportedKind::Page)]
+    );
 }
 
 #[test]
@@ -240,7 +364,16 @@ fn hidden_names_dropped_directly_are_refused() {
     srcs.push(e.src.join("node_modules"));
     let r = import(&e.store, &srcs, ROOT, ImportMode::Move);
     assert!(r.imported.is_empty(), "{:?}", r.imported);
-    assert_eq!(failed(&r), vec!["~$rapport.docx", ".env", "desktop.ini", "~WRD0001.tmp", "node_modules"]);
+    assert_eq!(
+        failed(&r),
+        vec![
+            "~$rapport.docx",
+            ".env",
+            "desktop.ini",
+            "~WRD0001.tmp",
+            "node_modules"
+        ]
+    );
     assert!(all_invalid_import(&r));
     assert!(srcs.iter().all(|s| s.exists()), "rien supprimé");
 }
@@ -272,10 +405,21 @@ fn junctions_are_refused() {
             return;
         }
     }
-    let r = import(&e.store, &[junction.clone(), folder.clone()], ROOT, ImportMode::Move);
+    let r = import(
+        &e.store,
+        &[junction.clone(), folder.clone()],
+        ROOT,
+        ImportMode::Move,
+    );
     assert_eq!(failed(&r), vec!["jonction", "Dossier/lien"]);
     assert!(all_invalid_import(&r));
-    assert_eq!(imported(&r), vec![("Dossier".into(), ImportedKind::Folder), ("ok.txt".into(), ImportedKind::Attachment)]);
+    assert_eq!(
+        imported(&r),
+        vec![
+            ("Dossier".into(), ImportedKind::Folder),
+            ("ok.txt".into(), ImportedKind::Attachment)
+        ]
+    );
     assert!(!e.ws.join("Dossier").join("lien").exists());
     assert!(!e.ws.join("Dossier").join("secret.txt").exists());
     // Maj : la jonction reste en place, donc le dossier source aussi ; la cible est intacte.
@@ -307,7 +451,9 @@ fn workspace_its_parent_and_inner_items_are_refused() {
     assert!(msgs[0].contains("workspace lui-même"), "{msgs:?}");
     assert!(msgs[1].contains("contient le workspace"), "{msgs:?}");
     assert!(msgs[2].contains("déjà dans le workspace"), "{msgs:?}");
-    assert!(e.ws.join("Sous").join("a.png").exists() && e.ws.join(&page.meta.relative_path).exists());
+    assert!(
+        e.ws.join("Sous").join("a.png").exists() && e.ws.join(&page.meta.relative_path).exists()
+    );
 }
 
 #[test]
@@ -319,7 +465,14 @@ fn folder_is_imported_recursively() {
     fs::create_dir_all(p.join(".git")).unwrap();
     fs::create_dir_all(p.join("node_modules")).unwrap();
     fs::create_dir_all(p.join("Vide")).unwrap();
-    fs::write(p.join("_index.md"), format!("---\nid: {}\nicon: 🚀\nauteur: moi\n---\n\nTexte du projet\n", existing.meta.id)).unwrap();
+    fs::write(
+        p.join("_index.md"),
+        format!(
+            "---\nid: {}\nicon: 🚀\nauteur: moi\n---\n\nTexte du projet\n",
+            existing.meta.id
+        ),
+    )
+    .unwrap();
     let kept = Uuid::new_v4();
     fs::write(p.join("a.md"), format!("---\nid: {kept}\n---\n\nA")).unwrap();
     fs::write(p.join("img.png"), bytes(5000, 4)).unwrap();
@@ -348,8 +501,14 @@ fn folder_is_imported_recursively() {
     assert_eq!(folder.content, "Texte du projet\n");
     assert_eq!(folder.meta.icon, "🚀");
     let index = fs::read_to_string(e.ws.join("Projet").join("_index.md")).unwrap();
-    assert!(index.contains("auteur: moi") && index.contains("isFolder: true"), "{index}");
-    assert_eq!(e.store.get_page(existing.meta.id).unwrap().meta.title, "Existante");
+    assert!(
+        index.contains("auteur: moi") && index.contains("isFolder: true"),
+        "{index}"
+    );
+    assert_eq!(
+        e.store.get_page(existing.meta.id).unwrap().meta.title,
+        "Existante"
+    );
     // Id libre gardé.
     assert_eq!(r.imported[1].id, kept);
     // Arbre : contenu sous le dossier, noms réservés et dossiers techniques ignorés.
@@ -362,7 +521,10 @@ fn folder_is_imported_recursively() {
     assert!(!e.ws.join("Projet").join("~$verrou.docx").exists());
     assert!(!e.ws.join("Projet").join("desktop.ini").exists());
     assert!(e.ws.join("Projet").join("Vide").join("_index.md").is_file());
-    assert_eq!(fs::read(e.ws.join("Projet").join("img.png")).unwrap(), bytes(5000, 4));
+    assert_eq!(
+        fs::read(e.ws.join("Projet").join("img.png")).unwrap(),
+        bytes(5000, 4)
+    );
 }
 
 #[test]
@@ -382,16 +544,29 @@ fn move_of_folder_prunes_only_what_was_imported() {
     let r = import(&e.store, std::slice::from_ref(&p), ROOT, ImportMode::Move);
     assert_eq!(failed(&r), vec!["Dossier/latin.md"]);
     assert!(matches!(r.failed[0].error, CoreError::UnsafeWrite(_)));
-    assert!(r.imported.iter().all(|i| i.warning.is_none()), "{:?}", r.imported);
+    assert!(
+        r.imported.iter().all(|i| i.warning.is_none()),
+        "{:?}",
+        r.imported
+    );
     // Fichiers importés supprimés un par un ; dossiers vides élagués.
     assert!(!p.join("_index.md").exists() && !p.join("a.txt").exists());
     assert!(!p.join("Fini").exists(), "dossier vidé : élagué");
     assert!(!p.join("Reste").join("c.txt").exists());
-    assert!(p.join("Reste").join("~$verrou.docx").exists(), "nom réservé laissé en place");
+    assert!(
+        p.join("Reste").join("~$verrou.docx").exists(),
+        "nom réservé laissé en place"
+    );
     assert!(p.join("latin.md").exists(), "échec laissé en place");
     assert!(p.is_dir() && p.join("Reste").is_dir());
-    assert_eq!(e.store.get_page(r.imported[0].id).unwrap().content, "dossier");
-    assert_eq!(fs::read(e.ws.join("Dossier").join("Reste").join("c.txt")).unwrap(), b"c");
+    assert_eq!(
+        e.store.get_page(r.imported[0].id).unwrap().content,
+        "dossier"
+    );
+    assert_eq!(
+        fs::read(e.ws.join("Dossier").join("Reste").join("c.txt")).unwrap(),
+        b"c"
+    );
 }
 
 #[test]
@@ -400,9 +575,20 @@ fn partial_failure_keeps_the_others() {
     fs::write(e.src.join("a.txt"), b"a").unwrap();
     fs::write(e.src.join("latin.md"), b"caf\xe9").unwrap();
     fs::write(e.src.join("c.txt"), b"c").unwrap();
-    let srcs = [e.src.join("a.txt"), e.src.join("absent.txt"), e.src.join("latin.md"), e.src.join("c.txt")];
+    let srcs = [
+        e.src.join("a.txt"),
+        e.src.join("absent.txt"),
+        e.src.join("latin.md"),
+        e.src.join("c.txt"),
+    ];
     let r = import(&e.store, &srcs, ROOT, ImportMode::Copy);
-    assert_eq!(imported(&r), vec![("a.txt".into(), ImportedKind::Attachment), ("c.txt".into(), ImportedKind::Attachment)]);
+    assert_eq!(
+        imported(&r),
+        vec![
+            ("a.txt".into(), ImportedKind::Attachment),
+            ("c.txt".into(), ImportedKind::Attachment)
+        ]
+    );
     assert_eq!(failed(&r), vec!["absent.txt", "latin.md"]);
     assert!(matches!(r.failed[0].error, CoreError::Io { .. }));
     assert!(matches!(r.failed[1].error, CoreError::UnsafeWrite(_)));
@@ -414,16 +600,29 @@ fn partial_failure_keeps_the_others() {
 fn encoding_of_dropped_page_is_kept() {
     let e = env();
     let mut utf16 = vec![0xFF, 0xFE];
-    "Été 😀".encode_utf16().for_each(|u| utf16.extend_from_slice(&u.to_le_bytes()));
+    "Été 😀"
+        .encode_utf16()
+        .for_each(|u| utf16.extend_from_slice(&u.to_le_bytes()));
     fs::write(e.src.join("u16.md"), &utf16).unwrap();
     let r = import(&e.store, &[e.src.join("u16.md")], ROOT, ImportMode::Copy);
     assert!(r.failed.is_empty(), "{:?}", r.failed);
-    assert_eq!(e.store.get_page(r.imported[0].id).unwrap().content, "Été 😀");
-    assert_eq!(&fs::read(e.ws.join("u16.md")).unwrap()[..2], &[0xFF, 0xFE], "BOM UTF-16 LE gardé");
+    assert_eq!(
+        e.store.get_page(r.imported[0].id).unwrap().content,
+        "Été 😀"
+    );
+    assert_eq!(
+        &fs::read(e.ws.join("u16.md")).unwrap()[..2],
+        &[0xFF, 0xFE],
+        "BOM UTF-16 LE gardé"
+    );
 }
 
 /// Annulation levée par le rappel de progression au milieu d'un gros fichier.
-fn cancel_during(e: &Env, mode: ImportMode, srcs: &[PathBuf]) -> (ImportReport, Vec<(String, u64, u64)>) {
+fn cancel_during(
+    e: &Env,
+    mode: ImportMode,
+    srcs: &[PathBuf],
+) -> (ImportReport, Vec<(String, u64, u64)>) {
     let cancel = AtomicBool::new(false);
     let seen = Mutex::new(Vec::new());
     let progress = |file: &str, done: u64, total: u64| {
@@ -432,7 +631,18 @@ fn cancel_during(e: &Env, mode: ImportMode, srcs: &[PathBuf]) -> (ImportReport, 
             cancel.store(true, Ordering::SeqCst);
         }
     };
-    let r = e.store.import(srcs, ROOT, mode, &ImportControl { cancel: &cancel, progress: &progress }).unwrap();
+    let r = e
+        .store
+        .import(
+            srcs,
+            ROOT,
+            mode,
+            &ImportControl {
+                cancel: &cancel,
+                progress: &progress,
+            },
+        )
+        .unwrap();
     (r, seen.into_inner().unwrap())
 }
 
@@ -442,13 +652,30 @@ fn cancel_during_copy_keeps_previous_files_and_leaves_no_temp() {
     fs::write(e.src.join("avant.txt"), b"avant").unwrap();
     fs::write(e.src.join("gros.bin"), bytes(3 * 1024 * 1024, 5)).unwrap();
     fs::write(e.src.join("apres.txt"), b"apres").unwrap();
-    let srcs = [e.src.join("avant.txt"), e.src.join("gros.bin"), e.src.join("apres.txt")];
+    let srcs = [
+        e.src.join("avant.txt"),
+        e.src.join("gros.bin"),
+        e.src.join("apres.txt"),
+    ];
     let (r, seen) = cancel_during(&e, ImportMode::Copy, &srcs);
     assert!(r.cancelled);
-    assert_eq!(imported(&r), vec![("avant.txt".into(), ImportedKind::Attachment)]);
-    assert!(r.failed.is_empty(), "annulé n'est pas un échec : {:?}", r.failed);
-    assert!(seen.iter().any(|(f, d, _)| f == "gros.bin" && *d >= 1024 * 1024));
-    assert!(!seen.iter().any(|(f, _, _)| f == "apres.txt"), "fichier suivant jamais commencé");
+    assert_eq!(
+        imported(&r),
+        vec![("avant.txt".into(), ImportedKind::Attachment)]
+    );
+    assert!(
+        r.failed.is_empty(),
+        "annulé n'est pas un échec : {:?}",
+        r.failed
+    );
+    assert!(
+        seen.iter()
+            .any(|(f, d, _)| f == "gros.bin" && *d >= 1024 * 1024)
+    );
+    assert!(
+        !seen.iter().any(|(f, _, _)| f == "apres.txt"),
+        "fichier suivant jamais commencé"
+    );
     assert!(temp_files(&e.ws).is_empty(), "{:?}", temp_files(&e.ws));
     assert!(!e.ws.join("gros.bin").exists() && !e.ws.join("apres.txt").exists());
     assert_eq!(titles(&e.store.tree().unwrap()), vec!["avant.txt"]);
@@ -466,13 +693,27 @@ fn cancel_during_move_deletes_no_source_afterwards() {
     fs::write(e.src.join("avant.txt"), b"avant").unwrap();
     fs::write(e.src.join("gros.bin"), bytes(3 * 1024 * 1024, 6)).unwrap();
     fs::write(e.src.join("apres.txt"), b"apres").unwrap();
-    let held = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(e.src.join("gros.bin")).unwrap();
-    let srcs = [e.src.join("avant.txt"), e.src.join("gros.bin"), e.src.join("apres.txt")];
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(e.src.join("gros.bin"))
+        .unwrap();
+    let srcs = [
+        e.src.join("avant.txt"),
+        e.src.join("gros.bin"),
+        e.src.join("apres.txt"),
+    ];
     let (r, _) = cancel_during(&e, ImportMode::Move, &srcs);
     drop(held);
     assert!(r.cancelled);
-    assert_eq!(imported(&r), vec![("avant.txt".into(), ImportedKind::Attachment)]);
-    assert!(!e.src.join("avant.txt").exists(), "déplacé avant l'annulation");
+    assert_eq!(
+        imported(&r),
+        vec![("avant.txt".into(), ImportedKind::Attachment)]
+    );
+    assert!(
+        !e.src.join("avant.txt").exists(),
+        "déplacé avant l'annulation"
+    );
     assert!(e.src.join("gros.bin").exists() && e.src.join("apres.txt").exists());
     assert!(temp_files(&e.ws).is_empty());
 }
@@ -485,14 +726,30 @@ fn progress_is_increasing_and_ends_at_total() {
     fs::write(e.src.join("vide.bin"), b"").unwrap();
     let cancel = AtomicBool::new(false);
     let seen = Mutex::new(Vec::new());
-    let progress = |file: &str, done: u64, total: u64| seen.lock().unwrap().push((file.to_string(), done, total));
+    let progress = |file: &str, done: u64, total: u64| {
+        seen.lock().unwrap().push((file.to_string(), done, total))
+    };
     let srcs = [e.src.join("gros.bin"), e.src.join("vide.bin")];
-    let r = e.store.import(&srcs, ROOT, ImportMode::Copy, &ImportControl { cancel: &cancel, progress: &progress }).unwrap();
+    let r = e
+        .store
+        .import(
+            &srcs,
+            ROOT,
+            ImportMode::Copy,
+            &ImportControl {
+                cancel: &cancel,
+                progress: &progress,
+            },
+        )
+        .unwrap();
     assert_eq!(r.imported.len(), 2);
     let seen = seen.into_inner().unwrap();
     let big: Vec<_> = seen.iter().filter(|(f, _, _)| f == "gros.bin").collect();
     assert!(big.len() >= 4, "un appel par bloc : {big:?}");
-    assert!(big.windows(2).all(|w| w[0].1 <= w[1].1), "croissante : {big:?}");
+    assert!(
+        big.windows(2).all(|w| w[0].1 <= w[1].1),
+        "croissante : {big:?}"
+    );
     assert!(big.iter().all(|(_, _, t)| *t == len as u64));
     assert_eq!(big.last().unwrap().1, len as u64);
     assert_eq!(seen.last().unwrap(), &("vide.bin".to_string(), 0, 0));
@@ -502,29 +759,74 @@ fn progress_is_increasing_and_ends_at_total() {
 fn beside_simple_page_gives_links_and_sibling_page() {
     let e = env();
     let folder = e.store.create_page(None, "Notes", true).unwrap();
-    let page = e.store.create_page(Some(folder.meta.id), "Ma page", false).unwrap();
-    let other = e.store.create_page(Some(folder.meta.id), "Avant", false).unwrap();
+    let page = e
+        .store
+        .create_page(Some(folder.meta.id), "Ma page", false)
+        .unwrap();
+    let other = e
+        .store
+        .create_page(Some(folder.meta.id), "Avant", false)
+        .unwrap();
     fs::write(e.src.join("vue (1).png"), b"img").unwrap();
     fs::write(e.src.join("doc.pdf"), b"pdf").unwrap();
     fs::write(e.src.join("Autre.md"), "autre").unwrap();
     fs::create_dir(e.src.join("Dossier")).unwrap();
-    let srcs = [e.src.join("vue (1).png"), e.src.join("Dossier"), e.src.join("doc.pdf"), e.src.join("Autre.md")];
-    let r = import(&e.store, &srcs, ImportDest::Beside { page: page.meta.id }, ImportMode::Copy);
-    assert_eq!(failed(&r), vec!["Dossier"], "un dossier se dépose dans l'arbre");
+    let srcs = [
+        e.src.join("vue (1).png"),
+        e.src.join("Dossier"),
+        e.src.join("doc.pdf"),
+        e.src.join("Autre.md"),
+    ];
+    let r = import(
+        &e.store,
+        &srcs,
+        ImportDest::Beside { page: page.meta.id },
+        ImportMode::Copy,
+    );
+    assert_eq!(
+        failed(&r),
+        vec!["Dossier"],
+        "un dossier se dépose dans l'arbre"
+    );
     assert!(all_invalid_import(&r));
-    assert_eq!(r.links, vec!["![vue (1).png](<vue (1).png>)", "[doc.pdf](<doc.pdf>)", "[[Autre]]"]);
+    assert_eq!(
+        r.links,
+        vec![
+            "![vue (1).png](<vue (1).png>)",
+            "[doc.pdf](<doc.pdf>)",
+            "[[Autre]]"
+        ]
+    );
     // Fichiers dans le dossier du `.md` de la page ; page sœur, en dernier.
     assert!(e.ws.join("Notes").join("vue (1).png").is_file());
     assert!(e.ws.join("Notes").join("doc.pdf").is_file());
     let autre = e.store.get_page(r.imported[2].id).unwrap();
     assert_eq!(autre.meta.parent_id, Some(folder.meta.id));
     let tree = e.store.tree().unwrap();
-    assert_eq!(titles(&find(&tree, "Notes").children), vec!["Ma page", "Avant", "vue (1).png", "doc.pdf", "Autre"]);
+    assert_eq!(
+        titles(&find(&tree, "Notes").children),
+        vec!["Ma page", "Avant", "vue (1).png", "doc.pdf", "Autre"]
+    );
     assert!(other.meta.sort_order < autre.meta.sort_order);
     // Les liens insérés se résolvent vers les éléments importés.
-    e.store.update_content(page.meta.id, &r.links.join("\n")).unwrap();
-    let targets: Vec<_> = e.store.outgoing_links(page.meta.id).unwrap().iter().map(|l| l.target).collect();
-    assert_eq!(targets, vec![Some(r.imported[0].id), Some(r.imported[1].id), Some(autre.meta.id)]);
+    e.store
+        .update_content(page.meta.id, &r.links.join("\n"))
+        .unwrap();
+    let targets: Vec<_> = e
+        .store
+        .outgoing_links(page.meta.id)
+        .unwrap()
+        .iter()
+        .map(|l| l.target)
+        .collect();
+    assert_eq!(
+        targets,
+        vec![
+            Some(r.imported[0].id),
+            Some(r.imported[1].id),
+            Some(autre.meta.id)
+        ]
+    );
 }
 
 #[test]
@@ -534,32 +836,69 @@ fn beside_folder_page_puts_files_inside_the_folder() {
     fs::write(e.src.join("plan #2.png"), b"img").unwrap();
     fs::write(e.src.join("Sous-page.md"), "sous").unwrap();
     let srcs = [e.src.join("plan #2.png"), e.src.join("Sous-page.md")];
-    let r = import(&e.store, &srcs, ImportDest::Beside { page: folder.meta.id }, ImportMode::Copy);
+    let r = import(
+        &e.store,
+        &srcs,
+        ImportDest::Beside {
+            page: folder.meta.id,
+        },
+        ImportMode::Copy,
+    );
     assert!(r.failed.is_empty(), "{:?}", r.failed);
-    assert_eq!(r.links, vec!["![plan #2.png](<plan %232.png>)", "[[Sous-page]]"]);
+    assert_eq!(
+        r.links,
+        vec!["![plan #2.png](<plan %232.png>)", "[[Sous-page]]"]
+    );
     assert!(e.ws.join("Projet").join("plan #2.png").is_file());
     let sub = e.store.get_page(r.imported[1].id).unwrap();
     assert_eq!(sub.meta.parent_id, Some(folder.meta.id));
     assert_eq!(sub.meta.relative_path, "Projet/Sous-page.md");
-    e.store.update_content(folder.meta.id, &r.links.join("\n")).unwrap();
-    let targets: Vec<_> = e.store.outgoing_links(folder.meta.id).unwrap().iter().map(|l| l.target).collect();
-    assert_eq!(targets, vec![Some(attachment_id("Projet/plan #2.png")), Some(sub.meta.id)]);
+    e.store
+        .update_content(folder.meta.id, &r.links.join("\n"))
+        .unwrap();
+    let targets: Vec<_> = e
+        .store
+        .outgoing_links(folder.meta.id)
+        .unwrap()
+        .iter()
+        .map(|l| l.target)
+        .collect();
+    assert_eq!(
+        targets,
+        vec![Some(attachment_id("Projet/plan #2.png")), Some(sub.meta.id)]
+    );
 }
 
 #[test]
 fn beside_page_with_ambiguous_title_gets_path_link() {
     let e = env();
     let folder = e.store.create_page(None, "A", true).unwrap();
-    let page = e.store.create_page(Some(folder.meta.id), "Ici", false).unwrap();
+    let page = e
+        .store
+        .create_page(Some(folder.meta.id), "Ici", false)
+        .unwrap();
     e.store.create_page(None, "Doublon", false).unwrap();
     fs::write(e.src.join("Doublon.md"), "x").unwrap();
-    let r = import(&e.store, &[e.src.join("Doublon.md")], ImportDest::Beside { page: page.meta.id }, ImportMode::Copy);
+    let r = import(
+        &e.store,
+        &[e.src.join("Doublon.md")],
+        ImportDest::Beside { page: page.meta.id },
+        ImportMode::Copy,
+    );
     assert_eq!(r.links.len(), 1);
     e.store.update_content(page.meta.id, &r.links[0]).unwrap();
-    assert_eq!(e.store.outgoing_links(page.meta.id).unwrap()[0].target, Some(r.imported[0].id), "{:?}", r.links);
+    assert_eq!(
+        e.store.outgoing_links(page.meta.id).unwrap()[0].target,
+        Some(r.imported[0].id),
+        "{:?}",
+        r.links
+    );
 }
 
-fn drain(rx: &mpsc::Receiver<Vec<note_core::WatchEvent>>, window: Duration) -> Vec<note_core::WatchEvent> {
+fn drain(
+    rx: &mpsc::Receiver<Vec<note_core::WatchEvent>>,
+    window: Duration,
+) -> Vec<note_core::WatchEvent> {
     let deadline = Instant::now() + window;
     let mut all = Vec::new();
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -576,7 +915,10 @@ fn import_writes_are_silent_for_the_watcher() {
     let e = env();
     let folder = e.store.create_page(None, "Cible", true).unwrap();
     let (tx, rx) = mpsc::channel();
-    let options = WatchOptions { debounce: Duration::from_millis(150), max_delay: Duration::from_secs(1) };
+    let options = WatchOptions {
+        debounce: Duration::from_millis(150),
+        max_delay: Duration::from_secs(1),
+    };
     let _watcher = e
         .store
         .watch(options, move |batch| {
@@ -590,13 +932,29 @@ fn import_writes_are_silent_for_the_watcher() {
     fs::write(p.join("Sous").join("x.png"), bytes(1024 * 1024 + 3, 8)).unwrap();
     fs::write(e.src.join("seul.md"), "seul").unwrap();
     fs::write(e.src.join("deplace.txt"), b"d").unwrap();
-    let dest = ImportDest::Tree { parent: Some(folder.meta.id), index: 0 };
-    let r = import(&e.store, &[p.clone(), e.src.join("seul.md")], dest, ImportMode::Copy);
+    let dest = ImportDest::Tree {
+        parent: Some(folder.meta.id),
+        index: 0,
+    };
+    let r = import(
+        &e.store,
+        &[p.clone(), e.src.join("seul.md")],
+        dest,
+        ImportMode::Copy,
+    );
     assert!(r.failed.is_empty(), "{:?}", r.failed);
-    let r = import(&e.store, &[e.src.join("deplace.txt")], ROOT, ImportMode::Move);
+    let r = import(
+        &e.store,
+        &[e.src.join("deplace.txt")],
+        ROOT,
+        ImportMode::Move,
+    );
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     let noise = drain(&rx, Duration::from_millis(1500));
-    assert!(noise.is_empty(), "écritures de l'import remontées : {noise:?}");
+    assert!(
+        noise.is_empty(),
+        "écritures de l'import remontées : {noise:?}"
+    );
 }
 
 #[test]
@@ -607,9 +965,16 @@ fn deleting_an_attachment_unlinks_it() {
     let page = e.store.create_page(None, "Source", false).unwrap();
     e.store.update_content(page.meta.id, "![a](a.png)").unwrap();
     let id = attachment_id("a.png");
-    assert_eq!(e.store.outgoing_links(page.meta.id).unwrap()[0].target, Some(id));
+    assert_eq!(
+        e.store.outgoing_links(page.meta.id).unwrap()[0].target,
+        Some(id)
+    );
     e.store.delete_attachment(id).unwrap();
-    assert_eq!(e.store.outgoing_links(page.meta.id).unwrap()[0].target, None, "lien vers un id mort");
+    assert_eq!(
+        e.store.outgoing_links(page.meta.id).unwrap()[0].target,
+        None,
+        "lien vers un id mort"
+    );
 }
 
 // ------------------------------------------------- Maj : copie puis suppression
@@ -635,7 +1000,18 @@ fn move_by_copy(e: &Env, src: &Path, on_copied: impl Fn()) -> ImportReport {
         }
     };
     let srcs = [src.to_path_buf()];
-    let r = e.store.import(&srcs, ROOT, ImportMode::Move, &ImportControl { cancel: &cancel, progress: &progress }).unwrap();
+    let r = e
+        .store
+        .import(
+            &srcs,
+            ROOT,
+            ImportMode::Move,
+            &ImportControl {
+                cancel: &cancel,
+                progress: &progress,
+            },
+        )
+        .unwrap();
     e.store.set_import_move_by_copy(false);
     r
 }
@@ -669,16 +1045,34 @@ fn move_by_copy_never_loses_a_write_made_during_the_copy() {
     fs::write(&p, &data).unwrap();
     let wrote = Mutex::new(None);
     let r = move_by_copy(&e, &p, || {
-        let res = fs::OpenOptions::new().write(true).open(&p).map(|mut f| overwrite_start(&mut f, b"MODIFIE"));
+        let res = fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .map(|mut f| overwrite_start(&mut f, b"MODIFIE"));
         *wrote.lock().unwrap() = Some(res.is_ok());
     });
-    let wrote = wrote.into_inner().unwrap().expect("rappel appelé pendant la copie");
+    let wrote = wrote
+        .into_inner()
+        .unwrap()
+        .expect("rappel appelé pendant la copie");
     if wrote {
         let mut modified = data.clone();
         modified[..7].copy_from_slice(b"MODIFIE");
-        assert_eq!(fs::read(&p).unwrap(), modified, "source modifiée gardée intacte");
-        let kept = r.imported.iter().all(|i| i.warning.as_deref() == Some(WARN_SOURCE_KEPT));
-        assert!(kept || failed(&r) == vec!["source.bin".to_string()], "{:?} / {:?}", r.imported, r.failed);
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            modified,
+            "source modifiée gardée intacte"
+        );
+        let kept = r
+            .imported
+            .iter()
+            .all(|i| i.warning.as_deref() == Some(WARN_SOURCE_KEPT));
+        assert!(
+            kept || failed(&r) == vec!["source.bin".to_string()],
+            "{:?} / {:?}",
+            r.imported,
+            r.failed
+        );
     } else {
         // Écriture refusée pendant la copie : la source copiée est exactement
         // celle qui est supprimée.
@@ -687,7 +1081,10 @@ fn move_by_copy_never_loses_a_write_made_during_the_copy() {
         assert!(!p.exists());
     }
     #[cfg(windows)]
-    assert!(!wrote, "Windows : source tenue sans partage d'écriture pendant la copie");
+    assert!(
+        !wrote,
+        "Windows : source tenue sans partage d'écriture pendant la copie"
+    );
     assert!(temp_files(&e.ws).is_empty());
 }
 
@@ -701,13 +1098,24 @@ fn move_by_copy_keeps_a_source_open_for_writing_elsewhere() {
     let p = e.src.join("ouvert.bin");
     fs::write(&p, &data).unwrap();
     let writer = Mutex::new(fs::OpenOptions::new().write(true).open(&p).unwrap());
-    let r = move_by_copy(&e, &p, || overwrite_start(&mut writer.lock().unwrap(), b"CHANGE!"));
+    let r = move_by_copy(&e, &p, || {
+        overwrite_start(&mut writer.lock().unwrap(), b"CHANGE!")
+    });
     drop(writer);
     let mut modified = data.clone();
     modified[..7].copy_from_slice(b"CHANGE!");
-    assert_eq!(fs::read(&p).unwrap(), modified, "source et modification gardées");
+    assert_eq!(
+        fs::read(&p).unwrap(),
+        modified,
+        "source et modification gardées"
+    );
     let kept = r.imported.len() == 1 && r.imported[0].warning.as_deref() == Some(WARN_SOURCE_KEPT);
-    assert!(kept || failed(&r) == vec!["ouvert.bin".to_string()], "{:?} / {:?}", r.imported, r.failed);
+    assert!(
+        kept || failed(&r) == vec!["ouvert.bin".to_string()],
+        "{:?} / {:?}",
+        r.imported,
+        r.failed
+    );
     assert!(temp_files(&e.ws).is_empty());
 }
 
@@ -733,7 +1141,11 @@ fn moved_page_open_for_writing_elsewhere_is_kept() {
 fn move_across_volumes_copies_then_removes_source() {
     let other = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let e = env();
-    let volume = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    let volume = |p: &Path| {
+        p.components()
+            .next()
+            .map(|c| c.as_os_str().to_ascii_lowercase())
+    };
     if volume(other.path()) == volume(&e.ws) {
         eprintln!("un seul volume : test inter-volumes sauté");
         return;
@@ -763,7 +1175,12 @@ fn moved_readonly_file_is_writable_in_workspace() {
     let r = import(&e.store, std::slice::from_ref(&p), ROOT, ImportMode::Move);
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert!(!p.exists(), "déplacé par rename");
-    assert!(!fs::metadata(e.ws.join("ro.txt")).unwrap().permissions().readonly());
+    assert!(
+        !fs::metadata(e.ws.join("ro.txt"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
     e.store.delete_attachment(attachment_id("ro.txt")).unwrap();
 }
 
@@ -783,7 +1200,18 @@ fn name_taken_during_copy_is_never_overwritten() {
         }
     };
     let srcs = [p.clone()];
-    let r = e.store.import(&srcs, ROOT, ImportMode::Copy, &ImportControl { cancel: &cancel, progress: &progress }).unwrap();
+    let r = e
+        .store
+        .import(
+            &srcs,
+            ROOT,
+            ImportMode::Copy,
+            &ImportControl {
+                cancel: &cancel,
+                progress: &progress,
+            },
+        )
+        .unwrap();
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert_eq!(r.imported[0].name, "pris (2).bin");
     assert_eq!(fs::read(e.ws.join("pris.bin")).unwrap(), b"autre");
@@ -794,7 +1222,11 @@ fn name_taken_during_copy_is_never_overwritten() {
 
 /// Import de trois éléments dans `Dest`, `during` étant appelé pendant la
 /// copie du premier (gros) fichier.
-fn import_into_moving_dest(e: &Env, mode: ImportMode, during: impl Fn(Uuid)) -> (Uuid, Vec<PathBuf>, ImportReport) {
+fn import_into_moving_dest(
+    e: &Env,
+    mode: ImportMode,
+    during: impl Fn(Uuid),
+) -> (Uuid, Vec<PathBuf>, ImportReport) {
     let dest = e.store.create_page(None, "Dest", true).unwrap().meta.id;
     fs::write(e.src.join("a.bin"), bytes(1024 * 1024 + 5, 16)).unwrap();
     fs::write(e.src.join("b.txt"), b"b").unwrap();
@@ -807,8 +1239,22 @@ fn import_into_moving_dest(e: &Env, mode: ImportMode, during: impl Fn(Uuid)) -> 
             during(dest);
         }
     };
-    let ctl = ImportControl { cancel: &cancel, progress: &progress };
-    let r = e.store.import(&srcs, ImportDest::Tree { parent: Some(dest), index: 0 }, mode, &ctl).unwrap();
+    let ctl = ImportControl {
+        cancel: &cancel,
+        progress: &progress,
+    };
+    let r = e
+        .store
+        .import(
+            &srcs,
+            ImportDest::Tree {
+                parent: Some(dest),
+                index: 0,
+            },
+            mode,
+            &ctl,
+        )
+        .unwrap();
     (dest, srcs, r)
 }
 
@@ -821,7 +1267,11 @@ fn destination_renamed_during_import_is_followed() {
     let (dest, _, r) = import_into_moving_dest(&e, ImportMode::Copy, |dest| {
         *renamed.lock().unwrap() = Some(e.store.rename(dest, "Renomme").map(|_| ()));
     });
-    renamed.into_inner().unwrap().expect("rappel appelé").expect("dossier renommé pendant la copie");
+    renamed
+        .into_inner()
+        .unwrap()
+        .expect("rappel appelé")
+        .expect("dossier renommé pendant la copie");
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert_eq!(r.imported.len(), 3);
     assert!(!e.ws.join("Dest").exists(), "ancien dossier jamais recréé");
@@ -846,7 +1296,11 @@ fn destination_deleted_during_import_stops_and_keeps_sources() {
     let (_, srcs, r) = import_into_moving_dest(&e, ImportMode::Move, |dest| {
         *deleted.lock().unwrap() = Some(e.store.delete(dest).map(|_| ()));
     });
-    deleted.into_inner().unwrap().expect("rappel appelé").expect("dossier supprimé pendant la copie");
+    deleted
+        .into_inner()
+        .unwrap()
+        .expect("rappel appelé")
+        .expect("dossier supprimé pendant la copie");
     assert!(r.imported.is_empty(), "{:?}", r.imported);
     assert_eq!(failed(&r), vec!["a.bin", "b.txt", "c.md"]);
     assert!(all_invalid_import(&r), "{:?}", r.failed);

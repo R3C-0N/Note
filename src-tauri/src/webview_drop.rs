@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use tauri::{Manager, Runtime};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs, ICoreWebView2WebMessageReceivedEventArgs2,
+    ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs,
+    ICoreWebView2WebMessageReceivedEventArgs2,
 };
 use webview2_com::{WebMessageReceivedEventHandler, take_pwstr};
 use windows_core::{Interface, PWSTR};
@@ -32,8 +33,17 @@ pub(crate) fn install<R: Runtime>(app: &tauri::App<R>, core: Arc<AppCore>) {
         return;
     };
     let config = app.config();
-    let https = config.app.windows.iter().find(|w| w.label == "main").is_some_and(|w| w.use_https_scheme);
-    let dev_url = if tauri::is_dev() { config.build.dev_url.as_ref().map(|u| u.to_string()) } else { None };
+    let https = config
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .is_some_and(|w| w.use_https_scheme);
+    let dev_url = if tauri::is_dev() {
+        config.build.dev_url.as_ref().map(|u| u.to_string())
+    } else {
+        None
+    };
     let allowed = app_origins(https, dev_url.as_deref());
     let res = win.with_webview(move |pw| {
         // SAFETY : appels COM sur le contrôleur WebView2 de la fenêtre, dans le
@@ -41,7 +51,9 @@ pub(crate) fn install<R: Runtime>(app: &tauri::App<R>, core: Arc<AppCore>) {
         let core_wv = match unsafe { pw.controller().CoreWebView2() } {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("note-app: CoreWebView2 indisponible, dépôt de fichiers désactivé : {e:?}");
+                eprintln!(
+                    "note-app: CoreWebView2 indisponible, dépôt de fichiers désactivé : {e:?}"
+                );
                 return;
             }
         };
@@ -72,15 +84,25 @@ fn read_pwstr(f: impl FnOnce(*mut PWSTR) -> windows_core::Result<()>) -> Option<
 fn on_message(core: &AppCore, allowed: &[String], args: &ICoreWebView2WebMessageReceivedEventArgs) {
     // SAFETY (ensemble de la fonction) : `args` est l'argument valide de
     // l'événement en cours ; chaque appel COM vérifie son `HRESULT`.
-    let Some(source) = read_pwstr(|p| unsafe { args.Source(p) }) else { return };
+    let Some(source) = read_pwstr(|p| unsafe { args.Source(p) }) else {
+        return;
+    };
     if !is_allowed_source(&source, allowed) {
         return;
     }
     // Les messages IPC de Tauri (JSON) ne sont pas des chaînes `note-drop:` : ignorés.
-    let Some(message) = read_pwstr(|p| unsafe { args.TryGetWebMessageAsString(p) }) else { return };
-    let Some(drop_id) = parse_drop_message(&message) else { return };
-    let Ok(args2) = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>() else { return };
-    let Ok(objects) = (unsafe { args2.AdditionalObjects() }) else { return };
+    let Some(message) = read_pwstr(|p| unsafe { args.TryGetWebMessageAsString(p) }) else {
+        return;
+    };
+    let Some(drop_id) = parse_drop_message(&message) else {
+        return;
+    };
+    let Ok(args2) = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>() else {
+        return;
+    };
+    let Ok(objects) = (unsafe { args2.AdditionalObjects() }) else {
+        return;
+    };
     let mut count = 0u32;
     if unsafe { objects.Count(&mut count) }.is_err() {
         return;
@@ -88,13 +110,19 @@ fn on_message(core: &AppCore, allowed: &[String], args: &ICoreWebView2WebMessage
     let mut paths = Vec::new();
     for i in 0..count {
         // Seuls les `ICoreWebView2File` sont gardés ; le reste est ignoré.
-        let Ok(object) = (unsafe { objects.GetValueAtIndex(i) }) else { continue };
-        let Ok(file) = object.cast::<ICoreWebView2File>() else { continue };
+        let Ok(object) = (unsafe { objects.GetValueAtIndex(i) }) else {
+            continue;
+        };
+        let Ok(file) = object.cast::<ICoreWebView2File>() else {
+            continue;
+        };
         if let Some(path) = read_pwstr(|p| unsafe { file.Path(p) }).filter(|p| !p.is_empty()) {
             paths.push(PathBuf::from(path));
         }
     }
     if !core.drops().insert(drop_id, paths) {
-        eprintln!("note-app: dépôt « {drop_id} » ignoré (vide, déjà présent ou trop de dépôts en attente)");
+        eprintln!(
+            "note-app: dépôt « {drop_id} » ignoré (vide, déjà présent ou trop de dépôts en attente)"
+        );
     }
 }

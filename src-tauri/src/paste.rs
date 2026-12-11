@@ -59,13 +59,21 @@ pub fn check_paste_size(len: u64, confirmed: bool) -> AppResult<()> {
     if len > MAX_PASTE_BYTES {
         return Err(AppError::new(
             ErrorKind::InvalidImport,
-            format!("image collée trop volumineuse ({} Mo, au plus {} Mo)", len.div_ceil(1 << 20), MAX_PASTE_BYTES >> 20),
+            format!(
+                "image collée trop volumineuse ({} Mo, au plus {} Mo)",
+                len.div_ceil(1 << 20),
+                MAX_PASTE_BYTES >> 20
+            ),
         ));
     }
     if len > CONFIRM_PASTE_BYTES && !confirmed {
         return Err(AppError::new(
             ErrorKind::InvalidInput,
-            format!("collage de {} Mo non confirmé (au-delà de {} Mo)", len.div_ceil(1 << 20), CONFIRM_PASTE_BYTES >> 20),
+            format!(
+                "collage de {} Mo non confirmé (au-delà de {} Mo)",
+                len.div_ceil(1 << 20),
+                CONFIRM_PASTE_BYTES >> 20
+            ),
         ));
     }
     Ok(())
@@ -77,12 +85,20 @@ pub fn header_uuid(headers: &tauri::http::HeaderMap, name: &str) -> AppResult<Uu
         .get(name)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| Uuid::parse_str(v.trim()).ok())
-        .ok_or_else(|| AppError::new(ErrorKind::InvalidInput, format!("en-tête « {name} » absent ou invalide")))
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorKind::InvalidInput,
+                format!("en-tête « {name} » absent ou invalide"),
+            )
+        })
 }
 
 /// `true` si l'en-tête de confirmation vaut `1`.
 pub fn header_confirmed(headers: &tauri::http::HeaderMap) -> bool {
-    headers.get(HEADER_CONFIRMED).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim() == "1")
+    headers
+        .get(HEADER_CONFIRMED)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1")
 }
 
 /// Fichier créé par un collage (ou un dépôt en copie sur l'éditeur).
@@ -133,7 +149,13 @@ impl PasteRegistry {
         self.order.push_back(token);
         let mut evicted = Vec::new();
         while self.order.len() > MAX_PASTES {
-            let Some(pos) = self.order.iter().position(|t| self.entries.get(t).is_none_or(|e| !e.busy)) else { break };
+            let Some(pos) = self
+                .order
+                .iter()
+                .position(|t| self.entries.get(t).is_none_or(|e| !e.busy))
+            else {
+                break;
+            };
             if let Some(old) = self.order.remove(pos)
                 && let Some(e) = self.entries.remove(&old)
             {
@@ -219,9 +241,22 @@ impl Drop for BusyGuard<'_> {
 }
 
 /// Prend `token` (voir [`PasteRegistry::begin`]) sous une [`BusyGuard`].
-pub fn begin_busy(reg: &Mutex<PasteRegistry>, token: Uuid) -> Result<(PasteEntry, BusyGuard<'_>), bool> {
-    let entry = reg.lock().unwrap_or_else(|e| e.into_inner()).begin(&token)?;
-    Ok((entry, BusyGuard { reg, token, update: None }))
+pub fn begin_busy(
+    reg: &Mutex<PasteRegistry>,
+    token: Uuid,
+) -> Result<(PasteEntry, BusyGuard<'_>), bool> {
+    let entry = reg
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin(&token)?;
+    Ok((
+        entry,
+        BusyGuard {
+            reg,
+            token,
+            update: None,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -234,7 +269,11 @@ mod tests {
             att: Uuid::nil(),
             rel: format!("{n}.png"),
             name: format!("{n}.png"),
-            stamp: FileStamp { len: 1, modified: None, hash: None },
+            stamp: FileStamp {
+                len: 1,
+                modified: None,
+                hash: None,
+            },
             stashed: false,
             pinned: false,
             busy: false,
@@ -264,7 +303,10 @@ mod tests {
         assert!(!r.begin(&Uuid::new_v4()).unwrap_err());
         for i in 0..MAX_PASTES {
             let (_, evicted) = r.insert(entry(i as u8));
-            assert!(evicted.iter().all(|(old, _)| *old != t), "entrée occupée évincée");
+            assert!(
+                evicted.iter().all(|(old, _)| *old != t),
+                "entrée occupée évincée"
+            );
         }
         assert!(r.get(&t).is_some());
         r.release_busy(&t, |e| e.stashed = true);

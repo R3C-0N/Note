@@ -41,7 +41,9 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::events::{AppEvent, EventSink};
 
 pub use crate::dto::{
-    AiAction, AiAttachment, AiAttachmentKind, AiAttachmentPick, AiAttachmentRef, AiAttachmentRefusal, AiError, AiErrorCode, AiLanguage, AiModel, AiModels, AiPhase, AiQuota, AiQuotaWindow, AiRequest, AiRole, AiScope, AiSource, AiTurn,
+    AiAction, AiAttachment, AiAttachmentKind, AiAttachmentPick, AiAttachmentRef,
+    AiAttachmentRefusal, AiError, AiErrorCode, AiLanguage, AiModel, AiModels, AiPhase, AiQuota,
+    AiQuotaWindow, AiRequest, AiRole, AiScope, AiSource, AiTurn,
 };
 pub use crate::events::{AiStream, AiStreamEvent};
 
@@ -139,7 +141,11 @@ impl AiErrorCode {
 impl AiModels {
     /// Modèle d'une action : panneau ou édition.
     pub fn for_action(self, action: AiAction) -> AiModel {
-        if action.in_panel() { self.panel } else { self.inline }
+        if action.in_panel() {
+            self.panel
+        } else {
+            self.inline
+        }
     }
 }
 
@@ -203,9 +209,17 @@ impl PrepareError {
 /// Prépare la demande : consigne de l'action (constante), message borné,
 /// modèle selon l'action. `title` : titre de la page lu côté Rust ;
 /// `context` : notes de l'espace (ignorées hors `chat` en portée `workspace`).
-pub fn prepare(workspace_id: Uuid, request: &AiRequest, title: &str, context: &[ContextNote], models: AiModels) -> Result<PreparedRequest, PrepareError> {
+pub fn prepare(
+    workspace_id: Uuid,
+    request: &AiRequest,
+    title: &str,
+    context: &[ContextNote],
+    models: AiModels,
+) -> Result<PreparedRequest, PrepareError> {
     if !request.attachments.is_empty() && request.action != AiAction::Chat {
-        return Err(PrepareError::Invalid("pièces jointes : question du panneau seulement".into()));
+        return Err(PrepareError::Invalid(
+            "pièces jointes : question du panneau seulement".into(),
+        ));
     }
     let built = prompt::build_user_prompt(request, title, context)?;
     Ok(PreparedRequest {
@@ -213,7 +227,11 @@ pub fn prepare(workspace_id: Uuid, request: &AiRequest, title: &str, context: &[
         workspace_id,
         page_id: request.page_id,
         action: request.action,
-        scope: if request.action == AiAction::Chat { request.scope } else { AiScope::Note },
+        scope: if request.action == AiAction::Chat {
+            request.scope
+        } else {
+            AiScope::Note
+        },
         model: models.for_action(request.action),
         system_prompt: prompt::system_prompt(request.action),
         user_prompt: built.text,
@@ -252,7 +270,9 @@ impl run::Backend for Unavailable {
         _handler: Box<dyn run::StreamHandler>,
         _done: run::Done<Box<dyn run::StreamHandler>>,
     ) -> Result<run::RunHandle, run::StartError> {
-        Err(run::StartError::Io(std::io::Error::other("Claude Code introuvable")))
+        Err(run::StartError::Io(std::io::Error::other(
+            "Claude Code introuvable",
+        )))
     }
 }
 
@@ -288,7 +308,12 @@ impl Provider for SystemCli {
     fn backend(&self, info: &locate::CliInfo, _action: AiAction) -> Arc<dyn run::Backend> {
         #[cfg(any(test, feature = "test-hooks"))]
         if !self.extra_env.is_empty() {
-            return Arc::new(run::CliBackend::for_tests(info.path.clone(), run::default_temp_root(), None, self.extra_env.clone()));
+            return Arc::new(run::CliBackend::for_tests(
+                info.path.clone(),
+                run::default_temp_root(),
+                None,
+                self.extra_env.clone(),
+            ));
         }
         Arc::new(run::CliBackend::new(info.path.clone()))
     }
@@ -329,7 +354,12 @@ impl ScriptedCli {
     }
 
     fn with_source(source: ScriptSource) -> Self {
-        ScriptedCli { source, limits: run::Limits::default(), sent: Arc::default(), start_delay: std::time::Duration::ZERO }
+        ScriptedCli {
+            source,
+            limits: run::Limits::default(),
+            sent: Arc::default(),
+            start_delay: std::time::Duration::ZERO,
+        }
     }
 
     /// Entrées standard envoyées jusqu'ici.
@@ -340,11 +370,16 @@ impl ScriptedCli {
     fn scenario(&self, action: AiAction) -> String {
         match &self.source {
             ScriptSource::Text(t) => t.clone(),
-            ScriptSource::Path(p) if p.is_dir() => [format!("{}.jsonl", action.id()), "default.jsonl".to_string()]
-                .iter()
-                .find_map(|f| std::fs::read_to_string(p.join(f)).ok())
-                .unwrap_or_else(|| testing::SUCCESS.to_string()),
-            ScriptSource::Path(p) => std::fs::read_to_string(p).unwrap_or_else(|_| testing::SUCCESS.to_string()),
+            ScriptSource::Path(p) if p.is_dir() => [
+                format!("{}.jsonl", action.id()),
+                "default.jsonl".to_string(),
+            ]
+            .iter()
+            .find_map(|f| std::fs::read_to_string(p.join(f)).ok())
+            .unwrap_or_else(|| testing::SUCCESS.to_string()),
+            ScriptSource::Path(p) => {
+                std::fs::read_to_string(p).unwrap_or_else(|_| testing::SUCCESS.to_string())
+            }
         }
     }
 }
@@ -439,7 +474,11 @@ struct Stream {
 
 impl Stream {
     fn emit(&self, event: AiStreamEvent) {
-        self.sink.emit(AppEvent::AiStream(AiStream { workspace_id: self.workspace_id, request_id: self.request_id, event }));
+        self.sink.emit(AppEvent::AiStream(AiStream {
+            workspace_id: self.workspace_id,
+            request_id: self.request_id,
+            event,
+        }));
     }
 
     fn send_prelude(&mut self) {
@@ -488,7 +527,9 @@ impl run::StreamHandler for Handler {
         match s.decoder.stop_requested() {
             None => run::Flow::Continue,
             Some(AiErrorCode::ToolRefused) => run::Flow::Stop(run::StopReason::ToolRefused),
-            Some(AiErrorCode::TooLarge) => run::Flow::Stop(run::StopReason::TooLarge(run::TooLargeKind::Text)),
+            Some(AiErrorCode::TooLarge) => {
+                run::Flow::Stop(run::StopReason::TooLarge(run::TooLargeKind::Text))
+            }
             Some(code) => run::Flow::Stop(run::StopReason::Protocol(code.id())),
         }
     }
@@ -579,7 +620,8 @@ impl AiService {
     /// est « en vol », une demande insérée après est refusée.
     pub fn set_consented(&self, consented: bool) {
         let _map = lock(&self.inflight);
-        self.consented.store(consented, std::sync::atomic::Ordering::SeqCst);
+        self.consented
+            .store(consented, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Refus avant tout lancement : assistant désactivé, puis consentement absent.
@@ -601,7 +643,9 @@ impl AiService {
     /// ce verrou) est soit refusée, soit annulée ici, jamais laissée partir.
     pub fn set_enabled(&self, enabled: bool) {
         let map = lock(&self.inflight);
-        let was = self.enabled.swap(enabled, std::sync::atomic::Ordering::SeqCst);
+        let was = self
+            .enabled
+            .swap(enabled, std::sync::atomic::Ordering::SeqCst);
         if was && !enabled {
             for entry in map.values() {
                 Self::cancel_entry(entry, AiErrorCode::Disabled);
@@ -699,16 +743,27 @@ impl AiService {
         // Pièces jointes contrôlées une seule fois (décodage, signatures).
         let attachments = match attach::validate(&request.attachments) {
             Ok(a) => a,
-            Err(message) => return Ok(AiStart::Refused { error: AiError::with_message(AiErrorCode::AttachmentRefused, message) }),
+            Err(message) => {
+                return Ok(AiStart::Refused {
+                    error: AiError::with_message(AiErrorCode::AttachmentRefused, message),
+                });
+            }
         };
         let Ok(info) = cli else {
-            return Ok(AiStart::Refused { error: AiError::new(AiErrorCode::CliMissing) });
+            return Ok(AiStart::Refused {
+                error: AiError::new(AiErrorCode::CliMissing),
+            });
         };
-        let busy = || Ok(AiStart::Refused { error: AiError::new(AiErrorCode::Busy) });
+        let busy = || {
+            Ok(AiStart::Refused {
+                error: AiError::new(AiErrorCode::Busy),
+            })
+        };
         if lock(&self.inflight).len() >= MAX_CONCURRENT {
             return busy();
         }
-        let reads_workspace = request.action == AiAction::Chat && request.scope == AiScope::Workspace;
+        let reads_workspace =
+            request.action == AiAction::Chat && request.scope == AiScope::Workspace;
         let notes = if reads_workspace {
             // Seul événement avant le lancement : la recherche et la lecture
             // des notes peuvent durer (orbe « recherche »). Un refus ultérieur
@@ -717,7 +772,9 @@ impl AiService {
             self.sink.emit(AppEvent::AiStream(AiStream {
                 workspace_id,
                 request_id: rid,
-                event: AiStreamEvent::Status { phase: AiPhase::Reading },
+                event: AiStreamEvent::Status {
+                    phase: AiPhase::Reading,
+                },
             }));
             context()
         } else {
@@ -744,16 +801,26 @@ impl AiService {
             if let Some(error) = self.gate() {
                 return Ok(AiStart::Refused { error });
             }
-            map.insert(rid, Inflight { reason: reason.clone(), handle: None });
+            map.insert(
+                rid,
+                Inflight {
+                    reason: reason.clone(),
+                    handle: None,
+                },
+            );
         }
 
         // Portée « Tout l'espace » : `reading` (déjà émis), `sources`, puis
         // `thinking` une fois le processus lancé ; portée note : `thinking`.
         let mut prelude = Vec::new();
         if prepared.scope == AiScope::Workspace {
-            prelude.push(AiStreamEvent::Sources { sources: prepared.sources.clone() });
+            prelude.push(AiStreamEvent::Sources {
+                sources: prepared.sources.clone(),
+            });
         }
-        prelude.push(AiStreamEvent::Status { phase: AiPhase::Thinking });
+        prelude.push(AiStreamEvent::Status {
+            phase: AiPhase::Thinking,
+        });
         let stream = Arc::new(Mutex::new(Stream {
             sink: self.sink.clone(),
             workspace_id,
@@ -783,7 +850,17 @@ impl AiService {
             let inflight = self.inflight.clone();
             let journal = read_lock(&self.journal).clone();
             let logged_in = self.logged_in.clone();
-            Box::new(move |_handler, report| finish(&stream, &reason, &inflight, journal.as_deref(), &logged_in, report, log))
+            Box::new(move |_handler, report| {
+                finish(
+                    &stream,
+                    &reason,
+                    &inflight,
+                    journal.as_deref(),
+                    &logged_in,
+                    report,
+                    log,
+                )
+            })
         };
         match backend.start_boxed(launch, Box::new(Handler(stream)), done) {
             Ok(handle) => {
@@ -805,7 +882,9 @@ impl AiService {
                 {
                     eprintln!("note-app: journal de l'assistant non écrit : {err}");
                 }
-                Ok(AiStart::Refused { error: AiError::new(AiErrorCode::ProcessFailed) })
+                Ok(AiStart::Refused {
+                    error: AiError::new(AiErrorCode::ProcessFailed),
+                })
             }
         }
     }
@@ -813,7 +892,9 @@ impl AiService {
     /// Annule la demande `request_id` (motif `code`) ; `true` si elle était en vol.
     pub fn cancel(&self, request_id: Uuid, code: AiErrorCode) -> bool {
         let map = lock(&self.inflight);
-        let Some(entry) = map.get(&request_id) else { return false };
+        let Some(entry) = map.get(&request_id) else {
+            return false;
+        };
         Self::cancel_entry(entry, code);
         true
     }
@@ -853,7 +934,12 @@ impl AiService {
 /// Ligne du journal d'un lancement impossible : code `processFailed-<cause>`
 /// (`invalid`, ou le genre de l'erreur système : `permissiondenied`…), sans
 /// aucun texte libre.
-fn launch_failed_entry(request_id: Uuid, workspace_id: Uuid, log: &LogInfo, e: &run::StartError) -> journal::AiLogEntry {
+fn launch_failed_entry(
+    request_id: Uuid,
+    workspace_id: Uuid,
+    log: &LogInfo,
+    e: &run::StartError,
+) -> journal::AiLogEntry {
     let cause = match e {
         run::StartError::Invalid(_) => "invalid".to_string(),
         run::StartError::Io(io) => format!("{:?}", io.kind()).to_ascii_lowercase(),
@@ -901,21 +987,28 @@ fn finish(
     let events = match &report.outcome {
         // `result` reçu (décodeur déjà fini) ou flux fermé sans `result` : la
         // fin de stderr ne sert qu'à classer l'erreur, jamais affichée.
-        run::Outcome::Completed { code } | run::Outcome::Exited { code } => s.decoder.on_exit(*code, &report.stderr_tail),
+        run::Outcome::Completed { code } | run::Outcome::Exited { code } => {
+            s.decoder.on_exit(*code, &report.stderr_tail)
+        }
         run::Outcome::Stopped(r) => {
             let code = match r {
                 run::StopReason::Cancelled => lock(reason).unwrap_or(AiErrorCode::Cancelled),
                 run::StopReason::Timeout(_) => AiErrorCode::Timeout,
                 run::StopReason::TooLarge(_) => AiErrorCode::TooLarge,
                 run::StopReason::ToolRefused => AiErrorCode::ToolRefused,
-                run::StopReason::Protocol(_) => s.decoder.stop_requested().unwrap_or(AiErrorCode::ProcessFailed),
+                run::StopReason::Protocol(_) => s
+                    .decoder
+                    .stop_requested()
+                    .unwrap_or(AiErrorCode::ProcessFailed),
             };
             s.decoder.on_stopped(code)
         }
     };
     s.push(events);
     s.flush();
-    let final_event = s.final_event.take().unwrap_or(AiStreamEvent::Error { error: AiError::new(AiErrorCode::ProcessFailed) });
+    let final_event = s.final_event.take().unwrap_or(AiStreamEvent::Error {
+        error: AiError::new(AiErrorCode::ProcessFailed),
+    });
     if let Some(j) = journal {
         let summary = s.decoder.summary();
         let info = journal::RequestInfo {
@@ -947,7 +1040,9 @@ fn finish(
     }
     match &final_event {
         AiStreamEvent::Done => *lock(logged_in) = Some(true),
-        AiStreamEvent::Error { error } if error.code == AiErrorCode::NotLoggedIn => *lock(logged_in) = Some(false),
+        AiStreamEvent::Error { error } if error.code == AiErrorCode::NotLoggedIn => {
+            *lock(logged_in) = Some(false)
+        }
         _ => {}
     }
     lock(inflight).remove(&s.request_id);
@@ -1016,15 +1111,41 @@ mod tests {
 
     #[test]
     fn prepare_uses_constant_system_prompt_and_note_scope_outside_chat() {
-        let ctx = [ContextNote { n: 1, page_id: Uuid::from_u128(9), title: "Autre".into(), content: "x".into() }];
-        let p = prepare(Uuid::nil(), &request(AiAction::Rewrite), "Titre", &ctx, AiModels::default()).unwrap();
+        let ctx = [ContextNote {
+            n: 1,
+            page_id: Uuid::from_u128(9),
+            title: "Autre".into(),
+            content: "x".into(),
+        }];
+        let p = prepare(
+            Uuid::nil(),
+            &request(AiAction::Rewrite),
+            "Titre",
+            &ctx,
+            AiModels::default(),
+        )
+        .unwrap();
         assert_eq!(p.scope, AiScope::Note);
         assert!(p.sources.is_empty());
         assert_eq!(p.system_prompt, prompt::system_prompt(AiAction::Rewrite));
         assert_eq!(p.model, AiModel::Haiku);
-        let p = prepare(Uuid::nil(), &request(AiAction::Chat), "Titre", &ctx, AiModels::default()).unwrap();
+        let p = prepare(
+            Uuid::nil(),
+            &request(AiAction::Chat),
+            "Titre",
+            &ctx,
+            AiModels::default(),
+        )
+        .unwrap();
         assert_eq!(p.scope, AiScope::Workspace);
-        assert_eq!(p.sources, vec![AiSource { n: 1, page_id: Uuid::from_u128(9), title: "Autre".into() }]);
+        assert_eq!(
+            p.sources,
+            vec![AiSource {
+                n: 1,
+                page_id: Uuid::from_u128(9),
+                title: "Autre".into()
+            }]
+        );
     }
 
     #[test]
@@ -1048,7 +1169,11 @@ mod tests {
     }
 
     fn fake_cli() -> Result<locate::CliInfo, Vec<String>> {
-        Ok(locate::CliInfo { path: "claude.exe".into(), version: None, version_ok: false })
+        Ok(locate::CliInfo {
+            path: "claude.exe".into(),
+            version: None,
+            version_ok: false,
+        })
     }
 
     fn refused_code(r: AppResult<AiStart>) -> AiErrorCode {
@@ -1063,10 +1188,16 @@ mod tests {
         let svc = service();
         // La lecture des notes (portée « Tout l'espace ») tombe entre la
         // vérification initiale et l'insertion.
-        let r = svc.start(Uuid::nil(), &request(AiAction::Chat), "T", fake_cli(), || {
-            svc.set_enabled(false);
-            Vec::new()
-        });
+        let r = svc.start(
+            Uuid::nil(),
+            &request(AiAction::Chat),
+            "T",
+            fake_cli(),
+            || {
+                svc.set_enabled(false);
+                Vec::new()
+            },
+        );
         assert_eq!(refused_code(r), AiErrorCode::Disabled);
         assert_eq!(svc.in_flight(), 0);
     }
@@ -1074,10 +1205,16 @@ mod tests {
     #[test]
     fn consent_withdrawn_during_preparation_refuses_the_request() {
         let svc = service();
-        let r = svc.start(Uuid::nil(), &request(AiAction::Chat), "T", fake_cli(), || {
-            svc.set_consented(false);
-            Vec::new()
-        });
+        let r = svc.start(
+            Uuid::nil(),
+            &request(AiAction::Chat),
+            "T",
+            fake_cli(),
+            || {
+                svc.set_consented(false);
+                Vec::new()
+            },
+        );
         assert_eq!(refused_code(r), AiErrorCode::ConsentRequired);
         assert_eq!(svc.in_flight(), 0);
     }
@@ -1087,7 +1224,13 @@ mod tests {
         // Témoin : sans changement de réglage, la demande va jusqu'au
         // lancement (refusé par la doublure sans CLI).
         let svc = service();
-        let r = svc.start(Uuid::nil(), &request(AiAction::Chat), "T", fake_cli(), Vec::new);
+        let r = svc.start(
+            Uuid::nil(),
+            &request(AiAction::Chat),
+            "T",
+            fake_cli(),
+            Vec::new,
+        );
         assert_eq!(refused_code(r), AiErrorCode::ProcessFailed);
     }
 }

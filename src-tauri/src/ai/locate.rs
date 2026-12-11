@@ -35,7 +35,10 @@ pub fn is_unc(p: &Path) -> bool {
         Some(Component::Prefix(pre)) if matches!(pre.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
     );
     let s = p.as_os_str().to_string_lossy();
-    prefix_unc || ((s.starts_with(r"\\") || s.starts_with("//")) && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\"))
+    prefix_unc
+        || ((s.starts_with(r"\\") || s.starts_with("//"))
+            && !s.starts_with(r"\\?\")
+            && !s.starts_with(r"\\.\"))
         || s.to_ascii_uppercase().starts_with(r"\\?\UNC\")
 }
 
@@ -65,7 +68,10 @@ pub fn locate_with(var: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf, Ve
         }
     }
 
-    if let Some(home) = var("USERPROFILE").map(PathBuf::from).filter(|h| usable_dir(h)) {
+    if let Some(home) = var("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|h| usable_dir(h))
+    {
         let p = home.join(".local").join("bin").join(EXE_NAME);
         if is_exe_file(&p) {
             return Ok(p);
@@ -99,7 +105,10 @@ pub fn parse_version(out: &str) -> Option<String> {
         .map(|w| w.trim_start_matches('v'))
         .find(|w| {
             let parts: Vec<&str> = w.split('.').collect();
-            parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            parts.len() >= 2
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
         })
         .map(str::to_string)
 }
@@ -138,7 +147,9 @@ fn probe_version(exe: &Path, cwd: &Path, timeout: Duration) -> Option<String> {
         let _ = s.child.wait();
         return None;
     }
-    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(200));
     let bytes = rx.recv_timeout(left).ok();
     s.job.terminate();
     parse_version(&String::from_utf8_lossy(&bytes?))
@@ -233,9 +244,16 @@ impl CliCache {
         };
         let stamp = file_stamp(&path);
         let cached = |st: &CacheState| {
-            st.info.as_ref().filter(|(i, s)| i.path == path && *s == stamp).map(|(i, _)| i.clone())
+            st.info
+                .as_ref()
+                .filter(|(i, s)| i.path == path && *s == stamp)
+                .map(|(i, _)| i.clone())
         };
-        let unknown = || CliInfo { path: path.clone(), version: None, version_ok: false };
+        let unknown = || CliInfo {
+            path: path.clone(),
+            version: None,
+            version_ok: false,
+        };
 
         let mut st = self.lock();
         if let Some(info) = cached(&st) {
@@ -249,7 +267,11 @@ impl CliCache {
                 if left.is_zero() {
                     return Ok(unknown());
                 }
-                st = self.done.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+                st = self
+                    .done
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
             if let Some(info) = cached(&st) {
                 return Ok(info);
@@ -263,7 +285,11 @@ impl CliCache {
 
         let guard = ProbeGuard(self);
         let v = version(&path);
-        let info = CliInfo { version_ok: v.as_deref() == Some(EXPECTED_CLAUDE_VERSION), version: v, path: path.clone() };
+        let info = CliInfo {
+            version_ok: v.as_deref() == Some(EXPECTED_CLAUDE_VERSION),
+            version: v,
+            path: path.clone(),
+        };
         if info.version.is_some() {
             self.lock().info = Some((info.clone(), stamp));
         }
@@ -284,7 +310,10 @@ mod tests {
     use super::*;
 
     fn env(pairs: &[(&str, OsString)]) -> impl Fn(&str) -> Option<OsString> + use<> {
-        let m: HashMap<String, OsString> = pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        let m: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
         move |k| m.get(k).cloned()
     }
 
@@ -301,7 +330,8 @@ mod tests {
         // Dans le PATH : un script d'abord (ignoré), puis l'exécutable.
         std::fs::write(p1.join("claude.cmd"), "@echo off").unwrap();
         std::fs::write(p2.join("claude.exe"), "").unwrap();
-        let path = std::env::join_paths(["relatif", p1.to_str().unwrap(), p2.to_str().unwrap()]).unwrap();
+        let path =
+            std::env::join_paths(["relatif", p1.to_str().unwrap(), p2.to_str().unwrap()]).unwrap();
         let e = env(&[("USERPROFILE", home.clone().into()), ("PATH", path.clone())]);
         assert_eq!(locate_with(&e).unwrap(), p2.join("claude.exe"));
 
@@ -311,7 +341,10 @@ mod tests {
         // Surcharge de test : absolue et `.exe` seulement.
         let fake = d.path().join("fake.exe");
         std::fs::write(&fake, "").unwrap();
-        let e2 = env(&[("NOTEAPP_CLAUDE_PATH", fake.clone().into()), ("USERPROFILE", home.into())]);
+        let e2 = env(&[
+            ("NOTEAPP_CLAUDE_PATH", fake.clone().into()),
+            ("USERPROFILE", home.into()),
+        ]);
         assert_eq!(locate_with(&e2).unwrap(), fake);
         let e3 = env(&[("NOTEAPP_CLAUDE_PATH", p1.join("claude.cmd").into())]);
         assert!(locate_with(&e3).is_err());
@@ -331,11 +364,20 @@ mod tests {
         let unc = env(&[
             ("USERPROFILE", OsString::from(r"\\srv\home\x")),
             ("PATH", OsString::from(r"\\srv\bin;\\?\UNC\srv\bin")),
-            ("NOTEAPP_CLAUDE_PATH", OsString::from(r"\\srv\bin\claude.exe")),
+            (
+                "NOTEAPP_CLAUDE_PATH",
+                OsString::from(r"\\srv\bin\claude.exe"),
+            ),
         ]);
         let tried = locate_with(&unc).unwrap_err();
         // Profil UNC non essayé ; surcharge UNC refusée ; PATH sans dossier utilisable.
-        assert_eq!(tried, vec![r"NOTEAPP_CLAUDE_PATH=\\srv\bin\claude.exe".to_string(), "PATH (claude.exe)".to_string()]);
+        assert_eq!(
+            tried,
+            vec![
+                r"NOTEAPP_CLAUDE_PATH=\\srv\bin\claude.exe".to_string(),
+                "PATH (claude.exe)".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -344,9 +386,15 @@ mod tests {
         let p = || Ok(PathBuf::from("C:\\a\\claude.exe"));
         assert_eq!(c.detect_with(p, |_| None).unwrap().version, None);
         // Le prochain appel sonde de nouveau (et réussit).
-        let ok = c.detect_with(p, |_| Some(EXPECTED_CLAUDE_VERSION.into())).unwrap();
+        let ok = c
+            .detect_with(p, |_| Some(EXPECTED_CLAUDE_VERSION.into()))
+            .unwrap();
         assert!(ok.version_ok);
-        assert!(c.detect_with(p, |_| panic!("succès en cache")).unwrap().version_ok);
+        assert!(
+            c.detect_with(p, |_| panic!("succès en cache"))
+                .unwrap()
+                .version_ok
+        );
     }
 
     #[test]
@@ -372,7 +420,10 @@ mod tests {
         // Pendant la sonde : le verrou est libre.
         let t = Instant::now();
         let _ = c.lock().info.is_some();
-        assert!(t.elapsed() < Duration::from_millis(100), "verrou tenu pendant la sonde");
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "verrou tenu pendant la sonde"
+        );
         // Appels concurrents : pas de seconde sonde ; ils lisent le résultat.
         let waiters: Vec<_> = (0..3)
             .map(|_| {
@@ -398,7 +449,9 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(100));
         let t = Instant::now();
-        let early = c2.detect_waiting(p, |_| panic!("seconde sonde"), Duration::from_millis(100)).unwrap();
+        let early = c2
+            .detect_waiting(p, |_| panic!("seconde sonde"), Duration::from_millis(100))
+            .unwrap();
         assert_eq!(early.version, None);
         assert!(t.elapsed() < Duration::from_millis(500));
         assert!(long.join().unwrap().unwrap().version_ok);
@@ -410,19 +463,32 @@ mod tests {
         let exe = d.path().join("claude.exe");
         std::fs::write(&exe, "v1").unwrap();
         let c = CliCache::default();
-        let a = c.detect_with(|| Ok(exe.clone()), |_| Some(EXPECTED_CLAUDE_VERSION.into())).unwrap();
+        let a = c
+            .detect_with(|| Ok(exe.clone()), |_| Some(EXPECTED_CLAUDE_VERSION.into()))
+            .unwrap();
         assert!(a.version_ok);
-        assert!(c.detect_with(|| Ok(exe.clone()), |_| panic!("fichier inchangé : pas de sonde")).is_ok());
+        assert!(
+            c.detect_with(
+                || Ok(exe.clone()),
+                |_| panic!("fichier inchangé : pas de sonde")
+            )
+            .is_ok()
+        );
         // Mise à jour en place : autre taille (et date).
         std::fs::write(&exe, "version 2").unwrap();
-        let b = c.detect_with(|| Ok(exe.clone()), |_| Some("2.2.0".into())).unwrap();
+        let b = c
+            .detect_with(|| Ok(exe.clone()), |_| Some("2.2.0".into()))
+            .unwrap();
         assert_eq!(b.version.as_deref(), Some("2.2.0"));
         assert!(!b.version_ok);
     }
 
     #[test]
     fn version_parsing() {
-        assert_eq!(parse_version("2.1.339 (Claude Code)\n").as_deref(), Some("2.1.339"));
+        assert_eq!(
+            parse_version("2.1.339 (Claude Code)\n").as_deref(),
+            Some("2.1.339")
+        );
         assert_eq!(parse_version("claude v2.2.0").as_deref(), Some("2.2.0"));
         assert_eq!(parse_version("Claude Code"), None);
         assert_eq!(parse_version("1."), None);
@@ -432,15 +498,32 @@ mod tests {
     fn cache_keeps_version_per_path_and_forgets_missing_cli() {
         let c = CliCache::default();
         let mut probes = 0;
-        let info = c.detect_with(|| Ok("C:\\a\\claude.exe".into()), |_| { probes += 1; Some(EXPECTED_CLAUDE_VERSION.into()) }).unwrap();
+        let info = c
+            .detect_with(
+                || Ok("C:\\a\\claude.exe".into()),
+                |_| {
+                    probes += 1;
+                    Some(EXPECTED_CLAUDE_VERSION.into())
+                },
+            )
+            .unwrap();
         assert!(info.version_ok);
-        let again = c.detect_with(|| Ok("C:\\a\\claude.exe".into()), |_| panic!("pas de nouvelle sonde")).unwrap();
+        let again = c
+            .detect_with(
+                || Ok("C:\\a\\claude.exe".into()),
+                |_| panic!("pas de nouvelle sonde"),
+            )
+            .unwrap();
         assert_eq!(again, info);
         assert_eq!(probes, 1);
-        let other = c.detect_with(|| Ok("C:\\b\\claude.exe".into()), |_| Some("9.9.9".into())).unwrap();
+        let other = c
+            .detect_with(|| Ok("C:\\b\\claude.exe".into()), |_| Some("9.9.9".into()))
+            .unwrap();
         assert!(!other.version_ok);
         assert!(c.detect_with(|| Err(vec!["x".into()]), |_| None).is_err());
-        let fresh = c.detect_with(|| Ok("C:\\b\\claude.exe".into()), |_| None).unwrap();
+        let fresh = c
+            .detect_with(|| Ok("C:\\b\\claude.exe".into()), |_| None)
+            .unwrap();
         assert_eq!(fresh.version, None);
     }
 }

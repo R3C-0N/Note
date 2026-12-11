@@ -108,7 +108,9 @@ pub struct TantivyIndexer {
 
 impl std::fmt::Debug for TantivyIndexer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TantivyIndexer").field("running", &lock(&self.tx).is_some()).finish()
+        f.debug_struct("TantivyIndexer")
+            .field("running", &lock(&self.tx).is_some())
+            .finish()
     }
 }
 
@@ -143,7 +145,9 @@ impl TantivyIndexer {
     }
 
     fn send(&self, op: Op) -> bool {
-        lock(&self.tx).as_ref().is_some_and(|tx| tx.send(op).is_ok())
+        lock(&self.tx)
+            .as_ref()
+            .is_some_and(|tx| tx.send(op).is_ok())
     }
 
     /// Attend que toutes les opérations déjà en file soient appliquées.
@@ -166,9 +170,15 @@ impl TantivyIndexer {
 
     /// Recherche tantivy (avec plages à surligner), après application de la file.
     /// Erreur : message lisible (index arrêté ou erreur tantivy).
-    pub fn search_hits(&self, query: &str, limit: usize) -> Result<Vec<note_search::SearchHit>, String> {
+    pub fn search_hits(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<note_search::SearchHit>, String> {
         self.flush(FLUSH_TIMEOUT);
-        let index = lock(&self.index).clone().ok_or_else(|| "indexeur arrêté".to_string())?;
+        let index = lock(&self.index)
+            .clone()
+            .ok_or_else(|| "indexeur arrêté".to_string())?;
         index.search(query, limit).map_err(|e| e.to_string())
     }
 
@@ -201,7 +211,12 @@ fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "panique".into())
 }
 
-fn worker_loop(index: &dyn IndexBackend, rx: &Receiver<Op>, slot: &Mutex<RebuildSlot>, report: &ErrorCallback) {
+fn worker_loop(
+    index: &dyn IndexBackend,
+    rx: &Receiver<Op>,
+    slot: &Mutex<RebuildSlot>,
+    report: &ErrorCallback,
+) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         let deadline = Instant::now() + COALESCE;
@@ -223,12 +238,19 @@ fn worker_loop(index: &dyn IndexBackend, rx: &Receiver<Op>, slot: &Mutex<Rebuild
         match std::panic::catch_unwind(AssertUnwindSafe(|| apply_batch(index, batch, slot))) {
             Ok(errors) if errors.is_empty() => {}
             Ok(errors) => {
-                let more = if errors.len() > 1 { format!(" (+{} autre(s))", errors.len() - 1) } else { String::new() };
+                let more = if errors.len() > 1 {
+                    format!(" (+{} autre(s))", errors.len() - 1)
+                } else {
+                    String::new()
+                };
                 report(format!("index de recherche : {}{more}", errors[0]));
             }
             // Les demandes de vidage du lot sont abandonnées : leurs attentes
             // se terminent aussitôt (canal fermé).
-            Err(p) => report(format!("index de recherche : panique du thread d'indexation ({})", panic_message(&*p))),
+            Err(p) => report(format!(
+                "index de recherche : panique du thread d'indexation ({})",
+                panic_message(&*p)
+            )),
         }
     }
 }
@@ -307,7 +329,12 @@ fn apply_batch(index: &dyn IndexBackend, batch: Vec<Op>, slot: &Mutex<RebuildSlo
 }
 
 fn to_search_doc(d: &IndexDoc) -> Doc {
-    Doc { id: d.id, title: d.title.clone(), relative_path: d.relative_path.clone(), content: d.content.clone() }
+    Doc {
+        id: d.id,
+        title: d.title.clone(),
+        relative_path: d.relative_path.clone(),
+        content: d.content.clone(),
+    }
 }
 
 fn stopped() -> CoreError {
@@ -316,11 +343,19 @@ fn stopped() -> CoreError {
 
 impl SearchIndexer for TantivyIndexer {
     fn upsert(&self, doc: &IndexDoc) -> Result<(), CoreError> {
-        if self.send(Op::Upsert(to_search_doc(doc))) { Ok(()) } else { Err(stopped()) }
+        if self.send(Op::Upsert(to_search_doc(doc))) {
+            Ok(())
+        } else {
+            Err(stopped())
+        }
     }
 
     fn remove(&self, id: Uuid) -> Result<(), CoreError> {
-        if self.send(Op::Remove(id)) { Ok(()) } else { Err(stopped()) }
+        if self.send(Op::Remove(id)) {
+            Ok(())
+        } else {
+            Err(stopped())
+        }
     }
 
     /// Appelé par le store à chaque (re)chargement : l'index est toujours
@@ -347,7 +382,13 @@ impl SearchIndexer for TantivyIndexer {
             .search_hits(query, limit)
             .map_err(CoreError::Search)?
             .into_iter()
-            .map(|h| SearchHit { id: h.id, title: h.title, relative_path: h.relative_path, snippet: h.snippet, score: h.score })
+            .map(|h| SearchHit {
+                id: h.id,
+                title: h.title,
+                relative_path: h.relative_path,
+                snippet: h.snippet,
+                score: h.score,
+            })
             .collect())
     }
 }
@@ -380,7 +421,12 @@ pub fn open_index(root: &Path) -> OpenedIndex {
     let mut attempt = 0;
     let first = loop {
         match SearchIndex::open(&dir) {
-            Ok(ix) => return OpenedIndex { index: Some(Arc::new(ix)), warning: None },
+            Ok(ix) => {
+                return OpenedIndex {
+                    index: Some(Arc::new(ix)),
+                    warning: None,
+                };
+            }
             Err(SearchError::Locked { .. }) if attempt + 1 < LOCK_RETRIES => {
                 attempt += 1;
                 std::thread::sleep(LOCK_RETRY_DELAY);
@@ -400,10 +446,15 @@ pub fn open_index(root: &Path) -> OpenedIndex {
     };
     let _ = std::fs::remove_dir_all(&dir);
     match SearchIndex::open(&dir) {
-        Ok(ix) => OpenedIndex { index: Some(Arc::new(ix)), warning: None },
+        Ok(ix) => OpenedIndex {
+            index: Some(Arc::new(ix)),
+            warning: None,
+        },
         Err(e) => OpenedIndex {
             index: None,
-            warning: Some(format!("Index de recherche indisponible ({first} ; nouvel essai : {e}) : recherche simplifiée.")),
+            warning: Some(format!(
+                "Index de recherche indisponible ({first} ; nouvel essai : {e}) : recherche simplifiée."
+            )),
         },
     }
 }
@@ -413,11 +464,21 @@ mod tests {
     use super::*;
 
     fn doc(id: Uuid, title: &str, content: &str) -> IndexDoc {
-        IndexDoc { id, title: title.into(), relative_path: format!("{title}.md"), content: content.into() }
+        IndexDoc {
+            id,
+            title: title.into(),
+            relative_path: format!("{title}.md"),
+            content: content.into(),
+        }
     }
 
     fn ids(indexer: &TantivyIndexer, q: &str) -> Vec<Uuid> {
-        let mut v: Vec<Uuid> = indexer.search(q, 10).unwrap().into_iter().map(|h| h.id).collect();
+        let mut v: Vec<Uuid> = indexer
+            .search(q, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
         v.sort();
         v
     }
@@ -427,7 +488,9 @@ mod tests {
         let ix = Arc::new(SearchIndex::open_in_ram().unwrap());
         let indexer = TantivyIndexer::spawn(Arc::clone(&ix), None);
         let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        indexer.rebuild(&[doc(a, "Alpha", "pomme"), doc(b, "Beta", "poire")]).unwrap();
+        indexer
+            .rebuild(&[doc(a, "Alpha", "pomme"), doc(b, "Beta", "poire")])
+            .unwrap();
         indexer.upsert(&doc(c, "Gamma", "pomme verte")).unwrap();
         indexer.remove(b).unwrap();
         indexer.upsert(&doc(a, "Alpha", "cerise")).unwrap();
@@ -437,7 +500,10 @@ mod tests {
         assert_eq!(ids(&indexer, "cerise"), vec![a]);
         assert!(indexer.take_error().is_none());
         indexer.shutdown();
-        assert!(indexer.upsert(&doc(a, "A", "x")).is_err(), "arrêté : refuse");
+        assert!(
+            indexer.upsert(&doc(a, "A", "x")).is_err(),
+            "arrêté : refuse"
+        );
         assert!(!indexer.flush(Duration::from_millis(10)));
         // Seul le test garde encore l'index.
         assert_eq!(Arc::strong_count(&ix), 1);
@@ -461,9 +527,18 @@ mod tests {
         // Plusieurs rebuilds en attente : seul le dernier compte, et un seul
         // instantané est gardé en mémoire.
         for i in 0..50 {
-            let content = if i == 49 { "girafe".to_string() } else { format!("obsolete n{i}") };
+            let content = if i == 49 {
+                "girafe".to_string()
+            } else {
+                format!("obsolete n{i}")
+            };
             indexer.rebuild(&[doc(b, "Beta", &content)]).unwrap();
-            assert!(lock(&indexer.slot).docs.as_ref().is_none_or(|d| d.len() == 1));
+            assert!(
+                lock(&indexer.slot)
+                    .docs
+                    .as_ref()
+                    .is_none_or(|d| d.len() == 1)
+            );
         }
         indexer.upsert(&doc(c, "Gamma", "après")).unwrap();
         assert!(indexer.flush(Duration::from_secs(5)));
@@ -479,7 +554,10 @@ mod tests {
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = Arc::clone(&errors);
         let on_error: ErrorCallback = Arc::new(move |m| lock(&sink).push(m));
-        let indexer = TantivyIndexer::spawn(Arc::new(SearchIndex::open_in_ram().unwrap()), Some(on_error));
+        let indexer = TantivyIndexer::spawn(
+            Arc::new(SearchIndex::open_in_ram().unwrap()),
+            Some(on_error),
+        );
         indexer.inject_panic();
         // Le lot de la panique est perdu (son attente se termine aussitôt).
         let _ = indexer.flush(Duration::from_secs(5));
@@ -522,12 +600,34 @@ mod tests {
     /// Non-régression A5 : un élément en erreur ne fait pas perdre le reste du lot.
     #[test]
     fn failing_item_does_not_drop_the_batch() {
-        let (good1, bad, good2, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let backend = Flaky { bad, applied: Mutex::default(), removed: Mutex::default() };
-        let d = |id| Doc { id, title: "t".into(), relative_path: format!("{id}.md"), content: "c".into() };
+        let (good1, bad, good2, gone) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let backend = Flaky {
+            bad,
+            applied: Mutex::default(),
+            removed: Mutex::default(),
+        };
+        let d = |id| Doc {
+            id,
+            title: "t".into(),
+            relative_path: format!("{id}.md"),
+            content: "c".into(),
+        };
         let slot = Mutex::new(RebuildSlot::default());
-        let errors =
-            apply_batch(&backend, vec![Op::Upsert(d(good1)), Op::Upsert(d(bad)), Op::Upsert(d(good2)), Op::Remove(gone)], &slot);
+        let errors = apply_batch(
+            &backend,
+            vec![
+                Op::Upsert(d(good1)),
+                Op::Upsert(d(bad)),
+                Op::Upsert(d(good2)),
+                Op::Remove(gone),
+            ],
+            &slot,
+        );
         assert_eq!(errors.len(), 1, "{errors:?}");
         let mut applied = lock(&backend.applied).clone();
         applied.sort();
@@ -546,6 +646,10 @@ mod tests {
         drop(indexer);
         let again = open_index(tmp.path());
         assert!(again.warning.is_none(), "{:?}", again.warning);
-        assert_eq!(again.index.unwrap().doc_count(), 1, "file appliquée avant l'arrêt");
+        assert_eq!(
+            again.index.unwrap().doc_count(),
+            1,
+            "file appliquée avant l'arrêt"
+        );
     }
 }

@@ -44,11 +44,14 @@ fn decode_stream_json(input: &str) -> Result<Vec<serde_json::Value>, String> {
     use serde_json::{Value, json};
     let mut messages = Vec::new();
     for line in input.lines().filter(|l| !l.trim().is_empty()) {
-        let v: Value = serde_json::from_str(line).map_err(|e| format!("ligne stream-json illisible : {e}"))?;
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| format!("ligne stream-json illisible : {e}"))?;
         if v["type"] != "user" || v["message"]["role"] != "user" {
             return Err("message stream-json attendu : type user, role user".into());
         }
-        let content = v["message"]["content"].as_array().ok_or("content doit être un tableau")?;
+        let content = v["message"]["content"]
+            .as_array()
+            .ok_or("content doit être un tableau")?;
         let mut text = String::new();
         let mut blocks = Vec::new();
         for b in content {
@@ -73,7 +76,9 @@ fn decode_stream_json(input: &str) -> Result<Vec<serde_json::Value>, String> {
                 _ => return Err(format!("bloc inconnu : {}", b["type"])),
             }
         }
-        messages.push(json!({ "text": text, "blocks": blocks, "parentToolUseId": v["parent_tool_use_id"] }));
+        messages.push(
+            json!({ "text": text, "blocks": blocks, "parentToolUseId": v["parent_tool_use_id"] }),
+        );
     }
     if messages.is_empty() {
         return Err("aucun message sur l'entrée standard".into());
@@ -100,7 +105,9 @@ fn main() {
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
     let input = String::from_utf8_lossy(&input).into_owned();
-    let stream_json = args.windows(2).any(|w| w[0] == "--input-format" && w[1] == "stream-json");
+    let stream_json = args
+        .windows(2)
+        .any(|w| w[0] == "--input-format" && w[1] == "stream-json");
     let messages = if stream_json {
         match decode_stream_json(&input) {
             Ok(m) => serde_json::Value::from(m),
@@ -114,10 +121,18 @@ fn main() {
     };
 
     if let Some(path) = std::env::var_os("FAKE_CLAUDE_REPORT") {
-        let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         let args_json: Vec<String> = args.iter().map(|a| json_str(a)).collect();
         let env_json: Vec<String> = std::env::vars_os()
-            .map(|(k, v)| format!("{}:{}", json_str(&k.to_string_lossy()), json_str(&v.to_string_lossy())))
+            .map(|(k, v)| {
+                format!(
+                    "{}:{}",
+                    json_str(&k.to_string_lossy()),
+                    json_str(&v.to_string_lossy())
+                )
+            })
             .collect();
         let report = format!(
             "{{\"pid\":{},\"args\":[{}],\"cwd\":{},\"env\":{{{}}},\"stdin\":{},\"messages\":{}}}",
@@ -183,7 +198,11 @@ fn main() {
                 // Le petit-enfant hérite de la sortie standard : s'il survivait,
                 // le lecteur de l'application ne verrait jamais la fin du flux.
                 let exe = std::env::current_exe().expect("exe");
-                match std::process::Command::new(exe).arg("--fake-hang").stdin(std::process::Stdio::null()).spawn() {
+                match std::process::Command::new(exe)
+                    .arg("--fake-hang")
+                    .stdin(std::process::Stdio::null())
+                    .spawn()
+                {
                     Ok(c) => {
                         let _ = writeln!(out, "{{\"type\":\"fake_child\",\"pid\":{}}}", c.id());
                         let _ = out.flush();

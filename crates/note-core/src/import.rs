@@ -118,7 +118,10 @@ pub(crate) enum SourceKind {
 
 /// Nom affiché d'une source (dernier composant).
 pub(crate) fn source_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+    path.file_name().map_or_else(
+        || path.to_string_lossy().into_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    )
 }
 
 pub(crate) fn is_md_name(name: &str) -> bool {
@@ -135,7 +138,11 @@ fn comps(p: &Path) -> Vec<String> {
     p.components()
         .map(|c| {
             let s = c.as_os_str().to_string_lossy();
-            if cfg!(windows) { s.to_lowercase() } else { s.into_owned() }
+            if cfg!(windows) {
+                s.to_lowercase()
+            } else {
+                s.into_owned()
+            }
         })
         .collect()
 }
@@ -154,7 +161,9 @@ pub(crate) fn check_top_source(path: &Path, root: &Path) -> Result<SourceKind> {
     let name = source_name(path);
     let md = fs::symlink_metadata(path).at(path)?;
     if md.file_type().is_symlink() {
-        return Err(refused(format!("« {name} » : lien symbolique ou jonction, jamais suivi")));
+        return Err(refused(format!(
+            "« {name} » : lien symbolique ou jonction, jamais suivi"
+        )));
     }
     let canon = fs::canonicalize(path).at(path)?;
     if path_within(&canon, root) {
@@ -169,17 +178,27 @@ pub(crate) fn check_top_source(path: &Path, root: &Path) -> Result<SourceKind> {
     }
     if md.is_dir() {
         if is_hidden_dir_name(&name) {
-            return Err(refused(format!("« {name} » : nom réservé, il serait masqué")));
+            return Err(refused(format!(
+                "« {name} » : nom réservé, il serait masqué"
+            )));
         }
         return Ok(SourceKind::Dir);
     }
     if !md.is_file() {
-        return Err(refused(format!("« {name} » n'est ni un fichier ni un dossier")));
+        return Err(refused(format!(
+            "« {name} » n'est ni un fichier ni un dossier"
+        )));
     }
     if is_hidden_file_name(&name) || has_reserved_attributes(&md) {
-        return Err(refused(format!("« {name} » : nom réservé ou fichier caché / système, il serait masqué")));
+        return Err(refused(format!(
+            "« {name} » : nom réservé ou fichier caché / système, il serait masqué"
+        )));
     }
-    Ok(if is_md_name(&name) { SourceKind::Page } else { SourceKind::Attachment })
+    Ok(if is_md_name(&name) {
+        SourceKind::Page
+    } else {
+        SourceKind::Attachment
+    })
 }
 
 /// Élément d'un dossier déposé : `None` = ignoré sans bruit (noms réservés,
@@ -191,15 +210,25 @@ pub(crate) fn classify_child(path: &Path, name: &str) -> Option<Result<SourceKin
         Err(e) => return Some(Err(e)),
     };
     if md.file_type().is_symlink() {
-        return Some(Err(refused(format!("« {name} » : lien symbolique ou jonction, jamais suivi"))));
+        return Some(Err(refused(format!(
+            "« {name} » : lien symbolique ou jonction, jamais suivi"
+        ))));
     }
     if md.is_dir() {
         return (!is_hidden_dir_name(name)).then_some(Ok(SourceKind::Dir));
     }
-    if !md.is_file() || is_hidden_file_name(name) || has_reserved_attributes(&md) || name.eq_ignore_ascii_case(INDEX_FILE) {
+    if !md.is_file()
+        || is_hidden_file_name(name)
+        || has_reserved_attributes(&md)
+        || name.eq_ignore_ascii_case(INDEX_FILE)
+    {
         return None;
     }
-    Some(Ok(if is_md_name(name) { SourceKind::Page } else { SourceKind::Attachment }))
+    Some(Ok(if is_md_name(name) {
+        SourceKind::Page
+    } else {
+        SourceKind::Attachment
+    }))
 }
 
 /// `_index.md` (casse indifférente) d'un dossier source : fichier ordinaire seulement.
@@ -207,7 +236,8 @@ pub(crate) fn find_index_file(dir: &Path) -> Option<PathBuf> {
     fs::read_dir(dir).ok()?.flatten().find_map(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
         let md = fs::symlink_metadata(e.path()).ok()?;
-        (name.eq_ignore_ascii_case(INDEX_FILE) && md.is_file() && !md.file_type().is_symlink()).then(|| e.path())
+        (name.eq_ignore_ascii_case(INDEX_FILE) && md.is_file() && !md.file_type().is_symlink())
+            .then(|| e.path())
     })
 }
 
@@ -243,7 +273,9 @@ impl HeldSource {
         if for_move {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Foundation::GENERIC_READ;
-            use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ};
+            use windows_sys::Win32::Storage::FileSystem::{
+                DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            };
             if let Ok(file) = fs::OpenOptions::new()
                 .access_mode(GENERIC_READ | DELETE)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
@@ -258,7 +290,11 @@ impl HeldSource {
 
     fn with(file: fs::File, may_remove: bool, path: &Path) -> Result<Self> {
         let md = file.metadata().at(path)?;
-        Ok(Self { stamp: stamp(&md), file, may_remove })
+        Ok(Self {
+            stamp: stamp(&md),
+            file,
+            may_remove,
+        })
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -286,7 +322,10 @@ impl HeldSource {
             use std::os::unix::fs::MetadataExt;
             match (fs::symlink_metadata(path), self.file.metadata()) {
                 (Ok(now), Ok(held)) => {
-                    now.dev() == held.dev() && now.ino() == held.ino() && stamp(&now) == self.stamp && stamp(&held) == self.stamp
+                    now.dev() == held.dev()
+                        && now.ino() == held.ino()
+                        && stamp(&now) == self.stamp
+                        && stamp(&held) == self.stamp
                 }
                 _ => false,
             }
@@ -302,7 +341,9 @@ impl HeldSource {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            };
             let info = FILE_DISPOSITION_INFO { DeleteFile: true };
             // SAFETY : handle ouvert (droit `DELETE`) possédé par `self.file`,
             // structure valide pendant l'appel, taille exacte.
@@ -332,7 +373,12 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
         let (f, t) = (wide(from), wide(to));
         // SAFETY : chaînes UTF-16 terminées par 0, vivantes pendant l'appel.
         // Drapeaux 0 : ni MOVEFILE_REPLACE_EXISTING ni MOVEFILE_COPY_ALLOWED.
@@ -422,7 +468,10 @@ pub(crate) fn write_tmp_bytes(dir: &Path, data: &[u8]) -> Result<PathBuf> {
     let written = out.metadata().map(|m| m.len()).ok();
     drop(out);
     if written != Some(data.len() as u64) {
-        return Err(CoreError::Io { path: tmp, source: std::io::Error::other("écriture incomplète de l'image collée") });
+        return Err(CoreError::Io {
+            path: tmp,
+            source: std::io::Error::other("écriture incomplète de l'image collée"),
+        });
     }
     guard.0 = None;
     Ok(tmp)
@@ -433,7 +482,13 @@ pub(crate) fn write_tmp_bytes(dir: &Path, data: &[u8]) -> Result<PathBuf> {
 /// progression après chaque bloc, `sync_all`, puis vérification (écrit = lu =
 /// taille à l'ouverture, source inchangée : taille et date). Sur échec,
 /// annulation ou panique, aucun temporaire ne reste.
-pub(crate) fn copy_chunked(src: &HeldSource, src_path: &Path, dir: &Path, label: &str, ctl: &ImportControl<'_>) -> Result<Copied> {
+pub(crate) fn copy_chunked(
+    src: &HeldSource,
+    src_path: &Path,
+    dir: &Path,
+    label: &str,
+    ctl: &ImportControl<'_>,
+) -> Result<Copied> {
     let total = src.len();
     let tmp = dir.join(format!("{TMP_PREFIX}{}.tmp", Uuid::new_v4().simple()));
     let mut out = fs::File::create_new(&tmp).at(&tmp)?;
@@ -462,11 +517,17 @@ pub(crate) fn copy_chunked(src: &HeldSource, src_path: &Path, dir: &Path, label:
     drop(out);
     if written == Some(done) && done == total && src.unchanged(src_path) {
         guard.0 = None;
-        return Ok(Copied::Done { tmp, len: done, hash: hasher.finish() });
+        return Ok(Copied::Done {
+            tmp,
+            len: done,
+            hash: hasher.finish(),
+        });
     }
     Err(CoreError::Io {
         path: src_path.to_path_buf(),
-        source: std::io::Error::other("source modifiée pendant la copie (taille ou date différente) : copie abandonnée"),
+        source: std::io::Error::other(
+            "source modifiée pendant la copie (taille ou date différente) : copie abandonnée",
+        ),
     })
 }
 
@@ -478,7 +539,11 @@ pub(crate) fn attachment_link(name: &str) -> String {
     let text = name.replace('[', "(").replace(']', ")");
     // `%` d'abord : le `%` des séquences produites n'est pas ré-encodé.
     let dest = name.replace('%', "%25").replace('#', "%23");
-    let bang = if crate::attachment::is_image(name) { "!" } else { "" };
+    let bang = if crate::attachment::is_image(name) {
+        "!"
+    } else {
+        ""
+    };
     format!("{bang}[{text}](<{dest}>)")
 }
 
@@ -503,9 +568,15 @@ mod tests {
     #[test]
     fn links_for_attachments() {
         assert_eq!(attachment_link("a b.png"), "![a b.png](<a b.png>)");
-        assert_eq!(attachment_link("rapport.pdf"), "[rapport.pdf](<rapport.pdf>)");
+        assert_eq!(
+            attachment_link("rapport.pdf"),
+            "[rapport.pdf](<rapport.pdf>)"
+        );
         assert_eq!(attachment_link("x [1].txt"), "[x (1).txt](<x [1].txt>)");
-        assert_eq!(attachment_link("50% #2.txt"), "[50% #2.txt](<50%25 %232.txt>)");
+        assert_eq!(
+            attachment_link("50% #2.txt"),
+            "[50% #2.txt](<50%25 %232.txt>)"
+        );
         for name in ["a b.png", "x [1].txt", "50% #2.txt", "(p).pdf"] {
             let l = crate::links::parse_links(&attachment_link(name));
             assert_eq!(l.len(), 1, "{name}");

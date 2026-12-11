@@ -9,10 +9,17 @@ use std::time::{Duration, Instant};
 use note_core::{FsPageStore, PageStore, WatchEvent, WatchOptions, init_workspace};
 
 fn options() -> WatchOptions {
-    WatchOptions { debounce: Duration::from_millis(150), max_delay: Duration::from_secs(1) }
+    WatchOptions {
+        debounce: Duration::from_millis(150),
+        max_delay: Duration::from_secs(1),
+    }
 }
 
-fn wait_for(rx: &Receiver<Vec<WatchEvent>>, timeout: Duration, pred: impl Fn(&WatchEvent) -> bool) -> bool {
+fn wait_for(
+    rx: &Receiver<Vec<WatchEvent>>,
+    timeout: Duration,
+    pred: impl Fn(&WatchEvent) -> bool,
+) -> bool {
     let deadline = Instant::now() + timeout;
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match rx.recv_timeout(left) {
@@ -46,7 +53,9 @@ fn external_changes_are_reported_and_own_writes_ignored() {
     init_workspace(dir.path(), "W").unwrap();
     let store = Arc::new(FsPageStore::open(dir.path()).unwrap());
     let folder = store.create_page(None, "Dossier", true).unwrap();
-    let page = store.create_page(Some(folder.meta.id), "Page", false).unwrap();
+    let page = store
+        .create_page(Some(folder.meta.id), "Page", false)
+        .unwrap();
 
     let (tx, rx) = mpsc::channel();
     let watcher = store
@@ -61,7 +70,9 @@ fn external_changes_are_reported_and_own_writes_ignored() {
     store.update_content(page.meta.id, "interne").unwrap();
     let other = store.create_page(None, "Interne", false).unwrap();
     store.rename(other.meta.id, "Interne renommée").unwrap();
-    store.move_page(other.meta.id, Some(folder.meta.id), 0).unwrap();
+    store
+        .move_page(other.meta.id, Some(folder.meta.id), 0)
+        .unwrap();
     store.toggle_favorite(page.meta.id).unwrap();
     store.rename(folder.meta.id, "Dossier 2").unwrap();
     let noise = drain(&rx, Duration::from_millis(1200));
@@ -71,29 +82,57 @@ fn external_changes_are_reported_and_own_writes_ignored() {
     let path = dir.path().join("Dossier 2").join("Page.md");
     let text = fs::read_to_string(&path).unwrap();
     fs::write(&path, text + "\nmodif externe").unwrap();
-    let got = wait_for(&rx, Duration::from_secs(5), |e| {
-        matches!(e, WatchEvent::PageChanged { id: Some(id), path } if *id == page.meta.id && path == "Dossier 2/Page.md")
-    });
+    let got = wait_for(
+        &rx,
+        Duration::from_secs(5),
+        |e| matches!(e, WatchEvent::PageChanged { id: Some(id), path } if *id == page.meta.id && path == "Dossier 2/Page.md"),
+    );
     assert!(got, "PageChanged non reçu");
-    assert_eq!(store.refresh_path("Dossier 2/Page.md").unwrap(), Some(page.meta.id));
-    assert!(store.get_page(page.meta.id).unwrap().content.ends_with("modif externe"));
+    assert_eq!(
+        store.refresh_path("Dossier 2/Page.md").unwrap(),
+        Some(page.meta.id)
+    );
+    assert!(
+        store
+            .get_page(page.meta.id)
+            .unwrap()
+            .content
+            .ends_with("modif externe")
+    );
 
     // 3. Nouveau fichier externe : TreeChanged.
     drain(&rx, Duration::from_millis(300));
     fs::write(dir.path().join("Externe.md"), "salut").unwrap();
-    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "TreeChanged non reçu (création)");
+    assert!(
+        wait_for(&rx, Duration::from_secs(5), |e| *e
+            == WatchEvent::TreeChanged),
+        "TreeChanged non reçu (création)"
+    );
 
     // 4. Suppression externe : TreeChanged.
     drain(&rx, Duration::from_millis(300));
     fs::remove_file(dir.path().join("Externe.md")).unwrap();
-    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "TreeChanged non reçu (suppression)");
+    assert!(
+        wait_for(&rx, Duration::from_secs(5), |e| *e
+            == WatchEvent::TreeChanged),
+        "TreeChanged non reçu (suppression)"
+    );
 
     // 5. Les fichiers de .note sont ignorés (favoris, commentaires, récents).
     drain(&rx, Duration::from_millis(300));
-    store.add_comment_thread(page.meta.id, note_core::CommentAnchor::default(), "c", None).unwrap();
+    store
+        .add_comment_thread(page.meta.id, note_core::CommentAnchor::default(), "c", None)
+        .unwrap();
     store.mark_opened(page.meta.id).unwrap();
     fs::write(dir.path().join(".note").join("favorites.json"), "[]").unwrap();
-    fs::write(dir.path().join(".note").join("comments").join("externe.json"), "[]").unwrap();
+    fs::write(
+        dir.path()
+            .join(".note")
+            .join("comments")
+            .join("externe.json"),
+        "[]",
+    )
+    .unwrap();
     let noise = drain(&rx, Duration::from_millis(800));
     assert!(noise.is_empty(), ".note remonté : {noise:?}");
 
@@ -102,9 +141,18 @@ fn external_changes_are_reported_and_own_writes_ignored() {
 
 #[test]
 fn watch_event_serializes_for_front() {
-    let ev = WatchEvent::PageChanged { id: None, path: "a/b.md".into() };
-    assert_eq!(serde_json::to_string(&ev).unwrap(), r#"{"type":"pageChanged","id":null,"path":"a/b.md"}"#);
-    assert_eq!(serde_json::to_string(&WatchEvent::TreeChanged).unwrap(), r#"{"type":"treeChanged"}"#);
+    let ev = WatchEvent::PageChanged {
+        id: None,
+        path: "a/b.md".into(),
+    };
+    assert_eq!(
+        serde_json::to_string(&ev).unwrap(),
+        r#"{"type":"pageChanged","id":null,"path":"a/b.md"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&WatchEvent::TreeChanged).unwrap(),
+        r#"{"type":"treeChanged"}"#
+    );
 }
 
 /// A3 : une modification externe juste après une écriture du store n'est pas
@@ -127,9 +175,11 @@ fn a3_external_edit_right_after_internal_write_is_reported() {
     let path = dir.path().join("Page.md");
     let text = fs::read_to_string(&path).unwrap();
     fs::write(&path, text + "\nexterne, bien plus longue").unwrap();
-    let got = wait_for(&rx, Duration::from_secs(5), |e| {
-        matches!(e, WatchEvent::PageChanged { id: Some(id), .. } if *id == page.meta.id)
-    });
+    let got = wait_for(
+        &rx,
+        Duration::from_secs(5),
+        |e| matches!(e, WatchEvent::PageChanged { id: Some(id), .. } if *id == page.meta.id),
+    );
     assert!(got, "modification externe masquée par l'écriture interne");
 }
 
@@ -159,7 +209,11 @@ fn s4_drop_does_not_deadlock_and_sink_panic_is_contained() {
     fs::write(dir.path().join("Un.md"), "1").unwrap();
     std::thread::sleep(Duration::from_millis(800));
     fs::write(dir.path().join("Deux.md"), "2").unwrap();
-    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "watcher arrêté par le panic");
+    assert!(
+        wait_for(&rx, Duration::from_secs(5), |e| *e
+            == WatchEvent::TreeChanged),
+        "watcher arrêté par le panic"
+    );
     drop(w);
 
     // Sink bloqué sur un verrou tenu pendant le drop.
@@ -198,7 +252,11 @@ fn w1_external_delete_after_readonly_toggle_is_reported() {
     let path = dir.path().join("Mixeur.md");
 
     let (tx, rx) = mpsc::channel();
-    let _watcher = store.watch(options(), move |batch| { let _ = tx.send(batch); }).unwrap();
+    let _watcher = store
+        .watch(options(), move |batch| {
+            let _ = tx.send(batch);
+        })
+        .unwrap();
     drain(&rx, Duration::from_millis(3500)); // marques d'auto-écriture expirées
 
     set_readonly(&path, true);
@@ -206,7 +264,9 @@ fn w1_external_delete_after_readonly_toggle_is_reported() {
     set_readonly(&path, false);
     fs::remove_file(&path).unwrap();
 
-    let got = wait_for(&rx, Duration::from_secs(5), |e| matches!(e, WatchEvent::TreeChanged));
+    let got = wait_for(&rx, Duration::from_secs(5), |e| {
+        matches!(e, WatchEvent::TreeChanged)
+    });
     assert!(got, "TreeChanged non reçu après suppression externe");
     store.reload().unwrap();
     assert!(store.get_page(page.meta.id).is_err());
@@ -224,7 +284,11 @@ fn w2_failed_write_does_not_hide_following_external_delete() {
     let path = dir.path().join("Mixeur.md");
 
     let (tx, rx) = mpsc::channel();
-    let _watcher = store.watch(options(), move |batch| { let _ = tx.send(batch); }).unwrap();
+    let _watcher = store
+        .watch(options(), move |batch| {
+            let _ = tx.send(batch);
+        })
+        .unwrap();
     drain(&rx, Duration::from_millis(3500));
 
     set_readonly(&path, true);
@@ -235,8 +299,13 @@ fn w2_failed_write_does_not_hide_following_external_delete() {
     // refuse l'écriture. Le test reste pertinent dans les deux cas.
     eprintln!("écriture pendant lecture seule : {refused:?}");
 
-    let got = wait_for(&rx, Duration::from_secs(5), |e| matches!(e, WatchEvent::TreeChanged));
-    assert!(got, "TreeChanged non reçu : suppression externe filtrée comme auto-écriture");
+    let got = wait_for(&rx, Duration::from_secs(5), |e| {
+        matches!(e, WatchEvent::TreeChanged)
+    });
+    assert!(
+        got,
+        "TreeChanged non reçu : suppression externe filtrée comme auto-écriture"
+    );
 }
 
 /// Lot 1a : une pièce jointe créée hors de l'app recharge l'arbre ; un nom
@@ -261,10 +330,16 @@ fn attachment_creation_changes_tree_reserved_names_do_not() {
     assert!(quiet.is_empty(), "noms réservés : {quiet:?}");
 
     fs::write(dir.path().join("photo.png"), [1u8]).unwrap();
-    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged));
+    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e
+        == WatchEvent::TreeChanged));
 }
 
-fn watched_store() -> (tempfile::TempDir, Arc<FsPageStore>, note_core::WorkspaceWatcher, Receiver<Vec<WatchEvent>>) {
+fn watched_store() -> (
+    tempfile::TempDir,
+    Arc<FsPageStore>,
+    note_core::WorkspaceWatcher,
+    Receiver<Vec<WatchEvent>>,
+) {
     let dir = tempfile::tempdir().unwrap();
     init_workspace(dir.path(), "W").unwrap();
     let store = Arc::new(FsPageStore::open(dir.path()).unwrap());
@@ -285,20 +360,44 @@ fn attachment_external_delete_and_rename_change_tree() {
     let (dir, store, _w, rx) = watched_store();
     fs::write(dir.path().join("a.png"), [1u8]).unwrap();
     fs::write(dir.path().join("b.pdf"), [1u8]).unwrap();
-    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "création");
+    assert!(
+        wait_for(&rx, Duration::from_secs(5), |e| *e
+            == WatchEvent::TreeChanged),
+        "création"
+    );
     drain(&rx, Duration::from_millis(400));
 
     fs::rename(dir.path().join("a.png"), dir.path().join("vacances.png")).unwrap();
-    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "renommage");
+    assert!(
+        wait_for(&rx, Duration::from_secs(5), |e| *e
+            == WatchEvent::TreeChanged),
+        "renommage"
+    );
     store.reload().unwrap();
-    assert!(store.get_attachment(note_core::attachment_id("vacances.png")).is_ok());
-    assert!(store.get_attachment(note_core::attachment_id("a.png")).is_err());
+    assert!(
+        store
+            .get_attachment(note_core::attachment_id("vacances.png"))
+            .is_ok()
+    );
+    assert!(
+        store
+            .get_attachment(note_core::attachment_id("a.png"))
+            .is_err()
+    );
     drain(&rx, Duration::from_millis(400));
 
     fs::remove_file(dir.path().join("b.pdf")).unwrap();
-    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "suppression");
+    assert!(
+        wait_for(&rx, Duration::from_secs(5), |e| *e
+            == WatchEvent::TreeChanged),
+        "suppression"
+    );
     store.reload().unwrap();
-    assert!(store.get_attachment(note_core::attachment_id("b.pdf")).is_err());
+    assert!(
+        store
+            .get_attachment(note_core::attachment_id("b.pdf"))
+            .is_err()
+    );
 }
 
 /// Lot 1a : les opérations de l'app sur les pièces jointes (dont la réécriture
@@ -335,7 +434,8 @@ fn technical_folder_changes_do_not_change_tree() {
     let quiet = drain(&rx, Duration::from_millis(1000));
     assert!(quiet.is_empty(), "dossiers techniques : {quiet:?}");
     fs::write(dir.path().join("photo.png"), [1u8]).unwrap();
-    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged));
+    assert!(wait_for(&rx, Duration::from_secs(5), |e| *e
+        == WatchEvent::TreeChanged));
 }
 
 /// Même prédicat que le scanner pour les **dossiers** : un dossier `~$x`,
@@ -366,8 +466,15 @@ fn file_named_like_a_technical_folder_changes_tree() {
     for name in ["bin", "OBJ", "target"] {
         let (dir, store, _w, rx) = watched_store();
         fs::write(dir.path().join(name), [1u8]).unwrap();
-        assert!(wait_for(&rx, Duration::from_secs(5), |e| *e == WatchEvent::TreeChanged), "{name}");
+        assert!(
+            wait_for(&rx, Duration::from_secs(5), |e| *e
+                == WatchEvent::TreeChanged),
+            "{name}"
+        );
         store.reload().unwrap();
-        assert!(store.get_attachment(note_core::attachment_id(name)).is_ok(), "{name} visible au scan");
+        assert!(
+            store.get_attachment(note_core::attachment_id(name)).is_ok(),
+            "{name} visible au scan"
+        );
     }
 }

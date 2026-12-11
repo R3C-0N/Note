@@ -15,11 +15,15 @@ use uuid::Uuid;
 use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    AiAttachmentPick, AiRequest, AiStart, AiStatus, AttachReport, ChartSvgReport, AttachmentMeta, Backlink, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage, ImportMode, ImportReport,
-    Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
+    AiAttachmentPick, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink,
+    ChartSvgReport, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage,
+    ImportMode, ImportReport, Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage,
+    SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::paste::{HEADER_PAGE, HEADER_WORKSPACE, check_paste_size, header_confirmed, header_uuid};
+use crate::paste::{
+    HEADER_PAGE, HEADER_WORKSPACE, check_paste_size, header_confirmed, header_uuid,
+};
 use crate::run::{RunLanguage, RunReport, Runner};
 use crate::state::AppCore;
 
@@ -49,8 +53,19 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(core: Arc<AppCore>, folder_picker: FolderPicker, opener: Arc<dyn Opener>, runner: Arc<Runner>) -> Self {
-        Self { core, folder_picker, opener, runner, files_picker: Arc::new(Vec::new) }
+    pub fn new(
+        core: Arc<AppCore>,
+        folder_picker: FolderPicker,
+        opener: Arc<dyn Opener>,
+        runner: Arc<Runner>,
+    ) -> Self {
+        Self {
+            core,
+            folder_picker,
+            opener,
+            runner,
+            files_picker: Arc::new(Vec::new),
+        }
     }
 
     /// Installe la boîte de dialogue de choix des fichiers à joindre.
@@ -83,14 +98,21 @@ pub async fn list_workspaces(state: State<'_, AppState>) -> AppResult<Vec<Worksp
 /// Ajoute un dossier existant au registre (ne change pas le workspace actif).
 #[tauri::command]
 #[specta::specta]
-pub async fn add_existing_workspace(state: State<'_, AppState>, path: String) -> AppResult<WorkspaceInfo> {
+pub async fn add_existing_workspace(
+    state: State<'_, AppState>,
+    path: String,
+) -> AppResult<WorkspaceInfo> {
     blocking(&state, move |c| c.add_existing_workspace(&path)).await
 }
 
 /// Crée (si besoin) le dossier, l'initialise en workspace et l'ajoute au registre.
 #[tauri::command]
 #[specta::specta]
-pub async fn create_workspace(state: State<'_, AppState>, path: String, name: String) -> AppResult<WorkspaceInfo> {
+pub async fn create_workspace(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> AppResult<WorkspaceInfo> {
     blocking(&state, move |c| c.create_workspace(&path, &name)).await
 }
 
@@ -103,20 +125,31 @@ pub async fn remove_workspace(state: State<'_, AppState>, id: Uuid) -> AppResult
 
 #[tauri::command]
 #[specta::specta]
-pub async fn rename_workspace(state: State<'_, AppState>, id: Uuid, name: String) -> AppResult<WorkspaceInfo> {
+pub async fn rename_workspace(
+    state: State<'_, AppState>,
+    id: Uuid,
+    name: String,
+) -> AppResult<WorkspaceInfo> {
     blocking(&state, move |c| c.rename_workspace(id, &name)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn set_workspace_icon(state: State<'_, AppState>, id: Uuid, icon: String) -> AppResult<WorkspaceInfo> {
+pub async fn set_workspace_icon(
+    state: State<'_, AppState>,
+    id: Uuid,
+    icon: String,
+) -> AppResult<WorkspaceInfo> {
     blocking(&state, move |c| c.set_workspace_icon(id, &icon)).await
 }
 
 /// Ferme le workspace actif et ouvre `id` (émet `workspace-changed`).
 #[tauri::command]
 #[specta::specta]
-pub async fn set_active_workspace(state: State<'_, AppState>, id: Uuid) -> AppResult<WorkspaceInfo> {
+pub async fn set_active_workspace(
+    state: State<'_, AppState>,
+    id: Uuid,
+) -> AppResult<WorkspaceInfo> {
     blocking(&state, move |c| c.set_active_workspace(id)).await
 }
 
@@ -142,13 +175,20 @@ pub async fn pick_folder(state: State<'_, AppState>) -> AppResult<Option<String>
 
 #[tauri::command]
 #[specta::specta]
-pub async fn get_tree(state: State<'_, AppState>, expected_workspace_id: Uuid) -> AppResult<Vec<TreeNode>> {
+pub async fn get_tree(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+) -> AppResult<Vec<TreeNode>> {
     blocking(&state, move |c| c.tree(expected_workspace_id)).await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn get_page(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Page> {
+pub async fn get_page(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<Page> {
     blocking(&state, move |c| c.get_page(expected_workspace_id, id)).await
 }
 
@@ -161,7 +201,10 @@ pub async fn create_page(
     parent_id: Option<Uuid>,
     title: String,
 ) -> AppResult<Page> {
-    blocking(&state, move |c| c.create_page(expected_workspace_id, parent_id, &title)).await
+    blocking(&state, move |c| {
+        c.create_page(expected_workspace_id, parent_id, &title)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -186,7 +229,10 @@ pub async fn update_content(
     id: Uuid,
     content: String,
 ) -> AppResult<PageMeta> {
-    blocking(&state, move |c| c.update_content(expected_workspace_id, id, &content)).await
+    blocking(&state, move |c| {
+        c.update_content(expected_workspace_id, id, &content)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -197,7 +243,10 @@ pub async fn update_icon(
     id: Uuid,
     icon: String,
 ) -> AppResult<PageMeta> {
-    blocking(&state, move |c| c.update_icon(expected_workspace_id, id, &icon)).await
+    blocking(&state, move |c| {
+        c.update_icon(expected_workspace_id, id, &icon)
+    })
+    .await
 }
 
 /// Renomme le fichier/dossier ; le titre effectif (rendu unique) est renvoyé.
@@ -209,7 +258,10 @@ pub async fn rename_page(
     id: Uuid,
     title: String,
 ) -> AppResult<PageMeta> {
-    blocking(&state, move |c| c.rename_page(expected_workspace_id, id, &title)).await
+    blocking(&state, move |c| {
+        c.rename_page(expected_workspace_id, id, &title)
+    })
+    .await
 }
 
 /// Déplace sous `newParentId` (`null` = racine) à la position `index`.
@@ -260,7 +312,11 @@ pub async fn delete_preview(
 /// Supprime (récursivement pour un dossier) ; renvoie les ids supprimés.
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_page(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Vec<Uuid>> {
+pub async fn delete_page(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<Vec<Uuid>> {
     blocking(&state, move |c| c.delete_page(expected_workspace_id, id)).await
 }
 
@@ -276,15 +332,25 @@ pub async fn rename_attachment(
     id: Uuid,
     name: String,
 ) -> AppResult<AttachmentMeta> {
-    blocking(&state, move |c| c.rename_attachment(expected_workspace_id, id, &name)).await
+    blocking(&state, move |c| {
+        c.rename_attachment(expected_workspace_id, id, &name)
+    })
+    .await
 }
 
 /// Supprime le fichier d'une pièce jointe. Pour la déplacer ou la réordonner :
 /// `movePage` / `reorder`, qui acceptent son id.
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
-    blocking(&state, move |c| c.delete_attachment(expected_workspace_id, id)).await
+pub async fn delete_attachment(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<()> {
+    blocking(&state, move |c| {
+        c.delete_attachment(expected_workspace_id, id)
+    })
+    .await
 }
 
 /// Ouvre la pièce jointe `id` avec l'application système. Seulement si son
@@ -293,18 +359,32 @@ pub async fn delete_attachment(state: State<'_, AppState>, expected_workspace_id
 /// `revealAttachment`. Id inconnu ou fichier disparu : `notFound`.
 #[tauri::command]
 #[specta::specta]
-pub async fn open_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
+pub async fn open_attachment(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<()> {
     let opener = Arc::clone(&state.opener);
-    blocking(&state, move |c| c.open_attachment(expected_workspace_id, id, opener.as_ref())).await
+    blocking(&state, move |c| {
+        c.open_attachment(expected_workspace_id, id, opener.as_ref())
+    })
+    .await
 }
 
 /// Ouvre l'Explorateur sur le dossier de la pièce jointe `id`, fichier
 /// sélectionné (toute extension). Id inconnu ou fichier disparu : `notFound`.
 #[tauri::command]
 #[specta::specta]
-pub async fn reveal_attachment(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
+pub async fn reveal_attachment(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<()> {
     let opener = Arc::clone(&state.opener);
-    blocking(&state, move |c| c.reveal_attachment(expected_workspace_id, id, opener.as_ref())).await
+    blocking(&state, move |c| {
+        c.reveal_attachment(expected_workspace_id, id, opener.as_ref())
+    })
+    .await
 }
 
 /// Exécute le bloc de code `code` (langage `language`) de la page `pageId`
@@ -329,7 +409,10 @@ pub async fn run_code_block(
     code: String,
 ) -> AppResult<RunReport> {
     let runner = Arc::clone(&state.runner);
-    blocking(&state, move |c| c.run_code_block(expected_workspace_id, page_id, language, &code, &runner)).await
+    blocking(&state, move |c| {
+        c.run_code_block(expected_workspace_id, page_id, language, &code, &runner)
+    })
+    .await
 }
 
 /// Importe un dépôt de fichiers dans l'arbre (`dropId` rangé par le handler
@@ -350,7 +433,10 @@ pub async fn import_files(
     index: u32,
     mode: ImportMode,
 ) -> AppResult<ImportReport> {
-    blocking(&state, move |c| c.import_files(expected_workspace_id, &drop_id, parent_id, index, mode)).await
+    blocking(&state, move |c| {
+        c.import_files(expected_workspace_id, &drop_id, parent_id, index, mode)
+    })
+    .await
 }
 
 /// Dépôt sur l'éditeur de la page `pageId` : pièces jointes copiées dans le
@@ -366,7 +452,10 @@ pub async fn attach_files(
     page_id: Uuid,
     mode: ImportMode,
 ) -> AppResult<AttachReport> {
-    blocking(&state, move |c| c.attach_files(expected_workspace_id, &drop_id, page_id, mode)).await
+    blocking(&state, move |c| {
+        c.attach_files(expected_workspace_id, &drop_id, page_id, mode)
+    })
+    .await
 }
 
 /// Annule l'import `dropId` (fichier en cours abandonné, éléments déjà importés
@@ -374,8 +463,15 @@ pub async fn attach_files(
 /// un rapport partiel. `true` si un import était en cours.
 #[tauri::command]
 #[specta::specta]
-pub async fn cancel_import(state: State<'_, AppState>, expected_workspace_id: Uuid, drop_id: String) -> AppResult<bool> {
-    blocking(&state, move |c| c.cancel_import(expected_workspace_id, &drop_id)).await
+pub async fn cancel_import(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    drop_id: String,
+) -> AppResult<bool> {
+    blocking(&state, move |c| {
+        c.cancel_import(expected_workspace_id, &drop_id)
+    })
+    .await
 }
 
 /// Image collée sans chemin (capture d'écran…) sur l'éditeur de la page :
@@ -387,12 +483,18 @@ pub async fn cancel_import(state: State<'_, AppState>, expected_workspace_id: Uu
 /// TypeScript) : servie par [`crate::invoke_handler`], enveloppe TS écrite à
 /// la main (`ui/src/lib/pasteTransport.ts`).
 #[tauri::command]
-pub async fn paste_image(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> AppResult<PasteReport> {
+pub async fn paste_image(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> AppResult<PasteReport> {
     let headers = request.headers();
     let ws = header_uuid(headers, HEADER_WORKSPACE)?;
     let page = header_uuid(headers, HEADER_PAGE)?;
     let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
-        return Err(AppError::new(ErrorKind::InvalidInput, "image collée : corps binaire attendu"));
+        return Err(AppError::new(
+            ErrorKind::InvalidInput,
+            "image collée : corps binaire attendu",
+        ));
     };
     // Taille contrôlée avant toute copie ou écriture.
     check_paste_size(data.len() as u64, header_confirmed(headers))?;
@@ -410,16 +512,30 @@ pub async fn paste_image(state: State<'_, AppState>, request: tauri::ipc::Reques
 /// page qui y renvoie ; sinon laissé en place (`kept`, avec la raison).
 #[tauri::command]
 #[specta::specta]
-pub async fn undo_paste(state: State<'_, AppState>, expected_workspace_id: Uuid, tokens: Vec<Uuid>) -> AppResult<PasteUndoReport> {
-    blocking(&state, move |c| c.undo_paste(expected_workspace_id, &tokens)).await
+pub async fn undo_paste(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    tokens: Vec<Uuid>,
+) -> AppResult<PasteUndoReport> {
+    blocking(&state, move |c| {
+        c.undo_paste(expected_workspace_id, &tokens)
+    })
+    .await
 }
 
 /// Ctrl+Y d'un collage annulé : fichier remis dans le dossier actuel de la
 /// page si le nom est libre ; sinon gardé de côté (`kept`, avec la raison).
 #[tauri::command]
 #[specta::specta]
-pub async fn redo_paste(state: State<'_, AppState>, expected_workspace_id: Uuid, tokens: Vec<Uuid>) -> AppResult<PasteUndoReport> {
-    blocking(&state, move |c| c.redo_paste(expected_workspace_id, &tokens)).await
+pub async fn redo_paste(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    tokens: Vec<Uuid>,
+) -> AppResult<PasteUndoReport> {
+    blocking(&state, move |c| {
+        c.redo_paste(expected_workspace_id, &tokens)
+    })
+    .await
 }
 
 /// Images web d'un collage (`<img src="https://…">` d'une sélection web),
@@ -437,28 +553,48 @@ pub async fn download_images(
     page_id: Uuid,
     urls: Vec<String>,
 ) -> AppResult<Vec<DownloadedImage>> {
-    blocking(&state, move |c| c.download_images(expected_workspace_id, page_id, &urls)).await
+    blocking(&state, move |c| {
+        c.download_images(expected_workspace_id, page_id, &urls)
+    })
+    .await
 }
 
 /// Jetons dont l'historique a disparu : oubliés ; fichier mis de côté envoyé
 /// à la corbeille.
 #[tauri::command]
 #[specta::specta]
-pub async fn release_pastes(state: State<'_, AppState>, expected_workspace_id: Uuid, tokens: Vec<Uuid>) -> AppResult<()> {
-    blocking(&state, move |c| c.release_pastes(expected_workspace_id, &tokens)).await
+pub async fn release_pastes(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    tokens: Vec<Uuid>,
+) -> AppResult<()> {
+    blocking(&state, move |c| {
+        c.release_pastes(expected_workspace_id, &tokens)
+    })
+    .await
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn list_favorites(state: State<'_, AppState>, expected_workspace_id: Uuid) -> AppResult<Vec<PageMeta>> {
+pub async fn list_favorites(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+) -> AppResult<Vec<PageMeta>> {
     blocking(&state, move |c| c.favorites(expected_workspace_id)).await
 }
 
 /// Bascule l'épingle ; renvoie le nouvel état.
 #[tauri::command]
 #[specta::specta]
-pub async fn toggle_favorite(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<bool> {
-    blocking(&state, move |c| c.toggle_favorite(expected_workspace_id, id)).await
+pub async fn toggle_favorite(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<bool> {
+    blocking(&state, move |c| {
+        c.toggle_favorite(expected_workspace_id, id)
+    })
+    .await
 }
 
 /// Recherche plein texte (limite par défaut 50, max 500).
@@ -470,7 +606,10 @@ pub async fn search(
     query: String,
     limit: Option<u32>,
 ) -> AppResult<Vec<SearchHit>> {
-    blocking(&state, move |c| c.search(expected_workspace_id, &query, limit)).await
+    blocking(&state, move |c| {
+        c.search(expected_workspace_id, &query, limit)
+    })
+    .await
 }
 
 // ------------------------------------------- liens, récents, navigation
@@ -489,7 +628,11 @@ pub async fn outgoing_links(
 /// Liens entrants (« Linked from »).
 #[tauri::command]
 #[specta::specta]
-pub async fn backlinks(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Vec<Backlink>> {
+pub async fn backlinks(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<Vec<Backlink>> {
     blocking(&state, move |c| c.backlinks(expected_workspace_id, id)).await
 }
 
@@ -504,13 +647,20 @@ pub async fn resolve_link(
     from_id: Uuid,
     raw: String,
 ) -> AppResult<Option<Uuid>> {
-    blocking(&state, move |c| c.resolve_link(expected_workspace_id, from_id, &raw)).await
+    blocking(&state, move |c| {
+        c.resolve_link(expected_workspace_id, from_id, &raw)
+    })
+    .await
 }
 
 /// Note l'ouverture d'une page (section « Recent »).
 #[tauri::command]
 #[specta::specta]
-pub async fn mark_opened(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<()> {
+pub async fn mark_opened(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<()> {
     blocking(&state, move |c| c.mark_opened(expected_workspace_id, id)).await
 }
 
@@ -528,7 +678,11 @@ pub async fn recent(
 /// Ancêtres de la page, racine d'abord (page exclue).
 #[tauri::command]
 #[specta::specta]
-pub async fn breadcrumb(state: State<'_, AppState>, expected_workspace_id: Uuid, id: Uuid) -> AppResult<Vec<PageMeta>> {
+pub async fn breadcrumb(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    id: Uuid,
+) -> AppResult<Vec<PageMeta>> {
     blocking(&state, move |c| c.breadcrumb(expected_workspace_id, id)).await
 }
 
@@ -540,7 +694,10 @@ pub async fn create_quick_note(
     expected_workspace_id: Uuid,
     parent_id: Option<Uuid>,
 ) -> AppResult<Page> {
-    blocking(&state, move |c| c.create_quick_note(expected_workspace_id, parent_id)).await
+    blocking(&state, move |c| {
+        c.create_quick_note(expected_workspace_id, parent_id)
+    })
+    .await
 }
 
 // -------------------------------------------------------------- commentaires
@@ -552,7 +709,10 @@ pub async fn list_comments(
     expected_workspace_id: Uuid,
     page_id: Uuid,
 ) -> AppResult<Vec<CommentThread>> {
-    blocking(&state, move |c| c.list_comments(expected_workspace_id, page_id)).await
+    blocking(&state, move |c| {
+        c.list_comments(expected_workspace_id, page_id)
+    })
+    .await
 }
 
 /// Ouvre un fil ancré sur `anchor` avec un premier message.
@@ -567,7 +727,13 @@ pub async fn add_comment_thread(
     author: Option<String>,
 ) -> AppResult<CommentThread> {
     blocking(&state, move |c| {
-        c.add_comment_thread(expected_workspace_id, page_id, anchor, &body, author.as_deref())
+        c.add_comment_thread(
+            expected_workspace_id,
+            page_id,
+            anchor,
+            &body,
+            author.as_deref(),
+        )
     })
     .await
 }
@@ -583,7 +749,13 @@ pub async fn reply_comment(
     author: Option<String>,
 ) -> AppResult<CommentMessage> {
     blocking(&state, move |c| {
-        c.reply_comment(expected_workspace_id, page_id, thread_id, &body, author.as_deref())
+        c.reply_comment(
+            expected_workspace_id,
+            page_id,
+            thread_id,
+            &body,
+            author.as_deref(),
+        )
     })
     .await
 }
@@ -667,7 +839,10 @@ pub async fn set_settings(state: State<'_, AppState>, settings: Settings) -> App
 /// Session du workspace `workspaceId`, qui doit être l'actif (pages supprimées retirées).
 #[tauri::command]
 #[specta::specta]
-pub async fn get_session(state: State<'_, AppState>, workspace_id: Uuid) -> AppResult<SessionState> {
+pub async fn get_session(
+    state: State<'_, AppState>,
+    workspace_id: Uuid,
+) -> AppResult<SessionState> {
     blocking(&state, move |c| c.get_session(workspace_id)).await
 }
 
@@ -705,7 +880,11 @@ pub async fn ai_status(state: State<'_, AppState>) -> AppResult<AiStatus> {
 /// absent, id déjà en cours).
 #[tauri::command]
 #[specta::specta]
-pub async fn ai_start(state: State<'_, AppState>, expected_workspace_id: Uuid, request: AiRequest) -> AppResult<AiStart> {
+pub async fn ai_start(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    request: AiRequest,
+) -> AppResult<AiStart> {
     blocking(&state, move |c| c.ai_start(expected_workspace_id, request)).await
 }
 
@@ -728,7 +907,10 @@ pub async fn ai_cancel(state: State<'_, AppState>, request_id: Uuid) -> AppResul
 /// ou déjà utilisé : `invalidInput`.
 #[tauri::command]
 #[specta::specta]
-pub async fn ai_read_dropped_attachments(state: State<'_, AppState>, drop_id: String) -> AppResult<AiAttachmentPick> {
+pub async fn ai_read_dropped_attachments(
+    state: State<'_, AppState>,
+    drop_id: String,
+) -> AppResult<AiAttachmentPick> {
     blocking(&state, move |c| c.ai_read_dropped_attachments(&drop_id)).await
 }
 
@@ -757,7 +939,15 @@ pub async fn ai_pick_attachments(state: State<'_, AppState>) -> AppResult<AiAtta
 /// ou pièce jointe).
 #[tauri::command]
 #[specta::specta]
-pub async fn ai_save_chart_svg(state: State<'_, AppState>, expected_workspace_id: Uuid, page_id: Uuid, svg: String) -> AppResult<ChartSvgReport> {
+pub async fn ai_save_chart_svg(
+    state: State<'_, AppState>,
+    expected_workspace_id: Uuid,
+    page_id: Uuid,
+    svg: String,
+) -> AppResult<ChartSvgReport> {
     let at = chrono::Local::now().naive_local();
-    blocking(&state, move |c| c.ai_save_chart_svg(expected_workspace_id, page_id, &svg, at)).await
+    blocking(&state, move |c| {
+        c.ai_save_chart_svg(expected_workspace_id, page_id, &svg, at)
+    })
+    .await
 }

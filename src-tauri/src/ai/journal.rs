@@ -78,7 +78,10 @@ pub struct Usage {
 
 /// Réduit une valeur à un identifiant (jamais de texte libre au journal).
 pub fn ident(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(32).collect()
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect()
 }
 
 /// Code d'erreur d'un arrêt par le superviseur (noms des `AiErrorCode` du
@@ -132,17 +135,23 @@ impl AiLogEntry {
     /// `result` avec un code de sortie autre que 0. Une réponse complète
     /// (`Completed`, processus éventuellement tué après le délai de grâce)
     /// n'est pas une erreur.
-    pub fn from_report(info: &RequestInfo<'_>, report: &RunReport, usage: Usage, error_code: Option<&str>) -> Self {
+    pub fn from_report(
+        info: &RequestInfo<'_>,
+        report: &RunReport,
+        usage: Usage,
+        error_code: Option<&str>,
+    ) -> Self {
         let exit_code = match report.outcome {
             Outcome::Completed { code } | Outcome::Exited { code } => code,
             Outcome::Stopped(_) => None,
         };
-        let error_code = error_code.map(str::to_string).or_else(|| stop_code(&report.outcome).map(str::to_string)).or_else(
-            || match report.outcome {
+        let error_code = error_code
+            .map(str::to_string)
+            .or_else(|| stop_code(&report.outcome).map(str::to_string))
+            .or_else(|| match report.outcome {
                 Outcome::Completed { .. } | Outcome::Exited { code: Some(0) } => None,
                 _ => Some("processFailed".to_string()),
-            },
-        );
+            });
         let outcome = match error_code.as_deref() {
             None => "ok",
             Some("cancelled") => "cancelled",
@@ -183,7 +192,11 @@ impl AiLogEntry {
         e.model = ident(&e.model);
         e.outcome = ident(&e.outcome);
         e.error_code = e.error_code.as_deref().map(ident);
-        e.at = e.at.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '+' | '.' | 'T')).take(40).collect();
+        e.at =
+            e.at.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '+' | '.' | 'T'))
+                .take(40)
+                .collect();
         e
     }
 }
@@ -199,7 +212,11 @@ pub struct Journal {
 impl Journal {
     /// `ai-log.jsonl` dans `log_dir`.
     pub fn new(log_dir: &Path) -> Self {
-        Journal { path: log_dir.join(LOG_FILE), max_bytes: MAX_LOG_BYTES, lock: Mutex::new(()) }
+        Journal {
+            path: log_dir.join(LOG_FILE),
+            max_bytes: MAX_LOG_BYTES,
+            lock: Mutex::new(()),
+        }
     }
 
     /// Ajoute une ligne (rotation au-delà de `max_bytes`). Au mieux : une
@@ -216,7 +233,11 @@ impl Journal {
         }
         let mut line = serde_json::to_string(&entry.sanitized()).map_err(std::io::Error::other)?;
         line.push('\n');
-        fs::OpenOptions::new().create(true).append(true).open(&self.path)?.write_all(line.as_bytes())
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?
+            .write_all(line.as_bytes())
     }
 }
 
@@ -250,17 +271,59 @@ mod tests {
 
     #[test]
     fn codes_and_outcomes() {
-        let ok = AiLogEntry::from_report(&info(), &report(Outcome::Exited { code: Some(0) }), Usage::default(), None);
-        assert_eq!((ok.outcome.as_str(), ok.error_code.as_deref(), ok.exit_code), ("ok", None, Some(0)));
-        let failed = AiLogEntry::from_report(&info(), &report(Outcome::Exited { code: Some(1) }), Usage::default(), None);
-        assert_eq!((failed.outcome.as_str(), failed.error_code.as_deref()), ("error", Some("processFailed")));
-        let nl = AiLogEntry::from_report(&info(), &report(Outcome::Exited { code: Some(1) }), Usage::default(), Some("notLoggedIn"));
+        let ok = AiLogEntry::from_report(
+            &info(),
+            &report(Outcome::Exited { code: Some(0) }),
+            Usage::default(),
+            None,
+        );
+        assert_eq!(
+            (ok.outcome.as_str(), ok.error_code.as_deref(), ok.exit_code),
+            ("ok", None, Some(0))
+        );
+        let failed = AiLogEntry::from_report(
+            &info(),
+            &report(Outcome::Exited { code: Some(1) }),
+            Usage::default(),
+            None,
+        );
+        assert_eq!(
+            (failed.outcome.as_str(), failed.error_code.as_deref()),
+            ("error", Some("processFailed"))
+        );
+        let nl = AiLogEntry::from_report(
+            &info(),
+            &report(Outcome::Exited { code: Some(1) }),
+            Usage::default(),
+            Some("notLoggedIn"),
+        );
         assert_eq!(nl.error_code.as_deref(), Some("notLoggedIn"));
-        let c = AiLogEntry::from_report(&info(), &report(Outcome::Stopped(StopReason::Cancelled)), Usage::default(), None);
-        assert_eq!((c.outcome.as_str(), c.error_code.as_deref()), ("cancelled", Some("cancelled")));
-        let done = AiLogEntry::from_report(&info(), &report(Outcome::Completed { code: None }), Usage::default(), None);
-        assert_eq!((done.outcome.as_str(), done.error_code.as_deref()), ("ok", None));
-        let t = AiLogEntry::from_report(&info(), &report(Outcome::Stopped(StopReason::Timeout(TimeoutKind::Silence))), Usage::default(), None);
+        let c = AiLogEntry::from_report(
+            &info(),
+            &report(Outcome::Stopped(StopReason::Cancelled)),
+            Usage::default(),
+            None,
+        );
+        assert_eq!(
+            (c.outcome.as_str(), c.error_code.as_deref()),
+            ("cancelled", Some("cancelled"))
+        );
+        let done = AiLogEntry::from_report(
+            &info(),
+            &report(Outcome::Completed { code: None }),
+            Usage::default(),
+            None,
+        );
+        assert_eq!(
+            (done.outcome.as_str(), done.error_code.as_deref()),
+            ("ok", None)
+        );
+        let t = AiLogEntry::from_report(
+            &info(),
+            &report(Outcome::Stopped(StopReason::Timeout(TimeoutKind::Silence))),
+            Usage::default(),
+            None,
+        );
         assert_eq!(t.error_code.as_deref(), Some("timeout-silence"));
     }
 
@@ -272,7 +335,12 @@ mod tests {
         let e = AiLogEntry::from_report(
             &info(),
             &report(Outcome::Exited { code: Some(0) }),
-            Usage { answer_chars: 27, cost_usd: Some(0.0002206), input_tokens: Some(2), output_tokens: Some(36) },
+            Usage {
+                answer_chars: 27,
+                cost_usd: Some(0.0002206),
+                input_tokens: Some(2),
+                output_tokens: Some(36),
+            },
             None,
         );
         j.append(&e).unwrap();
@@ -281,16 +349,34 @@ mod tests {
         assert!(!text.contains("Secret") && !text.contains(' '), "{text}");
         let back: AiLogEntry = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(back.cost_usd, Some(0.0002206));
-        assert_eq!((back.sent_bytes, back.received_bytes, back.answer_chars, back.duration_ms), (42, 4096, 27, 1234));
+        assert_eq!(
+            (
+                back.sent_bytes,
+                back.received_bytes,
+                back.answer_chars,
+                back.duration_ms
+            ),
+            (42, 4096, 27, 1234)
+        );
         // Un champ détourné pour porter du texte est réduit à un identifiant.
         let mut bad = e.clone();
         bad.action = "rewrite <note>Le texte d'une note entière</note>".into();
         bad.model = "haiku
-phrase".into();
+phrase"
+            .into();
         j.append(&bad).unwrap();
-        let last = fs::read_to_string(&j.path).unwrap().lines().last().unwrap().to_string();
+        let last = fs::read_to_string(&j.path)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_string();
         let back: AiLogEntry = serde_json::from_str(&last).unwrap();
-        assert!(back.action.len() <= 32 && !back.action.contains('<') && !back.action.contains(' '), "{}", back.action);
+        assert!(
+            back.action.len() <= 32 && !back.action.contains('<') && !back.action.contains(' '),
+            "{}",
+            back.action
+        );
         assert_eq!(back.model, "haikuphrase");
         for _ in 0..5 {
             j.append(&e).unwrap();

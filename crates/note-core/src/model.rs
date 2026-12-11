@@ -85,7 +85,10 @@ impl AttachmentMeta {
 
     /// Propriétés d'affichage / d'ouverture.
     pub fn info(&self) -> AttachmentInfo {
-        AttachmentInfo { can_open: crate::attachment::can_open(&self.name), is_image: crate::attachment::is_image(&self.name) }
+        AttachmentInfo {
+            can_open: crate::attachment::can_open(&self.name),
+            is_image: crate::attachment::is_image(&self.name),
+        }
     }
 }
 

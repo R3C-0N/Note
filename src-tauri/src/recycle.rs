@@ -77,7 +77,11 @@ pub const FALLBACK_CAPACITY_PERCENT: u64 = 5;
 pub fn precheck(facts: &VolumeFacts, len: u64) -> Result<(), String> {
     match facts.drive_type {
         Some(DRIVE_FIXED) => {}
-        Some(t) => return Err(format!("volume sans corbeille (type de lecteur {t} : amovible, réseau…) : fichier gardé")),
+        Some(t) => {
+            return Err(format!(
+                "volume sans corbeille (type de lecteur {t} : amovible, réseau…) : fichier gardé"
+            ));
+        }
         None => return Err("type du volume inconnu : fichier gardé".into()),
     }
     if !facts.bin_query_ok {
@@ -87,7 +91,9 @@ pub fn precheck(facts: &VolumeFacts, len: u64) -> Result<(), String> {
         return Err("corbeille désactivée par une stratégie : fichier gardé".into());
     }
     if facts.nuke_on_delete == Some(true) {
-        return Err("corbeille désactivée pour ce volume (suppression immédiate) : fichier gardé".into());
+        return Err(
+            "corbeille désactivée pour ce volume (suppression immédiate) : fichier gardé".into(),
+        );
     }
     let capacity = match (facts.max_capacity_mb, facts.volume_total) {
         (Some(mb), _) => mb.saturating_mul(1024 * 1024),
@@ -95,7 +101,9 @@ pub fn precheck(facts: &VolumeFacts, len: u64) -> Result<(), String> {
         (None, None) => return Err("capacité de la corbeille inconnue : fichier gardé".into()),
     };
     if len > capacity {
-        return Err(format!("fichier trop gros pour la corbeille ({len} octets, capacité {capacity}) : fichier gardé"));
+        return Err(format!(
+            "fichier trop gros pour la corbeille ({len} octets, capacité {capacity}) : fichier gardé"
+        ));
     }
     Ok(())
 }
@@ -122,7 +130,12 @@ pub struct Observed {
 /// `PerformOperations` (`perform_ok`), de `GetAnyOperationsAborted`, de ce que
 /// le puits a vu, et de la présence du fichier après coup. `Ok` seulement si
 /// tout confirme un recyclage.
-pub fn verdict(perform_ok: bool, aborted: bool, seen: &Observed, still_exists: bool) -> Result<(), String> {
+pub fn verdict(
+    perform_ok: bool,
+    aborted: bool,
+    seen: &Observed,
+    still_exists: bool,
+) -> Result<(), String> {
     match seen.pre_flags {
         None => return Err("corbeille : l'élément n'a pas été traité".into()),
         Some(f) if !pre_delete_allowed(f) => {
@@ -135,7 +148,9 @@ pub fn verdict(perform_ok: bool, aborted: bool, seen: &Observed, still_exists: b
     }
     match seen.post {
         Some((true, true)) if !still_exists => Ok(()),
-        Some((true, false)) => Err("ATTENTION : le fichier a été supprimé sans passer par la corbeille".into()),
+        Some((true, false)) => {
+            Err("ATTENTION : le fichier a été supprimé sans passer par la corbeille".into())
+        }
         _ => Err("envoi à la corbeille non confirmé : fichier gardé".into()),
     }
 }
@@ -153,23 +168,29 @@ fn recycle_within(path: &Path, timeout: std::time::Duration) -> std::io::Result<
     let abs = dunce::simplified(&std::path::absolute(path)?).to_path_buf();
     let len = std::fs::metadata(&abs)?.len();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new().name("note-corbeille".into()).spawn(move || {
-        let r = precheck(&win::volume_facts(&abs), len).and_then(|()| win::recycle_sta(&abs));
-        let _ = tx.send(r);
-    })?;
+    std::thread::Builder::new()
+        .name("note-corbeille".into())
+        .spawn(move || {
+            let r = precheck(&win::volume_facts(&abs), len).and_then(|()| win::recycle_sta(&abs));
+            let _ = tx.send(r);
+        })?;
     match rx.recv_timeout(timeout) {
         Ok(r) => r.map_err(std::io::Error::other),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(std::io::Error::other("corbeille : pas de réponse dans le délai, fichier tenu pour gardé"))
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::other(
+            "corbeille : pas de réponse dans le délai, fichier tenu pour gardé",
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("corbeille : fil interrompu"))
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other("corbeille : fil interrompu")),
     }
 }
 
 /// Hors Windows : pas de corbeille connue, le fichier est gardé.
 #[cfg(not(windows))]
 pub fn recycle(_path: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::other("corbeille indisponible sur ce système : fichier gardé"))
+    Err(std::io::Error::other(
+        "corbeille indisponible sur ce système : fichier gardé",
+    ))
 }
 
 #[cfg(windows)]
@@ -181,16 +202,19 @@ mod win {
     use std::sync::{Arc, Mutex};
 
     use windows_core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, implement, interface};
-    use windows_sys::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoUninitialize,
-    };
     use windows_sys::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
     };
-    use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+    };
     use windows_sys::Win32::UI::Shell::{
-        FOF_ALLOWUNDO, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, SHCreateItemFromParsingName,
-        SHQUERYRBINFO, SHQueryRecycleBinW,
+        FOF_ALLOWUNDO, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation,
+        SHCreateItemFromParsingName, SHQUERYRBINFO, SHQueryRecycleBinW,
     };
 
     use super::{Observed, VolumeFacts, pre_delete_allowed, verdict};
@@ -233,32 +257,51 @@ mod win {
                 return facts;
             }
             facts.drive_type = Some(GetDriveTypeW(root.as_ptr()));
-            let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, i64Size: 0, i64NumItems: 0 };
+            let mut info = SHQUERYRBINFO {
+                cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+                i64Size: 0,
+                i64NumItems: 0,
+            };
             facts.bin_query_ok = SHQueryRecycleBinW(root.as_ptr(), &mut info) >= 0;
             let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
             if GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, &mut total_free) != 0 {
                 facts.volume_total = Some(total);
             }
             let mut volume = vec![0u16; 64];
-            if GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) != 0 {
-                let name = String::from_utf16_lossy(&volume[..volume.iter().position(|&c| c == 0).unwrap_or(0)]);
+            if GetVolumeNameForVolumeMountPointW(
+                root.as_ptr(),
+                volume.as_mut_ptr(),
+                volume.len() as u32,
+            ) != 0
+            {
+                let name = String::from_utf16_lossy(
+                    &volume[..volume.iter().position(|&c| c == 0).unwrap_or(0)],
+                );
                 // `\\?\Volume{GUID}\` : on garde `{GUID}`.
                 if let (Some(a), Some(b)) = (name.find('{'), name.find('}')) {
-                    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", &name[a..=b]);
-                    facts.nuke_on_delete = reg_dword(HKEY_CURRENT_USER, &key, "NukeOnDelete").map(|v| v != 0);
-                    facts.max_capacity_mb = reg_dword(HKEY_CURRENT_USER, &key, "MaxCapacity").map(u64::from);
+                    let key = format!(
+                        r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}",
+                        &name[a..=b]
+                    );
+                    facts.nuke_on_delete =
+                        reg_dword(HKEY_CURRENT_USER, &key, "NukeOnDelete").map(|v| v != 0);
+                    facts.max_capacity_mb =
+                        reg_dword(HKEY_CURRENT_USER, &key, "MaxCapacity").map(u64::from);
                 }
             }
         }
         let policy = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
-        facts.policy_no_recycle = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().any(|h| reg_dword(h, policy, "NoRecycleFiles") == Some(1));
+        facts.policy_no_recycle = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .any(|h| reg_dword(h, policy, "NoRecycleFiles") == Some(1));
         facts
     }
 
     const S_OK: HRESULT = HRESULT(0);
     const E_ABORT: HRESULT = HRESULT(0x8000_4004_u32 as i32);
     /// `IID_IShellItem`.
-    const IID_ISHELLITEM: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+    const IID_ISHELLITEM: windows_sys::core::GUID =
+        windows_sys::core::GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
 
     /// `IFileOperation` (shobjidl_core.h), méthodes dans l'ordre de la vtable.
     #[interface("947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8")]
@@ -274,13 +317,32 @@ mod win {
         fn ApplyPropertiesToItems(&self, items: *mut c_void) -> HRESULT;
         fn RenameItem(&self, item: *mut c_void, name: *const u16, sink: *mut c_void) -> HRESULT;
         fn RenameItems(&self, items: *mut c_void, name: *const u16) -> HRESULT;
-        fn MoveItem(&self, item: *mut c_void, dest: *mut c_void, name: *const u16, sink: *mut c_void) -> HRESULT;
+        fn MoveItem(
+            &self,
+            item: *mut c_void,
+            dest: *mut c_void,
+            name: *const u16,
+            sink: *mut c_void,
+        ) -> HRESULT;
         fn MoveItems(&self, items: *mut c_void, dest: *mut c_void) -> HRESULT;
-        fn CopyItem(&self, item: *mut c_void, dest: *mut c_void, name: *const u16, sink: *mut c_void) -> HRESULT;
+        fn CopyItem(
+            &self,
+            item: *mut c_void,
+            dest: *mut c_void,
+            name: *const u16,
+            sink: *mut c_void,
+        ) -> HRESULT;
         fn CopyItems(&self, items: *mut c_void, dest: *mut c_void) -> HRESULT;
         fn DeleteItem(&self, item: *mut c_void, sink: *mut c_void) -> HRESULT;
         fn DeleteItems(&self, items: *mut c_void) -> HRESULT;
-        fn NewItem(&self, dest: *mut c_void, attrs: u32, name: *const u16, template: *const u16, sink: *mut c_void) -> HRESULT;
+        fn NewItem(
+            &self,
+            dest: *mut c_void,
+            attrs: u32,
+            name: *const u16,
+            template: *const u16,
+            sink: *mut c_void,
+        ) -> HRESULT;
         fn PerformOperations(&self) -> HRESULT;
         fn GetAnyOperationsAborted(&self, aborted: *mut i32) -> HRESULT;
     }
@@ -291,8 +353,21 @@ mod win {
         fn StartOperations(&self) -> HRESULT;
         fn FinishOperations(&self, result: HRESULT) -> HRESULT;
         fn PreRenameItem(&self, flags: u32, item: *mut c_void, name: *const u16) -> HRESULT;
-        fn PostRenameItem(&self, flags: u32, item: *mut c_void, name: *const u16, hr: HRESULT, created: *mut c_void) -> HRESULT;
-        fn PreMoveItem(&self, flags: u32, item: *mut c_void, dest: *mut c_void, name: *const u16) -> HRESULT;
+        fn PostRenameItem(
+            &self,
+            flags: u32,
+            item: *mut c_void,
+            name: *const u16,
+            hr: HRESULT,
+            created: *mut c_void,
+        ) -> HRESULT;
+        fn PreMoveItem(
+            &self,
+            flags: u32,
+            item: *mut c_void,
+            dest: *mut c_void,
+            name: *const u16,
+        ) -> HRESULT;
         fn PostMoveItem(
             &self,
             flags: u32,
@@ -302,7 +377,13 @@ mod win {
             hr: HRESULT,
             created: *mut c_void,
         ) -> HRESULT;
-        fn PreCopyItem(&self, flags: u32, item: *mut c_void, dest: *mut c_void, name: *const u16) -> HRESULT;
+        fn PreCopyItem(
+            &self,
+            flags: u32,
+            item: *mut c_void,
+            dest: *mut c_void,
+            name: *const u16,
+        ) -> HRESULT;
         fn PostCopyItem(
             &self,
             flags: u32,
@@ -313,7 +394,13 @@ mod win {
             created: *mut c_void,
         ) -> HRESULT;
         fn PreDeleteItem(&self, flags: u32, item: *mut c_void) -> HRESULT;
-        fn PostDeleteItem(&self, flags: u32, item: *mut c_void, hr: HRESULT, created: *mut c_void) -> HRESULT;
+        fn PostDeleteItem(
+            &self,
+            flags: u32,
+            item: *mut c_void,
+            hr: HRESULT,
+            created: *mut c_void,
+        ) -> HRESULT;
         fn PreNewItem(&self, flags: u32, dest: *mut c_void, name: *const u16) -> HRESULT;
         fn PostNewItem(
             &self,
@@ -347,28 +434,77 @@ mod win {
         unsafe fn PreRenameItem(&self, _: u32, _: *mut c_void, _: *const u16) -> HRESULT {
             E_ABORT
         }
-        unsafe fn PostRenameItem(&self, _: u32, _: *mut c_void, _: *const u16, _: HRESULT, _: *mut c_void) -> HRESULT {
+        unsafe fn PostRenameItem(
+            &self,
+            _: u32,
+            _: *mut c_void,
+            _: *const u16,
+            _: HRESULT,
+            _: *mut c_void,
+        ) -> HRESULT {
             S_OK
         }
-        unsafe fn PreMoveItem(&self, _: u32, _: *mut c_void, _: *mut c_void, _: *const u16) -> HRESULT {
+        unsafe fn PreMoveItem(
+            &self,
+            _: u32,
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *const u16,
+        ) -> HRESULT {
             E_ABORT
         }
-        unsafe fn PostMoveItem(&self, _: u32, _: *mut c_void, _: *mut c_void, _: *const u16, _: HRESULT, _: *mut c_void) -> HRESULT {
+        unsafe fn PostMoveItem(
+            &self,
+            _: u32,
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *const u16,
+            _: HRESULT,
+            _: *mut c_void,
+        ) -> HRESULT {
             S_OK
         }
-        unsafe fn PreCopyItem(&self, _: u32, _: *mut c_void, _: *mut c_void, _: *const u16) -> HRESULT {
+        unsafe fn PreCopyItem(
+            &self,
+            _: u32,
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *const u16,
+        ) -> HRESULT {
             E_ABORT
         }
-        unsafe fn PostCopyItem(&self, _: u32, _: *mut c_void, _: *mut c_void, _: *const u16, _: HRESULT, _: *mut c_void) -> HRESULT {
+        unsafe fn PostCopyItem(
+            &self,
+            _: u32,
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *const u16,
+            _: HRESULT,
+            _: *mut c_void,
+        ) -> HRESULT {
             S_OK
         }
         unsafe fn PreDeleteItem(&self, flags: u32, _: *mut c_void) -> HRESULT {
-            self.seen.lock().unwrap_or_else(|e| e.into_inner()).pre_flags = Some(flags);
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pre_flags = Some(flags);
             // Sans recyclage, l'élément serait détruit : opération annulée.
-            if pre_delete_allowed(flags) { S_OK } else { E_ABORT }
+            if pre_delete_allowed(flags) {
+                S_OK
+            } else {
+                E_ABORT
+            }
         }
-        unsafe fn PostDeleteItem(&self, _: u32, _: *mut c_void, hr: HRESULT, created: *mut c_void) -> HRESULT {
-            self.seen.lock().unwrap_or_else(|e| e.into_inner()).post = Some((hr.is_ok(), !created.is_null()));
+        unsafe fn PostDeleteItem(
+            &self,
+            _: u32,
+            _: *mut c_void,
+            hr: HRESULT,
+            created: *mut c_void,
+        ) -> HRESULT {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).post =
+                Some((hr.is_ok(), !created.is_null()));
             S_OK
         }
         unsafe fn PreNewItem(&self, _: u32, _: *mut c_void, _: *const u16) -> HRESULT {
@@ -404,7 +540,12 @@ mod win {
     pub(super) fn recycle_sta(path: &Path) -> Result<(), String> {
         // SAFETY : fil dédié, initialisé une fois et désinitialisé à la fin
         // seulement si l'initialisation a réussi.
-        let init = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+        let init = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
         if init < 0 {
             return Err(format!("corbeille : COM indisponible ({init:#x})"));
         }
@@ -416,7 +557,11 @@ mod win {
     }
 
     fn check(hr: i32, what: &str) -> Result<(), String> {
-        if hr < 0 { Err(format!("corbeille : {what} ({hr:#x})")) } else { Ok(()) }
+        if hr < 0 {
+            Err(format!("corbeille : {what} ({hr:#x})"))
+        } else {
+            Ok(())
+        }
     }
 
     fn run(path: &Path) -> Result<(), String> {
@@ -425,17 +570,46 @@ mod win {
         // obtenue est enveloppée (`from_raw`) et libérée à la sortie du bloc.
         unsafe {
             let mut raw = std::ptr::null_mut();
-            check(CoCreateInstance(&FileOperation, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, (&IFileOperation::IID as *const GUID).cast(), &mut raw), "IFileOperation")?;
+            check(
+                CoCreateInstance(
+                    &FileOperation,
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    (&IFileOperation::IID as *const GUID).cast(),
+                    &mut raw,
+                ),
+                "IFileOperation",
+            )?;
             let op = IFileOperation::from_raw(raw);
             let mut raw_item = std::ptr::null_mut();
-            check(SHCreateItemFromParsingName(wide.as_ptr(), std::ptr::null_mut(), &IID_ISHELLITEM, &mut raw_item), "élément")?;
+            check(
+                SHCreateItemFromParsingName(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    &IID_ISHELLITEM,
+                    &mut raw_item,
+                ),
+                "élément",
+            )?;
             let item = IUnknown::from_raw(raw_item);
-            check(op.SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE).0, "drapeaux")?;
+            check(
+                op.SetOperationFlags(
+                    FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NO_UI | FOFX_EARLYFAILURE,
+                )
+                .0,
+                "drapeaux",
+            )?;
             let seen = Arc::new(Mutex::new(Observed::default()));
-            let sink: IFileOperationProgressSink = Sink { seen: Arc::clone(&seen) }.into();
+            let sink: IFileOperationProgressSink = Sink {
+                seen: Arc::clone(&seen),
+            }
+            .into();
             let mut cookie = 0u32;
             check(op.Advise(sink.as_raw(), &mut cookie).0, "suivi")?;
-            check(op.DeleteItem(item.as_raw(), std::ptr::null_mut()).0, "suppression")?;
+            check(
+                op.DeleteItem(item.as_raw(), std::ptr::null_mut()).0,
+                "suppression",
+            )?;
             let perform_ok = op.PerformOperations().is_ok();
             let mut aborted = 0i32;
             let aborted = op.GetAnyOperationsAborted(&mut aborted).is_err() || aborted != 0;
@@ -460,10 +634,16 @@ mod tests {
 
     #[test]
     fn verdict_accepts_only_a_confirmed_recycle() {
-        let recycled = Observed { pre_flags: Some(TSF_DELETE_RECYCLE_IF_POSSIBLE), post: Some((true, true)) };
+        let recycled = Observed {
+            pre_flags: Some(TSF_DELETE_RECYCLE_IF_POSSIBLE),
+            post: Some((true, true)),
+        };
         assert!(verdict(true, false, &recycled, false).is_ok());
         // Corbeille impossible : le puits a refusé (fichier gardé).
-        let vetoed = Observed { pre_flags: Some(0), post: None };
+        let vetoed = Observed {
+            pre_flags: Some(0),
+            post: None,
+        };
         let e = verdict(false, true, &vetoed, true).unwrap_err();
         assert!(e.contains("gardé"), "{e}");
         // Jamais traité, interrompu, non confirmé, fichier encore là : erreurs.
@@ -471,11 +651,21 @@ mod tests {
         assert!(verdict(false, false, &recycled, false).is_err());
         assert!(verdict(true, true, &recycled, false).is_err());
         assert!(verdict(true, false, &recycled, true).is_err());
-        let unconfirmed = Observed { pre_flags: Some(TSF_DELETE_RECYCLE_IF_POSSIBLE), post: None };
+        let unconfirmed = Observed {
+            pre_flags: Some(TSF_DELETE_RECYCLE_IF_POSSIBLE),
+            post: None,
+        };
         assert!(verdict(true, false, &unconfirmed, false).is_err());
         // Détruit malgré tout (aucun élément dans la corbeille) : signalé.
-        let nuked = Observed { pre_flags: Some(TSF_DELETE_RECYCLE_IF_POSSIBLE), post: Some((true, false)) };
-        assert!(verdict(true, false, &nuked, false).unwrap_err().contains("ATTENTION"));
+        let nuked = Observed {
+            pre_flags: Some(TSF_DELETE_RECYCLE_IF_POSSIBLE),
+            post: Some((true, false)),
+        };
+        assert!(
+            verdict(true, false, &nuked, false)
+                .unwrap_err()
+                .contains("ATTENTION")
+        );
     }
 
     fn fixed() -> VolumeFacts {
@@ -493,21 +683,78 @@ mod tests {
     fn precheck_refuses_every_doubtful_volume() {
         const MB: u64 = 1024 * 1024;
         assert!(precheck(&fixed(), 100 * MB).is_ok());
-        assert!(precheck(&fixed(), 100 * MB + 1).unwrap_err().contains("trop gros"));
+        assert!(
+            precheck(&fixed(), 100 * MB + 1)
+                .unwrap_err()
+                .contains("trop gros")
+        );
         // Amovible (2), réseau (4), optique (5), RAM (6), inconnu (0) ; type non lu.
         for t in [0, 2, 4, 5, 6] {
-            let f = VolumeFacts { drive_type: Some(t), ..fixed() };
+            let f = VolumeFacts {
+                drive_type: Some(t),
+                ..fixed()
+            };
             assert!(precheck(&f, 1).is_err(), "type {t}");
         }
-        assert!(precheck(&VolumeFacts { drive_type: None, ..fixed() }, 1).is_err());
-        assert!(precheck(&VolumeFacts { bin_query_ok: false, ..fixed() }, 1).is_err());
-        assert!(precheck(&VolumeFacts { policy_no_recycle: true, ..fixed() }, 1).is_err());
-        assert!(precheck(&VolumeFacts { nuke_on_delete: Some(true), ..fixed() }, 1).is_err());
+        assert!(
+            precheck(
+                &VolumeFacts {
+                    drive_type: None,
+                    ..fixed()
+                },
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            precheck(
+                &VolumeFacts {
+                    bin_query_ok: false,
+                    ..fixed()
+                },
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            precheck(
+                &VolumeFacts {
+                    policy_no_recycle: true,
+                    ..fixed()
+                },
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            precheck(
+                &VolumeFacts {
+                    nuke_on_delete: Some(true),
+                    ..fixed()
+                },
+                1
+            )
+            .is_err()
+        );
         // Capacité non réglée : 5 % du volume (prudent) ; inconnue : refus.
-        let unknown = VolumeFacts { max_capacity_mb: None, volume_total: Some(1000 * MB), ..fixed() };
+        let unknown = VolumeFacts {
+            max_capacity_mb: None,
+            volume_total: Some(1000 * MB),
+            ..fixed()
+        };
         assert!(precheck(&unknown, 50 * MB).is_ok());
         assert!(precheck(&unknown, 50 * MB + 1).is_err());
-        assert!(precheck(&VolumeFacts { max_capacity_mb: None, volume_total: None, ..fixed() }, 1).is_err());
+        assert!(
+            precheck(
+                &VolumeFacts {
+                    max_capacity_mb: None,
+                    volume_total: None,
+                    ..fixed()
+                },
+                1
+            )
+            .is_err()
+        );
         assert!(precheck(&VolumeFacts::default(), 1).is_err());
     }
 
@@ -543,16 +790,29 @@ mod manual {
     #[test]
     #[ignore = "essai manuel : NOTE_RECYCLE_TEST_DIR sur une clé USB"]
     fn recycle_on_removable_drive_keeps_file() {
-        let dir = std::path::PathBuf::from(std::env::var("NOTE_RECYCLE_TEST_DIR").expect("NOTE_RECYCLE_TEST_DIR (dossier sur une clé USB)"));
+        let dir = std::path::PathBuf::from(
+            std::env::var("NOTE_RECYCLE_TEST_DIR")
+                .expect("NOTE_RECYCLE_TEST_DIR (dossier sur une clé USB)"),
+        );
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(format!("note-recycle-test-{}.txt", uuid::Uuid::new_v4().simple()));
+        let file = dir.join(format!(
+            "note-recycle-test-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
         let content = b"fichier factice de l'essai de corbeille NoteApp";
         std::fs::write(&file, content).unwrap();
         let r = recycle(&file);
         println!("recycle : {r:?}");
         let survived = std::fs::read(&file).ok();
         let _ = std::fs::remove_file(&file);
-        assert!(r.is_err(), "une clé USB n'a pas de corbeille : l'envoi doit être refusé");
-        assert_eq!(survived.as_deref(), Some(&content[..]), "le fichier factice a été détruit");
+        assert!(
+            r.is_err(),
+            "une clé USB n'a pas de corbeille : l'envoi doit être refusé"
+        );
+        assert_eq!(
+            survived.as_deref(),
+            Some(&content[..]),
+            "le fichier factice a été détruit"
+        );
     }
 }

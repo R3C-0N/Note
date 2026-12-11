@@ -43,9 +43,41 @@ pub const MAX_STD_DEVIATION: f64 = 100.0;
 
 /// Attributs dont chaque nombre est borné par [`MAX_COORD`].
 const GEOMETRY: &[&str] = &[
-    "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "fx", "fy", "fr", "width", "height", "d", "points",
-    "pathLength", "transform", "viewBox", "dx", "dy", "stroke-width", "stroke-dasharray", "stroke-dashoffset",
-    "font-size", "letter-spacing", "word-spacing", "textLength", "startOffset", "markerWidth", "markerHeight", "refX", "refY",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "fx",
+    "fy",
+    "fr",
+    "width",
+    "height",
+    "d",
+    "points",
+    "pathLength",
+    "transform",
+    "viewBox",
+    "dx",
+    "dy",
+    "stroke-width",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "font-size",
+    "letter-spacing",
+    "word-spacing",
+    "textLength",
+    "startOffset",
+    "markerWidth",
+    "markerHeight",
+    "refX",
+    "refY",
 ];
 
 /// Espace de noms SVG (seul accepté à la racine).
@@ -91,7 +123,14 @@ const ELEMENTS: &[&str] = &[
 ];
 
 /// Éléments qui peuvent porter un `href` (ancre locale `#id` seulement).
-const HREF_ELEMENTS: &[&str] = &["use", "textPath", "linearGradient", "radialGradient", "pattern", "filter"];
+const HREF_ELEMENTS: &[&str] = &[
+    "use",
+    "textPath",
+    "linearGradient",
+    "radialGradient",
+    "pattern",
+    "filter",
+];
 
 /// Attributs gardés (noms exacts), sur tout élément gardé.
 const ATTRIBUTES: &[&str] = &[
@@ -260,7 +299,12 @@ impl std::fmt::Display for SvgError {
         match self {
             Self::Empty => write!(f, "image SVG vide"),
             Self::TooLarge(n) => {
-                write!(f, "image SVG trop volumineuse ({} Ko, au plus {} Ko)", n.div_ceil(1024), MAX_CHART_SVG_BYTES / 1024)
+                write!(
+                    f,
+                    "image SVG trop volumineuse ({} Ko, au plus {} Ko)",
+                    n.div_ceil(1024),
+                    MAX_CHART_SVG_BYTES / 1024
+                )
             }
             Self::Malformed(m) => write!(f, "image SVG mal formée : {m}"),
             Self::NotSvg(m) => write!(f, "ce n'est pas une image SVG : {m}"),
@@ -275,7 +319,9 @@ impl std::error::Error for SvgError {}
 /// des octets et les espaces autour.
 fn strip_fence(input: &str) -> &str {
     let s = input.trim_start_matches('\u{feff}').trim();
-    let Some(rest) = s.strip_prefix("```") else { return s };
+    let Some(rest) = s.strip_prefix("```") else {
+        return s;
+    };
     // Ligne d'ouverture : « ```svg », « ```xml », « ``` ».
     let body = match rest.find('\n') {
         Some(i) => &rest[i + 1..],
@@ -295,7 +341,11 @@ pub fn sanitize_svg(input: &str) -> Result<SanitizedSvg, SvgError> {
         return Err(SvgError::Empty);
     }
     let shared_use = ids_containing_use(body);
-    Sanitizer { shared_use, ..Sanitizer::default() }.run(body)
+    Sanitizer {
+        shared_use,
+        ..Sanitizer::default()
+    }
+    .run(body)
 }
 
 /// Pré-lecture : `id` des éléments qui sont, ou contiennent, un `<use>`.
@@ -312,7 +362,11 @@ fn ids_containing_use(body: &str) -> std::collections::HashSet<String> {
         e.attributes()
             .flatten()
             .find(|a| a.key.as_ref() == "id")
-            .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(|v| v.trim().to_string()))
+            .and_then(|a| {
+                a.normalized_value(XmlVersion::Implicit1_0)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+            })
     };
     loop {
         let (e, empty) = match reader.read_event() {
@@ -374,11 +428,21 @@ impl Sanitizer {
                 Event::Eof => break,
                 Event::Decl(_) => {
                     if self.root_seen {
-                        return Err(SvgError::Malformed("déclaration XML après la racine".into()));
+                        return Err(SvgError::Malformed(
+                            "déclaration XML après la racine".into(),
+                        ));
                     }
                 }
-                Event::DocType(_) => return Err(SvgError::Forbidden("déclaration <!DOCTYPE> (entités) interdite".into())),
-                Event::PI(_) => return Err(SvgError::Forbidden("instruction de traitement <?…?> interdite".into())),
+                Event::DocType(_) => {
+                    return Err(SvgError::Forbidden(
+                        "déclaration <!DOCTYPE> (entités) interdite".into(),
+                    ));
+                }
+                Event::PI(_) => {
+                    return Err(SvgError::Forbidden(
+                        "instruction de traitement <?…?> interdite".into(),
+                    ));
+                }
                 Event::Comment(_) => self.removed += 1,
                 Event::Start(e) => self.open(&e, false)?,
                 Event::Empty(e) => self.open(&e, true)?,
@@ -397,7 +461,11 @@ impl Sanitizer {
                             "amp" => '&',
                             "apos" => '\'',
                             "quot" => '"',
-                            other => return Err(SvgError::Forbidden(format!("entité « &{other}; » interdite"))),
+                            other => {
+                                return Err(SvgError::Forbidden(format!(
+                                    "entité « &{other}; » interdite"
+                                )));
+                            }
                         },
                     };
                     self.text(&ch.to_string())?;
@@ -410,7 +478,10 @@ impl Sanitizer {
         if !self.root_closed || !self.stack.is_empty() {
             return Err(SvgError::Malformed("élément non fermé".into()));
         }
-        Ok(SanitizedSvg { svg: self.out, removed: self.removed })
+        Ok(SanitizedSvg {
+            svg: self.out,
+            removed: self.removed,
+        })
     }
 
     /// `true` si le contenu courant est ignoré (sous un élément retiré).
@@ -421,10 +492,14 @@ impl Sanitizer {
     fn open(&mut self, e: &BytesStart<'_>, empty: bool) -> Result<(), SvgError> {
         self.elements += 1;
         if self.elements > MAX_ELEMENTS {
-            return Err(SvgError::Forbidden(format!("plus de {MAX_ELEMENTS} éléments")));
+            return Err(SvgError::Forbidden(format!(
+                "plus de {MAX_ELEMENTS} éléments"
+            )));
         }
         if self.stack.len() >= MAX_DEPTH {
-            return Err(SvgError::Forbidden(format!("imbrication de plus de {MAX_DEPTH} niveaux")));
+            return Err(SvgError::Forbidden(format!(
+                "imbrication de plus de {MAX_DEPTH} niveaux"
+            )));
         }
         if self.root_closed {
             return Err(SvgError::Malformed("plusieurs éléments racine".into()));
@@ -433,7 +508,9 @@ impl Sanitizer {
         let is_root = !self.root_seen;
         if is_root {
             if raw_name != "svg" {
-                return Err(SvgError::NotSvg(format!("racine <{raw_name}> au lieu de <svg>")));
+                return Err(SvgError::NotSvg(format!(
+                    "racine <{raw_name}> au lieu de <svg>"
+                )));
             }
             self.root_seen = true;
         }
@@ -449,7 +526,10 @@ impl Sanitizer {
             }
             // (La racine `<svg>` est toujours gardée : jamais ici.)
             if !empty {
-                self.stack.push(Frame { kept: false, name: "" });
+                self.stack.push(Frame {
+                    kept: false,
+                    name: "",
+                });
             }
             return Ok(());
         };
@@ -484,20 +564,32 @@ impl Sanitizer {
     }
 
     /// Attributs gardés de `e` (nom émis, valeur décodée).
-    fn attributes(&mut self, e: &BytesStart<'_>, element: &str, is_root: bool) -> Result<Vec<(&'static str, String)>, SvgError> {
+    fn attributes(
+        &mut self,
+        e: &BytesStart<'_>,
+        element: &str,
+        is_root: bool,
+    ) -> Result<Vec<(&'static str, String)>, SvgError> {
         let mut kept = Vec::new();
         // `href` gardé : (`true` s'il vient de `href`, valeur `#id`).
         let mut href: Option<(bool, String)> = None;
         for attr in e.attributes() {
             let attr = attr.map_err(malformed)?;
             let key = attr.key.as_ref().to_string();
-            let value = attr.normalized_value(XmlVersion::Implicit1_0).map_err(|err| match err {
-                quick_xml::Error::Escape(e) => SvgError::Forbidden(format!("attribut « {key} » : {e}")),
-                other => malformed(other),
-            })?;
+            let value =
+                attr.normalized_value(XmlVersion::Implicit1_0)
+                    .map_err(|err| match err {
+                        quick_xml::Error::Escape(e) => {
+                            SvgError::Forbidden(format!("attribut « {key} » : {e}"))
+                        }
+                        other => malformed(other),
+                    })?;
             if key == "xmlns" {
                 if is_root && value.trim() != SVG_NS {
-                    return Err(SvgError::NotSvg(format!("espace de noms « {} »", value.trim())));
+                    return Err(SvgError::NotSvg(format!(
+                        "espace de noms « {} »",
+                        value.trim()
+                    )));
                 }
                 // Repris par nous à la racine ; ailleurs, retiré.
                 if !is_root || value.trim() != SVG_NS {
@@ -592,7 +684,9 @@ impl Sanitizer {
 
 /// Ancre locale `#id` (caractères d'un identifiant XML simple).
 fn is_local_ref(v: &str) -> bool {
-    let Some(id) = v.strip_prefix('#') else { return false };
+    let Some(id) = v.strip_prefix('#') else {
+        return false;
+    };
     let mut chars = id.chars();
     chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
         && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -601,7 +695,10 @@ fn is_local_ref(v: &str) -> bool {
 /// Minuscules, sans espaces ni caractères de contrôle (pour chercher un jeton
 /// coupé par des espaces : `java script:`, `url (`…).
 fn squeeze(v: &str) -> String {
-    v.chars().filter(|c| !c.is_whitespace() && !c.is_control()).flat_map(char::to_lowercase).collect()
+    v.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Valeur d'attribut (hors `style`) sans jeton interdit, et dont chaque `url(…)`
@@ -616,7 +713,9 @@ fn urls_are_local(s: &str) -> bool {
     let mut rest = s;
     while let Some(i) = rest.find("url(") {
         let after = &rest[i + 4..];
-        let Some(end) = after.find(')') else { return false };
+        let Some(end) = after.find(')') else {
+            return false;
+        };
         let target = after[..end].trim_matches(|c| c == '"' || c == '\'');
         if !is_local_ref(target) {
             return false;
@@ -646,7 +745,10 @@ pub fn sanitize_css(css: &str) -> Option<String> {
     out.push_str(rest);
     let s = squeeze(&out);
     if s.contains('@')
-        || FORBIDDEN_TOKENS.iter().chain(FORBIDDEN_CSS_TOKENS).any(|t| s.contains(t))
+        || FORBIDDEN_TOKENS
+            .iter()
+            .chain(FORBIDDEN_CSS_TOKENS)
+            .any(|t| s.contains(t))
         || !urls_are_local(&s)
         || max_abs_number(&without_hashes(&s)) > MAX_COORD
     {
@@ -717,7 +819,8 @@ mod tests {
     /// exactement le même SVG, sans rien retirer.
     fn ok(s: &str) -> SanitizedSvg {
         let r = sanitize_svg(s).unwrap_or_else(|e| panic!("{s} : {e}"));
-        let again = sanitize_svg(&r.svg).unwrap_or_else(|e| panic!("seconde passe de {} : {e}", r.svg));
+        let again =
+            sanitize_svg(&r.svg).unwrap_or_else(|e| panic!("seconde passe de {} : {e}", r.svg));
         assert_eq!(again.svg, r.svg, "seconde passe différente pour {s}");
         assert_eq!(again.removed, 0, "seconde passe : {}", r.svg);
         r
@@ -731,9 +834,28 @@ mod tests {
     fn assert_clean(out: &str) {
         // L'espace de noms émis par nous à la racine mis à part.
         let low = out.replacen(SVG_NS, "", 1).to_lowercase();
-        for bad in
-            ["<script", "foreignobject", "onload", "onclick", "onerror", "javascript", "<image", "<iframe", "@import", "http:", "https:", "data:", "<!doctype", "<!entity", "<set", "<animate", "<a ", "<a>", "xlink:href", "<?"]
-        {
+        for bad in [
+            "<script",
+            "foreignobject",
+            "onload",
+            "onclick",
+            "onerror",
+            "javascript",
+            "<image",
+            "<iframe",
+            "@import",
+            "http:",
+            "https:",
+            "data:",
+            "<!doctype",
+            "<!entity",
+            "<set",
+            "<animate",
+            "<a ",
+            "<a>",
+            "xlink:href",
+            "<?",
+        ] {
             assert!(!low.contains(bad), "« {bad} » reste dans {out}");
         }
     }
@@ -745,8 +867,14 @@ mod tests {
         );
         let r = ok(&input);
         assert_eq!(r.removed, 0, "{}", r.svg);
-        assert!(r.svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50">"#));
-        assert!(r.svg.contains(r#"<rect x="10" y="20" width="15" height="30"/>"#));
+        assert!(
+            r.svg
+                .starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50">"#)
+        );
+        assert!(
+            r.svg
+                .contains(r#"<rect x="10" y="20" width="15" height="30"/>"#)
+        );
         assert!(r.svg.contains("Janv. &amp; févr. &lt;2026&gt;"));
         assert!(r.svg.ends_with("</svg>"));
         // Idempotent : le résultat repasse sans changement.
@@ -763,10 +891,18 @@ mod tests {
             format!("<?xml version=\"1.0\"?>\n<!-- auteur -->\n{inner}"),
         ] {
             let r = ok(&input);
-            assert!(r.svg.starts_with("<svg ") && r.svg.contains(r#"<circle cx="5" cy="5" r="4"/>"#), "{}", r.svg);
+            assert!(
+                r.svg.starts_with("<svg ") && r.svg.contains(r#"<circle cx="5" cy="5" r="4"/>"#),
+                "{}",
+                r.svg
+            );
         }
         // Sans xmlns : ajouté.
-        assert!(ok(r#"<svg viewBox="0 0 1 1"/>"#).svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg""#));
+        assert!(
+            ok(r#"<svg viewBox="0 0 1 1"/>"#)
+                .svg
+                .starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg""#)
+        );
     }
 
     #[test]
@@ -828,7 +964,11 @@ mod tests {
             let r = ok(&svg(a));
             assert_clean(&r.svg);
             assert!(r.removed >= 1, "{a} → {}", r.svg);
-            assert!(!r.svg.contains("alert") && !r.svg.contains("evil"), "{a} → {}", r.svg);
+            assert!(
+                !r.svg.contains("alert") && !r.svg.contains("evil"),
+                "{a} → {}",
+                r.svg
+            );
         }
     }
 
@@ -847,8 +987,14 @@ mod tests {
 
     #[test]
     fn style_element_is_filtered() {
-        let safe = ok(&svg("<style>/* thème */ .bar { fill: #4a90d9; } text { font: 4px sans-serif; }</style>"));
-        assert!(safe.svg.contains(".bar { fill: #4a90d9; }") && !safe.svg.contains("thème"), "{}", safe.svg);
+        let safe = ok(&svg(
+            "<style>/* thème */ .bar { fill: #4a90d9; } text { font: 4px sans-serif; }</style>",
+        ));
+        assert!(
+            safe.svg.contains(".bar { fill: #4a90d9; }") && !safe.svg.contains("thème"),
+            "{}",
+            safe.svg
+        );
         for bad in [
             "<style>@import url(https://evil.example/x.css);</style>",
             "<style>@import 'https://evil.example/x.css';</style>",
@@ -892,7 +1038,11 @@ mod tests {
             (svg(&"<g>".repeat(MAX_DEPTH + 1)), "profondeur"),
         ];
         for (input, why) in cases {
-            assert!(sanitize_svg(&input).is_err(), "{why} : {input} → {:?}", sanitize_svg(&input));
+            assert!(
+                sanitize_svg(&input).is_err(),
+                "{why} : {input} → {:?}",
+                sanitize_svg(&input)
+            );
         }
         let big = svg(&format!("<desc>{}</desc>", "x".repeat(MAX_CHART_SVG_BYTES)));
         assert!(matches!(sanitize_svg(&big), Err(SvgError::TooLarge(_))));
@@ -907,7 +1057,11 @@ mod tests {
         assert!(r.svg.contains("<text>été  \"ok'</text>"), "{}", r.svg);
         // Valeur d'attribut : guillemets échappés, pas d'injection d'attribut.
         let r = ok(&svg(r#"<rect id='a" onload="alert(1)' width="1"/>"#));
-        assert!(r.svg.contains(r#"id="a&quot; onload=&quot;alert(1)""#), "{}", r.svg);
+        assert!(
+            r.svg.contains(r#"id="a&quot; onload=&quot;alert(1)""#),
+            "{}",
+            r.svg
+        );
         assert_eq!(ok(&r.svg).svg, r.svg);
     }
 
@@ -917,12 +1071,24 @@ mod tests {
         for (attrs, want) in [
             (format!(r##"href="#a" xlink:href="#b" {x}"##), "#a"),
             (format!(r##"xlink:href="#b" href="#a" {x}"##), "#a"),
-            (format!(r##"href="https://evil.example" xlink:href="#b" {x}"##), "#b"),
-            (format!(r##"href="#a" xlink:href="javascript:alert(1)" {x}"##), "#a"),
+            (
+                format!(r##"href="https://evil.example" xlink:href="#b" {x}"##),
+                "#b",
+            ),
+            (
+                format!(r##"href="#a" xlink:href="javascript:alert(1)" {x}"##),
+                "#a",
+            ),
         ] {
-            let r = ok(&svg(&format!(r##"<path id="a" d="M0 0"/><path id="b" d="M0 0"/><use {attrs}/>"##)));
+            let r = ok(&svg(&format!(
+                r##"<path id="a" d="M0 0"/><path id="b" d="M0 0"/><use {attrs}/>"##
+            )));
             assert_eq!(r.svg.matches("href=").count(), 1, "{attrs} → {}", r.svg);
-            assert!(r.svg.contains(&format!(r#"<use href="{want}"/>"#)), "{attrs} → {}", r.svg);
+            assert!(
+                r.svg.contains(&format!(r#"<use href="{want}"/>"#)),
+                "{attrs} → {}",
+                r.svg
+            );
         }
     }
 
@@ -938,7 +1104,11 @@ mod tests {
         ] {
             let r = ok(&svg(a));
             assert_clean(&r.svg);
-            assert!(!r.svg.contains("alert") && !r.svg.contains("evil"), "{a} → {}", r.svg);
+            assert!(
+                !r.svg.contains("alert") && !r.svg.contains("evil"),
+                "{a} → {}",
+                r.svg
+            );
             assert!(r.removed >= 1, "{a}");
         }
     }
@@ -958,27 +1128,49 @@ mod tests {
         // Seuls les `use` du premier niveau (qui visent un `rect`) gardent leur cible.
         assert_eq!(r.svg.matches(r##"href="#l0""##).count(), 10, "{}", r.svg);
         for i in 1..=8 {
-            assert!(!r.svg.contains(&format!(r##"href="#l{i}""##)), "niveau {i} : {}", r.svg);
+            assert!(
+                !r.svg.contains(&format!(r##"href="#l{i}""##)),
+                "niveau {i} : {}",
+                r.svg
+            );
         }
         // Auto-référence et `use` qui vise un `use`.
-        let r = ok(&svg(r##"<g id="a"><use href="#a"/></g><use id="u" href="#p"/><use href="#u"/><path id="p" d="M0 0"/>"##));
-        assert!(!r.svg.contains(r##"href="#a""##) && !r.svg.contains(r##"href="#u""##), "{}", r.svg);
+        let r = ok(&svg(
+            r##"<g id="a"><use href="#a"/></g><use id="u" href="#p"/><use href="#u"/><path id="p" d="M0 0"/>"##,
+        ));
+        assert!(
+            !r.svg.contains(r##"href="#a""##) && !r.svg.contains(r##"href="#u""##),
+            "{}",
+            r.svg
+        );
         assert!(r.svg.contains(r##"<use id="u" href="#p"/>"##), "{}", r.svg);
     }
 
     #[test]
     fn huge_blur_and_dimensions_are_removed() {
         for (a, gone) in [
-            (r#"<filter id="f"><feGaussianBlur stdDeviation="100000"/></filter>"#, "stdDeviation"),
-            (r#"<filter id="f"><feDropShadow stdDeviation="5 1e6"/></filter>"#, "stdDeviation"),
+            (
+                r#"<filter id="f"><feGaussianBlur stdDeviation="100000"/></filter>"#,
+                "stdDeviation",
+            ),
+            (
+                r#"<filter id="f"><feDropShadow stdDeviation="5 1e6"/></filter>"#,
+                "stdDeviation",
+            ),
             (r#"<rect width="1e9" height="10"/>"#, "1e9"),
             (r#"<rect width="1e400" height="10"/>"#, "1e400"),
             (r#"<circle r="200000"/>"#, "200000"),
             (r#"<rect x="-999999" width="1" height="1"/>"#, "999999"),
             (r#"<g transform="scale(1000000)"/>"#, "scale"),
             (r#"<text font-size="5000000">x</text>"#, "font-size"),
-            (r#"<rect style="stroke-width: 9999999px" width="1" height="1"/>"#, "style"),
-            (r#"<rect style="filter: blur(50px)" width="1" height="1"/>"#, "blur"),
+            (
+                r#"<rect style="stroke-width: 9999999px" width="1" height="1"/>"#,
+                "style",
+            ),
+            (
+                r#"<rect style="filter: blur(50px)" width="1" height="1"/>"#,
+                "blur",
+            ),
             (r#"<style>.a { font-size: 1e7px }</style>"#, "font-size"),
         ] {
             let r = ok(&svg(a));
@@ -994,7 +1186,9 @@ mod tests {
 
     #[test]
     fn whitespace_references_survive_a_second_pass() {
-        let r = ok(&svg("<text id=\"a&#9;b&#10;c&#13;d\">l1&#13;&#10;l2&#9;x</text>"));
+        let r = ok(&svg(
+            "<text id=\"a&#9;b&#10;c&#13;d\">l1&#13;&#10;l2&#9;x</text>",
+        ));
         assert!(r.svg.contains(r#"id="a&#9;b&#10;c&#13;d""#), "{}", r.svg);
         assert!(r.svg.contains("l1&#13;\nl2\tx"), "{}", r.svg);
     }

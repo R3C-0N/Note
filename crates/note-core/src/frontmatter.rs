@@ -17,7 +17,10 @@ pub const LINE_ENDING: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Line {
-    Pair { key: String, value: String },
+    Pair {
+        key: String,
+        value: String,
+    },
     /// Ligne conservée telle quelle (sans `\r` final).
     Raw(String),
 }
@@ -50,7 +53,10 @@ impl Frontmatter {
     pub fn set(&mut self, key: &str, value: &str) {
         let value = sanitize_value(value);
         if self.get(key).is_none() {
-            self.lines.push(Line::Pair { key: key.to_string(), value });
+            self.lines.push(Line::Pair {
+                key: key.to_string(),
+                value,
+            });
             return;
         }
         let mut out = Vec::with_capacity(self.lines.len());
@@ -58,7 +64,10 @@ impl Frontmatter {
         for l in self.lines.drain(..) {
             match l {
                 Line::Pair { key: k, .. } if k.eq_ignore_ascii_case(key) => {
-                    out.push(Line::Pair { key: k, value: value.clone() });
+                    out.push(Line::Pair {
+                        key: k,
+                        value: value.clone(),
+                    });
                     skipping = true;
                 }
                 Line::Raw(r) if skipping && is_continuation(&r) => {}
@@ -100,7 +109,9 @@ impl Frontmatter {
 
     /// `true` si le bloc contient des lignes conservées telles quelles (YAML non compris).
     pub fn has_raw_lines(&self) -> bool {
-        self.lines.iter().any(|l| matches!(l, Line::Raw(r) if !r.trim().is_empty()))
+        self.lines
+            .iter()
+            .any(|l| matches!(l, Line::Raw(r) if !r.trim().is_empty()))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -161,7 +172,12 @@ pub fn parse(content: &str) -> ParsedDocument {
     if lines.first().map(|l| l.trim_end()) != Some("---") {
         return content_only(content);
     }
-    let Some(end) = lines.iter().skip(1).position(|l| l.trim_end() == "---").map(|p| p + 1) else {
+    let Some(end) = lines
+        .iter()
+        .skip(1)
+        .position(|l| l.trim_end() == "---")
+        .map(|p| p + 1)
+    else {
         return content_only(content);
     };
     let mut fm = Frontmatter::new();
@@ -230,8 +246,14 @@ mod tests {
     fn parses_dotnet_output() {
         let doc = parse(DOTNET);
         assert!(doc.closed);
-        assert_eq!(doc.frontmatter.get("id"), Some("5f1c1e2a-0000-4000-8000-000000000001"));
-        assert_eq!(doc.frontmatter.get("ID"), Some("5f1c1e2a-0000-4000-8000-000000000001"));
+        assert_eq!(
+            doc.frontmatter.get("id"),
+            Some("5f1c1e2a-0000-4000-8000-000000000001")
+        );
+        assert_eq!(
+            doc.frontmatter.get("ID"),
+            Some("5f1c1e2a-0000-4000-8000-000000000001")
+        );
         assert_eq!(doc.frontmatter.get("sortOrder"), Some("3"));
         assert_eq!(doc.frontmatter.get("icon"), Some("\u{E8A5}"));
         assert_eq!(doc.body, "# Titre\r\n\r\nCorps: avec deux-points\r\n");
@@ -253,7 +275,12 @@ mod tests {
         let src = "---\ntags: a, b\nid: x\nicon: \n---\n\nbody";
         let doc = parse(src);
         assert_eq!(doc.frontmatter.get("icon"), Some(""));
-        let keys: Vec<_> = doc.frontmatter.entries().into_iter().map(|(k, _)| k).collect();
+        let keys: Vec<_> = doc
+            .frontmatter
+            .entries()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         assert_eq!(keys, ["tags", "id", "icon"]);
         let again = parse(&serialize(&doc.frontmatter, &doc.body));
         assert_eq!(again.frontmatter, doc.frontmatter);
@@ -279,7 +306,12 @@ mod tests {
 
     #[test]
     fn horizontal_rules_around_text_are_content() {
-        for src in ["---\nDu texte entre deux règles\n---\nsuite", "---\n\n# Titre\n---\n", "---\nhttp://exemple.com\n---\n", "---\n---\n"] {
+        for src in [
+            "---\nDu texte entre deux règles\n---\nsuite",
+            "---\n\n# Titre\n---\n",
+            "---\nhttp://exemple.com\n---\n",
+            "---\n---\n",
+        ] {
             let doc = parse(src);
             assert!(!doc.closed, "{src:?}");
             assert_eq!(doc.body, src);
@@ -288,7 +320,8 @@ mod tests {
 
     #[test]
     fn yaml_lists_are_kept_verbatim() {
-        let src = "---\ntitle: Note\ntags:\n  - a\n  - b\n# commentaire\naliases: [x, y]\n---\n\ncorps";
+        let src =
+            "---\ntitle: Note\ntags:\n  - a\n  - b\n# commentaire\naliases: [x, y]\n---\n\ncorps";
         let mut doc = parse(src);
         assert!(doc.closed);
         assert!(doc.frontmatter.has_raw_lines());
@@ -296,7 +329,12 @@ mod tests {
         doc.frontmatter.set("id", "1");
         doc.frontmatter.set("title", "Autre");
         let out = serialize(&doc.frontmatter, &doc.body);
-        assert!(out.contains(&format!("tags: {LINE_ENDING}  - a{LINE_ENDING}  - b{LINE_ENDING}# commentaire")), "{out}");
+        assert!(
+            out.contains(&format!(
+                "tags: {LINE_ENDING}  - a{LINE_ENDING}  - b{LINE_ENDING}# commentaire"
+            )),
+            "{out}"
+        );
         assert!(out.contains("aliases: [x, y]"));
         assert!(is_lossless(&doc.frontmatter, &doc.body));
         // Remplacer une clé à liste retire ses lignes de continuation.

@@ -19,7 +19,9 @@
 // compile en debug (`e2e/lib.mjs` : `cargo build` sans `--release`) et
 // l'installeur ne les active pas.
 #[cfg(all(feature = "test-hooks", not(debug_assertions)))]
-compile_error!("la feature `test-hooks` est réservée aux builds de test (debug) : jamais en release");
+compile_error!(
+    "la feature `test-hooks` est réservée aux builds de test (debug) : jamais en release"
+);
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -75,7 +77,11 @@ pub const ENV_ALLOW: &[&str] = &[
 /// automatique lancée par l'application, ni télémétrie, ni rapport d'erreur.
 /// Noms présents dans `claude.exe` 2.1.339 (recherche des chaînes du binaire,
 /// sans l'exécuter) ; une version qui les ignorerait n'en souffre pas.
-pub const FIXED_ENV: &[(&str, &str)] = &[("DISABLE_AUTOUPDATER", "1"), ("DISABLE_TELEMETRY", "1"), ("DISABLE_ERROR_REPORTING", "1")];
+pub const FIXED_ENV: &[(&str, &str)] = &[
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+];
 
 /// Préfixes jamais transmis, même si la liste blanche changeait (ceinture et
 /// bretelles pour `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`…).
@@ -104,7 +110,11 @@ impl std::error::Error for LaunchError {}
 /// Alias de modèle validé : l'alias renvoyé est la constante de
 /// [`MODEL_ALIASES`] (jamais la chaîne reçue).
 pub fn validate_model(model: &str) -> Result<&'static str, LaunchError> {
-    MODEL_ALIASES.iter().copied().find(|a| *a == model).ok_or_else(|| LaunchError::Model(model.chars().take(40).collect()))
+    MODEL_ALIASES
+        .iter()
+        .copied()
+        .find(|a| *a == model)
+        .ok_or_else(|| LaunchError::Model(model.chars().take(40).collect()))
 }
 
 /// Contrôle du prompt système (constante du code, cf. `ai/prompt.rs`).
@@ -180,15 +190,19 @@ pub fn child_env<I>(parent: I, extra: &[(OsString, OsString)]) -> Vec<(OsString,
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
-    let mut out: Vec<(OsString, OsString)> =
-        parent.into_iter().filter(|(k, _)| k.to_str().is_some_and(env_allowed)).collect();
+    let mut out: Vec<(OsString, OsString)> = parent
+        .into_iter()
+        .filter(|(k, _)| k.to_str().is_some_and(env_allowed))
+        .collect();
     for (k, v) in FIXED_ENV {
         out.retain(|(o, _)| !o.eq_ignore_ascii_case(k));
         out.push((OsString::from(k), OsString::from(v)));
     }
     for (k, v) in extra {
         let name = k.to_string_lossy();
-        if ENV_DENY_PREFIXES.iter().any(|p| name.to_ascii_uppercase().starts_with(p))
+        if ENV_DENY_PREFIXES
+            .iter()
+            .any(|p| name.to_ascii_uppercase().starts_with(p))
             || FIXED_ENV.iter().any(|(f, _)| f.eq_ignore_ascii_case(&name))
         {
             continue;
@@ -222,7 +236,11 @@ pub fn spawn_in_job(
         .envs(env.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())))
         .args(args.iter().map(OsStr::new))
         .current_dir(cwd)
-        .stdin(if piped_stdin { Stdio::piped() } else { Stdio::null() })
+        .stdin(if piped_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -238,7 +256,9 @@ pub fn spawn_in_job(
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle as _;
-        let attach = job.assign(child.as_raw_handle()).and_then(|()| win::resume_process_threads(pid));
+        let attach = job
+            .assign(child.as_raw_handle())
+            .and_then(|()| win::resume_process_threads(pid));
         if let Err(e) = attach {
             // Ne pas laisser un processus suspendu orphelin.
             job.terminate();
@@ -261,7 +281,9 @@ pub struct Job {
 impl Job {
     #[cfg(windows)]
     pub fn new() -> std::io::Result<Self> {
-        Ok(Job { handle: win::create_kill_on_close_job()? })
+        Ok(Job {
+            handle: win::create_kill_on_close_job()?,
+        })
     }
 
     #[cfg(not(windows))]
@@ -293,8 +315,8 @@ mod win {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        TerminateJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
@@ -380,7 +402,9 @@ mod win {
                 more = Thread32Next(snap.0, &mut entry) != 0;
             }
             if resumed == 0 {
-                return Err(std::io::Error::other(format!("aucun fil relancé pour le pid {pid}")));
+                return Err(std::io::Error::other(format!(
+                    "aucun fil relancé pour le pid {pid}"
+                )));
             }
             Ok(())
         }
@@ -421,7 +445,14 @@ mod tests {
             ]
         );
         let joined = a.join(" ");
-        for banned in ["bypassPermissions", "--dangerously-skip-permissions", "--bare", "--permission-prompt-tool", "--resume", "--mcp-config"] {
+        for banned in [
+            "bypassPermissions",
+            "--dangerously-skip-permissions",
+            "--bare",
+            "--permission-prompt-tool",
+            "--resume",
+            "--mcp-config",
+        ] {
             assert!(!joined.contains(banned), "{banned}");
         }
     }
@@ -431,7 +462,17 @@ mod tests {
         for ok in MODEL_ALIASES {
             assert_eq!(validate_model(ok).unwrap(), *ok);
         }
-        for bad in ["", "Haiku", "-p", "--model", "haiku --bare", "haiku\n", "claude-haiku-5-5", "opus[1m]", "C:\\x.exe"] {
+        for bad in [
+            "",
+            "Haiku",
+            "-p",
+            "--model",
+            "haiku --bare",
+            "haiku\n",
+            "claude-haiku-5-5",
+            "opus[1m]",
+            "C:\\x.exe",
+        ] {
             assert!(validate_model(bad).is_err(), "{bad:?}");
         }
     }
@@ -466,9 +507,16 @@ mod tests {
         ];
         let env = child_env(
             parent,
-            &[os("FAKE_CLAUDE_SCENARIO", "s.txt"), os("ANTHROPIC_API_KEY", "k"), os("disable_autoupdater", "0")],
+            &[
+                os("FAKE_CLAUDE_SCENARIO", "s.txt"),
+                os("ANTHROPIC_API_KEY", "k"),
+                os("disable_autoupdater", "0"),
+            ],
         );
-        let names: Vec<String> = env.iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        let names: Vec<String> = env
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(
             names,
             [
@@ -482,7 +530,11 @@ mod tests {
                 "FAKE_CLAUDE_SCENARIO"
             ]
         );
-        assert!(FIXED_ENV.iter().all(|(k, v)| env.iter().any(|(ek, ev)| ek == k && ev == v)));
+        assert!(
+            FIXED_ENV
+                .iter()
+                .all(|(k, v)| env.iter().any(|(ek, ev)| ek == k && ev == v))
+        );
         assert!(!env_allowed("ANTHROPIC_BASE_URL"));
         assert!(env_allowed("localappdata"));
     }

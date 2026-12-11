@@ -18,7 +18,12 @@ fn content(s: &FsPageStore, id: Uuid) -> String {
 }
 
 fn id_of(s: &FsPageStore, title: &str) -> Uuid {
-    s.list_pages().unwrap().into_iter().find(|p| p.title == title).unwrap().id
+    s.list_pages()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.title == title)
+        .unwrap()
+        .id
 }
 
 // ---------------------------------------------------------------- B1
@@ -39,8 +44,9 @@ fn b1_overlapping_wiki_and_markdown_links_do_not_panic() {
 #[test]
 fn b1_fuzz_parse_links_and_context_never_panic() {
     const TOKENS: [&str; 30] = [
-        "[[", "]]", "[", "]", "](", "(", ")", "<", ">", "`", "```", "~~~", "\n", "\r\n", "    ", "\t", "é", "😀",
-        "#", "|", ".md", "%", "%2", "%C3%A9", "!", "\\", "a", " ", "-", "http://x",
+        "[[", "]]", "[", "]", "](", "(", ")", "<", ">", "`", "```", "~~~", "\n", "\r\n", "    ",
+        "\t", "é", "😀", "#", "|", ".md", "%", "%2", "%C3%A9", "!", "\\", "a", " ", "-",
+        "http://x",
     ];
     let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
     let mut next = || {
@@ -51,11 +57,16 @@ fn b1_fuzz_parse_links_and_context_never_panic() {
     };
     for _ in 0..20_000 {
         let len = (next() % 40) as usize;
-        let s: String = (0..len).map(|_| TOKENS[(next() % TOKENS.len() as u64) as usize]).collect();
+        let s: String = (0..len)
+            .map(|_| TOKENS[(next() % TOKENS.len() as u64) as usize])
+            .collect();
         let links = parse_links(&s);
         let mut last = 0;
         for l in &links {
-            assert!(l.start >= last && l.start <= l.end && l.end <= s.len(), "{s:?}");
+            assert!(
+                l.start >= last && l.start <= l.end && l.end <= s.len(),
+                "{s:?}"
+            );
             assert_eq!(s.get(l.start..l.end), Some(l.raw.as_str()), "{s:?}");
             last = l.end;
             let _ = line_context(&s, l);
@@ -93,7 +104,10 @@ fn b2b_yaml_lists_survive_open_and_edits() {
     let id = id_of(&s, "Yaml");
     let check = |what: &str, path: &str| {
         let disk = fs::read_to_string(dir.path().join(path)).unwrap();
-        assert!(disk.contains("  - a") && disk.contains("  - b") && disk.contains("title: Note"), "{what}: {disk}");
+        assert!(
+            disk.contains("  - a") && disk.contains("  - b") && disk.contains("title: Note"),
+            "{what}: {disk}"
+        );
     };
     check("ouverture", "Yaml.md");
     s.update_content(id, "nouveau corps").unwrap();
@@ -110,11 +124,21 @@ fn b2c_undecodable_files_are_never_rewritten() {
     let latin1 = b"Caf\xe9 cr\xe8me\n".to_vec();
     fs::write(dir.path().join("Latin.md"), &latin1).unwrap();
     let s = FsPageStore::open(dir.path()).unwrap();
-    assert_eq!(fs::read(dir.path().join("Latin.md")).unwrap(), latin1, "réécrit à l'ouverture");
+    assert_eq!(
+        fs::read(dir.path().join("Latin.md")).unwrap(),
+        latin1,
+        "réécrit à l'ouverture"
+    );
     let id = id_of(&s, "Latin");
     assert!(content(&s, id).contains('\u{FFFD}'));
-    assert!(matches!(s.update_content(id, "x"), Err(CoreError::UnsafeWrite(_))));
-    assert!(matches!(s.update_icon(id, "x"), Err(CoreError::UnsafeWrite(_))));
+    assert!(matches!(
+        s.update_content(id, "x"),
+        Err(CoreError::UnsafeWrite(_))
+    ));
+    assert!(matches!(
+        s.update_icon(id, "x"),
+        Err(CoreError::UnsafeWrite(_))
+    ));
     assert_eq!(fs::read(dir.path().join("Latin.md")).unwrap(), latin1);
     assert!(s.take_warnings().iter().any(|w| w.contains("Latin.md")));
     // Le renommage déplace le fichier sans le réécrire.
@@ -126,7 +150,9 @@ fn b2c_undecodable_files_are_never_rewritten() {
 fn b2c_utf16_and_bom_are_kept() {
     let dir = tempfile::tempdir().unwrap();
     let mut utf16 = vec![0xFF, 0xFE];
-    "Été 😀\n".encode_utf16().for_each(|u| utf16.extend_from_slice(&u.to_le_bytes()));
+    "Été 😀\n"
+        .encode_utf16()
+        .for_each(|u| utf16.extend_from_slice(&u.to_le_bytes()));
     fs::write(dir.path().join("U16.md"), &utf16).unwrap();
     let mut bom = vec![0xEF, 0xBB, 0xBF];
     bom.extend_from_slice("avec BOM".as_bytes());
@@ -139,8 +165,15 @@ fn b2c_utf16_and_bom_are_kept() {
     s.update_content(u, "modifié é").unwrap();
     let again = FsPageStore::open(dir.path()).unwrap();
     assert_eq!(again.get_page(u).unwrap().content, "modifié é");
-    assert!(fs::read(dir.path().join("Bom.md")).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]));
-    assert_eq!(again.get_page(id_of(&again, "Bom")).unwrap().content, "avec BOM");
+    assert!(
+        fs::read(dir.path().join("Bom.md"))
+            .unwrap()
+            .starts_with(&[0xEF, 0xBB, 0xBF])
+    );
+    assert_eq!(
+        again.get_page(id_of(&again, "Bom")).unwrap().content,
+        "avec BOM"
+    );
 }
 
 #[test]
@@ -160,7 +193,8 @@ fn a1_index_json_failure_keeps_cache_consistent() {
     let (dir, s) = setup();
     let t = s.create_page(None, "Cible", false).unwrap().meta.id;
     let src = s.create_page(None, "Src", false).unwrap().meta.id;
-    s.update_content(src, "un texte assez long avant [[Cible]]").unwrap();
+    s.update_content(src, "un texte assez long avant [[Cible]]")
+        .unwrap();
     let idx = dir.path().join(".note/index.json");
     fs::remove_file(&idx).unwrap();
     fs::create_dir(&idx).unwrap();
@@ -214,7 +248,11 @@ fn a4_readonly_file_without_id_does_not_block_open() {
     let s = res.expect("l'ouverture ne doit pas échouer");
     assert_eq!(s.list_pages().unwrap().len(), 1);
     if cfg!(windows) {
-        assert!(s.take_warnings().iter().any(|w| w.contains("Lecture seule.md")));
+        assert!(
+            s.take_warnings()
+                .iter()
+                .any(|w| w.contains("Lecture seule.md"))
+        );
     }
 }
 
@@ -231,7 +269,12 @@ fn a5_attachment_only_folders_are_shown_and_untouched() {
     fs::create_dir_all(dir.path().join("Projets/2026")).unwrap();
     fs::write(dir.path().join("Projets/2026/Plan.md"), "x").unwrap();
     let s = FsPageStore::open(dir.path()).unwrap();
-    let titles: Vec<_> = s.list_pages().unwrap().into_iter().map(|p| p.title).collect();
+    let titles: Vec<_> = s
+        .list_pages()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.title)
+        .collect();
     assert_eq!(titles, ["images", "Projets", "2026", "Plan"]);
     let tree = s.tree().unwrap();
     assert_eq!(tree[0].children.len(), 1);
@@ -250,13 +293,18 @@ fn a6_unsafe_titles_leave_wiki_links_unchanged() {
     let plan = s.create_page(None, "Plan", false).unwrap().meta.id;
     let notes = s.create_page(None, "Notes", false).unwrap().meta.id;
     let src = s.create_page(None, "Src", false).unwrap().meta.id;
-    s.update_content(src, "[[Plan]] [p](Plan.md) [[Notes|n]]").unwrap();
+    s.update_content(src, "[[Plan]] [p](Plan.md) [[Notes|n]]")
+        .unwrap();
     s.rename(plan, "Plan [v2]").unwrap();
     // Wiki laissé tel quel (forme impossible), Markdown réécrit et valide.
     assert_eq!(content(&s, src), "[[Plan]] [p](Plan%20[v2].md) [[Notes|n]]");
     assert_eq!(s.outgoing_links(src).unwrap()[1].target, Some(plan));
     s.rename(notes, "Notes #1").unwrap();
-    assert!(content(&s, src).ends_with("[[Notes|n]]"), "{}", content(&s, src));
+    assert!(
+        content(&s, src).ends_with("[[Notes|n]]"),
+        "{}",
+        content(&s, src)
+    );
 }
 
 #[test]
@@ -279,10 +327,22 @@ fn a6_indented_code_blocks_are_ignored() {
 #[test]
 fn a7_file_wins_over_same_named_folder_deterministically() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("A.md"), "---\nid: 11111111-1111-4111-8111-111111111111\n---\n\npage").unwrap();
+    fs::write(
+        dir.path().join("A.md"),
+        "---\nid: 11111111-1111-4111-8111-111111111111\n---\n\npage",
+    )
+    .unwrap();
     fs::create_dir(dir.path().join("A")).unwrap();
-    fs::write(dir.path().join("A/_index.md"), "---\nid: 22222222-2222-4222-8222-222222222222\nisFolder: true\n---\n\n").unwrap();
-    fs::write(dir.path().join("Src.md"), "---\nid: 33333333-3333-4333-8333-333333333333\n---\n\n[[A]] [[a]]").unwrap();
+    fs::write(
+        dir.path().join("A/_index.md"),
+        "---\nid: 22222222-2222-4222-8222-222222222222\nisFolder: true\n---\n\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Src.md"),
+        "---\nid: 33333333-3333-4333-8333-333333333333\n---\n\n[[A]] [[a]]",
+    )
+    .unwrap();
     let page = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
     let src = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
     for _ in 0..10 {
@@ -334,15 +394,25 @@ fn a8_partial_delete_failure_resyncs_cache() {
     use std::os::windows::fs::OpenOptionsExt;
     // Handle ouvert sans partage : la suppression de B.md échoue (violation de partage).
     let locked = dir.path().join("Dossier/B.md");
-    let handle = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
     let res = s.delete(f);
     drop(handle);
-    assert!(res.is_err(), "la suppression aurait dû échouer partiellement");
+    assert!(
+        res.is_err(),
+        "la suppression aurait dû échouer partiellement"
+    );
     assert!(locked.exists());
     // Le cache a été resynchronisé : aucune entrée pour un fichier supprimé.
     for p in s.list_pages().unwrap() {
         let path = dir.path().join(&p.relative_path);
-        assert!(path.exists() || (p.is_folder && path.parent().unwrap().is_dir()), "{p:?}");
+        assert!(
+            path.exists() || (p.is_folder && path.parent().unwrap().is_dir()),
+            "{p:?}"
+        );
     }
     // B.md était illisible pendant le rescan (verrou) ; après libération il revient.
     s.reload().unwrap();
@@ -362,10 +432,16 @@ fn a10_prefix_rewrite_with_case_changing_length() {
     let f = s.create_page(None, "İstanbul", true).unwrap().meta.id;
     let child = s.create_page(Some(f), "Note", false).unwrap().meta.id;
     s.rename(f, "Ankara").unwrap();
-    assert_eq!(s.get_page(child).unwrap().meta.relative_path, "Ankara/Note.md");
+    assert_eq!(
+        s.get_page(child).unwrap().meta.relative_path,
+        "Ankara/Note.md"
+    );
     assert!(dir.path().join("Ankara/Note.md").is_file());
     s.rename(f, "İzmir").unwrap();
-    assert_eq!(s.get_page(child).unwrap().meta.relative_path, "İzmir/Note.md");
+    assert_eq!(
+        s.get_page(child).unwrap().meta.relative_path,
+        "İzmir/Note.md"
+    );
 }
 
 // ---------------------------------------------------------------- S4
@@ -376,9 +452,17 @@ fn s4_hidden_md_files_are_not_pages() {
     fs::write(dir.path().join(".cache.md"), "x").unwrap();
     fs::write(dir.path().join("Visible.md"), "x").unwrap();
     let s = FsPageStore::open(dir.path()).unwrap();
-    let titles: Vec<_> = s.list_pages().unwrap().into_iter().map(|p| p.title).collect();
+    let titles: Vec<_> = s
+        .list_pages()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.title)
+        .collect();
     assert_eq!(titles, ["Visible"]);
-    assert_eq!(fs::read_to_string(dir.path().join(".cache.md")).unwrap(), "x");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".cache.md")).unwrap(),
+        "x"
+    );
 }
 
 // ---------------------------------------------------------------- S5
@@ -404,11 +488,15 @@ fn s6_orphan_temp_files_are_cleaned_at_open() {
     fs::write(&old, "x").unwrap();
     fs::write(&fresh, "x").unwrap();
     let f = fs::File::options().write(true).open(&old).unwrap();
-    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600)).unwrap();
+    f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600))
+        .unwrap();
     drop(f);
     FsPageStore::open(dir.path()).unwrap();
     assert!(!old.exists());
-    assert!(fresh.exists(), "un temporaire récent (écriture en cours ?) est conservé");
+    assert!(
+        fresh.exists(),
+        "un temporaire récent (écriture en cours ?) est conservé"
+    );
 }
 
 // ---------------------------------------------------------------- S8
@@ -421,16 +509,26 @@ fn s8_unreadable_favorites_are_backed_up_not_erased() {
     let fav = dir.path().join(".note/favorites.json");
     fs::write(&fav, "{ pas du json").unwrap();
     let s = FsPageStore::open(dir.path()).unwrap();
-    assert_eq!(fs::read_to_string(&fav).unwrap(), "{ pas du json", "écrasé à l'ouverture");
+    assert_eq!(
+        fs::read_to_string(&fav).unwrap(),
+        "{ pas du json",
+        "écrasé à l'ouverture"
+    );
     assert!(s.take_warnings().iter().any(|w| w.contains("favoris")));
     s.toggle_favorite(p).unwrap();
-    assert_eq!(fs::read_to_string(dir.path().join(".note/favorites.json.bak")).unwrap(), "{ pas du json");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".note/favorites.json.bak")).unwrap(),
+        "{ pas du json"
+    );
     assert_eq!(s.favorites().unwrap().len(), 1);
     // Même règle pour recent.json.
     fs::write(dir.path().join(".note/recent.json"), "[{").unwrap();
     let s = FsPageStore::open(dir.path()).unwrap();
     s.mark_opened(p).unwrap();
-    assert_eq!(fs::read_to_string(dir.path().join(".note/recent.json.bak")).unwrap(), "[{");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".note/recent.json.bak")).unwrap(),
+        "[{"
+    );
 }
 
 #[test]
@@ -458,10 +556,16 @@ fn w3_update_content_on_vanished_file_is_not_found_and_not_recreated() {
     let file = dir.path().join("Mixeur.md");
     fs::remove_file(&file).unwrap();
     let err = s.update_content(p.meta.id, "frappe tardive").unwrap_err();
-    assert!(matches!(err, CoreError::NotFound(id) if id == p.meta.id), "{err:?}");
+    assert!(
+        matches!(err, CoreError::NotFound(id) if id == p.meta.id),
+        "{err:?}"
+    );
     assert!(!file.exists(), "fichier recréé");
     assert!(s.get_page(p.meta.id).is_err(), "page encore dans le cache");
-    assert!(matches!(s.update_icon(p.meta.id, "x"), Err(CoreError::NotFound(_))));
+    assert!(matches!(
+        s.update_icon(p.meta.id, "x"),
+        Err(CoreError::NotFound(_))
+    ));
     assert!(!file.exists());
 }
 
@@ -475,16 +579,27 @@ fn w3_update_content_follows_external_rename_and_keeps_folder_pages() {
     fs::rename(dir.path().join("Avant.md"), dir.path().join("Après.md")).unwrap();
     s.update_content(p.meta.id, "suivi").unwrap();
     assert!(!dir.path().join("Avant.md").exists());
-    assert!(fs::read_to_string(dir.path().join("Après.md")).unwrap().contains("suivi"));
+    assert!(
+        fs::read_to_string(dir.path().join("Après.md"))
+            .unwrap()
+            .contains("suivi")
+    );
 
     let f = s.create_page(None, "Dossier", true).unwrap();
     fs::remove_file(dir.path().join("Dossier").join("_index.md")).unwrap();
     s.update_content(f.meta.id, "contenu du dossier").unwrap();
-    assert!(fs::read_to_string(dir.path().join("Dossier").join("_index.md")).unwrap().contains("contenu du dossier"));
+    assert!(
+        fs::read_to_string(dir.path().join("Dossier").join("_index.md"))
+            .unwrap()
+            .contains("contenu du dossier")
+    );
 
     let g = s.create_page(None, "Parti", true).unwrap();
     fs::remove_dir_all(dir.path().join("Parti")).unwrap();
-    assert!(matches!(s.update_content(g.meta.id, "x"), Err(CoreError::NotFound(_))));
+    assert!(matches!(
+        s.update_content(g.meta.id, "x"),
+        Err(CoreError::NotFound(_))
+    ));
     assert!(!dir.path().join("Parti").exists());
 
     // Création : le fichier n'existe pas encore par construction.
@@ -514,12 +629,22 @@ fn w4_background_link_rewrite_never_recreates_nor_overwrites() {
     fs::write(&edited_file, &external).unwrap();
 
     s.rename(cible.meta.id, "Cible 2").unwrap();
-    assert!(!gone_file.exists(), "fichier supprimé recréé par la réécriture des liens");
-    assert_eq!(fs::read_to_string(&edited_file).unwrap(), external, "modification externe écrasée");
+    assert!(
+        !gone_file.exists(),
+        "fichier supprimé recréé par la réécriture des liens"
+    );
+    assert_eq!(
+        fs::read_to_string(&edited_file).unwrap(),
+        external,
+        "modification externe écrasée"
+    );
     let w = s.take_warnings();
     // S2 : un seul avertissement pour l'opération, qui cite les deux pages.
     assert_eq!(w.len(), 1, "{w:?}");
-    assert!(w[0].contains("Partie.md") && w[0].contains("Editee.md"), "{w:?}");
+    assert!(
+        w[0].contains("Partie.md") && w[0].contains("Editee.md"),
+        "{w:?}"
+    );
 }
 
 /// S2 : empreinte périmée mais contenu identique (fichier réécrit à l'identique
@@ -538,8 +663,12 @@ fn s2_stale_fingerprint_with_same_content_is_rewritten_without_warning() {
     fs::write(&f, &same).unwrap(); // même contenu, date de modification nouvelle
     s.rename(cible.meta.id, "Cible 2").unwrap();
     let txt = fs::read_to_string(&f).unwrap();
-    assert!(txt.contains("[[Cible 2]]"), "{txt}
-{:?}", s.take_warnings());
+    assert!(
+        txt.contains("[[Cible 2]]"),
+        "{txt}
+{:?}",
+        s.take_warnings()
+    );
     assert!(s.take_warnings().is_empty());
 }
 
@@ -563,18 +692,23 @@ fn k1a_page_renamed_outside_during_write_is_written_at_new_location() {
     let new = dir.path().join("Après.md");
     set_readonly(&old, true);
     let (o, n) = (old.clone(), new.clone());
-    s.self_write_tracker().set_retry_hook(Some(std::sync::Arc::new(move |_: &Path, attempt: u32| {
-        if attempt == 0 {
-            fs::rename(&o, &n).unwrap();
-            set_readonly(&n, false);
-        }
-    })));
+    s.self_write_tracker()
+        .set_retry_hook(Some(std::sync::Arc::new(move |_: &Path, attempt: u32| {
+            if attempt == 0 {
+                fs::rename(&o, &n).unwrap();
+                set_readonly(&n, false);
+            }
+        })));
     let r = s.update_content(p.meta.id, "écrit après renommage");
     s.self_write_tracker().set_retry_hook(None);
     let meta = r.unwrap();
     assert_eq!(meta.relative_path, "Après.md");
     assert!(!old.exists(), "ancien chemin recréé");
-    assert!(fs::read_to_string(&new).unwrap().contains("écrit après renommage"));
+    assert!(
+        fs::read_to_string(&new)
+            .unwrap()
+            .contains("écrit après renommage")
+    );
 }
 
 /// K1 (b) : le fichier *temporaire* disparaît (antivirus) alors que la cible est
@@ -587,13 +721,14 @@ fn k1b_vanished_temp_file_is_not_reported_as_missing_page() {
     let file = dir.path().join("Gardée.md");
     set_readonly(&file, true);
     let root = dir.path().to_path_buf();
-    s.self_write_tracker().set_retry_hook(Some(std::sync::Arc::new(move |_: &Path, _: u32| {
-        for entry in fs::read_dir(&root).unwrap().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(".~note-") {
-                let _ = fs::remove_file(entry.path());
+    s.self_write_tracker()
+        .set_retry_hook(Some(std::sync::Arc::new(move |_: &Path, _: u32| {
+            for entry in fs::read_dir(&root).unwrap().flatten() {
+                if entry.file_name().to_string_lossy().starts_with(".~note-") {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
-        }
-    })));
+        })));
     let err = s.update_content(p.meta.id, "x").unwrap_err();
     s.self_write_tracker().set_retry_hook(None);
     set_readonly(&file, false);
@@ -609,7 +744,13 @@ fn exclusive_open_delay(path: &Path, max: std::time::Duration) -> Option<std::ti
     use std::os::windows::fs::OpenOptionsExt;
     let start = std::time::Instant::now();
     while start.elapsed() < max {
-        if fs::OpenOptions::new().read(true).write(true).share_mode(0).open(path).is_ok() {
+        if fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+            .is_ok()
+        {
             return Some(start.elapsed());
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -632,7 +773,13 @@ fn h1_refused_write_leaves_no_handle_on_target() {
     set_readonly(&file, false);
     let after = exclusive_open_delay(&file, std::time::Duration::from_secs(3));
     eprintln!("ouverture exclusive : témoin {control:?}, après écriture refusée {after:?}");
-    assert!(after.is_some_and(|d| d < std::time::Duration::from_millis(50)), "handle encore ouvert : {after:?}");
+    assert!(
+        after.is_some_and(|d| d < std::time::Duration::from_millis(50)),
+        "handle encore ouvert : {after:?}"
+    );
     fs::remove_file(&file).unwrap();
-    assert!(!file.exists(), "nom encore présent après suppression (delete pending)");
+    assert!(
+        !file.exists(),
+        "nom encore présent après suppression (delete pending)"
+    );
 }

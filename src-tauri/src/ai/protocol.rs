@@ -68,10 +68,15 @@ pub struct RateWindow {
 /// Message utile d'une ligne.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliMessage {
-    Init { model: Option<String>, api_key_source: Option<String> },
+    Init {
+        model: Option<String>,
+        api_key_source: Option<String>,
+    },
     TextDelta(String),
     AssistantText(String),
-    ToolUse { name: String },
+    ToolUse {
+        name: String,
+    },
     RateLimit(Vec<RateWindow>),
     Result(CliResult),
     /// Type connu sans intérêt ou inconnu.
@@ -91,10 +96,14 @@ pub fn parse_line(line: &str) -> Result<CliMessage, LineError> {
         return Err(LineError::TooLong);
     }
     let v: Value = serde_json::from_str(line.trim()).map_err(|_| LineError::InvalidJson)?;
-    let Some(obj) = v.as_object() else { return Err(LineError::InvalidJson) };
+    let Some(obj) = v.as_object() else {
+        return Err(LineError::InvalidJson);
+    };
     // Message d'un sous-agent ou résultat d'outil : il y a eu un outil.
     if obj.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
-        return Ok(CliMessage::ToolUse { name: "parent_tool_use_id".into() });
+        return Ok(CliMessage::ToolUse {
+            name: "parent_tool_use_id".into(),
+        });
     }
     let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
     Ok(match kind {
@@ -105,10 +114,20 @@ pub fn parse_line(line: &str) -> Result<CliMessage, LineError> {
         "stream_event" => parse_stream_event(&v["event"]),
         "assistant" => parse_assistant(&v["message"]),
         "user" => {
-            let has_tool_result = v["message"]["content"].as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"));
-            if has_tool_result { CliMessage::ToolUse { name: "tool_result".into() } } else { CliMessage::Ignored }
+            let has_tool_result = v["message"]["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"));
+            if has_tool_result {
+                CliMessage::ToolUse {
+                    name: "tool_result".into(),
+                }
+            } else {
+                CliMessage::Ignored
+            }
         }
-        "control_request" => CliMessage::ToolUse { name: "control_request".into() },
+        "control_request" => CliMessage::ToolUse {
+            name: "control_request".into(),
+        },
         "rate_limit_event" => CliMessage::RateLimit(parse_rate_limit(&v["rate_limit_info"])),
         "result" => CliMessage::Result(parse_result(&v)),
         _ => CliMessage::Ignored,
@@ -120,29 +139,51 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
 }
 
 fn is_tool_block(block: &Value) -> bool {
-    matches!(block["type"].as_str(), Some("tool_use" | "server_tool_use" | "mcp_tool_use"))
+    matches!(
+        block["type"].as_str(),
+        Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+    )
 }
 
 fn parse_stream_event(event: &Value) -> CliMessage {
     match event["type"].as_str() {
         Some("content_block_delta") => match event["delta"]["type"].as_str() {
-            Some("text_delta") => event["delta"]["text"].as_str().map_or(CliMessage::Ignored, |t| CliMessage::TextDelta(t.to_string())),
-            Some("input_json_delta") => CliMessage::ToolUse { name: "input_json_delta".into() },
+            Some("text_delta") => event["delta"]["text"]
+                .as_str()
+                .map_or(CliMessage::Ignored, |t| {
+                    CliMessage::TextDelta(t.to_string())
+                }),
+            Some("input_json_delta") => CliMessage::ToolUse {
+                name: "input_json_delta".into(),
+            },
             _ => CliMessage::Ignored,
         },
         Some("content_block_start") if is_tool_block(&event["content_block"]) => {
-            CliMessage::ToolUse { name: event["content_block"]["name"].as_str().unwrap_or("?").to_string() }
+            CliMessage::ToolUse {
+                name: event["content_block"]["name"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_string(),
+            }
         }
         _ => CliMessage::Ignored,
     }
 }
 
 fn parse_assistant(message: &Value) -> CliMessage {
-    let Some(content) = message["content"].as_array() else { return CliMessage::Ignored };
+    let Some(content) = message["content"].as_array() else {
+        return CliMessage::Ignored;
+    };
     if let Some(tool) = content.iter().find(|b| is_tool_block(b)) {
-        return CliMessage::ToolUse { name: tool["name"].as_str().unwrap_or("?").to_string() };
+        return CliMessage::ToolUse {
+            name: tool["name"].as_str().unwrap_or("?").to_string(),
+        };
     }
-    let text: String = content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    let text: String = content
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect();
     CliMessage::AssistantText(text)
 }
 
@@ -168,7 +209,11 @@ fn parse_rate_limit(info: &Value) -> Vec<RateWindow> {
     }
     // Fenêtre principale (si absente de `unifiedWindows`).
     let main = window_of(info["rateLimitType"].as_str().unwrap_or(""));
-    if info.is_object() && !windows.iter().any(|w| w.window == main && main != AiQuotaWindow::Other) {
+    if info.is_object()
+        && !windows
+            .iter()
+            .any(|w| w.window == main && main != AiQuotaWindow::Other)
+    {
         windows.push(RateWindow {
             window: main,
             utilization: info["utilization"].as_f64(),
@@ -181,7 +226,14 @@ fn parse_rate_limit(info: &Value) -> Vec<RateWindow> {
 
 fn parse_result(v: &Value) -> CliResult {
     let usage = &v["usage"];
-    let input = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().filter_map(|k| usage[*k].as_u64()).reduce(|a, b| a + b);
+    let input = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .filter_map(|k| usage[*k].as_u64())
+    .reduce(|a, b| a + b);
     CliResult {
         is_error: v["is_error"].as_bool().unwrap_or(false),
         subtype: v["subtype"].as_str().map(str::to_string),
@@ -209,14 +261,27 @@ pub fn quota_alert(windows: &[RateWindow]) -> Option<AiQuota> {
                 blocked,
             })
         })
-        .max_by(|a, b| (a.blocked, a.utilization).partial_cmp(&(b.blocked, b.utilization)).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| {
+            (a.blocked, a.utilization)
+                .partial_cmp(&(b.blocked, b.utilization))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
 }
 
 /// Code d'erreur d'une fin en échec (résultat en erreur, ou processus sorti
 /// sans résultat) : non connecté, limite atteinte, sinon échec du CLI.
-pub fn classify_failure(result: Option<&CliResult>, stderr_tail: &str, quota_blocked: bool) -> AiErrorCode {
+pub fn classify_failure(
+    result: Option<&CliResult>,
+    stderr_tail: &str,
+    quota_blocked: bool,
+) -> AiErrorCode {
     let status = result.and_then(|r| r.api_error_status);
-    let text = format!("{} {}", result.and_then(|r| r.result.as_deref()).unwrap_or(""), stderr_tail).to_lowercase();
+    let text = format!(
+        "{} {}",
+        result.and_then(|r| r.result.as_deref()).unwrap_or(""),
+        stderr_tail
+    )
+    .to_lowercase();
     const LOGIN: &[&str] = &[
         "not logged in",
         "/login",
@@ -229,7 +294,13 @@ pub fn classify_failure(result: Option<&CliResult>, stderr_tail: &str, quota_blo
         "login required",
         "unauthorized",
     ];
-    const RATE: &[&str] = &["usage limit", "rate limit", "rate_limit", "limit reached", "quota"];
+    const RATE: &[&str] = &[
+        "usage limit",
+        "rate limit",
+        "rate_limit",
+        "limit reached",
+        "quota",
+    ];
     if status == Some(429) || quota_blocked {
         AiErrorCode::RateLimited
     } else if status == Some(401) || LOGIN.iter().any(|p| text.contains(p)) {
@@ -322,10 +393,14 @@ impl Decoder {
             return;
         }
         if self.summary.response_chars == 0 {
-            out.push(AiStreamEvent::Status { phase: AiPhase::Writing });
+            out.push(AiStreamEvent::Status {
+                phase: AiPhase::Writing,
+            });
         }
         self.summary.response_chars += n;
-        out.push(AiStreamEvent::Delta { text: text.to_string() });
+        out.push(AiStreamEvent::Delta {
+            text: text.to_string(),
+        });
     }
 
     /// Une ligne de la sortie standard (sans fin de ligne).
@@ -346,9 +421,15 @@ impl Decoder {
             }
         };
         match message {
-            CliMessage::Init { model, api_key_source } => {
+            CliMessage::Init {
+                model,
+                api_key_source,
+            } => {
                 self.summary.model = model.or(self.summary.model.take());
-                if api_key_source.as_deref().is_some_and(|s| !s.eq_ignore_ascii_case("none")) {
+                if api_key_source
+                    .as_deref()
+                    .is_some_and(|s| !s.eq_ignore_ascii_case("none"))
+                {
                     self.fail_and_stop(&mut out, AiErrorCode::ApiKeyBilling);
                 }
             }
@@ -384,7 +465,11 @@ impl Decoder {
                     self.finish(&mut out, Some(AiError::new(code)));
                 } else {
                     if !self.saw_delta {
-                        let text = if self.fallback.is_empty() { r.result.clone().unwrap_or_default() } else { std::mem::take(&mut self.fallback) };
+                        let text = if self.fallback.is_empty() {
+                            r.result.clone().unwrap_or_default()
+                        } else {
+                            std::mem::take(&mut self.fallback)
+                        };
                         self.push_text(&mut out, &text);
                     }
                     self.finish(&mut out, None);
@@ -448,27 +533,70 @@ mod tests {
     }
 
     fn text_of(events: &[AiStreamEvent]) -> String {
-        events.iter().filter_map(|e| if let AiStreamEvent::Delta { text } = e { Some(text.as_str()) } else { None }).collect()
+        events
+            .iter()
+            .filter_map(|e| {
+                if let AiStreamEvent::Delta { text } = e {
+                    Some(text.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     fn finals(events: &[AiStreamEvent]) -> Vec<&AiStreamEvent> {
-        events.iter().filter(|e| matches!(e, AiStreamEvent::Done | AiStreamEvent::Error { .. })).collect()
+        events
+            .iter()
+            .filter(|e| matches!(e, AiStreamEvent::Done | AiStreamEvent::Error { .. }))
+            .collect()
     }
 
     fn error_code(events: &[AiStreamEvent]) -> Option<AiErrorCode> {
-        events.iter().find_map(|e| if let AiStreamEvent::Error { error } = e { Some(error.code) } else { None })
+        events.iter().find_map(|e| {
+            if let AiStreamEvent::Error { error } = e {
+                Some(error.code)
+            } else {
+                None
+            }
+        })
     }
 
     #[test]
     fn success_fixture_streams_deltas_quota_then_done() {
         let (d, events) = replay(fixture!("success.jsonl"));
-        assert_eq!(text_of(&events), "Le chat dort sur le canapé, ou : sur le canapé, le chat est en train de dormir.");
-        assert_eq!(events[0], AiStreamEvent::Status { phase: AiPhase::Writing });
+        assert_eq!(
+            text_of(&events),
+            "Le chat dort sur le canapé, ou : sur le canapé, le chat est en train de dormir."
+        );
+        assert_eq!(
+            events[0],
+            AiStreamEvent::Status {
+                phase: AiPhase::Writing
+            }
+        );
         assert_eq!(events.last(), Some(&AiStreamEvent::Done));
         assert_eq!(finals(&events).len(), 1);
         // rate_limit_event : five_hour à 0,9 (allowed_warning) ⇒ alerte.
-        let quota = events.iter().find_map(|e| if let AiStreamEvent::Quota { quota } = e { Some(quota.clone()) } else { None }).unwrap();
-        assert_eq!(quota, AiQuota { window: AiQuotaWindow::FiveHour, utilization: 0.9, resets_at: Some(1796818200.0), blocked: false });
+        let quota = events
+            .iter()
+            .find_map(|e| {
+                if let AiStreamEvent::Quota { quota } = e {
+                    Some(quota.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            quota,
+            AiQuota {
+                window: AiQuotaWindow::FiveHour,
+                utilization: 0.9,
+                resets_at: Some(1796818200.0),
+                blocked: false
+            }
+        );
         let s = d.summary();
         assert_eq!(s.model.as_deref(), Some("claude-haiku-5-5"));
         assert_eq!(s.input_tokens, Some(2 + 1012));
@@ -500,8 +628,19 @@ mod tests {
     #[test]
     fn rejected_quota_gives_blocked_alert_and_rate_limited() {
         let (_, events) = replay(fixture!("rate_limited.jsonl"));
-        let quota = events.iter().find_map(|e| if let AiStreamEvent::Quota { quota } = e { Some(quota.clone()) } else { None }).unwrap();
-        assert!(quota.blocked && quota.window == AiQuotaWindow::FiveHour && quota.utilization == 1.0);
+        let quota = events
+            .iter()
+            .find_map(|e| {
+                if let AiStreamEvent::Quota { quota } = e {
+                    Some(quota.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(
+            quota.blocked && quota.window == AiQuotaWindow::FiveHour && quota.utilization == 1.0
+        );
         assert_eq!(error_code(&events), Some(AiErrorCode::RateLimited));
     }
 
@@ -517,16 +656,25 @@ mod tests {
 
     #[test]
     fn api_key_billing_stops_before_any_text() {
-        let init = |src: &str| format!(r#"{{"type":"system","subtype":"init","model":"m","apiKeySource":"{src}"}}"#);
+        let init = |src: &str| {
+            format!(r#"{{"type":"system","subtype":"init","model":"m","apiKeySource":"{src}"}}"#)
+        };
         for src in ["ANTHROPIC_API_KEY", "apiKeyHelper", "/login managed key"] {
             let mut d = Decoder::new();
             let events = d.on_line(&init(src));
-            assert_eq!(error_code(&events), Some(AiErrorCode::ApiKeyBilling), "{src}");
+            assert_eq!(
+                error_code(&events),
+                Some(AiErrorCode::ApiKeyBilling),
+                "{src}"
+            );
             assert_eq!(d.stop_requested(), Some(AiErrorCode::ApiKeyBilling));
             assert!(d.on_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}}"#).is_empty());
         }
         // Abonnement (`none`) ou champ absent : accepté.
-        for line in [init("none"), r#"{"type":"system","subtype":"init","model":"m"}"#.to_string()] {
+        for line in [
+            init("none"),
+            r#"{"type":"system","subtype":"init","model":"m"}"#.to_string(),
+        ] {
             let mut d = Decoder::new();
             assert!(d.on_line(&line).is_empty());
             assert!(d.stop_requested().is_none());
@@ -545,7 +693,11 @@ mod tests {
         ] {
             let mut d = Decoder::new();
             let events = d.on_line(line);
-            assert_eq!(error_code(&events), Some(AiErrorCode::ToolRefused), "{line}");
+            assert_eq!(
+                error_code(&events),
+                Some(AiErrorCode::ToolRefused),
+                "{line}"
+            );
         }
     }
 
@@ -557,9 +709,15 @@ mod tests {
         assert_eq!(d.summary().invalid_lines, 1);
         assert_eq!(d.on_exit(Some(0), ""), vec![AiStreamEvent::Done]);
         let (mut d, _) = replay(fixture!("truncated.jsonl"));
-        assert_eq!(error_code(&d.on_exit(Some(1), "boom")), Some(AiErrorCode::ProcessFailed));
+        assert_eq!(
+            error_code(&d.on_exit(Some(1), "boom")),
+            Some(AiErrorCode::ProcessFailed)
+        );
         // Rien reçu, sortie 0 : échec quand même.
-        assert_eq!(error_code(&Decoder::new().on_exit(Some(0), "")), Some(AiErrorCode::ProcessFailed));
+        assert_eq!(
+            error_code(&Decoder::new().on_exit(Some(0), "")),
+            Some(AiErrorCode::ProcessFailed)
+        );
     }
 
     #[test]
@@ -572,9 +730,18 @@ mod tests {
 
     #[test]
     fn stderr_classifies_failures_without_result() {
-        assert_eq!(error_code(&Decoder::new().on_exit(Some(1), "Error: Not logged in. Please run /login")), Some(AiErrorCode::NotLoggedIn));
-        assert_eq!(error_code(&Decoder::new().on_exit(Some(1), "Claude usage limit reached")), Some(AiErrorCode::RateLimited));
-        assert_eq!(error_code(&Decoder::new().on_exit(None, "")), Some(AiErrorCode::ProcessFailed));
+        assert_eq!(
+            error_code(&Decoder::new().on_exit(Some(1), "Error: Not logged in. Please run /login")),
+            Some(AiErrorCode::NotLoggedIn)
+        );
+        assert_eq!(
+            error_code(&Decoder::new().on_exit(Some(1), "Claude usage limit reached")),
+            Some(AiErrorCode::RateLimited)
+        );
+        assert_eq!(
+            error_code(&Decoder::new().on_exit(None, "")),
+            Some(AiErrorCode::ProcessFailed)
+        );
     }
 
     #[test]
@@ -585,16 +752,26 @@ mod tests {
         assert!(d.on_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"après"}}}"#).is_empty());
         let mut d = Decoder::new();
         d.on_line(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}}"#);
-        assert_eq!(error_code(&d.on_stopped(AiErrorCode::Cancelled)), Some(AiErrorCode::Cancelled));
+        assert_eq!(
+            error_code(&d.on_stopped(AiErrorCode::Cancelled)),
+            Some(AiErrorCode::Cancelled)
+        );
         assert!(d.stop_requested().is_none());
-        assert!(d.on_line(fixture!("success.jsonl").lines().last().unwrap()).is_empty());
+        assert!(
+            d.on_line(fixture!("success.jsonl").lines().last().unwrap())
+                .is_empty()
+        );
     }
 
     #[test]
     fn response_and_line_caps() {
         let mut d = Decoder::new();
         let chunk = "x".repeat(MAX_RESPONSE_CHARS / 2);
-        let line = |t: &str| format!(r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{t}"}}}}}}"#);
+        let line = |t: &str| {
+            format!(
+                r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{t}"}}}}}}"#
+            )
+        };
         assert_eq!(text_of(&d.on_line(&line(&chunk))).len(), chunk.len());
         assert_eq!(text_of(&d.on_line(&line(&chunk))).len(), chunk.len());
         let events = d.on_line(&line("y"));
@@ -607,14 +784,28 @@ mod tests {
 
     #[test]
     fn quota_alert_threshold_and_dedup() {
-        let w = |u: f64, status: &str| RateWindow { window: AiQuotaWindow::SevenDay, utilization: Some(u), resets_at: None, status: Some(status.into()) };
+        let w = |u: f64, status: &str| RateWindow {
+            window: AiQuotaWindow::SevenDay,
+            utilization: Some(u),
+            resets_at: None,
+            status: Some(status.into()),
+        };
         assert!(quota_alert(&[w(0.89, "allowed")]).is_none());
-        assert_eq!(quota_alert(&[w(0.95, "allowed_warning")]).unwrap().utilization, 0.95);
+        assert_eq!(
+            quota_alert(&[w(0.95, "allowed_warning")])
+                .unwrap()
+                .utilization,
+            0.95
+        );
         let mut d = Decoder::new();
         let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"seven_day","utilization":0.92}}"#;
         assert_eq!(d.on_line(line).len(), 1);
         assert!(d.on_line(line).is_empty());
         // Événement sans fenêtre lisible : rien.
-        assert!(Decoder::new().on_line(r#"{"type":"rate_limit_event"}"#).is_empty());
+        assert!(
+            Decoder::new()
+                .on_line(r#"{"type":"rate_limit_event"}"#)
+                .is_empty()
+        );
     }
 }

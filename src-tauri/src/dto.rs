@@ -63,7 +63,10 @@ pub struct Page {
 
 impl From<note_core::Page> for Page {
     fn from(p: note_core::Page) -> Self {
-        Self { meta: p.meta.into(), content: p.content }
+        Self {
+            meta: p.meta.into(),
+            content: p.content,
+        }
     }
 }
 
@@ -106,7 +109,10 @@ pub struct AttachmentInfo {
 
 impl From<note_core::AttachmentInfo> for AttachmentInfo {
     fn from(i: note_core::AttachmentInfo) -> Self {
-        Self { can_open: i.can_open, is_image: i.is_image }
+        Self {
+            can_open: i.can_open,
+            is_image: i.is_image,
+        }
     }
 }
 
@@ -225,7 +231,11 @@ pub struct Backlink {
 
 impl From<note_core::Backlink> for Backlink {
     fn from(b: note_core::Backlink) -> Self {
-        Self { source: b.source.into(), context: b.context, link: b.link.into() }
+        Self {
+            source: b.source.into(),
+            context: b.context,
+            link: b.link.into(),
+        }
     }
 }
 
@@ -240,7 +250,10 @@ pub struct RecentPage {
 
 impl From<note_core::RecentPage> for RecentPage {
     fn from(r: note_core::RecentPage) -> Self {
-        Self { meta: r.meta.into(), opened_at: r.opened_at }
+        Self {
+            meta: r.meta.into(),
+            opened_at: r.opened_at,
+        }
     }
 }
 
@@ -258,13 +271,21 @@ pub struct CommentAnchor {
 
 impl From<note_core::CommentAnchor> for CommentAnchor {
     fn from(a: note_core::CommentAnchor) -> Self {
-        Self { quote: a.quote, prefix: a.prefix, suffix: a.suffix }
+        Self {
+            quote: a.quote,
+            prefix: a.prefix,
+            suffix: a.suffix,
+        }
     }
 }
 
 impl From<CommentAnchor> for note_core::CommentAnchor {
     fn from(a: CommentAnchor) -> Self {
-        Self { quote: a.quote, prefix: a.prefix, suffix: a.suffix }
+        Self {
+            quote: a.quote,
+            prefix: a.prefix,
+            suffix: a.suffix,
+        }
     }
 }
 
@@ -280,7 +301,13 @@ pub struct CommentMessage {
 
 impl From<note_core::CommentMessage> for CommentMessage {
     fn from(m: note_core::CommentMessage) -> Self {
-        Self { id: m.id, author: m.author, body: m.body, created_at: m.created_at, edited_at: m.edited_at }
+        Self {
+            id: m.id,
+            author: m.author,
+            body: m.body,
+            created_at: m.created_at,
+            edited_at: m.edited_at,
+        }
     }
 }
 
@@ -332,7 +359,10 @@ pub struct Highlight {
 fn utf16_offset(s: &str, byte: usize) -> u32 {
     let byte = byte.min(s.len());
     // Recule jusqu'à une frontière de caractère (défensif).
-    let byte = (0..=byte).rev().find(|&b| s.is_char_boundary(b)).unwrap_or(0);
+    let byte = (0..=byte)
+        .rev()
+        .find(|&b| s.is_char_boundary(b))
+        .unwrap_or(0);
     let n: usize = s[..byte].chars().map(char::len_utf16).sum();
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -342,7 +372,10 @@ impl From<note_search::SearchHit> for SearchHit {
         let highlights = h
             .highlights
             .iter()
-            .map(|&(a, b)| Highlight { start: utf16_offset(&h.snippet, a), end: utf16_offset(&h.snippet, b) })
+            .map(|&(a, b)| Highlight {
+                start: utf16_offset(&h.snippet, a),
+                end: utf16_offset(&h.snippet, b),
+            })
             .collect();
         Self {
             id: h.id,
@@ -385,7 +418,11 @@ pub struct DeletePreview {
 
 impl From<note_core::DeletePreview> for DeletePreview {
     fn from(p: note_core::DeletePreview) -> Self {
-        Self { pages: p.pages, attachments: p.attachments, other_files: to_u32(p.other_files) }
+        Self {
+            pages: p.pages,
+            attachments: p.attachments,
+            other_files: to_u32(p.other_files),
+        }
     }
 }
 
@@ -440,7 +477,12 @@ pub struct ImportedItem {
 
 impl From<note_core::ImportedItem> for ImportedItem {
     fn from(i: note_core::ImportedItem) -> Self {
-        Self { id: i.id, name: i.name, kind: i.kind.into(), warning: i.warning }
+        Self {
+            id: i.id,
+            name: i.name,
+            kind: i.kind.into(),
+            warning: i.warning,
+        }
     }
 }
 
@@ -458,7 +500,11 @@ pub struct ImportFailure {
 impl From<note_core::ImportFailure> for ImportFailure {
     fn from(f: note_core::ImportFailure) -> Self {
         let e = AppError::from(f.error);
-        Self { name: f.name, kind: e.kind, message: e.message }
+        Self {
+            name: f.name,
+            kind: e.kind,
+            message: e.message,
+        }
     }
 }
 
@@ -504,7 +550,13 @@ impl From<note_core::ImportReport> for AttachReport {
     fn from(r: note_core::ImportReport) -> Self {
         let links = r.links.clone();
         let base = ImportReport::from(r);
-        Self { imported: base.imported, failed: base.failed, cancelled: base.cancelled, links, undo_tokens: Vec::new() }
+        Self {
+            imported: base.imported,
+            failed: base.failed,
+            cancelled: base.cancelled,
+            links,
+            undo_tokens: Vec::new(),
+        }
     }
 }
 
@@ -587,7 +639,10 @@ pub struct DownloadFailure {
 
 impl DownloadFailure {
     pub fn new(code: DownloadFailCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 }
 
@@ -778,7 +833,10 @@ pub struct AiModels {
 
 impl Default for AiModels {
     fn default() -> Self {
-        Self { panel: AiModel::Sonnet, inline: AiModel::Haiku }
+        Self {
+            panel: AiModel::Sonnet,
+            inline: AiModel::Haiku,
+        }
     }
 }
 
@@ -967,21 +1025,33 @@ impl AiErrorCode {
             Self::CliMissing => {
                 "Claude Code est introuvable. Installez-le, connectez-vous en lançant « claude » dans un terminal, puis relancez Note."
             }
-            Self::CliVersion => "Cette version de Claude Code n'a pas été vérifiée avec Note : l'assistant peut mal fonctionner.",
-            Self::NotLoggedIn => "Claude Code n'est pas connecté. Lancez « claude » dans un terminal et connectez-vous (/login), puis réessayez.",
-            Self::RateLimited => "La limite d'utilisation de votre abonnement Claude est atteinte. Réessayez plus tard.",
+            Self::CliVersion => {
+                "Cette version de Claude Code n'a pas été vérifiée avec Note : l'assistant peut mal fonctionner."
+            }
+            Self::NotLoggedIn => {
+                "Claude Code n'est pas connecté. Lancez « claude » dans un terminal et connectez-vous (/login), puis réessayez."
+            }
+            Self::RateLimited => {
+                "La limite d'utilisation de votre abonnement Claude est atteinte. Réessayez plus tard."
+            }
             Self::Timeout => "L'assistant n'a pas répondu à temps.",
             Self::Cancelled => "Demande annulée.",
-            Self::ProcessFailed => "Claude Code a échoué. Réessayez ; si le problème persiste, lancez « claude » dans un terminal pour vérifier.",
+            Self::ProcessFailed => {
+                "Claude Code a échoué. Réessayez ; si le problème persiste, lancez « claude » dans un terminal pour vérifier."
+            }
             Self::TooLarge => "Le texte est trop long pour l'assistant.",
-            Self::ToolRefused => "L'assistant a tenté une action non autorisée : la demande a été arrêtée.",
+            Self::ToolRefused => {
+                "L'assistant a tenté une action non autorisée : la demande a été arrêtée."
+            }
             Self::WorkspaceChanged => "L'espace de travail a changé : demande arrêtée.",
             Self::Busy => "Trop de demandes en cours : attendez la fin de l'une d'elles.",
             Self::Disabled => "L'assistant est désactivé dans les réglages.",
             Self::ApiKeyBilling => {
                 "Claude Code est connecté avec une clé API (facturation à l'usage) : l'assistant n'utilise que l'abonnement."
             }
-            Self::ConsentRequired => "Acceptez l'envoi des données à Anthropic pour utiliser l'assistant.",
+            Self::ConsentRequired => {
+                "Acceptez l'envoi des données à Anthropic pour utiliser l'assistant."
+            }
             Self::AttachmentRefused => "Pièce jointe refusée.",
         }
     }
@@ -990,11 +1060,17 @@ impl AiErrorCode {
 impl AiError {
     /// Erreur avec le message par défaut du code.
     pub fn new(code: AiErrorCode) -> Self {
-        Self { code, message: code.default_message().to_string() }
+        Self {
+            code,
+            message: code.default_message().to_string(),
+        }
     }
 
     pub fn with_message(code: AiErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 }
 

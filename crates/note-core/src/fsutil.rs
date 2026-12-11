@@ -45,7 +45,10 @@ pub fn decode(bytes: &[u8]) -> (String, TextEncoding) {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return match std::str::from_utf8(rest) {
             Ok(s) => (s.to_string(), TextEncoding::Utf8Bom),
-            Err(_) => (String::from_utf8_lossy(rest).into_owned(), TextEncoding::Lossy),
+            Err(_) => (
+                String::from_utf8_lossy(rest).into_owned(),
+                TextEncoding::Lossy,
+            ),
         };
     }
     let utf16 = |rest: &[u8], le: bool, enc: TextEncoding| {
@@ -53,7 +56,11 @@ pub fn decode(bytes: &[u8]) -> (String, TextEncoding) {
             .chunks(2)
             .map(|c| {
                 let pair = [c[0], *c.get(1).unwrap_or(&0)];
-                if le { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) }
+                if le {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
             })
             .collect();
         match String::from_utf16(&units) {
@@ -69,7 +76,10 @@ pub fn decode(bytes: &[u8]) -> (String, TextEncoding) {
     }
     match std::str::from_utf8(bytes) {
         Ok(s) => (s.to_string(), TextEncoding::Utf8),
-        Err(_) => (String::from_utf8_lossy(bytes).into_owned(), TextEncoding::Lossy),
+        Err(_) => (
+            String::from_utf8_lossy(bytes).into_owned(),
+            TextEncoding::Lossy,
+        ),
     }
 }
 
@@ -84,12 +94,14 @@ pub fn encode(text: &str, enc: TextEncoding) -> Option<Vec<u8>> {
         }
         TextEncoding::Utf16Le => {
             let mut v = vec![0xFF, 0xFE];
-            text.encode_utf16().for_each(|u| v.extend_from_slice(&u.to_le_bytes()));
+            text.encode_utf16()
+                .for_each(|u| v.extend_from_slice(&u.to_le_bytes()));
             Some(v)
         }
         TextEncoding::Utf16Be => {
             let mut v = vec![0xFE, 0xFF];
-            text.encode_utf16().for_each(|u| v.extend_from_slice(&u.to_be_bytes()));
+            text.encode_utf16()
+                .for_each(|u| v.extend_from_slice(&u.to_be_bytes()));
             Some(v)
         }
         TextEncoding::Lossy => None,
@@ -113,7 +125,10 @@ enum Mark {
     /// Écriture en cours : attribué au store tant que le chemin existe.
     Pending,
     /// Fichier écrit : seul cet état exact (taille + date) est attribué au store.
-    Written { len: u64, modified: Option<SystemTime> },
+    Written {
+        len: u64,
+        modified: Option<SystemTime>,
+    },
     /// Supprimé par le store : attribué au store tant que le chemin n'existe pas.
     Removed,
     /// Renommage / création de dossier : attribué au store pendant le délai.
@@ -155,12 +170,19 @@ impl std::fmt::Debug for RetryHook {
 pub(crate) type Fingerprint = (u64, Option<SystemTime>);
 
 pub(crate) fn fingerprint(path: &Path) -> Option<Fingerprint> {
-    fs::metadata(path).ok().filter(fs::Metadata::is_file).map(|m| (m.len(), m.modified().ok()))
+    fs::metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .map(|m| (m.len(), m.modified().ok()))
 }
 
 impl SelfWriteTracker {
     pub fn new(ttl: Duration) -> Self {
-        Self { ttl, entries: Mutex::new(Vec::new()), retry_hook: Mutex::new(None) }
+        Self {
+            ttl,
+            entries: Mutex::new(Vec::new()),
+            retry_hook: Mutex::new(None),
+        }
     }
 
     pub fn ttl(&self) -> Duration {
@@ -177,7 +199,12 @@ impl SelfWriteTracker {
     }
 
     fn on_retry(&self, path: &Path, attempt: u32) {
-        let hook = self.retry_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| std::sync::Arc::clone(&h.0));
+        let hook = self
+            .retry_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| std::sync::Arc::clone(&h.0));
         if let Some(h) = hook {
             h(path, attempt);
         }
@@ -187,7 +214,12 @@ impl SelfWriteTracker {
         let now = Instant::now();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|e| now.duration_since(e.at) < self.ttl);
-        entries.push(MarkEntry { path: path.to_path_buf(), mark, recursive, at: now });
+        entries.push(MarkEntry {
+            path: path.to_path_buf(),
+            mark,
+            recursive,
+            at: now,
+        });
     }
 
     /// Marque `path` (chemin exact) comme touché par le store (renommage, dossier).
@@ -216,7 +248,10 @@ impl SelfWriteTracker {
     /// au store. Les marques antérieures (écriture réussie précédente) restent.
     pub fn cancel_write(&self, path: &Path) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = entries.iter().rposition(|e| e.path == path && e.mark == Mark::Pending) {
+        if let Some(i) = entries
+            .iter()
+            .rposition(|e| e.path == path && e.mark == Mark::Pending)
+        {
             entries.remove(i);
         }
     }
@@ -234,7 +269,9 @@ impl SelfWriteTracker {
     pub fn is_self_write(&self, path: &Path) -> bool {
         let now = Instant::now();
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let live = entries.iter().filter(|e| now.duration_since(e.at) < self.ttl);
+        let live = entries
+            .iter()
+            .filter(|e| now.duration_since(e.at) < self.ttl);
         // La marque exacte la plus récente fait foi.
         if let Some(e) = live.clone().filter(|e| e.path == path).last() {
             return match &e.mark {
@@ -246,7 +283,8 @@ impl SelfWriteTracker {
                 Mark::Removed => !path.exists(),
             };
         }
-        live.filter(|e| e.recursive && path.starts_with(&e.path)).any(|_| !path.exists())
+        live.filter(|e| e.recursive && path.starts_with(&e.path))
+            .any(|_| !path.exists())
     }
 }
 
@@ -292,7 +330,10 @@ impl std::fmt::Display for Vanished {
 impl std::error::Error for Vanished {}
 
 fn vanished(path: &Path) -> CoreError {
-    CoreError::Io { path: path.to_path_buf(), source: std::io::Error::new(std::io::ErrorKind::NotFound, Vanished) }
+    CoreError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, Vanished),
+    }
 }
 
 /// `true` uniquement pour l'erreur d'une écriture refusée car sa cible a disparu.
@@ -309,7 +350,12 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8], tracker: &SelfWriteTracker)
 /// Comme [`atomic_write`], mais selon `target` : une cible qui a disparu (supprimée
 /// hors de l'app, y compris entre deux tentatives) n'est jamais recréée ; l'erreur
 /// est alors marquée (voir [`is_vanished`]).
-pub(crate) fn atomic_write_to(path: &Path, data: &[u8], tracker: &SelfWriteTracker, target: Target) -> Result<()> {
+pub(crate) fn atomic_write_to(
+    path: &Path,
+    data: &[u8],
+    tracker: &SelfWriteTracker,
+    target: Target,
+) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     if target == Target::Create {
         fs::create_dir_all(dir).at(dir)?;
@@ -385,7 +431,11 @@ pub(crate) fn remove_path(path: &Path, is_dir: bool, tracker: &SelfWriteTracker)
     } else {
         tracker.mark_removed(path);
     }
-    let res = if is_dir { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    let res = if is_dir {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
     match res {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other.at(path),
@@ -475,7 +525,12 @@ mod tests {
 
     #[test]
     fn encodings_round_trip() {
-        for enc in [TextEncoding::Utf8, TextEncoding::Utf8Bom, TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+        for enc in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf8Bom,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
             let bytes = encode("été 😀", enc).unwrap();
             assert_eq!(decode(&bytes), ("été 😀".to_string(), enc));
         }
