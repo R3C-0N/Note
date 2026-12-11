@@ -872,6 +872,37 @@ async function scenario(child) {
     return { ok: off && on, detail: { off, on } };
   });
 
+  await step("mise à jour inactive en E2E : aucun bandeau ni connexion réseau de l'app (recherche au démarrage passée) ; « Rechercher maintenant » ⇒ indisponible ; réglage « au démarrage » enregistré", async () => {
+    // La recherche au démarrage part 4 s après le chargement (STARTUP_DELAY_MS) : déjà passée ici.
+    // Binaire `test-hooks` : `DisabledSource` (updater.rs), aucun appel réseau ; le Rust le confirme.
+    const banner = await ev(`!!document.querySelector('[data-testid="update-banner"]')`);
+    const rust = await ev(`window.__TAURI_INTERNALS__.invoke("check_update")`);
+    // Connexions TCP du processus de l'app (le plugin updater tournerait dans note-app.exe) : aucune hors boucle locale.
+    const ps = spawnSync("powershell", ["-NoProfile", "-Command",
+      // Aucune connexion : Get-NetTCPConnection lève ObjectNotFound (le cas attendu) ; toute autre erreur fait échouer l'étape.
+      `try { $c = @(Get-NetTCPConnection -OwningProcess ${child.pid} -ErrorAction Stop) } catch { if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }; $c = @() }; $c | Where-Object { $_.RemoteAddress -notmatch '^(127\\.|::1$|0\\.0\\.0\\.0$|::$)' } | ForEach-Object { "$($_.RemoteAddress):$($_.RemotePort)" }`],
+      { encoding: "utf8", timeout: 20000 });
+    const remote = (ps.stdout || "").split(/\r?\n/).filter(Boolean);
+    await click($('[data-testid="settings-button"]'));
+    await waitFor(`!!document.querySelector('[data-testid="settings-updates"]')`);
+    await click($('[data-testid="update-check-now"]'));
+    const state = await waitFor(`(() => { const t = document.querySelector('[data-testid="update-manual-state"]')?.textContent ?? ""; return /indisponible/i.test(t) ? t : null; })()`);
+    const toggle = () => ev(`document.querySelector('[data-testid="update-check-toggle"]').checked`);
+    const on0 = await toggle();
+    await click($('[data-testid="update-check-toggle"]'));
+    const offDisk = await waitDisk(() => settingsOnDisk()?.updateCheckEnabled === false);
+    const off = await toggle();
+    await click($('[data-testid="update-check-toggle"]'));
+    const onDisk = await waitDisk(() => settingsOnDisk()?.updateCheckEnabled === true);
+    const on1 = await toggle();
+    await key("Escape");
+    const bannerAfter = await ev(`!!document.querySelector('[data-testid="update-banner"]')`);
+    return {
+      ok: !banner && !bannerAfter && rust?.status === "disabled" && ps.status === 0 && remote.length === 0 && !!state && on0 === true && !!offDisk && off === false && !!onDisk && on1 === true,
+      detail: { banner, bannerAfter, rust, psStatus: ps.status, remote, state, on0, offDisk: !!offDisk, off, onDisk: !!onDisk, on1 },
+    };
+  });
+
   await step("thème sombre : panneaux empilés", async () => {
     await click(`document.querySelector(${J(MAIN + " .cm-wl")})`);
     const v = await waitFor(`!!document.querySelector('section.pane-stacked[data-page="Note App"]')`);
@@ -3022,7 +3053,8 @@ function setClipboard({ html = null, text = null, png = null }) {
 /** Remet le texte du presse-papiers de l'utilisateur (noté au premier usage). */
 function restoreClipboard() {
   if (clipBackup === undefined) return { touched: false };
-  if (clipBackup === null) return { touched: true, restored: false, raison: "aucun texte avant l'E2E" };
+  // Texte vide : `Set-Clipboard -Value ""` échoue (argument vide) ; rien à remettre.
+  if (clipBackup === null || clipBackup === "") return { touched: true, restored: false, raison: "aucun texte avant l'E2E" };
   const f = path.join(CLIP_DIR, "sauvegarde.txt");
   fs.mkdirSync(CLIP_DIR, { recursive: true });
   fs.writeFileSync(f, clipBackup, "utf8");

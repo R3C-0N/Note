@@ -82,9 +82,9 @@
     return r.data;
   };
 
-  // Champs de l'assistant IA (1.4.0) donnés explicitement : get_settings renvoie tous les champs (défauts compris).
+  // Champs de l'assistant IA (1.4.0) et de la mise à jour donnés explicitement : get_settings renvoie tous les champs (défauts compris).
   const SETTINGS = { theme: "dark", spellcheckEnabled: false, spellcheckLanguage: "fr-FR", sidebarCollapsed: true,
-    aiEnabled: true, aiPanelModel: "sonnet", aiInlineModel: "haiku", aiConsent: false, aiDefaultScope: "note" };
+    aiEnabled: true, aiPanelModel: "sonnet", aiInlineModel: "haiku", aiConsent: false, aiDefaultScope: "note", updateCheckEnabled: true };
 
   // ---- Phase 1 : premier lancement, tout le scénario utilisateur ------------
   async function phase1(wsPath) {
