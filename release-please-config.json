@@ -3,8 +3,10 @@
   "release-type": "simple",
   "include-component-in-tag": false,
   "include-v-in-tag": true,
+  "draft": true,
+  "force-tag-creation": true,
   "pull-request-title-pattern": "chore: version ${version}",
-  "pull-request-header": "Version préparée par release-please. Fusionner cette PR crée le tag et la release GitHub, puis lance la publication des installateurs (release.yml).",
+  "pull-request-header": "Version préparée par release-please. Fusionner cette PR crée le tag et la release GitHub (en brouillon), puis lance la publication des installateurs (release.yml), qui publie la release une fois les fichiers joints.",
   "changelog-sections": [
     { "type": "feat", "section": "Nouveautés" },
     { "type": "fix", "section": "Corrections" },
