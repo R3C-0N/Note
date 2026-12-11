@@ -3,7 +3,7 @@
 // vraie configuration) : un runner interrompu après la sauvegarde doit quand
 // même restaurer la configuration.
 //
-//   node note-rs/src-tauri/e2e/guard-selftest.mjs
+//   node src-tauri/e2e/guard-selftest.mjs
 //
 // Cas : sortie par process.exit sans restaurer, exception non rattrapée, Ctrl+C
 // (SIGINT, simulé par process.emit : sous Windows un vrai signal envoyé par un

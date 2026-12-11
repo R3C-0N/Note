@@ -6,8 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const NOTE_RS = path.resolve(HERE, "..", "..");
-export const UI_DIR = path.join(NOTE_RS, "ui");
+export const REPO_ROOT = path.resolve(HERE, "..", "..");
+export const UI_DIR = path.join(REPO_ROOT, "ui");
 export const IDENT = "com.noteapp.desktop";
 export const CONFIG_DIRS = [path.join(process.env.APPDATA, IDENT), path.join(process.env.LOCALAPPDATA, IDENT)];
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -40,7 +40,7 @@ export function build() {
   if (f.status !== 0) throw new Error(`build du front a échoué (status ${f.status})`);
   log("== cargo build -p note-app --bin note-app --bin fake-claude --features tauri/custom-protocol,test-hooks");
   const r = spawnSync("cargo", ["build", "-p", "note-app", "--bin", "note-app", "--bin", "fake-claude", "--features", "tauri/custom-protocol,test-hooks"],
-    { cwd: NOTE_RS, stdio: "inherit", timeout: 30 * 60 * 1000, shell: false });
+    { cwd: REPO_ROOT, stdio: "inherit", timeout: 30 * 60 * 1000, shell: false });
   if (r.status !== 0) throw new Error(`cargo build a échoué (status ${r.status}, ${r.error || ""})`);
 }
 

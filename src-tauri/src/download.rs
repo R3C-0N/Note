@@ -1,5 +1,5 @@
 //! Téléchargement des images web d'un collage (décisions du 27/11/2026,
-//! section 8, `note-rs/docs/decisions-2026-11-27.md`) : une sélection web
+//! section 8, `docs/decisions-2026-11-27.md`) : une sélection web
 //! collée contient des `<img src="https://…">` qui ne sont qu'une adresse ;
 //! après confirmation (front), l'image est téléchargée **par Rust** (pas
 //! d'élargissement de la CSP de la WebView) puis écrite comme une image

@@ -1,6 +1,6 @@
 //! Collage d'une image sans chemin (capture d'écran, « Copier l'image »…) et
 //! annulation d'un collage ou d'un dépôt sur l'éditeur (décisions du
-//! 27/11/2026, section 8, `note-rs/docs/decisions-2026-11-27.md`).
+//! 27/11/2026, section 8, `docs/decisions-2026-11-27.md`).
 //!
 //! - **Format** : jamais pris du nom ni du type MIME annoncé par la page ; la
 //!   signature des octets choisit l'extension, dans une **liste fermée**

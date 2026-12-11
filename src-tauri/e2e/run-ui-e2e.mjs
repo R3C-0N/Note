@@ -3,7 +3,7 @@
 // pilotée comme un utilisateur (clics, saisie, raccourcis) par CDP, sur un workspace
 // de démonstration créé dans %TEMP%. Captures d'écran PNG de la vraie fenêtre.
 //
-//   node note-rs/src-tauri/e2e/run-ui-e2e.mjs [--skip-build] [--keep] [--port 9343] [--shots <dossier>]
+//   node src-tauri/e2e/run-ui-e2e.mjs [--skip-build] [--keep] [--port 9343] [--shots <dossier>]
 //     (mise au point : [--ai-only] seulement l'assistant IA, [--skip-fallback] sans le 2e lancement sans WebGL)
 //
 // Assistant IA (1.4.0) : jamais la vraie CLI Claude. Réponses rejouées sans processus
@@ -24,7 +24,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
-import { CONFIG_DIRS, Cdp, NOTE_RS, build, closeApp, configGuard, findPageTarget, launch, log, noteAppPids, rmRetry, sleep, waitUiReady, watchClaude } from "./lib.mjs";
+import { CONFIG_DIRS, Cdp, REPO_ROOT, build, closeApp, configGuard, findPageTarget, launch, log, noteAppPids, rmRetry, sleep, waitUiReady, watchClaude } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
@@ -3542,10 +3542,10 @@ async function main() {
   fs.mkdirSync(RUN_DIR, { recursive: true });
   fs.mkdirSync(SHOTS, { recursive: true });
   const exe = path.join(RUN_DIR, "note-app.exe");
-  fs.copyFileSync(path.join(NOTE_RS, "target", "debug", "note-app.exe"), exe);
+  fs.copyFileSync(path.join(REPO_ROOT, "target", "debug", "note-app.exe"), exe);
   // Faux CLI des pièces jointes (3e lancement) : copié dans le dossier du run, jamais le vrai claude.exe.
   const fakeExe = path.join(RUN_DIR, "fake-claude.exe");
-  const fakeSrc = path.join(NOTE_RS, "target", "debug", "fake-claude.exe");
+  const fakeSrc = path.join(REPO_ROOT, "target", "debug", "fake-claude.exe");
   if (fs.existsSync(fakeSrc)) fs.copyFileSync(fakeSrc, fakeExe);
   log(`dossier de travail : ${RUN_DIR}\ncaptures : ${SHOTS}`);
   let child;

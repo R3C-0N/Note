@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // E2E de l'app Tauri réelle : vrai binaire, vraie WebView2, vrai IPC, vrais fichiers.
 //
-//   node note-rs/src-tauri/e2e/run-e2e.mjs [--skip-build] [--keep] [--port 9333]
+//   node src-tauri/e2e/run-e2e.mjs [--skip-build] [--keep] [--port 9333]
 //
 // 1. construit le front (`ui/dist`) puis `note-app` avec `tauri/custom-protocol`
 //    (sert `ui/dist`, pas Vite) et copie l'exécutable dans un dossier temporaire (le target partagé peut être
@@ -20,7 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  CONFIG_DIRS, Cdp, HERE, NOTE_RS, build, closeApp as closeAppWith, configGuard, findPageTarget, launch as launchIn,
+  CONFIG_DIRS, Cdp, HERE, REPO_ROOT, build, closeApp as closeAppWith, configGuard, findPageTarget, launch as launchIn,
   log, noteAppPids, rmRetry, sleep, waitUiReady, watchClaude,
 } from "./lib.mjs";
 
@@ -206,7 +206,7 @@ async function main() {
   if (!SKIP_BUILD) build();
   fs.mkdirSync(RUN_DIR, { recursive: true });
   const exe = path.join(RUN_DIR, "note-app.exe");
-  fs.copyFileSync(path.join(NOTE_RS, "target", "debug", "note-app.exe"), exe);
+  fs.copyFileSync(path.join(REPO_ROOT, "target", "debug", "note-app.exe"), exe);
   log(`dossier de travail : ${RUN_DIR}`);
   let child, cdp, ctx;
   let watcher = null;

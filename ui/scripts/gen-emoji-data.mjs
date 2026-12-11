@@ -7,7 +7,7 @@
 //   fr.json          https://raw.githubusercontent.com/unicode-org/cldr-json/main/cldr-json/cldr-annotations-full/annotations/fr/annotations.json
 //   frd.json         https://raw.githubusercontent.com/unicode-org/cldr-json/main/cldr-json/cldr-annotations-derived-full/annotationsDerived/fr/annotations.json
 //
-// Usage (depuis note-rs/ui) : node scripts/gen-emoji-data.mjs <dossier-sources> [src/lib/emojiData.ts]
+// Usage (depuis ui/) : node scripts/gen-emoji-data.mjs <dossier-sources> [src/lib/emojiData.ts]
 import { readFileSync, writeFileSync } from "node:fs";
 
 const [src, out = "src/lib/emojiData.ts"] = process.argv.slice(2);

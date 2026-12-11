@@ -1,5 +1,5 @@
 //! Exécution d'un bloc de code dans un terminal externe (décisions du
-//! 27/11/2026, section 10, `note-rs/docs/decisions-2026-11-27.md`).
+//! 27/11/2026, section 10, `docs/decisions-2026-11-27.md`).
 //!
 //! Plan d'exécution **pur** (testé sans rien lancer) : tout appel système
 //! passe par deux traits injectés, [`Toolchain`] (détection des

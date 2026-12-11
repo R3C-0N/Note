@@ -4,7 +4,7 @@
 //!   index tantivy + watcher), réglages, sessions — testable sans fenêtre ;
 //! - [`commands`] : commandes Tauri (async, travail disque hors du thread principal) ;
 //! - [`events`] : événements émis vers le front ;
-//! - contrat TypeScript généré par tauri-specta dans `note-rs/bindings/bindings.ts`
+//! - contrat TypeScript généré par tauri-specta dans `bindings/bindings.ts`
 //!   (`cargo run -p note-app --features export-bindings --bin export-bindings`).
 
 pub mod ai;
@@ -142,7 +142,7 @@ pub fn export_bindings(path: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Emplacement versionné des bindings : `note-rs/bindings/bindings.ts`.
+/// Emplacement versionné des bindings : `bindings/bindings.ts`.
 pub fn default_bindings_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("bindings").join("bindings.ts")
 }

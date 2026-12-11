@@ -7,21 +7,21 @@ tauri 2.12 et tauri-plugin-dialog 2.8) ; 1.88 pour le reste du workspace.
 
 ## Lancer
 
-Le front est dans `note-rs/ui/` (Svelte 5 + Vite + TypeScript, éditeur
+Le front est dans `ui/` (Svelte 5 + Vite + TypeScript, éditeur
 CodeMirror 6). `tauri.conf.json` pointe `frontendDist` sur `../ui/dist` et
 lance `npm run dev` / `npm run build` dans `../ui` (`beforeDevCommand` /
-`beforeBuildCommand`). Une fois : `npm ci --prefix note-rs/ui`.
+`beforeBuildCommand`). Une fois : `npm ci --prefix ui`.
 
 ```sh
 # Développement (Vite sur http://localhost:5173, rechargement à chaud)
-cd note-rs/ui
+cd ui
 npm run tauri dev        # CLI Tauri locale (@tauri-apps/cli) : lance Vite puis l'app
-# ou en deux terminaux : `npm run dev` (dans ui/) puis `cargo run -p note-app` (dans note-rs/)
+# ou en deux terminaux : `npm run dev` (dans ui/) puis `cargo run -p note-app` (à la racine du dépôt)
 
 # Build
 npm run build            # ui/dist, embarqué dans le binaire à la compilation
 npm run tauri build      # binaire + installeurs (lance npm run build lui-même)
-cargo run -p note-app --features tauri/custom-protocol   # depuis note-rs/, après npm run build
+cargo run -p note-app --features tauri/custom-protocol   # depuis la racine, après npm run build
 
 # Tests du front
 npm run check            # svelte-check (TypeScript + Svelte, avertissements = erreurs)
@@ -29,7 +29,7 @@ npm test                 # vitest : autosave, onglets/panneaux, filtrage d'évé
                          # mise en forme Markdown, fidélité de l'éditeur (jsdom), dates,
                          # édition directe (rich-edit), barre d'outils (format-toolbar),
                          # animations et vols (motion), monogrammes (monogram)…
-# Tests du backend (depuis note-rs/)
+# Tests du backend (depuis la racine du dépôt)
 cargo test --workspace   # dont l'IPC simulé (mock runtime) et bindings_are_up_to_date
 ```
 
@@ -38,7 +38,7 @@ charge `build.devUrl` (Vite), pas `build.frontendDist`. La CLI Tauri active
 cette feature elle-même pour `tauri build`. `ui/dist` doit exister quand on
 compile avec la feature (`generate_context!` l'embarque) : `npm run build` avant.
 
-Disque : le profil `dev` du workspace (`note-rs/Cargo.toml`) n'émet que les
+Disque : le profil `dev` du workspace (`Cargo.toml` à la racine) n'émet que les
 numéros de ligne pour le code du workspace et pas de debuginfo pour les
 dépendances, sans cache incrémental ; la lib n'est qu'en `rlib`.
 
@@ -50,11 +50,11 @@ Configuration : `tauri.conf.json` → `bundle` (cibles `nsis` et `msi`,
 téléchargés par la CLI Tauri au premier build.
 
 ```sh
-cd note-rs/ui
+cd ui
 npm run tauri build      # front + note-app en release + installateurs (~7 min à froid)
 
 # ou, avec un numéro de version (depuis la racine du dépôt) :
-node note-rs/build-installer.mjs --version 1.2.3
+node build-installer.mjs --version 1.2.3
 ```
 
 Version courante : voir `version` dans `src-tauri/tauri.conf.json` (repris
@@ -71,7 +71,7 @@ Icône : **Monogramme N** (`113ab40`) — source `icons/app-icon.svg`, PNG 1024
 régénérées par `tauri icon`. Le même dessin est repris dans l'interface (voir
 « Redesign »).
 
-Sortie (depuis `note-rs/`) :
+Sortie (depuis la racine du dépôt) :
 
 - `target/release/bundle/nsis/Note_<version>_x64-setup.exe` — **installation
   par utilisateur, sans droits admin** (`installMode: currentUser`) dans
@@ -615,7 +615,7 @@ Maj, sauf mention contraire.
 
 ### Coller une image ou un fichier (décisions du 27/11/2026, section 8) — lots L1 à L3 (Rust)
 
-Règles : `note-rs/docs/decisions-2026-11-27.md`, section 8. Partie Rust seulement ;
+Règles : `docs/decisions-2026-11-27.md`, section 8. Partie Rust seulement ;
 le front (gestionnaire `paste`, historique CodeMirror) vient ensuite.
 
 - **Transport (étape 0 mesurée)** : un fichier copié dans l'Explorateur arrive
@@ -802,7 +802,7 @@ le front (gestionnaire `paste`, historique CodeMirror) vient ensuite.
 
 Deux scénarios dans le **vrai binaire** (vraie WebView2, vrai IPC Tauri sous la
 CSP, vrais fichiers, front `ui/dist` embarqué), pilotés par le port de
-débogage WebView2 (CDP). Node ≥ 22 (WebSocket natif), depuis `note-rs/` ;
+débogage WebView2 (CDP). Node ≥ 22 (WebSocket natif), depuis la racine du dépôt ;
 outils communs dans `e2e/lib.mjs`.
 
 ```sh
@@ -1081,7 +1081,7 @@ sections 11 et 12). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/component
 
 ## Contrat TypeScript
 
-`note-rs/bindings/bindings.ts` est **généré** par tauri-specta (specta
+`bindings/bindings.ts` est **généré** par tauri-specta (specta
 `=2.0.0-rc.28`, tauri-specta `=2.0.0-rc.29`, épinglés) à partir des DTO miroirs
 de `src/dto.rs` (note-core n'a pas de derive specta) :
 

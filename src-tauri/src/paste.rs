@@ -1,5 +1,5 @@
 //! Collage d'images et annulation des collages (décisions du 27/11/2026,
-//! section 8, `note-rs/docs/decisions-2026-11-27.md`).
+//! section 8, `docs/decisions-2026-11-27.md`).
 //!
 //! - **Canal d'octets** : la commande `paste_image` reçoit l'image en corps
 //!   binaire (`tauri::ipc::Request`, `InvokeBody::Raw`). `Request` n'a pas

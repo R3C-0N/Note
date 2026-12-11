@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Construit les installateurs Windows de Note (NSIS + MSI) avec un numéro de version donné.
 //
-//   node note-rs/build-installer.mjs --version 1.2.3
+//   node build-installer.mjs --version 1.2.3
 //
 // 1. vérifie le numéro (X.Y.Z, contraintes du MSI : X et Y <= 255, Z <= 65535) ;
 // 2. l'écrit dans les fichiers versionnés : `src-tauri/tauri.conf.json`,
@@ -17,8 +17,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const NOTE_RS = path.dirname(fileURLToPath(import.meta.url));
-const UI = path.join(NOTE_RS, "ui");
+const REPO_ROOT = path.dirname(fileURLToPath(import.meta.url));
+const UI = path.join(REPO_ROOT, "ui");
 
 function fail(msg) {
   console.error(`erreur : ${msg}`);
@@ -26,7 +26,7 @@ function fail(msg) {
 }
 
 function usage() {
-  console.log("usage : node note-rs/build-installer.mjs --version X.Y.Z");
+  console.log("usage : node build-installer.mjs --version X.Y.Z");
 }
 
 // --- Arguments ---------------------------------------------------------------
@@ -61,7 +61,7 @@ if (major > 255 || minor > 255 || patch > 65535)
 // --- Écriture de la version --------------------------------------------------
 // Remplacements textuels ciblés pour garder la mise en forme et les commentaires.
 function rewrite(rel, transform) {
-  const file = path.join(NOTE_RS, rel);
+  const file = path.join(REPO_ROOT, rel);
   const before = fs.readFileSync(file, "utf8");
   const after = transform(before);
   if (after === null) fail(`version introuvable dans ${rel}`);
@@ -92,7 +92,7 @@ rewrite("Cargo.toml", (text) => {
 
 // --- Build -------------------------------------------------------------------
 function run(cmd, cwd) {
-  console.log(`\n> ${cmd}   (${path.relative(NOTE_RS, cwd) || "."})`);
+  console.log(`\n> ${cmd}   (${path.relative(REPO_ROOT, cwd) || "."})`);
   const r = spawnSync(cmd, { cwd, stdio: "inherit", shell: true });
   if (r.status !== 0) fail(`« ${cmd} » a échoué (code ${r.status})`);
 }
@@ -102,7 +102,7 @@ const started = Date.now();
 run("npm run tauri build", UI);
 
 // --- Résultat ----------------------------------------------------------------
-const bundle = path.join(NOTE_RS, "target", "release", "bundle");
+const bundle = path.join(REPO_ROOT, "target", "release", "bundle");
 const produced = ["nsis", "msi"].flatMap((dir) => {
   const d = path.join(bundle, dir);
   if (!fs.existsSync(d)) return [];

@@ -19,7 +19,7 @@ crate-type = ["rlib"]
 name = "note-app"
 path = "src/main.rs"
 
-# Régénère `note-rs/bindings/bindings.ts` :
+# Régénère `bindings/bindings.ts` :
 # `cargo run -p note-app --features export-bindings --bin export-bindings`.
 # Derrière une feature (absente par défaut) pour que `tauri build` ne
 # l'embarque pas dans l'installateur.

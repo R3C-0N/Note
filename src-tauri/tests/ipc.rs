@@ -350,7 +350,7 @@ fn bindings_are_up_to_date() {
     let committed = std::fs::read_to_string(note_app_lib::default_bindings_path()).unwrap_or_default();
     assert!(
         committed.replace("\r\n", "\n") == fresh.replace("\r\n", "\n"),
-        "note-rs/bindings/bindings.ts est périmé : lancer `cargo run -p note-app --features export-bindings --bin export-bindings`"
+        "bindings/bindings.ts est périmé : lancer `cargo run -p note-app --features export-bindings --bin export-bindings`"
     );
 }
 

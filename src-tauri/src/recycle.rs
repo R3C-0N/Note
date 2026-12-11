@@ -524,7 +524,7 @@ mod tests {
 /// Essai MANUEL sur une clé USB (non lancé par défaut : `#[ignore]`).
 ///
 /// Protocole : brancher une clé USB (lecteur amovible, sans corbeille), puis
-/// depuis `note-rs/` :
+/// depuis la racine du dépôt :
 ///
 /// ```text
 /// set NOTE_RECYCLE_TEST_DIR=E:\essai-corbeille

@@ -1,5 +1,5 @@
 //! Régénère le contrat TypeScript : `cargo run -p note-app --features export-bindings --bin export-bindings [chemin]`.
-//! Par défaut : `note-rs/bindings/bindings.ts`.
+//! Par défaut : `bindings/bindings.ts`.
 
 fn main() {
     let path = std::env::args_os()
