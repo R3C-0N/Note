@@ -1,0 +1,36 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "release-type": "simple",
+  "include-component-in-tag": false,
+  "include-v-in-tag": true,
+  "pull-request-title-pattern": "chore: version ${version}",
+  "pull-request-header": "Version préparée par release-please. Fusionner cette PR crée le tag et la release GitHub, puis lance la publication des installateurs (release.yml).",
+  "changelog-sections": [
+    { "type": "feat", "section": "Nouveautés" },
+    { "type": "fix", "section": "Corrections" },
+    { "type": "perf", "section": "Performances" },
+    { "type": "revert", "section": "Retours en arrière" },
+    { "type": "deps", "section": "Dépendances" },
+    { "type": "chore", "section": "Maintenance" },
+    { "type": "docs", "section": "Documentation", "hidden": true },
+    { "type": "style", "section": "Style", "hidden": true },
+    { "type": "refactor", "section": "Refonte", "hidden": true },
+    { "type": "test", "section": "Tests", "hidden": true },
+    { "type": "build", "section": "Construction", "hidden": true },
+    { "type": "ci", "section": "Intégration continue", "hidden": true }
+  ],
+  "packages": {
+    ".": {
+      "package-name": "note",
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version" },
+        { "type": "toml", "path": "Cargo.lock", "jsonpath": "$.package[?(@.name.value=='note-app' || @.name.value=='note-core')].version" },
+        { "type": "json", "path": "src-tauri/tauri.conf.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "ui/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "ui/package-lock.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "ui/package-lock.json", "jsonpath": "$.packages[''].version" }
+      ]
+    }
+  }
+}
