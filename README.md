@@ -50,11 +50,29 @@ et vérifiées avant installation.
 ### Avertissement SmartScreen
 
 Les installateurs sont signés avec un **certificat auto-signé** (sujet
-« Note (R3C-0N) »). Une telle signature prouve que le fichier n'a pas été
-modifié depuis sa publication, mais elle n'est reconnue ni par Windows ni par
-SmartScreen : au premier lancement, Windows affiche « Windows a protégé votre
-ordinateur ». Cliquez sur **Informations complémentaires**, vérifiez que
-l'éditeur indiqué est bien celui attendu, puis sur **Exécuter quand même**.
+« CN=Note (R3C-0N), O=R3C-0N »). Windows ne le reconnaît pas : SmartScreen
+affiche « Windows a protégé votre ordinateur » et l'éditeur apparaît comme
+**« Éditeur inconnu »**. Le nom affiché ne prouve donc rien ; vérifiez plutôt
+le fichier lui-même avant de l'exécuter :
+
+1. **Empreinte du fichier** (recommandé). Chaque release contient
+   `SHA256SUMS.txt`. Dans PowerShell, depuis le dossier de téléchargement :
+
+   ```powershell
+   (Get-FileHash .\Note_X.Y.Z_x64-setup.exe -Algorithm SHA256).Hash
+   ```
+
+   Le résultat doit être identique (sans tenir compte des majuscules) à la
+   ligne correspondante de `SHA256SUMS.txt`.
+2. **Certificat de signature** (en complément) : clic droit sur l'installateur
+   → Propriétés → Signatures numériques → Détails → Afficher le certificat →
+   Détails. L'« Empreinte numérique » (SHA-1) doit être
+   `106698C43C8A3D554B7D8567D3986FBF915BD909`. Ou dans PowerShell :
+   `(Get-AuthenticodeSignature .\Note_X.Y.Z_x64-setup.exe).SignerCertificate.Thumbprint`.
+
+Si les deux correspondent, cliquez sur **Informations complémentaires** puis
+**Exécuter quand même**. Sinon, n'exécutez pas le fichier et signalez-le
+(voir [SECURITY.md](SECURITY.md)).
 
 L'avertissement disparaîtra quand les installateurs seront signés par un
 certificat reconnu (par exemple Azure Trusted Signing).
