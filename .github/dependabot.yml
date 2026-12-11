@@ -1,0 +1,46 @@
+# Mises à jour des dépendances : une PR groupée par écosystème et par semaine.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # Versions épinglées (`=`) : specta v2 est encore en RC, à monter à la main.
+      - dependency-name: specta
+      - dependency-name: specta-typescript
+      - dependency-name: tauri-specta
+      # Alignée sur la version de wry (Cargo.lock), suit tauri.
+      - dependency-name: webview2-com
+
+  - package-ecosystem: npm
+    directory: /ui
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      actions:
+        patterns: ["*"]
