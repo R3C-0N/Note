@@ -8,6 +8,7 @@
   import SettingsDialog from "./components/SettingsDialog.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import Splitter from "./components/Splitter.svelte";
+  import UpdateBanner from "./components/UpdateBanner.svelte";
   import WindowControls from "./components/WindowControls.svelte";
   import WorkspacePicker from "./components/WorkspacePicker.svelte";
   import WsAvatar from "./components/WsAvatar.svelte";
@@ -286,6 +287,7 @@
 
 {#if app.settingsOpen}<SettingsDialog />{/if}
 {#if ai.enabled && ai.consentPending}<AiConsent />{/if}
+<UpdateBanner />
 <Dialogs />
 
 <style>

@@ -3,7 +3,8 @@
 //!
 //! Noms côté front (kebab-case dérivé du nom du type par tauri-specta) :
 //! `workspace-changed`, `workspace-updated`, `tree-changed`, `page-changed`,
-//! `pages-rewritten`, `store-warning`, `import-progress`, `ai-stream`.
+//! `pages-rewritten`, `store-warning`, `import-progress`, `ai-stream`,
+//! `update-progress` (défini dans `updater.rs`).
 
 use std::sync::Mutex;
 
@@ -12,6 +13,7 @@ use specta::Type;
 use uuid::Uuid;
 
 use crate::dto::{AiError, AiPhase, AiQuota, AiSource, WorkspaceInfo};
+use crate::updater::UpdateProgress;
 
 /// Le workspace actif a changé (`null` : plus de workspace actif).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
@@ -131,6 +133,7 @@ pub enum AppEvent {
     StoreWarning(StoreWarning),
     ImportProgress(ImportProgress),
     AiStream(AiStream),
+    UpdateProgress(UpdateProgress),
 }
 
 /// Destination des événements (Tauri en production, collecteur en test).
@@ -197,6 +200,7 @@ impl<R: tauri::Runtime> EventSink for TauriSink<R> {
             AppEvent::StoreWarning(e) => e.emit(&self.app),
             AppEvent::ImportProgress(e) => e.emit(&self.app),
             AppEvent::AiStream(e) => e.emit(&self.app),
+            AppEvent::UpdateProgress(e) => e.emit(&self.app),
         };
         if let Err(e) = res {
             eprintln!("note-app: émission d'événement impossible : {e}");

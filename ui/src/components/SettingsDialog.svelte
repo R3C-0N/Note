@@ -1,11 +1,12 @@
 <script lang="ts">
   // Réglages : thème, correcteur orthographique, barre latérale, assistant IA,
-  // espace de travail.
+  // mises à jour, espace de travail.
   import { onMount } from "svelte";
   import { app, type Motion } from "../lib/app.svelte";
   import { ai } from "../lib/ai/service.svelte";
   import type { AiModel, AiScope, Theme } from "../lib/api";
   import { displayPath } from "../lib/search";
+  import { manualText, updater } from "../lib/updater.svelte";
   import Svg from "./Svg.svelte";
 
   const THEMES: { v: Theme; label: string }[] = [
@@ -67,6 +68,13 @@
   function revoke() {
     consentState?.focus();
     void ai.revokeConsent();
+  }
+
+  /** Réglage « Rechercher les mises à jour au démarrage » ; désactivé, la
+   * recherche du démarrage pas encore partie est annulée. */
+  function setUpdateCheck(on: boolean) {
+    if (!on) updater.cancelStartupCheck();
+    void app.updateSettings({ updateCheckEnabled: on });
   }
 
   let wsName = $state(app.ws?.name ?? "");
@@ -179,6 +187,24 @@
           {/if}
         </div>
       {/if}
+    </section>
+
+    <section data-testid="settings-updates">
+      <h3>Mises à jour</h3>
+      <label class="row">
+        <div class="lbl"><span>Rechercher les mises à jour au démarrage</span><small>Une nouvelle version vous est proposée ; rien n'est installé sans votre accord.</small></div>
+        <input type="checkbox" class="switch" checked={app.settings.updateCheckEnabled !== false} onchange={(e) => setUpdateCheck(e.currentTarget.checked)} data-testid="update-check-toggle" />
+      </label>
+      <div class="row">
+        <div class="lbl">
+          <span>Version de Note</span>
+          <span class="status" role="status" aria-live="polite">
+            <small class:bad={updater.manual?.kind === "error"} data-testid="update-manual-state">{manualText(updater.manual) ?? "Recherche manuelle d'une version plus récente."}</small>
+            {#if updater.manual?.kind === "error"}<small class="detail" data-testid="update-manual-detail">{updater.manual.message}</small>{/if}
+          </span>
+        </div>
+        <button type="button" class="u btn" disabled={updater.manual?.kind === "checking" || updater.busy} onclick={() => updater.checkNow()} data-testid="update-check-now">Rechercher maintenant</button>
+      </div>
     </section>
 
     {#if app.ws}
@@ -371,8 +397,12 @@
     font-weight: 600;
     white-space: nowrap;
   }
-  .btn:hover {
+  .btn:hover:not(:disabled) {
     background: var(--tile-hover);
+  }
+  .btn:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
   .keys {
     display: grid;

@@ -26,6 +26,7 @@ use crate::paste::{
 };
 use crate::run::{RunLanguage, RunReport, Runner};
 use crate::state::AppCore;
+use crate::updater::{UpdateCheck, Updater};
 
 /// Boîte de dialogue de choix de dossier (injectée : plugin dialog en production,
 /// réponse fixe en test). `None` = annulée.
@@ -50,6 +51,9 @@ pub struct AppState {
     /// Choix des fichiers à joindre (« Joindre » du panneau Assistant) ;
     /// par défaut aucun (voir [`AppState::with_files_picker`]).
     pub files_picker: FilesPicker,
+    /// Mises à jour de l'app ; par défaut désactivées (voir
+    /// [`AppState::with_updater`]).
+    pub updater: Arc<Updater>,
 }
 
 impl AppState {
@@ -65,12 +69,19 @@ impl AppState {
             opener,
             runner,
             files_picker: Arc::new(Vec::new),
+            updater: Arc::new(Updater::disabled(env!("CARGO_PKG_VERSION"))),
         }
     }
 
     /// Installe la boîte de dialogue de choix des fichiers à joindre.
     pub fn with_files_picker(mut self, files_picker: FilesPicker) -> Self {
         self.files_picker = files_picker;
+        self
+    }
+
+    /// Installe le gestionnaire des mises à jour.
+    pub fn with_updater(mut self, updater: Arc<Updater>) -> Self {
+        self.updater = updater;
         self
     }
 }
@@ -834,6 +845,30 @@ pub async fn get_settings(state: State<'_, AppState>) -> AppResult<Settings> {
 #[specta::specta]
 pub async fn set_settings(state: State<'_, AppState>, settings: Settings) -> AppResult<Settings> {
     blocking(&state, move |c| c.set_settings(settings)).await
+}
+
+// ------------------------------------------------------------------ mises à jour
+
+/// Recherche une version plus récente de Note (manifeste `latest.json` de la
+/// dernière release). `disabled` en développement et dans les binaires de
+/// test (aucun appel réseau). Erreur `unavailable` : hors ligne, serveur ou
+/// manifeste invalide (le front reste silencieux au démarrage).
+#[tauri::command]
+#[specta::specta]
+pub async fn check_update(state: State<'_, AppState>) -> AppResult<UpdateCheck> {
+    let updater = Arc::clone(&state.updater);
+    updater.check().await
+}
+
+/// Télécharge (événements `update-progress`), vérifie la signature et installe
+/// la version trouvée par le dernier `check_update`. Sous Windows, en cas de
+/// succès, Note se ferme et l'installateur (mode passif) la relance : la
+/// promesse ne se résout pas. Le front enregistre le texte en cours avant.
+#[tauri::command]
+#[specta::specta]
+pub async fn install_update(state: State<'_, AppState>) -> AppResult<()> {
+    let updater = Arc::clone(&state.updater);
+    updater.install().await
 }
 
 /// Session du workspace `workspaceId`, qui doit être l'actif (pages supprimées retirées).

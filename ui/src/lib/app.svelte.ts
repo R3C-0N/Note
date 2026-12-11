@@ -15,6 +15,7 @@ import * as L from "./layout";
 import * as T from "./tabs";
 import { viewStates } from "./viewStates";
 import { ai } from "./ai/service.svelte";
+import { updater } from "./updater.svelte";
 import { SIDEBAR_SPINE } from "./sidebarResize.svelte";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
 import type { DropSlot, WsDropPlan } from "./dnd";
@@ -153,6 +154,8 @@ export const DROP_UNAVAILABLE = "Import impossible : les fichiers déposés n'on
 
 /** Réglages de l'assistant : envoyés seulement s'ils sont dans le patch. */
 const AI_SETTING_KEYS = ["aiEnabled", "aiPanelModel", "aiInlineModel", "aiConsent", "aiDefaultScope"] as const;
+/** Réglages facultatifs en entrée (Rust garde la valeur enregistrée s'ils sont absents). */
+const OPTIONAL_SETTING_KEYS = [...AI_SETTING_KEYS, "updateCheckEnabled"] as const;
 
 const DEFAULT_SETTINGS: Settings = { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false };
 
@@ -591,6 +594,15 @@ class AppState {
     }
     this.booted = true;
     document.documentElement.dataset.ready = "1";
+    // Mise à jour : texte en cours et session enregistrés avant l'installation
+    // (l'installateur ferme l'app sans passer par onCloseRequested) ; recherche
+    // silencieuse au démarrage si le réglage est activé (défaut).
+    updater.setBeforeInstall(async () => {
+      const saved = await this.flushAll();
+      await this.saveSessionNow();
+      return saved;
+    });
+    updater.scheduleStartupCheck(this.settings.updateCheckEnabled !== false);
     try {
       const win = getCurrentWindow();
       // Fermeture en cours (envoi ou confirmation) : un 2e close() / Alt+F4 est ignoré
@@ -2044,7 +2056,7 @@ class AppState {
   async updateSettings(patch: Partial<Settings>): Promise<Settings | null> {
     const next = { ...this.settings, ...patch };
     const sent: Settings = { ...next };
-    for (const k of AI_SETTING_KEYS) if (!(k in patch)) delete sent[k];
+    for (const k of OPTIONAL_SETTING_KEYS) if (!(k in patch)) delete sent[k];
     // C2 : changer le réglage global « replier » annule la surcharge de ce workspace.
     if (patch.sidebarCollapsed !== undefined && this.sidebarCollapsedOverride !== null) {
       this.sidebarCollapsedOverride = null;

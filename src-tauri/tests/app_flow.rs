@@ -113,6 +113,7 @@ fn event_workspace(ev: &AppEvent) -> Option<Uuid> {
         AppEvent::StoreWarning(w) => w.workspace_id,
         AppEvent::ImportProgress(p) => Some(p.workspace_id),
         AppEvent::AiStream(a) => Some(a.workspace_id),
+        AppEvent::UpdateProgress(_) => None,
     }
 }
 

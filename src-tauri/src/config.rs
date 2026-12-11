@@ -115,6 +115,11 @@ pub struct Settings {
     /// Portée proposée à l'ouverture du panneau (défaut : cette note).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_default_scope: Option<AiScope>,
+    /// Rechercher une nouvelle version de Note au démarrage (défaut : oui).
+    /// Facultatif en entrée comme les réglages `ai*` : absent ⇒ valeur
+    /// enregistrée gardée. N'empêche pas « Rechercher maintenant ».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_check_enabled: Option<bool>,
 }
 
 impl Default for Settings {
@@ -134,6 +139,7 @@ impl Default for Settings {
             ai_inline_model: Some(models.inline),
             ai_consent: Some(false),
             ai_default_scope: Some(AiScope::Note),
+            update_check_enabled: Some(true),
         }
     }
 }
@@ -152,25 +158,34 @@ impl Settings {
         self.ai_inline_model = self.ai_inline_model.or(d.ai_inline_model);
         self.ai_consent = self.ai_consent.or(d.ai_consent);
         self.ai_default_scope = self.ai_default_scope.or(d.ai_default_scope);
+        self.update_check_enabled = self.update_check_enabled.or(d.update_check_enabled);
         self
     }
 
-    /// Réglages de l'assistant absents en entrée : repris de `stored`.
-    fn keep_missing_ai(mut self, stored: &Settings) -> Self {
+    /// Réglages facultatifs (assistant, mises à jour) absents en entrée :
+    /// repris de `stored`.
+    fn keep_missing_optional(mut self, stored: &Settings) -> Self {
         self.ai_enabled = self.ai_enabled.or(stored.ai_enabled);
         self.ai_panel_model = self.ai_panel_model.or(stored.ai_panel_model);
         self.ai_inline_model = self.ai_inline_model.or(stored.ai_inline_model);
         self.ai_consent = self.ai_consent.or(stored.ai_consent);
         self.ai_default_scope = self.ai_default_scope.or(stored.ai_default_scope);
+        self.update_check_enabled = self.update_check_enabled.or(stored.update_check_enabled);
         self
     }
 
-    fn misses_ai(&self) -> bool {
+    fn misses_optional(&self) -> bool {
         self.ai_enabled.is_none()
             || self.ai_panel_model.is_none()
             || self.ai_inline_model.is_none()
             || self.ai_consent.is_none()
             || self.ai_default_scope.is_none()
+            || self.update_check_enabled.is_none()
+    }
+
+    /// Recherche des mises à jour au démarrage activée.
+    pub fn update_check_enabled(&self) -> bool {
+        self.update_check_enabled.unwrap_or(true)
     }
 
     /// Assistant activé.
@@ -458,14 +473,14 @@ impl ConfigStore {
         read_json_lenient::<Settings>(&self.dir.join(SETTINGS_FILE), &[]).normalized()
     }
 
-    /// Enregistre les réglages ; un réglage de l'assistant absent garde la
-    /// valeur enregistrée (relue sous le verrou du fichier).
+    /// Enregistre les réglages ; un réglage facultatif absent (assistant,
+    /// mises à jour) garde la valeur enregistrée (relue sous le verrou du fichier).
     pub fn save_settings(&self, settings: Settings) -> AppResult<Settings> {
         let path = self.dir.join(SETTINGS_FILE);
         let file_lock = self.file_lock(&path);
         let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let settings = if settings.misses_ai() {
-            settings.keep_missing_ai(&self.load_settings())
+        let settings = if settings.misses_optional() {
+            settings.keep_missing_optional(&self.load_settings())
         } else {
             settings
         };
@@ -811,6 +826,69 @@ mod tests {
             .unwrap();
         assert_eq!(revoked.ai_consent, Some(false));
         assert_eq!(cfg.load_settings().ai_enabled, Some(false));
+    }
+
+    /// Réglage « Rechercher les mises à jour au démarrage » : activé par
+    /// défaut (ancien fichier sans le champ), tolérant (mal typé ou `null` ⇒
+    /// défaut, sans toucher aux autres champs), gardé s'il est absent en entrée.
+    #[test]
+    fn update_check_setting_is_tolerant_and_kept_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ConfigStore::new(dir.path());
+        let path = dir.path().join("settings.json");
+        // Ancien fichier (version 1.5.0) : activé.
+        fs::write(&path, r#"{"theme":"dark","aiConsent":true}"#).unwrap();
+        let s = cfg.load_settings();
+        assert_eq!(s.update_check_enabled, Some(true));
+        assert!(s.update_check_enabled());
+        assert_eq!((s.theme, s.ai_consent), (Theme::Dark, Some(true)));
+        assert_eq!(
+            serde_json::to_value(&s).unwrap()["updateCheckEnabled"],
+            serde_json::json!(true)
+        );
+        // Mal typé, `null` : défaut pour ce champ seulement.
+        for bad in [r#""non""#, "0", "null", "[]"] {
+            fs::write(
+                &path,
+                format!(r#"{{"theme":"light","updateCheckEnabled":{bad}}}"#),
+            )
+            .unwrap();
+            let s = cfg.load_settings();
+            assert_eq!(
+                (s.theme, s.update_check_enabled),
+                (Theme::Light, Some(true)),
+                "{bad}"
+            );
+        }
+        fs::write(&path, r#"{"updateCheckEnabled":false}"#).unwrap();
+        assert!(!cfg.load_settings().update_check_enabled());
+        // Désactivé puis enregistrement sans le champ : reste désactivé.
+        let off = cfg
+            .save_settings(Settings {
+                update_check_enabled: Some(false),
+                ..Settings::default()
+            })
+            .unwrap();
+        assert_eq!(off.update_check_enabled, Some(false));
+        let partial: Settings =
+            serde_json::from_str(r#"{"theme":"dark","spellcheckEnabled":true,"spellcheckLanguage":"en-US","sidebarCollapsed":false,"aiConsent":true}"#).unwrap();
+        assert_eq!(partial.update_check_enabled, None);
+        let saved = cfg.save_settings(partial).unwrap();
+        assert_eq!(
+            (saved.theme, saved.update_check_enabled),
+            (Theme::Dark, Some(false))
+        );
+        assert_eq!(cfg.load_settings().update_check_enabled, Some(false));
+        // Un champ explicite l'emporte.
+        assert_eq!(
+            cfg.save_settings(Settings {
+                update_check_enabled: Some(true),
+                ..saved
+            })
+            .unwrap()
+            .update_check_enabled,
+            Some(true)
+        );
     }
 
     /// Non-régression B2 : 4 threads × 300 écritures concurrentes, aucune erreur,

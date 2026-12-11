@@ -22,6 +22,7 @@ pub mod paths;
 pub mod recycle;
 pub mod run;
 pub mod state;
+pub mod updater;
 #[cfg(windows)]
 mod webview_drop;
 
@@ -93,6 +94,8 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::delete_thread,
             commands::get_settings,
             commands::set_settings,
+            commands::check_update,
+            commands::install_update,
             commands::get_session,
             commands::set_session,
             commands::ai_status,
@@ -110,7 +113,8 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             PagesRewritten,
             StoreWarning,
             ImportProgress,
-            AiStream
+            AiStream,
+            updater::UpdateProgress
         ])
         // Promesses typées `{ status: "ok", data } | { status: "error", error: AppError }`.
         .error_handling(ErrorHandlingMode::Result)
@@ -204,6 +208,25 @@ fn ai_provider() -> Arc<dyn ai::Provider> {
     Arc::new(ai::SystemCli::new())
 }
 
+/// Mises à jour de l'app : plugin `updater` dans le binaire livré ;
+/// désactivées (aucun appel réseau) en développement et dans les binaires de
+/// test (`updater::updates_compiled_in`), E2E compris.
+fn app_updater(handle: &tauri::AppHandle, core: &Arc<AppCore>) -> updater::Updater {
+    let version = handle.package_info().version.to_string();
+    let sink = Arc::new(TauriSink::new(handle.clone()));
+    if !updater::updates_compiled_in() {
+        return updater::Updater::new(Arc::new(updater::DisabledSource), sink, version);
+    }
+    // Arrêt propre du cœur avant que l'installateur ferme l'app.
+    let core = Arc::clone(core);
+    let on_exit: updater::ExitHook = Arc::new(move || core.shutdown());
+    updater::Updater::new(
+        Arc::new(updater::PluginSource::new(handle.clone(), on_exit)),
+        sink,
+        version,
+    )
+}
+
 /// Point d'entrée de l'application.
 pub fn run() {
     let builder = specta_builder::<tauri::Wry>();
@@ -218,6 +241,10 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        // Mise à jour : configuration `plugins.updater` de `tauri.conf.json`
+        // (point d'accès, clé publique, mode passif). Aucune permission
+        // `updater:*` dans les capabilities : seul Rust l'appelle (`updater.rs`).
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // Aperçu des images des pages (`http://noteatt.localhost/<W>/<chemin>`) :
         // lecture disque hors du fil de l'interface, au plus
         // `MAX_CONCURRENT_PREVIEWS` à la fois (le jeton est obtenu avant
@@ -295,6 +322,7 @@ pub fn run() {
                     .map(|v| v.into_iter().filter_map(|p| p.into_path().ok()).collect())
                     .unwrap_or_default()
             });
+            let updater = Arc::new(app_updater(app.handle(), &core));
             app.manage(
                 AppState::new(
                     Arc::clone(&core),
@@ -302,7 +330,8 @@ pub fn run() {
                     Arc::new(attachments::SystemOpener),
                     runner,
                 )
-                .with_files_picker(files_picker),
+                .with_files_picker(files_picker)
+                .with_updater(updater),
             );
             // Dossiers temporaires d'exécution de plus de 24 h : purgés au démarrage (au mieux).
             std::thread::spawn(move || run::purge_old(&temp_root, std::time::SystemTime::now()));

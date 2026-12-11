@@ -172,6 +172,20 @@ export const commands = {
 	getSettings: (options?: InvokeOptions) => typedError<Settings, AppError>(__TAURI_INVOKE("get_settings", undefined, options)),
 	/**  Enregistre les réglages ; renvoie la valeur normalisée. */
 	setSettings: (settings: Settings, options?: InvokeOptions) => typedError<Settings, AppError>(__TAURI_INVOKE("set_settings", { settings }, options)),
+	/**
+	 *  Recherche une version plus récente de Note (manifeste `latest.json` de la
+	 *  dernière release). `disabled` en développement et dans les binaires de
+	 *  test (aucun appel réseau). Erreur `unavailable` : hors ligne, serveur ou
+	 *  manifeste invalide (le front reste silencieux au démarrage).
+	 */
+	checkUpdate: (options?: InvokeOptions) => typedError<UpdateCheck, AppError>(__TAURI_INVOKE("check_update", undefined, options)),
+	/**
+	 *  Télécharge (événements `update-progress`), vérifie la signature et installe
+	 *  la version trouvée par le dernier `check_update`. Sous Windows, en cas de
+	 *  succès, Note se ferme et l'installateur (mode passif) la relance : la
+	 *  promesse ne se résout pas. Le front enregistre le texte en cours avant.
+	 */
+	installUpdate: (options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("install_update", undefined, options)),
 	/**  Session du workspace `workspaceId`, qui doit être l'actif (pages supprimées retirées). */
 	getSession: (workspaceId: string, options?: InvokeOptions) => typedError<SessionState, AppError>(__TAURI_INVOKE("get_session", { workspaceId }, options)),
 	/**  Enregistre la session de `workspaceId` (tout workspace enregistré, actif ou non). */
@@ -234,6 +248,7 @@ export const events = {
 	pagesRewritten: makeEvent<PagesRewritten, PagesRewritten>("pages-rewritten"),
 	storeWarning: makeEvent<StoreWarning, StoreWarning>("store-warning"),
 	treeChanged: makeEvent<TreeChanged, TreeChanged>("tree-changed"),
+	updateProgress: makeEvent<UpdateProgress, UpdateProgress>("update-progress"),
 	workspaceChanged: makeEvent<WorkspaceChanged, WorkspaceChanged>("workspace-changed"),
 	workspaceUpdated: makeEvent<WorkspaceUpdated, WorkspaceUpdated>("workspace-updated"),
 };
@@ -1133,6 +1148,12 @@ export type Settings = {
 	aiConsent?: boolean | null,
 	/**  Portée proposée à l'ouverture du panneau (défaut : cette note). */
 	aiDefaultScope?: AiScope | null,
+	/**
+	 *  Rechercher une nouvelle version de Note au démarrage (défaut : oui).
+	 *  Facultatif en entrée comme les réglages `ai*` : absent ⇒ valeur
+	 *  enregistrée gardée. N'empêche pas « Rechercher maintenant ».
+	 */
+	updateCheckEnabled?: boolean | null,
 };
 
 /**
@@ -1191,6 +1212,48 @@ export type TreeNode = {
 	/**  Non `null` pour une pièce jointe (qui n'est pas une page : `getPage` la refuse). */
 	attachment: AttachmentInfo | null,
 } & PageMeta;
+
+/**  Réponse de `check_update`. */
+export type UpdateCheck = 
+/**  Vérification impossible dans cette version (développement, tests). */
+{ status: "disabled"; currentVersion: string } | 
+/**  Aucune version plus récente. */
+{ status: "upToDate"; currentVersion: string } | 
+/**  Version plus récente disponible (gardée pour `install_update`). */
+{ status: "available"; update: UpdateInfo };
+
+/**  Nouvelle version proposée. */
+export type UpdateInfo = {
+	/**  Version annoncée (ex. `1.6.0`). */
+	version: string,
+	/**  Version installée. */
+	currentVersion: string,
+	/**  Notes de version de la release (Markdown brut, affiché comme du texte). */
+	notes: string | null,
+};
+
+/**  Étape de l'installation. */
+export type UpdatePhase = 
+/**  Téléchargement de l'installateur. */
+"downloading" | 
+/**
+ *  Téléchargement terminé et signature vérifiée : l'installateur va être
+ *  lancé et Note se fermer.
+ */
+"installing";
+
+/**
+ *  Progression de `install_update`, en octets. Au plus ~10 par seconde
+ *  pendant le téléchargement, plus un à la fin (`downloaded == total`) et un
+ *  au passage à `installing`. Nombres en `f64` (specta refuse les entiers
+ *  64 bits côté TypeScript).
+ */
+export type UpdateProgress = {
+	phase: UpdatePhase,
+	downloaded: number | null,
+	/**  `null` : taille inconnue (pas d'en-tête `Content-Length`). */
+	total: number | null,
+};
 
 /**  Le workspace actif a changé (`null` : plus de workspace actif). */
 export type WorkspaceChanged = {
