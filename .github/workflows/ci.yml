@@ -1,0 +1,104 @@
+# Intégration continue : chaque PR et chaque push sur main.
+# Rust (format, clippy, tests), interface (svelte-check, vitest) et audit des
+# dépendances. Les E2E (vrai binaire, fausse IA) sont dans e2e.yml.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "22"
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Toolchain figée (les lints clippy changent d'une version à l'autre) ;
+      # à monter en même temps dans ci.yml, e2e.yml et release.yml.
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustfmt, clippy
+
+      - name: Format (cargo fmt --check)
+        run: cargo fmt --all --check
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      # `tauri::generate_context!` exige que `frontendDist` (ui/dist) existe à
+      # la compilation de note-app.
+      - name: Front (ui/dist)
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Clippy (avertissements = erreurs)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Dont l'IPC simulé, `bindings_are_up_to_date` et le faux CLI de
+      # l'assistant (feature test-hooks, tests seulement) : aucun appel réel.
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  ui:
+    name: Interface (svelte-check, vitest, npm audit)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - run: npm ci
+
+      - name: svelte-check (avertissements = erreurs)
+        run: npm run check
+
+      - name: vitest
+        run: npx vitest run --maxWorkers=2
+
+      - name: npm audit (dépendances livrées, niveau high)
+        run: npm audit --omit=dev --audit-level=high
+
+  cargo-deny:
+    name: Audit Rust (cargo-deny)
+    # L'action est un conteneur Docker : Linux seulement. Le graphe analysé
+    # est celui de Windows (`[graph] targets` dans deny.toml).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        with:
+          command: check
+          arguments: --all-features
+          log-level: warn

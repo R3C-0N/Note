@@ -1,0 +1,75 @@
+# E2E dans le vrai binaire (WebView2 pilotée par CDP), sur main et à la demande.
+# Toujours avec la fausse IA (feature test-hooks, NOTEAPP_FAKE_AI, faux CLI
+# fake-claude) : jamais d'appel réel ni de clé. Les scripts mettent de côté la
+# configuration utilisateur (%APPDATA% / %LOCALAPPDATA%\com.noteapp.desktop) :
+# sans objet sur un runner éphémère.
+name: E2E
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  e2e:
+    name: E2E Windows (backend + interface)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: dtolnay/rust-toolchain@1.94.1
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: e2e
+
+      - name: Dossier temporaire dédié
+        # Les runners écrivent leurs dossiers de travail (rapport, journaux,
+        # captures) sous os.tmpdir() : on le place dans un dossier connu pour
+        # pouvoir l'archiver en cas d'échec.
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "e2e"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          "TEMP=$dir" >> $env:GITHUB_ENV
+          "TMP=$dir" >> $env:GITHUB_ENV
+
+      - name: npm ci (ui)
+        working-directory: ui
+        run: npm ci
+
+      - name: Auto-test de la mise de côté de la configuration
+        run: node src-tauri/e2e/guard-selftest.mjs
+
+      # Construit le front puis note-app + fake-claude (custom-protocol, test-hooks).
+      - name: E2E backend (IPC)
+        run: node src-tauri/e2e/run-e2e.mjs
+
+      - name: E2E interface
+        run: node src-tauri/e2e/run-ui-e2e.mjs --skip-build
+
+      - name: Archive des rapports, journaux et captures
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e/note-*
+          if-no-files-found: warn
+          retention-days: 14

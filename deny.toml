@@ -1,0 +1,67 @@
+# Audit des dépendances Rust (cargo-deny) : avis de sécurité RustSec, licences,
+# crates interdites et sources. Lancé par la CI (.github/workflows/ci.yml) ;
+# en local : `cargo deny check` (https://github.com/EmbarkStudios/cargo-deny).
+
+[graph]
+# Note n'est livrée que pour Windows : les dépendances des autres cibles
+# (gtk, webkit2gtk, cocoa…) ne sont ni compilées ni distribuées.
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Toute vulnérabilité fait échouer la CI. Les crates « non maintenues » ne
+# font échouer que si elles sont des dépendances directes du workspace.
+unmaintained = "workspace"
+yanked = "deny"
+# Exceptions motivées, à revoir à chaque mise à jour (identifiant + raison).
+ignore = [
+  # chrono déclarée non maintenue, sans remplaçant proposé : dépendance directe
+  # (dates du frontmatter au format .NET) et de specta / tauri-specta.
+  # À revoir dès qu'une alternative est adoptée par l'écosystème Tauri.
+  { id = "RUSTSEC-2026-0543", reason = "chrono non maintenue, aucune alternative compatible avec specta et tauri-specta" },
+]
+
+[licenses]
+version = 2
+# Licences compatibles avec une distribution sous MIT (binaire et sources).
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "Unlicense",
+  "CC0-1.0",
+  "Unicode-3.0",
+  # Racines de certificats Mozilla (webpki-roots) : données, licence permissive.
+  "CDLA-Permissive-2.0",
+  # Copyleft faible au niveau du fichier (cssparser, selectors…) : compatible
+  # tant que les fichiers MPL ne sont pas modifiés.
+  "MPL-2.0",
+]
+confidence-threshold = 0.9
+# Licences autorisées par avance, même si aucune dépendance ne les utilise.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Crates du workspace (publish = false) : non évaluées.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
