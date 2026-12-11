@@ -98,7 +98,7 @@ thiserror.workspace = true
 # `WebMessageReceived` de WebView2. Versions alignées sur wry 0.57.3 (Cargo.lock).
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
-windows-core = "0.62"
+windows-core = "0.101"
 # `GetFinalPathNameByHandleW` : revérification du fichier réellement ouvert par
 # l'aperçu `noteatt`. Version déjà présente dans Cargo.lock.
 # `IFileOperation` (COM) : fichiers mis de côté par l'annulation d'un collage
