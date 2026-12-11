@@ -1,93 +1,95 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guide pour Claude Code dans ce dépôt. Référence détaillée (décisions, commandes,
+sécurité, E2E) : `src-tauri/README.md` ; décisions de conception :
+`docs/decisions-*.md`.
 
-## Build and Test Commands
+## Projet
 
-```bash
-# Build the whole solution
-dotnet build NoteApp.slnx
+Note : application de prise de notes pour Windows, **Tauri 2** (Rust) + front
+**Svelte 5** / Vite / TypeScript, éditeur **CodeMirror 6**. Identifiant
+`com.noteapp.desktop`. Rust ≥ 1.90 pour `src-tauri` (1.88 pour le reste),
+Node ≥ 22. Tout le code, les commentaires et la doc sont en français.
 
-# Run the unpackaged app (fast iteration; no MSIX deployment)
-dotnet run --project Note.App/Note.App/Note.App.csproj
+## Commandes (depuis la racine sauf mention)
 
-# Unit tests (in-memory EF Core)
-dotnet test Note.Tests/Note.Tests.csproj
-dotnet test Note.Tests/Note.Tests.csproj --filter "FullyQualifiedName~TestMethodName"
+```sh
+npm ci --prefix ui                               # une fois
 
-# UI tests (FlaUI; requires the packaged app to be DEPLOYED first via the
-# Note.App (Package).wapproj — Build > Deploy in Visual Studio).
-dotnet test Note.UITests/Note.UITests.csproj
+# Développement
+cd ui && npm run tauri dev                       # Vite (5173) + app, rechargement à chaud
+
+# Tests backend
+cargo test --workspace                           # dont IPC simulé et bindings_are_up_to_date
+cargo test -p note-core                          # une crate
+cargo clippy --workspace --all-targets
+
+# Tests front (dans ui/)
+npm run check                                    # svelte-check, avertissements = erreurs
+npx vitest run --maxWorkers=2
+
+# Bindings TypeScript (après tout changement de commande ou de DTO)
+cargo run -p note-app --features export-bindings --bin export-bindings
+
+# E2E dans le vrai binaire (WebView2 pilotée par CDP)
+node src-tauri/e2e/run-ui-e2e.mjs                # interface ; --skip-build, --keep, --shots <dossier>
+node src-tauri/e2e/run-e2e.mjs                   # backend par l'IPC
+node src-tauri/e2e/guard-selftest.mjs            # auto-test de la mise de côté de la config
+
+# Installateurs NSIS + MSI (écrit la version dans tauri.conf.json, Cargo.toml, ui/package*.json)
+node build-installer.mjs --version X.Y.Z
 ```
-
-EF Core migrations are managed via `MigrationManager/Menu.ps1` (interactive) or the scripts under `MigrationManager/Scripts/`. They invoke `dotnet ef` with `--project Note.Data --startup-project Note.Migrations --context NoteDbContext`.
 
 ## Architecture
 
-WinUI 3 desktop note-taking app on **.NET 10** (`net10.0` / `net10.0-windows10.0.19041.0`). Layered:
-
 ```
-Note.App (UI host) ──┐
-                     ├─► Note.Core (services, viewmodels)  ─► Note.Data (entities, repo interfaces)
-Note.Views (controls)┘                                         ▲
-                                                               │
-            Note.FileSystem (filesystem-backed repos) ─────────┘
-            Note.Migrations (EF Core migrations, design-time only)
+ui/ (Svelte 5, CodeMirror 6) ──IPC typé──► src-tauri/ (crate note-app) ──► crates/note-core
+        ▲                                         │                    └─► crates/note-search (tantivy)
+        └──── bindings/bindings.ts (généré) ◄─────┘
 ```
 
-### Projects
+- `crates/note-core` : stockage sur disque (`FsPageStore`, scanner, frontmatter,
+  liens, pièces jointes, commentaires, watcher, import, collage). Sans Tauri.
+- `crates/note-search` : index plein texte tantivy (analyseur, requêtes).
+- `src-tauri/` : couche application. `state.rs` (`AppCore`, toute la logique,
+  testable sans fenêtre), `commands.rs`, `dto.rs` (DTO miroirs pour specta),
+  `events.rs`, `indexer.rs`, `config.rs`, `ai/` (assistant), `run/` (exécution
+  de code). Tests d'intégration dans `src-tauri/tests/`, E2E dans `src-tauri/e2e/`.
+- `ui/` : `src/components/`, `src/lib/` (stores, markdown, ai…), tests vitest
+  dans `src/lib/__tests__/` (jsdom).
+- `bindings/bindings.ts` : contrat TS **généré** par tauri-specta, versionné ;
+  ne jamais l'éditer à la main.
+- `docs/` : décisions datées, auxquelles le code renvoie par numéro de section.
 
-- **Note.App** — WinUI 3 entry point. `App.xaml.cs` wires up DI; `MainWindow` hosts `ShellPage`. Owns `LocalSettingsService` and `LocalWorkspacePathProvider` (both backed by `ApplicationData.Current.LocalSettings`, so they only work in the packaged app).
-- **Note.App (Package)** — `.wapproj` that produces the MSIX. UI tests resolve this package's AUMID/PFN at runtime via `Get-AppxPackage`, so it must be deployed before running UI tests.
-- **Note.Core** — Services (`PageService`, `WorkspaceService`, `MarkdownService`), ViewModels (CommunityToolkit.Mvvm with `[ObservableProperty]` / `RelayCommand`), and the `PageNode` observable tree model. Defines `IWorkspacePathProvider` so the DI graph stays UI-host-agnostic.
-- **Note.Data** — Entity types (`Page`, `Workspace`), repository **interfaces** (`IPageRepository`, `IWorkspaceRepository`), and `NoteDbContext`. The EF-based `PageRepository` / `WorkspaceRepository` here are **legacy** — used only by `Note.Tests` (in-memory provider). The running app does not use them.
-- **Note.FileSystem** — The **active** repository implementations: `FilePageRepository` and `FileWorkspaceRepository`. Stores pages as Markdown files with YAML-style frontmatter and uses an in-memory cache invalidated on `ActiveWorkspaceChanged`. `WorkspaceScanner` walks the workspace tree on demand; `FrontmatterParser` is a hand-rolled parser (not full YAML).
-- **Note.Migrations** — Design-time-only project: `DesignTimeDbContextFactory` plus the EF migration files. Kept as scaffolding for the entity model; not loaded at runtime. The MigrationManager scripts target this project.
-- **Note.Views** — Reusable WinUI controls. Most importantly `RichMarkdownBox`, a WebView2-hosted Markdown editor whose UI is `Assets/editor.html`. Toggles between rich and raw mode via dependency properties.
-- **Note.Tests** — xUnit unit tests for `PageService`/`WorkspaceService` against the EF in-memory provider (uses the legacy `Note.Data` repos, not `Note.FileSystem`).
-- **Note.UITests** — xUnit + FlaUI/UIA3 end-to-end tests. `AppFixture` is shared via `[Collection("UI")]` so the packaged app launches once per run; it kills any running instance, wipes packaged settings, and drives the first-run workspace dialog automatically.
-- **MigrationManager/** — PowerShell wrappers around `dotnet ef`. Not part of the build.
+## Stockage
 
-### Storage model (important — not what the projects suggest at first glance)
+Un espace de travail (workspace) est un **dossier choisi par l'utilisateur** :
 
-A workspace is a **folder on disk** chosen by the user. Inside it:
+- une page = un fichier `.md` ; le titre affiché vient du nom de fichier
+  (renommer une page renomme le fichier) ; frontmatter `cle: valeur` (pas du
+  YAML complet) : `id`, `icon`, `sortOrder`, `createdAt`, `updatedAt`,
+  `isFolder` ; format compatible avec l'ancienne app .NET (dates
+  `timefmt::format_dotnet`), à conserver à l'octet près ;
+- une page dossier = un sous-dossier avec `_index.md` ;
+- `.note/` : `favorites.json`, `index.json`, `recent.json`, `attachments.json`,
+  `comments/`, `search-index/` (tantivy, reconstruit à l'ouverture),
+  `paste-undo/`.
 
-- Plain pages are `.md` files. The on-disk filename is derived from the title via `FileNameHelper.TitleToFileName`; the canonical title is in YAML frontmatter (`id`, `icon`, `sortOrder`, `createdAt`, `updatedAt`, optional `isFolder: true`). `WorkspaceScanner` derives the displayed title from the file/directory name, not the frontmatter — so renaming a page renames the file.
-- A "folder page" (`Page.IsFolder == true`) is a real subdirectory containing an `_index.md` (the folder's own content + frontmatter). Children sit alongside `_index.md`. Moving or renaming a folder page physically moves/renames the directory and rewrites all cached relative paths under that prefix.
-- `.note/favorites.json` — list of favorite page IDs.
-- `.note/index.json` — flat search index (id, relative path, title, content snippet) maintained on every Add/Update/Delete; consumed by `FilePageRepository.SearchAsync`.
+Hors workspace : `%APPDATA%\com.noteapp.desktop\` (`workspaces.json`,
+`settings.json`, `sessions/`) et `%LOCALAPPDATA%\com.noteapp.desktop\`
+(journaux `run-log.jsonl`, `ai-log.jsonl`).
 
-The workspace **registry** (which folders are workspaces, and which is active) lives in packaged-app local settings under `WorkspaceRegistry` / `ActiveWorkspaceId` (`LocalWorkspacePathProvider`). Switching workspaces fires `ActiveWorkspaceChanged`, which invalidates `FilePageRepository`'s per-workspace cache.
+## Règles
 
-`%LOCALAPPDATA%\note.db` and `NoteDbContext` are **not** the runtime store. The DbContext is retained to host the entity model for design-time migrations and to back the in-memory unit tests.
-
-### DI wiring (Note.App/App.xaml.cs)
-
-Repositories are bound to the **filesystem** implementations from `Note.FileSystem`:
-
-```
-IPageRepository      → FilePageRepository
-IWorkspaceRepository → FileWorkspaceRepository
-IWorkspacePathProvider → LocalWorkspacePathProvider   (singleton; reads/writes packaged LocalSettings)
-ISettingsService     → LocalSettingsService
-IMarkdownService     → MarkdownService                (Markdig)
-IMarkdownFormattingService → MarkdownFormattingService (used by RichMarkdownBox)
-```
-
-ViewModels are transient except `SettingsViewModel`, which is singleton (theme is applied once at launch from `ISettingsService.Theme`).
-
-### Key patterns
-
-- **MVVM** via CommunityToolkit.Mvvm — prefer `[ObservableProperty]` partial fields and `[RelayCommand]` methods over manual `INotifyPropertyChanged` plumbing.
-- **Repository pattern** — services depend on `IPageRepository`/`IWorkspaceRepository`. When adding a feature, extend both the interface (in `Note.Data`) and the live implementation (in `Note.FileSystem`); keep the legacy EF impl building because `Note.Tests` still depends on it.
-- **Workspace-scoped repo cache** — `FilePageRepository` lazily scans each workspace and caches the result. Mutations must update both the cache (`PageById`, `IdToRelativePath`, `Favorites`) **and** the on-disk index/favorites files; otherwise search and the next reload will diverge.
-
-### Adding a migration
-
-`./MigrationManager/Menu.ps1` then choose "Add Migration". Equivalent to:
-
-```
-dotnet ef migrations add <Name> --project Note.Data --startup-project Note.Migrations --context NoteDbContext --output-dir Migrations
-```
-
-Migrations only matter if the EF model is reintroduced as a runtime store; today they exist to keep the schema documented alongside the entity types.
+- Commande ou DTO modifié ⇒ régénérer `bindings/bindings.ts` (commande
+  ci-dessus) et le committer ; `bindings_are_up_to_date` échoue sinon.
+- Toute mutation du store met à jour le cache **et** les fichiers `.note/`.
+- Assistant IA : **jamais d'appel réel** à `claude.exe` en test. Utiliser
+  `ScriptedBackend` ou le faux CLI `src/bin/fake-claude.rs` (feature
+  `test-hooks`, scénarios de `src/ai/testing.rs`, `NOTEAPP_CLAUDE_PATH`).
+- Les E2E mettent de côté puis restaurent la vraie configuration de
+  l'utilisateur (`%APPDATA%` / `%LOCALAPPDATA%\com.noteapp.desktop`) et
+  exigent qu'aucune instance de Note ne tourne : ne pas les lancer sans accord,
+  ne jamais tuer une instance de l'utilisateur.
+- Disque limité : profil `dev` allégé (`Cargo.toml`) ; ne pas multiplier les
+  dossiers `target/`.
