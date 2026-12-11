@@ -1,0 +1,29 @@
+name: Fonctionnalité
+description: Proposer une nouveauté ou une amélioration
+title: "[idée] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: probleme
+    attributes:
+      label: Quel besoin ou quel problème ?
+      description: Décrivez la situation de départ plutôt que la solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposition
+    attributes:
+      label: Proposition
+      description: Ce que Note pourrait faire ; une maquette ou un exemple aide beaucoup.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives envisagées
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: Je suis prêt·e à proposer une PR pour cette fonctionnalité.

@@ -1,0 +1,70 @@
+name: Bogue
+description: Signaler un comportement incorrect de Note
+title: "[bogue] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Merci de prendre le temps de signaler ce problème.
+        **Faille de sécurité ?** N'ouvrez pas d'issue : suivez SECURITY.md (signalement privé).
+        Ne joignez aucune note personnelle : reproduisez si possible dans un espace de travail de test.
+  - type: input
+    id: version
+    attributes:
+      label: Version de Note
+      description: Réglages → À propos, ou nom de l'installateur.
+      placeholder: "1.5.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Version de Windows
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+  - type: dropdown
+    id: installation
+    attributes:
+      label: Installateur
+      options:
+        - NSIS (setup.exe)
+        - MSI
+        - Compilé depuis les sources
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Que se passe-t-il ?
+      description: Ce que vous observez, et ce que vous attendiez à la place.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Étapes pour reproduire
+      placeholder: |
+        1. Ouvrir une page…
+        2. Coller…
+        3. …
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Journaux et captures
+      description: |
+        Captures d'écran utiles, et si pertinent les journaux de
+        `%LOCALAPPDATA%\com.noteapp.desktop\` (relisez-les avant : ils peuvent contenir des chemins ou des extraits de notes).
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Vérifications
+      options:
+        - label: J'ai cherché parmi les issues existantes.
+          required: true
+        - label: Le problème se produit avec la dernière version publiée.
+          required: false

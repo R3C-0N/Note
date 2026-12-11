@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Signaler une faille de sécurité
+    url: https://github.com/R3C-0N/Note/security/advisories/new
+    about: Signalement privé (GitHub Security Advisories), jamais dans une issue publique.
+  - name: Télécharger Note
+    url: https://github.com/R3C-0N/Note/releases/latest
+    about: Dernière version des installateurs Windows.

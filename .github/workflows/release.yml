@@ -1,0 +1,252 @@
+# Publication : construit les installateurs NSIS + MSI, les signe, les joint
+# à la release GitHub du tag avec le manifeste de mise à jour `latest.json` et
+# les empreintes `SHA256SUMS.txt`, puis publie la release (brouillon jusque-là).
+#
+# Déclenchement :
+#   - appelé par release-please.yml quand la PR de version est fusionnée
+#     (release-please crée le tag et la release en BROUILLON) ;
+#   - push d'un tag vX.Y.Z (tag poussé à la main, ou par release-please avec
+#     un jeton personnel) : la release brouillon est créée ici si elle manque ;
+#   - à la main (workflow_dispatch) pour un tag existant.
+# La release n'est publiée (et ne devient « latest », donc visible du plugin de
+# mise à jour) qu'une fois tous les fichiers joints et vérifiés.
+#
+# Secrets : dans l'environnement GitHub `release` (règle de déploiement : main
+# et tags v*), exposés seulement aux étapes qui en ont besoin.
+#   - mise à jour (minisign) : TAURI_SIGNING_PRIVATE_KEY et
+#     TAURI_SIGNING_PRIVATE_KEY_PASSWORD, obligatoires (fichiers .sig et
+#     latest.json vérifiés par l'app avec la clé publique de tauri.conf.json) ;
+#   - Authenticode (Windows), par ordre de priorité :
+#       1. Azure Trusted Signing, si la variable AZURE_TRUSTED_SIGNING_ACCOUNT
+#          existe (variables AZURE_TRUSTED_SIGNING_ENDPOINT, _ACCOUNT, _PROFILE ;
+#          secrets AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET) ;
+#       2. certificat .pfx (secrets WINDOWS_CERTIFICATE en base64 et
+#          WINDOWS_CERTIFICATE_PASSWORD), aujourd'hui auto-signé : il ne
+#          supprime pas l'avertissement SmartScreen chez les autres ;
+#       3. sinon, installateurs non signés (avertissement dans le journal).
+#     La signature passe par Tauri (`bundle.windows`) pendant la construction,
+#     AVANT la signature de mise à jour : signer après coup invaliderait les .sig.
+#
+# Aucun cache (cargo, npm) : la construction livrée part de zéro.
+# Jamais de feature `test-hooks` ici : `tauri build` sans --features, vérifié
+# avant et après la construction.
+name: Publication
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag à publier (vX.Y.Z)
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag existant à publier (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    name: Installateurs Windows (NSIS + MSI)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    environment: release
+    env:
+      # Variables (non secrètes) du mode Azure Trusted Signing.
+      AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+      AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+      AZURE_TRUSTED_SIGNING_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_PROFILE }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Version du tag = version de l'application
+        shell: pwsh
+        run: |
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $expected = "v$($conf.version)"
+          if ($env:TAG -ne $expected) {
+            Write-Error "Le tag $env:TAG ne correspond pas à la version de tauri.conf.json ($expected)."
+            exit 1
+          }
+          "Version $($conf.version)"
+
+      - name: Aucune feature de test dans la construction livrée
+        shell: pwsh
+        run: |
+          # `test-hooks` ne doit jamais faire partie des features par défaut.
+          $toml = Get-Content src-tauri/Cargo.toml -Raw
+          if ($toml -match '(?m)^\s*default\s*=\s*\[[^\]]*test-hooks') {
+            Write-Error "src-tauri/Cargo.toml active test-hooks par défaut."
+            exit 1
+          }
+          # Construction locale des installateurs : aucune feature non plus.
+          if (Select-String -Path build-installer.mjs -Pattern 'test-hooks', '--features' -SimpleMatch -Quiet) {
+            Write-Error "build-installer.mjs mentionne test-hooks ou --features."
+            exit 1
+          }
+
+      - uses: dtolnay/rust-toolchain@eecf45b96324731e2a3f6b1c1978aed2ee5e57db # 1.94.1
+        with:
+          toolchain: 1.94.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      # Aucune dépendance du front n'a de script d'installation (aucun
+      # `hasInstallScript` dans ui/package-lock.json) : on les interdit.
+      - name: npm ci (ui)
+        working-directory: ui
+        run: npm ci --ignore-scripts
+
+      - name: Signature Windows (choix et préparation)
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $conf = @{ bundle = @{ createUpdaterArtifacts = $true; windows = @{} } }
+          if ($env:AZURE_TRUSTED_SIGNING_ACCOUNT) {
+            foreach ($v in 'AZURE_TRUSTED_SIGNING_ENDPOINT', 'AZURE_TRUSTED_SIGNING_PROFILE') {
+              if (-not (Get-Item "env:$v" -ErrorAction SilentlyContinue).Value) { Write-Error "Variable $v manquante."; exit 1 }
+            }
+            $conf.bundle.windows.signCommand = "artifact-signing-cli -e $env:AZURE_TRUSTED_SIGNING_ENDPOINT -a $env:AZURE_TRUSTED_SIGNING_ACCOUNT -c $env:AZURE_TRUSTED_SIGNING_PROFILE -d Note %1"
+            "mode=azure" >> $env:GITHUB_OUTPUT
+            "Signature : Azure Trusted Signing ($env:AZURE_TRUSTED_SIGNING_ACCOUNT)"
+          } elseif ($env:WINDOWS_CERTIFICATE) {
+            $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $pw = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw
+            Remove-Item $pfx
+            $conf.bundle.windows.certificateThumbprint = $cert.Thumbprint
+            $conf.bundle.windows.digestAlgorithm = "sha256"
+            $conf.bundle.windows.timestampUrl = "http://timestamp.digicert.com"
+            "mode=pfx" >> $env:GITHUB_OUTPUT
+            "thumbprint=$($cert.Thumbprint)" >> $env:GITHUB_OUTPUT
+            "Signature : certificat $($cert.Subject) (empreinte $($cert.Thumbprint), expire le $($cert.NotAfter))"
+          } else {
+            "mode=none" >> $env:GITHUB_OUTPUT
+            "::warning::Aucun certificat de signature configuré : installateurs NON signés (Authenticode)."
+          }
+          $file = Join-Path $env:RUNNER_TEMP "tauri.release.conf.json"
+          $conf | ConvertTo-Json -Depth 5 | Set-Content -Path $file -Encoding utf8NoBOM
+          "config=$($file.Replace('\', '/'))" >> $env:GITHUB_OUTPUT
+          Get-Content $file
+
+      - name: Outil de signature Azure (artifact-signing-cli, ex-trusted-signing-cli)
+        if: steps.signing.outputs.mode == 'azure'
+        run: cargo install artifact-signing-cli --locked --version 0.12.0
+
+      - name: Construction et signature (release brouillon)
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        with:
+          # CLI du projet (ui/node_modules), lancée depuis la racine : elle y
+          # trouve src-tauri/tauri.conf.json.
+          tauriScript: node ui/node_modules/@tauri-apps/cli/tauri.js
+          args: --config ${{ steps.signing.outputs.config }}
+          tagName: ${{ env.TAG }}
+          # La release du tag est un brouillon (release-please `draft: true`) :
+          # tauri-action ne la retrouve qu'avec releaseDraft: true. Si elle
+          # manque (tag poussé à la main), il la crée en brouillon avec ce nom.
+          # Elle est publiée par l'étape « Publication de la release ».
+          releaseDraft: true
+          releaseName: Note ${{ env.TAG }}
+          releaseBody: Voir CHANGELOG.md pour le détail des changements.
+          # Le plugin de mise à jour installe l'installateur NSIS (installation
+          # par utilisateur, sans droits administrateur).
+          updaterJsonPreferNsis: true
+          uploadUpdaterJson: true
+          retryAttempts: 1
+
+      - name: Retrait du certificat du magasin
+        if: always() && steps.signing.outputs.mode == 'pfx'
+        shell: pwsh
+        run: Remove-Item "Cert:\CurrentUser\My\${{ steps.signing.outputs.thumbprint }}" -DeleteKey -ErrorAction SilentlyContinue
+
+      - name: Vérifications après construction
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          if (Test-Path target/release/fake-claude.exe) {
+            Write-Error "fake-claude.exe a été construit : feature test-hooks activée."
+            exit 1
+          }
+          $files = Get-ChildItem target/release/bundle/nsis/*.exe, target/release/bundle/msi/*.msi
+          if (-not $files) { Write-Error "Aucun installateur produit."; exit 1 }
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            $sig = Test-Path "$($f.FullName).sig"
+            "{0} : Authenticode {1} ({2}, empreinte {3}) ; signature de mise à jour : {4}" -f $f.Name, $s.Status, $s.SignerCertificate.Subject, $s.SignerCertificate.Thumbprint, $sig
+            if (-not $sig) { Write-Error "$($f.Name) : signature de mise à jour (.sig) absente."; exit 1 }
+            if ($env:SIGNING_MODE -ne 'none' -and -not $s.SignerCertificate) {
+              Write-Error "$($f.Name) n'est pas signé alors qu'un certificat est configuré."
+              exit 1
+            }
+          }
+
+      - name: Empreintes SHA-256 (SHA256SUMS.txt)
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem target/release/bundle/nsis/*.exe, target/release/bundle/msi/*.msi
+          $lines = foreach ($f in $files) { "{0}  {1}" -f (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(), $f.Name }
+          $out = Join-Path $env:RUNNER_TEMP "SHA256SUMS.txt"
+          # Format de `sha256sum` : « empreinte  nom », LF.
+          [IO.File]::WriteAllText($out, (($lines -join "`n") + "`n"))
+          Get-Content $out
+
+      - name: Publication de la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: pwsh
+        run: |
+          gh release upload $env:TAG "$env:RUNNER_TEMP/SHA256SUMS.txt" --clobber
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($need in 'latest.json', 'SHA256SUMS.txt') {
+            if ($assets -notcontains $need) { Write-Error "$need absent de la release $env:TAG."; exit 1 }
+          }
+          gh release edit $env:TAG --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "Release $env:TAG publiée."
+
+      - name: Installateurs (artefacts du workflow)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installateurs-${{ env.TAG }}
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.sig
+            target/release/bundle/msi/*.msi
+            target/release/bundle/msi/*.sig
+            ${{ runner.temp }}/SHA256SUMS.txt
+          retention-days: 30

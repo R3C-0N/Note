@@ -1,0 +1,8 @@
+{
+  "powershell": ["powershell", "ps1", "pwsh", "ps", "psm1"],
+  "python": ["python", "py", "python3"],
+  "javascript": ["javascript", "js", "jsx", "mjs", "cjs", "node"],
+  "typescript": ["typescript", "ts", "tsx", "mts"],
+  "bash": ["bash", "sh", "shell", "zsh"],
+  "csharp": ["csharp", "cs", "c#"]
+}

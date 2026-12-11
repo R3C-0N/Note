@@ -1,0 +1,119 @@
+[package]
+name = "note-app"
+description = "Couche application Tauri 2 de NoteApp (commandes, état, événements)."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+# tauri 2.12 exige Rust 1.90 (le reste du workspace : 1.88).
+rust-version = "1.90"
+publish = false
+default-run = "note-app"
+
+[lib]
+name = "note_app_lib"
+# Desktop uniquement : `staticlib`/`cdylib` ne servent qu'aux cibles mobiles
+# (et pèsent plus de 1 Go en debug).
+crate-type = ["rlib"]
+
+[[bin]]
+name = "note-app"
+path = "src/main.rs"
+
+# Régénère `bindings/bindings.ts` :
+# `cargo run -p note-app --features export-bindings --bin export-bindings`.
+# Derrière une feature (absente par défaut) pour que `tauri build` ne
+# l'embarque pas dans l'installateur.
+[[bin]]
+name = "export-bindings"
+path = "src/bin/export-bindings.rs"
+required-features = ["export-bindings"]
+
+# Faux `claude.exe` des tests de l'assistant (`tests/ai_process.rs`) : rejoue
+# un scénario NDJSON, aucun appel réseau. Jamais dans le binaire livré.
+[[bin]]
+name = "fake-claude"
+path = "src/bin/fake-claude.rs"
+required-features = ["test-hooks"]
+
+[features]
+# Outil de développement : active le binaire `export-bindings` (aucun code en plus).
+export-bindings = []
+# Crochets réservés aux tests (bouclage autorisé et résolution simulée pour
+# les téléchargements, mise au rebut simulée) : absents du binaire livré ;
+# activés pour les tests d'intégration par la dépendance de dev ci-dessous.
+test-hooks = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+note-core = { path = "../crates/note-core" }
+note-search = { path = "../crates/note-search" }
+
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+# Ouverture d'une pièce jointe avec l'application système et « Afficher dans
+# l'Explorateur » : fonctions libres `open_path` / `reveal_item_in_dir` appelées
+# côté Rust seulement. Plugin **non enregistré** (`.plugin(...)` absent) : aucune
+# commande ni permission `opener:*` exposée au front.
+tauri-plugin-opener = "2"
+# Mise à jour automatique (`src/updater.rs`) : manifeste `latest.json` des
+# releases GitHub, signature minisign vérifiée avec la clé publique de
+# `tauri.conf.json` (`plugins.updater`). Appelé côté Rust seulement : aucune
+# permission `updater:*` accordée au front. Sous Windows, l'installation lance
+# l'installateur NSIS (mode passif) qui relance l'app : pas de plugin `process`.
+tauri-plugin-updater = "2"
+# Une seule instance (l'index tantivy d'un workspace n'a qu'un écrivain).
+tauri-plugin-single-instance = "2"
+# Chemin passé à l'application système : préfixe `\\?\` retiré seulement si la
+# forme Win32 désigne le même fichier. Version déjà tirée par tauri.
+dunce = "1.0.5"
+# Sémaphore des lectures d'aperçu `noteatt` (runtime déjà fourni par tauri).
+tokio = { version = "1", features = ["sync"] }
+# Téléchargement des images web collées (`src/download.rs`) : client HTTP
+# synchrone, appelé sur un fil bloquant. Aucun client HTTP compilé sous Windows
+# jusque-là (`reqwest` n'est tiré par tauri que pour d'autres cibles). TLS :
+# rustls (ring), certificats vérifiés par le magasin du système
+# (`platform-verifier`) comme le navigateur qui a affiché l'image. Sans gzip,
+# cookies, proxy système ni JSON.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+# Analyse et résolution relative des adresses (redirections). Déjà tiré par tauri.
+url = "2"
+# Analyse du SVG d'un graphique de l'assistant, réécrit depuis une liste
+# blanche (`src/ai/svg.rs`). Version déjà au Cargo.lock.
+quick-xml = "0.42"
+
+# Contrat TypeScript. Versions épinglées (`=`) : specta v2 est encore en RC.
+specta = { version = "=2.0.0-rc.28", features = ["derive", "uuid", "chrono"] }
+specta-typescript = "=0.0.15"
+tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
+
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+
+# Transport des fichiers déposés (`src/webview_drop.rs`) : handler
+# `WebMessageReceived` de WebView2. Versions alignées sur wry 0.57.3 (Cargo.lock).
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+windows-core = "0.62"
+# `GetFinalPathNameByHandleW` : revérification du fichier réellement ouvert par
+# l'aperçu `noteatt`. Version déjà présente dans Cargo.lock.
+# `IFileOperation` (COM) : fichiers mis de côté par l'annulation d'un collage
+# envoyés à la corbeille, jamais supprimés définitivement (`src/recycle.rs`) ;
+# registre : réglages de la corbeille du volume, lus avant tout envoi.
+# `CreateProcessW` : console de repli de l'exécution des blocs de code, sans
+# redirection des sorties standard ; registre : dossier de Git for Windows
+# (`src/run.rs`).
+# Job Object `KILL_ON_JOB_CLOSE` de l'assistant (`src/ai/spawn.rs`) : création
+# (`Win32_Security` pour la signature de `CreateJobObjectW`), rattachement d'un
+# processus créé suspendu, relance de ses fils (`ToolHelp`).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell"] }
+
+[dev-dependencies]
+# La crate elle-même, avec ses crochets de test (tests d'intégration seulement).
+note-app = { path = ".", features = ["test-hooks"] }
+tempfile.workspace = true
+tauri = { version = "2", features = ["test"] }

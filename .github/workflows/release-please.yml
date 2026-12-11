@@ -1,0 +1,65 @@
+# Versions : release-please tient à jour une PR « chore: version x.y.z »
+# (CHANGELOG.md tiré des commits conventionnels, versions de Cargo.toml,
+# Cargo.lock, tauri.conf.json, ui/package.json et ui/package-lock.json).
+# Fusionner cette PR crée le tag vX.Y.Z et la release GitHub en BROUILLON
+# (`draft` + `force-tag-creation` : le tag existe tout de suite) ; le job
+# `publish` construit alors, signe et joint les installateurs, puis publie
+# la release (release.yml).
+#
+# Jeton : GITHUB_TOKEN par défaut. Un tag ou une PR créés avec GITHUB_TOKEN ne
+# déclenchent aucun autre workflow : la publication est donc appelée ici
+# directement, et la CI ne tourne pas d'elle-même sur la PR de version. Avec
+# un jeton personnel (secret RELEASE_PLEASE_TOKEN, droits contents + pull
+# requests), la CI tourne sur la PR et le tag déclenche release.yml tout seul :
+# le job `publish` ci-dessous est alors sauté pour ne pas construire deux fois.
+#
+# Point de départ : release-please compte les commits depuis la dernière
+# release (tag vX.Y.Z). La première, v1.5.0, est créée en poussant le tag
+# v1.5.0 sur main une fois ce workflow fusionné (voir LISEZMOI des clés) ;
+# pas de `bootstrap-sha`, qu'une réécriture de l'historique invaliderait.
+name: release-please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      via_pat: ${{ steps.token.outputs.via_pat }}
+    steps:
+      - name: Jeton utilisé
+        id: token
+        env:
+          PAT: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        run: |
+          if [ -n "$PAT" ]; then echo "via_pat=true" >> "$GITHUB_OUTPUT"; else echo "via_pat=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        id: release
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.via_pat != 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+    secrets: inherit

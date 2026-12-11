@@ -1,0 +1,1064 @@
+/* Jetons de la maquette « Panneaux — stacked panes » (clair) + variante sombre. */
+:root {
+  --bg: #e9ecef;
+  --surface: #ffffff;
+  --surface-2: #f1f3f5;
+  --hover: #f1f3f5;
+  --tile-hover: #e6eaed;
+  --text: #15181c;
+  --text-2: #3a4048;
+  --muted: #5e6670;
+  --body: #2b3036;
+  --accent: #0f7c80;
+  --accent-hover: #0a5a5d;
+  --accent-soft: #cdebec;
+  --accent-line: #9ccfd1;
+  --highlight: #7fd3d6;
+  --border: #eef0f2;
+  --soft: #f5f7f8;
+  --spine-hover: #f7f8f9;
+  --tabx-hover: #e3e7ea;
+  --primary: #15181c;
+  --primary-text: #ffffff;
+  --pill: #18181a;
+  --pill-hover: #2e2e33;
+  --pill-text: #f2f2f2;
+  --pill-sep: #3a3a40;
+  /* Gabarit commun de la pilule de mise en forme (FormatPill) et de la barre du tableau. */
+  --pill-pad: 4px;
+  --pill-btn: 34px;
+  --pill-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+  /* Actions destructrices sur fond de pilule (sombre dans les deux thèmes). */
+  --pill-danger: #ef6b64;
+  --comment: rgba(242, 166, 90, 0.22);
+  --comment-line: #f2a65a;
+  --danger: #c2413b;
+  --danger-soft: rgba(194, 65, 59, 0.08);
+  --shadow-pop: 0 12px 32px rgba(21, 24, 28, 0.18), 0 0 0 1px rgba(21, 24, 28, 0.06);
+  --shadow-tab: 0 1px 2px rgba(21, 24, 28, 0.08);
+  --shadow-pane: -8px 0 24px rgba(21, 24, 28, 0.06);
+  --font: "Onest", system-ui, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  --icon-font: "Segoe UI Emoji", "Segoe Fluent Icons", "Segoe MDL2 Assets", sans-serif;
+  /* Coloration du code (code/highlight.ts) : contraste >= 4.5:1 sur --soft et --surface-2. */
+  --code-kw: #7a3e9d;
+  --code-str: #2f6f1f;
+  --code-num: #a04a00;
+  --code-com: #636b74;
+  --code-type: #0b6a6e;
+  --code-fn: #1f5fa8;
+  --code-prop: #40618f;
+  --code-tag: #a12d4b;
+  --code-meta: #6e5f00;
+  --code-op: #59616a;
+  --code-esc: #a04a00;
+  --code-var: #1d4f91;
+  /* Assistant IA (orbe, shimmer, bloc généré) : sphère sombre « bille de verre » posée sur
+     le fond clair, palette teal + violet ; le rose n'apparaît qu'en reflet secondaire
+     (--ai-rose-glint). OrbGl (lib/ai/orb/palette.ts) reprend les mêmes valeurs. */
+  --ai-body-top: #1b1640;
+  --ai-body-bottom: #0b2a2e;
+  --ai-core-1: #12232d;
+  --ai-core-2: #05080b;
+  --ai-teal: #2ec4c0;
+  --ai-teal-2: #5fd6cf;
+  --ai-teal-deep: #0f9e9a;
+  --ai-violet: #7c5cff;
+  --ai-violet-2: #8a6cf0;
+  --ai-mist: #9fe3df;
+  --ai-core: #f3fffe;
+  --ai-fresnel: #9a8cff;
+  --ai-rim-light: #6fd6d0;
+  --ai-specular: rgba(255, 255, 255, 0.62);
+  --ai-rose-glint: rgba(242, 154, 200, 0.4);
+  --ai-rim: rgba(15, 124, 128, 0.25);
+  --ai-error: #c2413b;
+  --ai-shadow: 0 10px 24px rgba(10, 40, 45, 0.28);
+  --ai-shadow-sm: 0 2px 5px rgba(10, 40, 45, 0.3);
+  --ai-shimmer-1: #cdebec;
+  --ai-shimmer-2: #e3dcff;
+  --ai-gen-bg-1: #eef8f8;
+  --ai-gen-bg-2: #f3f0ff;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #0e1012;
+  --surface: #191c20;
+  --surface-2: #23272c;
+  --hover: #23272c;
+  --tile-hover: #2b3036;
+  --text: #eceff2;
+  --text-2: #c3c9d0;
+  --muted: #8d959e;
+  --body: #d6dbe0;
+  --accent: #4fb9bd;
+  --accent-hover: #7fd3d6;
+  --accent-soft: #1d4a4c;
+  --accent-line: #2f7a7d;
+  --highlight: #2f8a8d;
+  --border: #262a30;
+  --soft: #20242a;
+  --spine-hover: #1f2327;
+  --tabx-hover: #30353b;
+  --primary: #eceff2;
+  --primary-text: #15181c;
+  --pill: #050607;
+  --pill-hover: #2e2e33;
+  /* Pilule quasi noire sur --surface (1,19:1) : un liseré clair la détache, pas seulement l'ombre. */
+  --pill-shadow: 0 10px 30px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --comment: rgba(242, 166, 90, 0.18);
+  --danger: #ef6b64;
+  --danger-soft: rgba(239, 107, 100, 0.12);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-tab: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-pane: -8px 0 24px rgba(0, 0, 0, 0.25);
+  --code-kw: #c79bf0;
+  --code-str: #9ccf7d;
+  --code-num: #e9a86b;
+  --code-com: #949ca5;
+  --code-type: #6fd0d3;
+  --code-fn: #82b4ef;
+  --code-prop: #a9c1e6;
+  --code-tag: #f08aa0;
+  --code-meta: #d6c06b;
+  --code-op: #a3abb4;
+  --code-esc: #e9a86b;
+  --code-var: #9cc4f5;
+  /* Même sphère sombre ; liseré teal plus lumineux pour la détacher du fond nuit. */
+  --ai-rim-light: #8ff0e8;
+  --ai-rim: rgba(111, 214, 208, 0.5);
+  --ai-error: #ef6b64;
+  --ai-shadow: 0 10px 24px rgba(0, 0, 0, 0.55), 0 0 18px rgba(46, 196, 192, 0.12);
+  --ai-shadow-sm: 0 2px 5px rgba(0, 0, 0, 0.5);
+  --ai-shimmer-1: #1d4a4c;
+  --ai-shimmer-2: #2f2a55;
+  --ai-gen-bg-1: #16292b;
+  --ai-gen-bg-2: #1f1c33;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+*:hover {
+  scrollbar-color: var(--tile-hover) transparent;
+}
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+#app {
+  height: 100%;
+}
+a {
+  color: var(--accent);
+}
+button {
+  font: inherit;
+  color: inherit;
+}
+.u {
+  all: unset;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.u:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.ico {
+  font-family: var(--icon-font);
+  line-height: 1;
+}
+.muted {
+  color: var(--muted);
+}
+
+@keyframes slide {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes grow {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes popup {
+  from {
+    opacity: 0;
+    transform: translate(-50%, calc(-100% + 4px)) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -100%);
+  }
+}
+.in {
+  animation: slide 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.fadein {
+  animation: grow 0.25s ease-out;
+}
+.picker {
+  animation: grow 0.18s ease-out;
+}
+/* Maquette : contenu qui glisse selon le sens du changement d'onglet (8 px). */
+@keyframes inR {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes inL {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.inR {
+  animation: inR 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.inL {
+  animation: inL 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* Maquette : panneau empilé qui s'ouvre en s'élargissant (paneIn) et se replie
+   (paneOut, sur une copie inerte à largeur figée, voir App.svelte). */
+@keyframes paneIn {
+  from {
+    max-width: 0;
+    opacity: 0;
+    transform: translateX(32px);
+  }
+  55% {
+    opacity: 1;
+  }
+  to {
+    max-width: 900px;
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes paneOut {
+  to {
+    max-width: 0;
+    opacity: 0;
+    transform: translateX(24px);
+    margin-left: -8px;
+  }
+}
+.paneIn {
+  animation: paneIn 0.34s cubic-bezier(0.2, 0.8, 0.2, 1);
+  overflow: hidden;
+}
+.paneOut {
+  animation: paneOut 0.22s cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+/* Maquette : sélecteur d'emoji qui se déplie depuis l'icône (EmojiPicker), icône
+   cible qui rebondit (PagePane), occurrences de l'icône qui pulsent (PageIcon). */
+@keyframes pickIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes pulseIc {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.35);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+@keyframes bounce {
+  0% {
+    transform: scale(0.6);
+  }
+  50% {
+    transform: scale(1.18);
+  }
+  75% {
+    transform: scale(0.96);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+.pickIn {
+  animation: pickIn 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transform-origin: 12px 0;
+}
+.pulse {
+  display: inline-block;
+  animation: pulseIc 0.45s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.bounce {
+  display: inline-block;
+  animation: bounce 0.42s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* Glisser-déposer dans l'arbre (treeDrag.svelte.ts) : pas de sélection de texte, curseur. */
+html.dragging,
+html.dragging * {
+  user-select: none !important;
+  cursor: grabbing !important;
+}
+html.dragging.drag-refuse,
+html.dragging.drag-refuse * {
+  cursor: not-allowed !important;
+}
+/* Réglage « Animations » (`<html data-motion>`, voir app.svelte.ts) : « Jamais » (off)
+   les rend quasi instantanées ; « Système » (system) suit le mouvement réduit de
+   Windows ; « Toujours » (on, défaut) les garde. Les transitions pilotées en JS
+   consultent `motionReduced()`. */
+html[data-motion="off"] *,
+html[data-motion="off"] *::before,
+html[data-motion="off"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-delay: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+  transition-delay: 0.01ms !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-motion="system"] *,
+  html[data-motion="system"] *::before,
+  html[data-motion="system"] *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0.01ms !important;
+  }
+}
+.cb {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex: 0 0 auto;
+}
+
+/* ---------------------------------------------------------------- éditeur */
+.cm-editor {
+  font-family: var(--font);
+  font-size: 17px;
+  line-height: 1.6;
+  color: var(--body);
+  background: transparent;
+}
+.cm-editor.cm-focused {
+  outline: none;
+}
+.cm-editor .cm-scroller {
+  font-family: inherit !important;
+  line-height: inherit !important;
+  overflow: visible !important;
+}
+.cm-editor .cm-content {
+  padding: 0 0 24px;
+  caret-color: var(--text);
+}
+.cm-editor .cm-line {
+  padding: 0;
+}
+.cm-editor .cm-cursor {
+  border-left-color: var(--text);
+}
+.cm-editor .cm-selectionBackground,
+.cm-editor.cm-focused .cm-selectionBackground,
+.cm-editor .cm-content ::selection {
+  background: var(--accent-soft) !important;
+}
+.cm-editor .cm-placeholder {
+  color: var(--muted);
+}
+.pane-stacked .cm-editor {
+  font-size: 16px;
+}
+/* Mode Markdown : texte brut à chasse fixe. */
+.cm-mode-markdown {
+  font-family: var(--mono) !important;
+  font-size: 14.5px !important;
+  line-height: 1.65 !important;
+}
+/* Mode Riche */
+.cm-mode-rich .cm-md-h {
+  color: var(--text);
+  font-weight: 700;
+}
+.cm-mode-rich .cm-md-h1 {
+  font-size: 28px;
+  line-height: 1.2;
+  padding-top: 14px !important;
+  letter-spacing: -0.015em;
+}
+.cm-mode-rich .cm-md-h2 {
+  font-size: 19px;
+  padding-top: 12px !important;
+}
+.cm-mode-rich .cm-md-h3 {
+  font-size: 17px;
+  padding-top: 8px !important;
+}
+.cm-mode-rich .cm-md-strong {
+  font-weight: 700;
+  color: var(--text);
+}
+.cm-mode-rich .cm-md-em {
+  font-style: italic;
+}
+.cm-mode-rich .cm-md-strike {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.cm-mode-rich .cm-md-hl {
+  background: var(--accent-soft);
+  border-radius: 3px;
+  padding: 1px 2px;
+}
+.cm-mode-rich .cm-md-code {
+  font-family: var(--mono);
+  font-size: 0.88em;
+  background: var(--surface-2);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.cm-mode-rich .cm-md-codeblock {
+  font-family: var(--mono);
+  font-size: 14px;
+  background: var(--soft);
+  padding: 0 12px !important;
+}
+/* Numéros de ligne des blocs de code (livePreview.ts, `codeLines`) : attribut
+   `data-ln` affiché par un pseudo-élément, donc jamais copié ni sélectionné.
+   Sélecteur renforcé (.cm-line) : l'emporte aussi sur le retrait d'une citation. */
+.cm-mode-rich .cm-line.cm-md-code-ln {
+  position: relative;
+  padding-left: calc(12px + 3.5ch) !important;
+}
+.cm-mode-rich .cm-md-code-ln::before {
+  content: attr(data-ln);
+  position: absolute;
+  left: 12px;
+  top: 0;
+  width: 2.5ch;
+  text-align: right;
+  color: var(--muted);
+  opacity: 0.7;
+  user-select: none;
+  pointer-events: none;
+}
+/* Gouttière élargie : blocs de 100 lignes ou plus (w3), 1000 ou plus (w4). */
+.cm-mode-rich .cm-line.cm-md-code-ln.cm-md-code-w3 {
+  padding-left: calc(12px + 4.5ch) !important;
+}
+.cm-mode-rich .cm-md-code-ln.cm-md-code-w3::before {
+  width: 3.5ch;
+}
+.cm-mode-rich .cm-line.cm-md-code-ln.cm-md-code-w4 {
+  padding-left: calc(12px + 5.5ch) !important;
+}
+.cm-mode-rich .cm-md-code-ln.cm-md-code-w4::before {
+  width: 4.5ch;
+}
+/* Coloration générique (code/genericHighlight.ts) : blocs sans langage, code en ligne. */
+.cm-gtok-kw {
+  color: var(--code-kw);
+}
+.cm-gtok-str {
+  color: var(--code-str);
+}
+.cm-gtok-num {
+  color: var(--code-num);
+}
+.cm-gtok-com {
+  color: var(--code-com);
+  font-style: italic;
+}
+.cm-mode-rich .cm-md-quote {
+  border-left: 3px solid var(--accent-line);
+  padding-left: 14px !important;
+  color: var(--text-2);
+}
+/* Pas de `gap` : chaque tampon de widget de CodeMirror (`img.cm-widgetBuffer`,
+   autour de la case) et chaque marque cachée (`**`, `[` en tête du texte) est
+   un élément flex de plus ; un `gap` décalait la case de 12 px et le texte de
+   24 px (60 px derrière un gras ou un lien). L'écart est porté par la case. */
+.cm-mode-rich .cm-md-task {
+  font-size: 16px;
+  padding: 7px 0 !important;
+  display: flex;
+  align-items: center;
+}
+.cm-mode-rich .cm-md-task > .cm-task {
+  margin-right: 12px;
+}
+.cm-mode-rich .cm-md-task-done {
+  color: var(--muted);
+}
+.cm-mode-rich .cm-task-box {
+  cursor: pointer;
+  vertical-align: middle;
+}
+.cm-mode-rich .cm-bullet {
+  color: var(--muted);
+  display: inline-block;
+  width: 0.9em;
+}
+.cm-mode-rich .cm-md-listmark {
+  color: var(--muted);
+}
+.cm-mode-rich .cm-hr-widget {
+  display: inline-block;
+  width: 100%;
+  border-top: 1px solid var(--border);
+  vertical-align: middle;
+}
+.cm-mode-rich .cm-wl {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+  border-bottom: 1.5px solid var(--accent-line);
+}
+.cm-mode-rich .cm-wl:hover {
+  border-bottom-color: var(--accent);
+}
+.cm-mode-rich .cm-link {
+  cursor: pointer;
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-line);
+}
+/* Aperçu des images (protocole `noteatt`) : jamais plus large que la colonne,
+   hauteur bornée (proportions gardées). Aucune animation. */
+.cm-mode-rich .cm-md-img {
+  display: inline-block;
+  max-width: 100%;
+  max-height: 480px;
+  object-fit: contain;
+  vertical-align: middle;
+  margin: 4px 0;
+  border-radius: 4px;
+}
+/* Image introuvable ou illisible : cadre pointillé discret, texte alternatif lisible. */
+.cm-mode-rich .cm-md-img-broken {
+  min-width: 120px;
+  min-height: 48px;
+  padding: 4px 8px;
+  border: 1px dashed var(--danger);
+  background: var(--danger-soft);
+  color: var(--muted);
+  font-size: 14px;
+}
+/* Tableaux Markdown (mode riche) : vrai tableau non modifiable à la place du
+   texte. Trop large : il défile dans son cadre, la page ne s'élargit pas. Les
+   cellules coupent aux espaces (pas au milieu d'un mot, comme le ferait
+   `overflow-wrap: anywhere` hérité des lignes). Aucune animation. */
+.cm-mode-rich .cm-md-table {
+  margin: 6px 0;
+  max-width: 100%;
+  cursor: default;
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+  border-radius: 6px;
+}
+.cm-mode-rich .cm-md-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  /* Largeur du cadre indépendante du tableau : sans cela, la largeur minimale du
+     tableau remonte jusqu'à `.cm-content` (élément flex, `min-width: auto`), qui
+     s'élargit au lieu de laisser le cadre défiler. */
+  contain: inline-size;
+}
+.cm-mode-rich .cm-md-table table {
+  border-collapse: collapse;
+  font-size: 0.94em;
+  line-height: 1.45;
+}
+/* Style « lignes horizontales seules » : trait marqué sous l'en-tête, fins
+   séparateurs entre rangées (pas sous la dernière), aucun trait de colonne ni
+   fond de cellule. */
+.cm-mode-rich .cm-md-table th,
+.cm-mode-rich .cm-md-table td {
+  border: 0;
+  padding: 6px 12px;
+  text-align: left;
+  vertical-align: top;
+  min-width: 3em;
+  background: transparent;
+}
+.cm-mode-rich .cm-md-table th {
+  border-bottom: 2px solid var(--muted);
+  color: var(--text);
+  font-weight: 600;
+}
+.cm-mode-rich .cm-md-table tbody tr + tr td {
+  border-top: 1px solid var(--tile-hover);
+}
+.cm-mode-rich .cm-md-table-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* Tableaux MODIFIABLES (texte habillé en grille, voir table/grid.ts) : même
+   style « lignes horizontales seules ». Chaque ligne de rangée est une grille ;
+   ses éléments sont les cellules (`.cm-md-tcell`, une marque par cellule qui
+   contient aussi ses `|` cachés). Tout autre enfant direct (tampon de widget
+   `img.cm-widgetBuffer`, nœud ajouté par CodeMirror) est sorti du flux de la
+   grille, sinon il prendrait une colonne. */
+.cm-mode-rich .cm-line.cm-md-trow {
+  display: grid;
+  align-items: start;
+  padding: 0 !important;
+  font-size: 0.94em;
+  line-height: 1.45;
+}
+.cm-mode-rich .cm-md-trow > :not(.cm-md-tcell) {
+  position: absolute;
+}
+.cm-mode-rich .cm-md-tcell {
+  display: block;
+  min-width: 0;
+  min-height: 1.45em;
+  padding: 6px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cm-mode-rich .cm-md-thead {
+  color: var(--text);
+  font-weight: 600;
+}
+.cm-mode-rich .cm-line.cm-md-tdelim {
+  height: 0;
+  padding: 0 !important;
+  overflow: hidden;
+  font-size: 0;
+  line-height: 0;
+  border-top: 2px solid var(--muted);
+}
+.cm-mode-rich .cm-md-tbody:not(.cm-md-tfirst) {
+  border-top: 1px solid var(--tile-hover);
+}
+.cm-mode-rich .cm-md-tcell-center {
+  text-align: center;
+}
+.cm-mode-rich .cm-md-tcell-right {
+  text-align: right;
+}
+.cm-mode-rich .cm-md-br {
+  display: inline;
+}
+/* Barre d'outils du tableau (table/toolbar.ts) : tooltip CodeMirror au-dessus
+   du tableau actif, même pilule que la mise en forme de la sélection
+   (FormatPill.svelte : variables --pill-*, rayon, ombre, boutons ronds,
+   séparateurs, états). Sous la pilule de mise en forme (z-index 35) : elle ne
+   la masque jamais. Aucune animation d'entrée. */
+.cm-editor .cm-tooltip.cm-table-toolbar {
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: var(--pill-pad);
+  border: none;
+  border-radius: 999px;
+  background: var(--pill);
+  box-shadow: var(--pill-shadow);
+  font-family: var(--font);
+  white-space: nowrap;
+}
+.cm-table-toolbar-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  flex: 0 0 auto;
+  background: var(--pill-sep);
+}
+.cm-table-toolbar-btn {
+  all: unset;
+  box-sizing: border-box;
+  min-width: var(--pill-btn);
+  height: var(--pill-btn);
+  padding: 0 8px;
+  display: grid;
+  place-content: center;
+  border-radius: 999px;
+  color: var(--pill-text);
+  font-size: 14px;
+  font-family: var(--font);
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.cm-table-toolbar-btn:hover,
+.cm-table-toolbar-btn:focus-visible {
+  background: var(--pill-hover);
+}
+.cm-table-toolbar-btn.cm-table-toolbar-on {
+  background: var(--pill-text);
+  color: var(--pill);
+}
+.cm-table-toolbar-danger:hover:not(:disabled),
+.cm-table-toolbar-danger:focus-visible {
+  color: var(--pill-danger);
+}
+.cm-table-toolbar-btn.cm-table-toolbar-suggest {
+  color: var(--pill-danger);
+  box-shadow: inset 0 0 0 1px var(--pill-danger);
+}
+.cm-table-toolbar-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.cm-table-toolbar-btn:disabled:hover {
+  background: none;
+}
+/* Barre du bloc de code (code/toolbar.ts) : même pilule que la barre du
+   tableau, même rang (sous la pilule de mise en forme). Le panneau du
+   sélecteur de langage s'ouvre sous la barre. */
+.cm-editor .cm-tooltip.cm-code-toolbar {
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: var(--pill-pad);
+  border: none;
+  border-radius: 999px;
+  background: var(--pill);
+  box-shadow: var(--pill-shadow);
+  font-family: var(--font);
+  white-space: nowrap;
+}
+.cm-code-toolbar-btn {
+  all: unset;
+  box-sizing: border-box;
+  min-width: var(--pill-btn);
+  height: var(--pill-btn);
+  padding: 0 8px;
+  display: grid;
+  place-content: center;
+  border-radius: 999px;
+  color: var(--pill-text);
+  font-size: 13px;
+  font-family: var(--font);
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.cm-code-toolbar-btn[hidden] {
+  display: none;
+}
+.cm-code-toolbar-btn:hover,
+.cm-code-toolbar-btn:focus-visible {
+  background: var(--pill-hover);
+}
+/* Anneau de focus (effacé par `all: unset`) : texte de la pilule sur fond
+   de pilule, contraste élevé dans les deux thèmes ; dessiné à l'intérieur
+   pour ne pas déborder de la pilule. Vaut aussi pour Exécuter grisé. */
+.cm-code-toolbar-btn:focus-visible {
+  outline: 2px solid var(--pill-text);
+  outline-offset: -2px;
+}
+.cm-code-toolbar-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.cm-code-toolbar-btn:disabled:hover {
+  background: none;
+}
+/* Exécuter grisé (modification externe récente, anti double-clic) : reste
+   focalisable, d'où aria-disabled plutôt que disabled. */
+.cm-code-toolbar-btn[aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: default;
+}
+.cm-code-toolbar-btn[aria-disabled="true"]:hover {
+  background: none;
+}
+.cm-code-toolbar-lang {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px 0 12px;
+}
+.cm-code-toolbar-langname {
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cm-code-toolbar-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.cm-code-picker {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 220px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--pill);
+  box-shadow: var(--pill-shadow);
+  color: var(--pill-text);
+  font-family: var(--font);
+  font-size: 13px;
+}
+.cm-code-picker[hidden] {
+  display: none;
+}
+.cm-code-picker-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--pill-sep);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+.cm-code-picker-input:focus-visible {
+  border-color: var(--pill-text);
+}
+.cm-code-picker-list {
+  max-height: 240px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.cm-code-picker-opt {
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.cm-code-picker-opt[aria-selected="true"],
+.cm-code-picker-opt:hover {
+  background: var(--pill-hover);
+}
+.cm-code-picker-current {
+  font-weight: 600;
+}
+/* Poignées « + » (table/handles.ts) : calque dans le défileur de l'éditeur,
+   transparent à la souris sauf le bouton. Trait d'insertion le long du bord. */
+.cm-table-handles {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  z-index: 2;
+  pointer-events: none;
+  display: none;
+}
+.cm-table-handles.cm-table-handles-on {
+  display: block;
+}
+.cm-table-handle-guide {
+  position: absolute;
+  background: var(--accent);
+  border-radius: 1px;
+  opacity: 0.7;
+}
+.cm-table-handle {
+  all: unset;
+  position: absolute;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  margin: -8px 0 0 -8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--surface);
+  font: 600 13px/1 var(--font);
+  box-shadow: var(--shadow-tab);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.cm-table-handle:hover {
+  background: var(--accent-hover);
+}
+.cm-mode-markdown .cm-wl,
+.cm-mode-markdown .cm-link {
+  color: var(--accent);
+}
+.cm-comment {
+  background: var(--comment);
+  border-bottom: 2px solid var(--comment-line);
+  cursor: pointer;
+}
+/* Diagrammes Mermaid (mode riche) : cadre rendu à la place du bloc ```mermaid.
+   Barre d'actions visible au survol ou au focus ; aucune animation. */
+.cm-mode-rich .cm-mermaid {
+  position: relative;
+  margin: 6px 0;
+  padding: 16px;
+  min-height: 64px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: default;
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: normal;
+}
+.cm-mode-rich .cm-mermaid:hover {
+  border-color: var(--accent-line);
+}
+.cm-mode-rich .cm-mermaid-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cm-mode-rich .cm-mermaid-busy .cm-mermaid-stage:empty::before {
+  content: "Rendu du diagramme…";
+  color: var(--muted);
+}
+.cm-mode-rich .cm-mermaid-stage {
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+}
+.cm-mode-rich .cm-mermaid-stage svg {
+  max-width: 100%;
+  height: auto;
+}
+.cm-mode-rich .cm-mermaid-error {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+  color: var(--text-2);
+}
+.cm-mode-rich .cm-mermaid-error strong {
+  color: var(--danger);
+}
+.cm-mode-rich .cm-mermaid-error pre {
+  margin: 6px 0 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cm-mode-rich .cm-mermaid-empty {
+  color: var(--muted);
+  padding: 8px 0;
+}
+.cm-mode-rich .cm-mermaid-bar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+}
+.cm-mode-rich .cm-mermaid:hover .cm-mermaid-bar,
+.cm-mode-rich .cm-mermaid:focus-within .cm-mermaid-bar,
+.cm-mode-rich .cm-mermaid-invalid .cm-mermaid-bar,
+.cm-mode-rich .cm-mermaid-menu-open .cm-mermaid-bar {
+  opacity: 1;
+  pointer-events: auto;
+}
+.cm-mode-rich .cm-mermaid-btn {
+  all: unset;
+  box-sizing: border-box;
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  box-shadow: var(--shadow-tab);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.cm-mode-rich .cm-mermaid-btn:hover {
+  background: var(--tile-hover);
+}
+.cm-mode-rich .cm-mermaid-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.cm-mode-rich .cm-mermaid-menu {
+  display: none;
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 180px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  flex-direction: column;
+}
+.cm-mode-rich .cm-mermaid-menu-open .cm-mermaid-menu {
+  display: flex;
+}
+.cm-mode-rich .cm-mermaid-menu-item {
+  all: unset;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.cm-mode-rich .cm-mermaid-menu-item:hover,
+.cm-mode-rich .cm-mermaid-menu-item:focus-visible {
+  background: var(--hover);
+}
+.cm-mode-rich .cm-mermaid-status {
+  position: absolute;
+  left: 10px;
+  bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  opacity: 0;
+}
+.cm-mode-rich .cm-mermaid-status.on {
+  opacity: 1;
+}
