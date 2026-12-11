@@ -1,4 +1,4 @@
-// Shaders GLSL de l'orbe, portés du moteur final de orbe-autonome.html (prototype)
+// Shaders GLSL de l'orbe, portés du moteur final du prototype d'orbe (projet personnel)
 // (pétales coniques, liseré, cœur, verre Fresnel) SANS le graphe des notes ni les
 // traînées d'agents (points, liens, étincelles, rubans, nébuleuse invisible) et sans le
 // halo additif. Les couleurs codées en dur de l'original deviennent des uniforms

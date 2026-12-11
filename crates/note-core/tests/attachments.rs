@@ -608,7 +608,7 @@ fn attachment_order_survives_io_failure_after_folder_rename_or_move() {
     assert!(json.get("archive/b.png").is_none(), "{json}");
 }
 
-/// Décision de l'orchestrateur : un dossier à pièces jointes seules ne reçoit
+/// Décision de conception : un dossier à pièces jointes seules ne reçoit
 /// jamais de `_index.md` au simple affichage, rescan, ou opération sur ses
 /// pièces jointes. (Seule une renumérotation de **sa** fratrie, où il est un
 /// frère, lui en écrit un : comportement gardé.)

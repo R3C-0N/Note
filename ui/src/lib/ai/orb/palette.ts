@@ -3,7 +3,7 @@
 // lumière teal + violet, rose seulement en reflet faible. Le thème sombre garde la même
 // sphère et ne change que le liseré (teal plus lumineux) et la teinte d'erreur.
 //
-// Palette d'origine (orbe-autonome.html (prototype)) → palette de note-rs :
+// Palette d'origine (prototype d'orbe, projet personnel) → palette de note-rs :
 //   fond nuit #13093a            → aucun (alpha, fond transparent rogné en cercle)
 //   corps #1a1649 / #162449      → #1b1640 (haut, violet) / #0b2a2e (bas, teal), bord #05080b
 //   pétales rose #f24ce6         → violet #8a6cf0      (--ai-violet-2)

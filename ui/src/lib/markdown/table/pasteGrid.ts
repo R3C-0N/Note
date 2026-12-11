@@ -34,7 +34,7 @@
 //    Toutes les lignes commencent par une tabulation et pas de tableau HTML :
 //    du code indenté, pas une grille.
 // Texte sur plusieurs lignes SANS tabulation ni tableau (HTML ou Markdown) :
-// pas une grille (décision de l'orchestrateur) ; le collage ordinaire le
+// pas une grille (décision de conception) ; le collage ordinaire le
 // garde dans la cellule courante, sauts de ligne en `<br>`.
 // Une seule valeur (une cellule) : pas une grille, collage ordinaire.
 // Le saut de ligne final d'un tableur (`A1\tB1⏎`) et les rangées entièrement

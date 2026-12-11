@@ -6,8 +6,8 @@
 //! fermer, y compris quand l'application meurt) tue tout l'arbre.
 //!
 //! Le processus est créé suspendu (`CREATE_SUSPENDED`), rattaché au Job, puis
-//! relancé : aucun processus enfant ne peut naître hors du Job (modèle :
-//! `orchestrator/src-tauri/src/process/spawn.rs`, **sans** `bypassPermissions`).
+//! relancé : aucun processus enfant ne peut naître hors du Job (modèle classique
+//! de lancement supervisé sous Windows, **sans** `bypassPermissions`).
 //!
 //! Aucune donnée de l'utilisateur n'est jamais placée sur la ligne de
 //! commande : le message (notes, question, sélection, pièces jointes) passe

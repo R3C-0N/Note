@@ -1,5 +1,5 @@
 // Pièces jointes du panneau Assistant (1.5.0, décisions « Pièces jointes dans
-// le panneau Assistant »). Interface reprise d'Orchestrator
+// le panneau Assistant »). Interface reprise d'un autre projet de l'auteur
 // (`src/lib/components/attachments.ts`) : cartes au-dessus de la saisie, long
 // texte collé qui devient une pièce, fichier texte envoyé en bloc.
 //
@@ -42,7 +42,7 @@ export const THUMB_SIDE = 96;
 export const MAX_TEXT_CHARS = 100_000;
 /** Qualité JPEG des images ré-encodées. */
 export const JPEG_QUALITY = 0.85;
-/** Texte collé à partir duquel il devient une pièce (comme Orchestrator). */
+/** Texte collé à partir duquel il devient une pièce (comme dans cet autre projet). */
 export const LONG_PASTE_CHARS = 1000;
 export const LONG_PASTE_LINES = 10;
 

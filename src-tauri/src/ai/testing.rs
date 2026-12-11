@@ -12,7 +12,7 @@
 //! - [`ScriptedBackend`] : rejoue un scénario **sans processus**, à travers le
 //!   même superviseur que le vrai CLI (délais, plafonds, refus d'outil).
 //! - [`SUCCESS`], [`TOOL_USE`], [`ERROR`]… : scénarios prêts à l'emploi,
-//!   tirés de la sortie réelle du lot 0 (`scratchpad\lot0\appel.jsonl`).
+//!   tirés de la sortie réelle d'un appel de vérification du CLI.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

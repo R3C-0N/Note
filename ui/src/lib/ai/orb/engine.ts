@@ -1,4 +1,4 @@
-// Moteur WebGL de l'orbe (three r187), porté de orbe-autonome.html (prototype)
+// Moteur WebGL de l'orbe (three r187), porté du prototype d'orbe (projet personnel)
 // (classe `Fm`) et réduit à l'orbe : corps de verre sombre, 6 pétales coniques additifs,
 // cœur, liseré teinté par les pétales, verre Fresnel, bloom (UnrealBloomPass). Retirés :
 // graphe des notes (layout, points, liens, étincelles), traînées d'agents, étiquettes,
