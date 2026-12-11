@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Mise à jour automatique : bandeau (UpdateBanner.svelte) et section
-// « Mises à jour » des réglages, commandes `check_update` / `install_update`
+// « Mises à jour » des réglages, commandes `check_update` / `download_update` / `install_update`
 // et événement `update-progress` simulés (aucun appel réseau).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
@@ -27,6 +27,7 @@ type Res = { status: "ok"; data: unknown } | { status: "error"; error: { kind: s
 
 const ipc = vi.hoisted(() => ({
   check: vi.fn<() => Promise<Res>>(),
+  download: vi.fn<() => Promise<Res>>(),
   install: vi.fn<() => Promise<Res>>(),
   progress: null as ((p: UpdateProgress) => void) | null,
   unlistened: 0,
@@ -40,6 +41,7 @@ vi.mock("../api", async (importOriginal) => {
     commands: {
       ...real.commands,
       checkUpdate: () => ipc.check(),
+      downloadUpdate: () => ipc.download(),
       installUpdate: () => ipc.install(),
       aiStatus: () => Promise.resolve({ status: "ok", data: null }),
       getSettings: () => Promise.resolve({ status: "ok", data: { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false } }),
@@ -87,6 +89,7 @@ function show(component: typeof UpdateBanner | typeof SettingsDialog) {
 
 beforeEach(() => {
   ipc.check.mockReset();
+  ipc.download.mockReset();
   ipc.install.mockReset();
   ipc.progress = null;
   ipc.unlistened = 0;
@@ -99,6 +102,7 @@ beforeEach(() => {
   updater.error = null;
   updater.errorDetail = null;
   updater.manual = null;
+  updater.locked = false;
   updater.setBeforeInstall(async () => true);
 });
 
@@ -186,21 +190,33 @@ describe("bandeau", () => {
     expect(manualText(updater.manual)).toBe("Version 1.6.0 disponible.");
   });
 
-  it("installation : texte enregistré d'abord, puis progression et passage à l'installation", async () => {
+  it("C4 : éditeurs non modifiables dès le clic, texte enregistré APRÈS le téléchargement, puis installation", async () => {
     await offered();
+    const { app } = await import("../app.svelte");
     const order: string[] = [];
     updater.setBeforeInstall(async () => {
-      order.push("flush");
+      // Au moment de l'enregistrement, plus aucune frappe n'est possible.
+      order.push(`flush(verrou=${app.editLocked})`);
       return true;
+    });
+    let downloaded!: (r: Res) => void;
+    ipc.download.mockImplementation(() => {
+      order.push("download");
+      return new Promise<Res>((r) => (downloaded = r));
     });
     let finish!: (r: Res) => void;
     ipc.install.mockImplementation(() => {
       order.push("install");
       return new Promise<Res>((r) => (finish = r));
     });
+    expect(app.editLocked).toBe(false);
     byTest("update-install")!.click();
     await settle();
-    expect(order).toEqual(["flush", "install"]);
+    // Téléchargement en cours : rien enregistré ni installé encore, éditeurs verrouillés.
+    expect(order).toEqual(["download"]);
+    expect(updater.locked).toBe(true);
+    expect(app.editLocked).toBe(true);
+    expect(byTest("update-readonly")!.textContent).toContain("lecture seule");
     expect(byTest("update-banner")!.dataset.phase).toBe("downloading");
     // Pas de « Plus tard » pendant le téléchargement.
     expect(byTest("update-later")).toBeNull();
@@ -219,19 +235,37 @@ describe("bandeau", () => {
     expect(byTest("update-progress")!.hasAttribute("aria-valuenow")).toBe(false);
     expect(byTest("update-progress-text")!.textContent!.trim()).toBe("Téléchargement… 3,0 Mo");
 
+    // Fin du téléchargement : enregistrement (éditeurs toujours verrouillés), puis installation.
+    downloaded({ status: "ok", data: null });
+    await settle();
+    expect(order).toEqual(["download", "flush(verrou=true)", "install"]);
     ipc.progress!({ phase: "installing", downloaded: 0, total: null });
     flushSync();
     expect(byTest("update-banner")!.dataset.phase).toBe("installing");
     expect(byTest("update-progress-text")!.textContent).toContain("Note va se fermer puis redémarrer");
+    expect(app.editLocked).toBe(true);
     // Sous Windows la promesse ne se résout jamais (l'app se ferme) ; ici on la résout.
     finish({ status: "ok", data: null });
     await settle();
     expect(ipc.unlistened).toBe(1);
   });
 
-  it("échec du téléchargement ou de la signature : erreur, « Réessayer »", async () => {
+  it("C4 : les éditeurs suivent le verrou (lecture seule pendant la mise à jour)", async () => {
+    const src = (await import("../../components/PagePane.svelte?raw")).default as string;
+    // Plus aucun verrou limité à la bascule de workspace : tout passe par `editLocked`.
+    expect(src).not.toContain("app.switching");
+    expect(src).toContain("const readOnly = app.editLocked;");
+    expect(src).toContain("readOnly: untrack(() => app.editLocked)");
+    const { app } = await import("../app.svelte");
+    updater.locked = true;
+    expect(app.editLocked).toBe(true);
+    updater.locked = false;
+    expect(app.editLocked).toBe(false);
+  });
+
+  it("échec du téléchargement ou de la signature : erreur, éditeurs rendus modifiables, « Réessayer »", async () => {
     await offered();
-    ipc.install.mockImplementation(() => {
+    ipc.download.mockImplementation(() => {
       ipc.progress!({ phase: "downloading", downloaded: 10, total: 100 });
       return fail("mise à jour impossible : signature invalide");
     });
@@ -241,22 +275,38 @@ describe("bandeau", () => {
     expect(byTest("update-error")!.textContent).toContain("La mise à jour a échoué");
     expect(byTest("update-error")!.textContent).toContain("signature invalide");
     expect(byTest("update-install")!.textContent!.trim()).toBe("Réessayer");
+    expect(ipc.install).not.toHaveBeenCalled();
+    expect(updater.locked).toBe(false);
     expect(ipc.unlistened).toBe(1);
-    // Réessayer relance l'installation.
-    ipc.install.mockReturnValue(new Promise<Res>(() => {}));
+    // Réessayer relance le téléchargement.
+    ipc.download.mockReturnValue(new Promise<Res>(() => {}));
     byTest("update-install")!.click();
     await settle();
-    expect(ipc.install).toHaveBeenCalledTimes(2);
+    expect(ipc.download).toHaveBeenCalledTimes(2);
     expect(byTest("update-banner")!.dataset.phase).toBe("downloading");
+    expect(updater.locked).toBe(true);
   });
 
-  it("texte non enregistré : installation annulée", async () => {
+  it("échec du lancement de l'installateur : erreur, éditeurs rendus modifiables", async () => {
     await offered();
+    ipc.download.mockReturnValue(ok(null));
+    ipc.install.mockReturnValue(fail("installation impossible : accès refusé"));
+    byTest("update-install")!.click();
+    await settle();
+    expect(byTest("update-error")!.textContent).toContain("accès refusé");
+    expect(updater.locked).toBe(false);
+  });
+
+  it("texte non enregistré après le téléchargement : installation annulée, éditeurs rendus modifiables", async () => {
+    await offered();
+    ipc.download.mockReturnValue(ok(null));
     updater.setBeforeInstall(async () => false);
     byTest("update-install")!.click();
     await settle();
+    expect(ipc.download).toHaveBeenCalledTimes(1);
     expect(ipc.install).not.toHaveBeenCalled();
     expect(byTest("update-error")!.textContent).toContain("mise à jour annulée");
+    expect(updater.locked).toBe(false);
   });
 });
 

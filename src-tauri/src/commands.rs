@@ -860,15 +860,26 @@ pub async fn check_update(state: State<'_, AppState>) -> AppResult<UpdateCheck> 
     updater.check().await
 }
 
-/// Télécharge (événements `update-progress`), vérifie la signature et installe
-/// la version trouvée par le dernier `check_update`. Sous Windows, en cas de
-/// succès, Note se ferme et l'installateur (mode passif) la relance : la
-/// promesse ne se résout pas. Le front enregistre le texte en cours avant.
+/// Télécharge l'installateur de la version trouvée par le dernier
+/// `check_update` (événements `update-progress`) et vérifie sa signature.
+/// Rien n'est installé : le front enregistre ensuite le texte en cours (les
+/// éditeurs sont non modifiables pendant le téléchargement), puis appelle
+/// `install_update`.
+#[tauri::command]
+#[specta::specta]
+pub async fn download_update(state: State<'_, AppState>) -> AppResult<()> {
+    let updater = Arc::clone(&state.updater);
+    updater.download().await
+}
+
+/// Lance l'installateur téléchargé par `download_update`. Sous Windows, en
+/// cas de succès, Note se ferme et l'installateur (mode passif) la relance :
+/// la promesse ne se résout pas.
 #[tauri::command]
 #[specta::specta]
 pub async fn install_update(state: State<'_, AppState>) -> AppResult<()> {
     let updater = Arc::clone(&state.updater);
-    updater.install().await
+    updater.install()
 }
 
 /// Session du workspace `workspaceId`, qui doit être l'actif (pages supprimées retirées).

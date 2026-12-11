@@ -48,6 +48,7 @@
             Téléchargement… {mb(updater.downloaded)}
           {/if}
         </small>
+        <small class="ro" data-testid="update-readonly">Les notes sont en lecture seule jusqu'au redémarrage.</small>
       </div>
     {:else}
       {#if updater.phase === "error"}
@@ -153,6 +154,10 @@
   .prog small {
     color: var(--muted);
     font-size: 12px;
+  }
+  .prog small.ro {
+    color: var(--text-2);
+    font-weight: 500;
   }
   .bar {
     height: 6px;

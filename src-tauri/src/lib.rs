@@ -95,6 +95,7 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::get_settings,
             commands::set_settings,
             commands::check_update,
+            commands::download_update,
             commands::install_update,
             commands::get_session,
             commands::set_session,

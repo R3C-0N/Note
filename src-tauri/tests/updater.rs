@@ -1,4 +1,5 @@
-//! Mise à jour automatique : commandes `check_update` / `install_update` par
+//! Mise à jour automatique : commandes `check_update` / `download_update` /
+//! `install_update` par
 //! l'IPC simulé, avec une source de mises à jour simulée (aucun appel réseau),
 //! et désactivation dans les binaires de développement et de test.
 
@@ -43,13 +44,14 @@ enum Answer {
     Offline,
 }
 
-/// Source simulée : réponse fixe ; l'installation « télécharge » 3 morceaux
-/// de 10 octets, puis appelle `before_install` (sans quitter le processus).
+/// Source simulée : réponse fixe ; le téléchargement « reçoit » 3 morceaux de
+/// 10 octets ; l'installation est comptée (sans quitter le processus).
 struct FakeSource {
     answer: Mutex<Answer>,
     checks: AtomicUsize,
+    downloads: AtomicUsize,
     installs: AtomicUsize,
-    install_error: Option<String>,
+    download_error: Option<String>,
 }
 
 impl FakeSource {
@@ -57,8 +59,9 @@ impl FakeSource {
         Self {
             answer: Mutex::new(answer),
             checks: AtomicUsize::new(0),
+            downloads: AtomicUsize::new(0),
             installs: AtomicUsize::new(0),
-            install_error: None,
+            download_error: None,
         }
     }
 }
@@ -76,23 +79,23 @@ impl UpdateSource for FakeSource {
         })
     }
 
-    fn install(
-        &self,
-        mut progress: ProgressFn,
-        before_install: Box<dyn FnOnce() + Send>,
-    ) -> BoxFuture<'_, Result<(), String>> {
-        self.installs.fetch_add(1, Ordering::SeqCst);
+    fn download(&self, mut progress: ProgressFn) -> BoxFuture<'_, Result<(), String>> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            if let Some(e) = &self.install_error {
+            if let Some(e) = &self.download_error {
                 progress(10, Some(30));
                 return Err(e.clone());
             }
             for _ in 0..3 {
                 progress(10, Some(30));
             }
-            before_install();
             Ok(())
         })
+    }
+
+    fn install(&self) -> Result<(), String> {
+        self.installs.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -145,11 +148,19 @@ fn progress(events: Vec<AppEvent>) -> Vec<UpdateProgress> {
         .collect()
 }
 
+fn downloading(downloaded: f64) -> UpdateProgress {
+    UpdateProgress {
+        phase: UpdatePhase::Downloading,
+        downloaded,
+        total: Some(30.0),
+    }
+}
+
 #[test]
 fn updates_are_never_checked_in_dev_or_test_builds() {
     // `cargo test` : debug_assertions et feature `test-hooks` ⇒ jamais compilé.
     assert!(!updates_compiled_in());
-    // État par défaut et source désactivée : `disabled`, installation refusée.
+    // Source désactivée : `disabled`, téléchargement et installation refusés.
     let (_tmp, _app, webview) = app_with(Updater::new(
         Arc::new(DisabledSource),
         Arc::new(NoopSink),
@@ -159,8 +170,10 @@ fn updates_are_never_checked_in_dev_or_test_builds() {
         invoke(&webview, "check_update", json!({})).unwrap(),
         json!({ "status": "disabled", "currentVersion": "1.5.0" })
     );
-    let err = invoke(&webview, "install_update", json!({})).unwrap_err();
-    assert_eq!(err["kind"], "unavailable", "{err}");
+    for cmd in ["download_update", "install_update"] {
+        let err = invoke(&webview, cmd, json!({})).unwrap_err();
+        assert_eq!(err["kind"], "unavailable", "{cmd} : {err}");
+    }
 }
 
 #[test]
@@ -186,59 +199,70 @@ fn default_app_state_has_updates_disabled() {
     assert_eq!(r["currentVersion"], env!("CARGO_PKG_VERSION"));
 }
 
+/// C4 : téléchargement et installation séparés. L'installation n'est
+/// possible qu'après un téléchargement réussi ; le téléchargement n'installe
+/// rien (le front enregistre le texte entre les deux).
 #[test]
-fn available_update_is_downloaded_with_progress_then_installed() {
+fn download_then_install_in_two_steps() {
     let source = Arc::new(FakeSource::new(Answer::Found(info())));
     let sink = Arc::new(CollectingSink::default());
     let (_tmp, _app, webview) = app_with(Updater::new(source.clone(), sink.clone(), "1.5.0"));
 
-    // Installer sans recherche préalable : refusé.
-    let err = invoke(&webview, "install_update", json!({})).unwrap_err();
-    assert_eq!(err["kind"], "invalidInput", "{err}");
-    assert_eq!(source.installs.load(Ordering::SeqCst), 0);
+    // Sans recherche préalable : refusé.
+    for cmd in ["download_update", "install_update"] {
+        let err = invoke(&webview, cmd, json!({})).unwrap_err();
+        assert_eq!(err["kind"], "invalidInput", "{cmd} : {err}");
+    }
 
     let r = invoke(&webview, "check_update", json!({})).unwrap();
     assert_eq!(
         r,
         json!({ "status": "available", "update": { "version": "1.6.0", "currentVersion": "1.5.0", "notes": "## Nouveautés\n- Mise à jour automatique" } })
     );
+    // Installer avant d'avoir téléchargé : refusé, rien de lancé.
+    let err = invoke(&webview, "install_update", json!({})).unwrap_err();
+    assert_eq!(err["kind"], "invalidInput", "{err}");
+    assert_eq!(source.installs.load(Ordering::SeqCst), 0);
+
+    // Téléchargement : progression, aucune installation.
+    assert_eq!(
+        invoke(&webview, "download_update", json!({})).unwrap(),
+        Value::Null
+    );
+    assert_eq!(source.installs.load(Ordering::SeqCst), 0);
+    // Premier morceau, morceau final (les intermédiaires rapprochés sont regroupés).
+    let p = progress(sink.take());
+    assert_eq!(p, vec![downloading(10.0), downloading(30.0)]);
+    assert_eq!(
+        serde_json::to_value(&p[0]).unwrap(),
+        json!({ "phase": "downloading", "downloaded": 10.0, "total": 30.0 })
+    );
+
+    // Installation : événement `installing`, installateur lancé.
     assert_eq!(
         invoke(&webview, "install_update", json!({})).unwrap(),
         Value::Null
     );
     assert_eq!(source.installs.load(Ordering::SeqCst), 1);
-    // Premier morceau, morceau final (les intermédiaires rapprochés sont
-    // regroupés), puis passage à l'installation.
-    let p = progress(sink.take());
     assert_eq!(
-        p,
-        vec![
-            UpdateProgress {
-                phase: UpdatePhase::Downloading,
-                downloaded: 10.0,
-                total: Some(30.0)
-            },
-            UpdateProgress {
-                phase: UpdatePhase::Downloading,
-                downloaded: 30.0,
-                total: Some(30.0)
-            },
-            UpdateProgress {
-                phase: UpdatePhase::Installing,
-                downloaded: 0.0,
-                total: None
-            },
-        ]
+        progress(sink.take()),
+        vec![UpdateProgress {
+            phase: UpdatePhase::Installing,
+            downloaded: 0.0,
+            total: None
+        }]
     );
-    // Événement typé : nom `update-progress`, champs camelCase.
+
+    // Une nouvelle recherche oublie le téléchargement : il faut retélécharger.
+    invoke(&webview, "check_update", json!({})).unwrap();
     assert_eq!(
-        serde_json::to_value(&p[0]).unwrap(),
-        json!({ "phase": "downloading", "downloaded": 10.0, "total": 30.0 })
+        invoke(&webview, "install_update", json!({})).unwrap_err()["kind"],
+        "invalidInput"
     );
 }
 
 #[test]
-fn up_to_date_offline_and_failed_install() {
+fn up_to_date_offline_and_failed_download() {
     let source = Arc::new(FakeSource::new(Answer::UpToDate));
     let sink = Arc::new(CollectingSink::default());
     let (_tmp, _app, webview) = app_with(Updater::new(source.clone(), sink.clone(), "1.5.0"));
@@ -246,9 +270,9 @@ fn up_to_date_offline_and_failed_install() {
         invoke(&webview, "check_update", json!({})).unwrap(),
         json!({ "status": "upToDate", "currentVersion": "1.5.0" })
     );
-    // À jour : rien à installer.
+    // À jour : rien à télécharger.
     assert_eq!(
-        invoke(&webview, "install_update", json!({})).unwrap_err()["kind"],
+        invoke(&webview, "download_update", json!({})).unwrap_err()["kind"],
         "invalidInput"
     );
 
@@ -262,16 +286,16 @@ fn up_to_date_offline_and_failed_install() {
     );
     assert_eq!(source.checks.load(Ordering::SeqCst), 2);
 
-    // Échec du téléchargement ou de la signature : erreur, pas d'installation,
-    // nouvelle tentative possible.
+    // Échec du téléchargement ou de la signature : erreur, installation
+    // impossible, nouvelle tentative possible.
     let failing = Arc::new(FakeSource {
-        install_error: Some("signature invalide".into()),
+        download_error: Some("signature invalide".into()),
         ..FakeSource::new(Answer::Found(info()))
     });
     let sink = Arc::new(CollectingSink::default());
     let (_tmp2, _app2, webview) = app_with(Updater::new(failing.clone(), sink.clone(), "1.5.0"));
     invoke(&webview, "check_update", json!({})).unwrap();
-    let err = invoke(&webview, "install_update", json!({})).unwrap_err();
+    let err = invoke(&webview, "download_update", json!({})).unwrap_err();
     assert_eq!(err["kind"], "unavailable");
     assert!(
         err["message"]
@@ -280,11 +304,40 @@ fn up_to_date_offline_and_failed_install() {
             .contains("signature invalide"),
         "{err}"
     );
-    assert!(
-        progress(sink.take())
-            .iter()
-            .all(|p| p.phase == UpdatePhase::Downloading)
+    assert_eq!(progress(sink.take()), vec![downloading(10.0)]);
+    assert_eq!(
+        invoke(&webview, "install_update", json!({})).unwrap_err()["kind"],
+        "invalidInput"
     );
-    assert!(invoke(&webview, "install_update", json!({})).is_err());
-    assert_eq!(failing.installs.load(Ordering::SeqCst), 2);
+    assert_eq!(failing.installs.load(Ordering::SeqCst), 0);
+    assert!(invoke(&webview, "download_update", json!({})).is_err());
+    assert_eq!(failing.downloads.load(Ordering::SeqCst), 2);
+}
+
+/// Configuration du plugin : point d'accès des releases GitHub, clé publique,
+/// mode passif, et version signée exigée (S2 : un `latest.json` falsifié ne
+/// peut pas associer un numéro récent à l'installateur signé d'une ancienne
+/// version). Aucune permission `updater:*` accordée au front.
+#[test]
+fn updater_plugin_configuration() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let conf: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("tauri.conf.json")).unwrap())
+            .unwrap();
+    let u = &conf["plugins"]["updater"];
+    assert_eq!(
+        u["endpoints"],
+        json!(["https://github.com/R3C-0N/Note/releases/latest/download/latest.json"])
+    );
+    assert_eq!(u["requireSignedVersion"], json!(true));
+    assert_eq!(u["windows"]["installMode"], "passive");
+    assert!(u.get("dangerousInsecureTransportProtocol").is_none());
+    assert!(u.get("allowDowngrades").is_none());
+    // Clé publique minisign (fichier `.pub` encodé en base64).
+    let key = u["pubkey"].as_str().unwrap();
+    assert!(!key.is_empty());
+    for entry in std::fs::read_dir(dir.join("capabilities")).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!text.contains("updater:"), "permission updater accordée");
+    }
 }

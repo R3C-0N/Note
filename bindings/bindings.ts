@@ -180,10 +180,17 @@ export const commands = {
 	 */
 	checkUpdate: (options?: InvokeOptions) => typedError<UpdateCheck, AppError>(__TAURI_INVOKE("check_update", undefined, options)),
 	/**
-	 *  Télécharge (événements `update-progress`), vérifie la signature et installe
-	 *  la version trouvée par le dernier `check_update`. Sous Windows, en cas de
-	 *  succès, Note se ferme et l'installateur (mode passif) la relance : la
-	 *  promesse ne se résout pas. Le front enregistre le texte en cours avant.
+	 *  Télécharge l'installateur de la version trouvée par le dernier
+	 *  `check_update` (événements `update-progress`) et vérifie sa signature.
+	 *  Rien n'est installé : le front enregistre ensuite le texte en cours (les
+	 *  éditeurs sont non modifiables pendant le téléchargement), puis appelle
+	 *  `install_update`.
+	 */
+	downloadUpdate: (options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("download_update", undefined, options)),
+	/**
+	 *  Lance l'installateur téléchargé par `download_update`. Sous Windows, en
+	 *  cas de succès, Note se ferme et l'installateur (mode passif) la relance :
+	 *  la promesse ne se résout pas.
 	 */
 	installUpdate: (options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("install_update", undefined, options)),
 	/**  Session du workspace `workspaceId`, qui doit être l'actif (pages supprimées retirées). */
@@ -1219,7 +1226,7 @@ export type UpdateCheck =
 { status: "disabled"; currentVersion: string } | 
 /**  Aucune version plus récente. */
 { status: "upToDate"; currentVersion: string } | 
-/**  Version plus récente disponible (gardée pour `install_update`). */
+/**  Version plus récente disponible (gardée pour `download_update`). */
 { status: "available"; update: UpdateInfo };
 
 /**  Nouvelle version proposée. */
@@ -1232,21 +1239,18 @@ export type UpdateInfo = {
 	notes: string | null,
 };
 
-/**  Étape de l'installation. */
+/**  Étape de la mise à jour. */
 export type UpdatePhase = 
-/**  Téléchargement de l'installateur. */
+/**  Téléchargement de l'installateur (`download_update`). */
 "downloading" | 
-/**
- *  Téléchargement terminé et signature vérifiée : l'installateur va être
- *  lancé et Note se fermer.
- */
+/**  Installateur lancé (`install_update`) : Note va se fermer. */
 "installing";
 
 /**
- *  Progression de `install_update`, en octets. Au plus ~10 par seconde
- *  pendant le téléchargement, plus un à la fin (`downloaded == total`) et un
- *  au passage à `installing`. Nombres en `f64` (specta refuse les entiers
- *  64 bits côté TypeScript).
+ *  Progression de `download_update`, en octets. Au plus ~10 par seconde
+ *  pendant le téléchargement, plus un à la fin (`downloaded == total`) ; un
+ *  au passage à `installing` (`install_update`). Nombres en `f64` (specta
+ *  refuse les entiers 64 bits côté TypeScript).
  */
 export type UpdateProgress = {
 	phase: UpdatePhase,

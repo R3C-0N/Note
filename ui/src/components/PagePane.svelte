@@ -245,7 +245,7 @@
       mode: untrack(() => app.mode),
       spellcheck: untrack(() => app.settings.spellcheckEnabled),
       lang: untrack(() => app.settings.spellcheckLanguage),
-      readOnly: untrack(() => app.switching),
+      readOnly: untrack(() => app.editLocked),
       imageUrl: untrack(() => imageUrl),
       onChange: (text) => saver.schedule(text),
       onOpenLink: (raw, _kind, newTab) => openLink(raw, newTab),
@@ -517,7 +517,7 @@
     const mode = app.mode;
     const spell = app.settings.spellcheckEnabled;
     const lang = app.settings.spellcheckLanguage;
-    const readOnly = app.switching; // C3 : pas de frappe pendant une bascule de workspace
+    const readOnly = app.editLocked; // C3 / C4 : pas de frappe pendant une bascule de workspace ni une mise à jour
     const img = imageUrl;
     if (!editor) return;
     editor.setOptions({
@@ -910,7 +910,7 @@
   // l'événement), liens insérés à la position du dépôt suivie pendant la copie.
   // En copie, avec leurs jetons : Ctrl+Z / Ctrl+Y passent par les mêmes rappels
   // que le collage (`pasteOptions`) ; jetons relâchés si l'insertion échoue.
-  const editorReadOnly = (ed: MarkdownEditor) => app.switching || ed.view.state.readOnly;
+  const editorReadOnly = (ed: MarkdownEditor) => app.editLocked || ed.view.state.readOnly;
 
   function fileDragOver(e: DragEvent) {
     // Après la garde (capture, « copy ») : refus visible si l'éditeur est en lecture seule.
@@ -1088,13 +1088,13 @@
   {#if variant === "main" && !missing}
     <FormatToolbar
       {cursor}
-      disabled={app.switching}
+      disabled={app.editLocked}
       onFormat={(f) => editor?.format(f)}
       onLine={(f) => editor?.line(f)}
       onBlock={(k) => editor?.block(k)}
       onDiagram={() => editor?.diagramGallery()}
       onTable={() => editor?.tablePicker()}
-      readOnly={app.switching}
+      readOnly={app.editLocked}
       onColor={(c) => editor?.color(c)}
       onLink={() => editor?.link()}
       onRule={() => editor?.rule()}
@@ -1152,7 +1152,7 @@
           ondragover={fileDragOver}
           ondrop={fileDrop}
         ></div>
-        {#if aiOn && app.mode === "rich" && !app.switching && page}
+        {#if aiOn && app.mode === "rich" && !app.editLocked && page}
           <button type="button" class="u aiend" onclick={writeAtEnd} title="Écrire avec l'IA à la fin de la note" data-testid="ai-write-end"
             ><AiOrb state="idle" size={18} label="Assistant" /><span>Écrire avec l'IA</span></button
           >
@@ -1189,7 +1189,7 @@
           onBlock={(k) => editor?.block(k)}
           onDiagram={() => editor?.diagramGallery()}
           onTable={() => editor?.tablePicker()}
-          readOnly={app.switching}
+          readOnly={app.editLocked}
           insertBlocked={!!cursor?.insertBlocked}
           onComment={comment}
           onAi={aiOn ? aiAction : undefined}

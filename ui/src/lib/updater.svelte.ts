@@ -1,5 +1,5 @@
-// Mise à jour automatique de Note (commandes Rust `check_update` /
-// `install_update`, événement `update-progress` : le front n'a aucune
+// Mise à jour automatique de Note (commandes Rust `check_update`,
+// `download_update`, `install_update`, événement `update-progress` : le front n'a aucune
 // permission du plugin updater).
 //
 // - Au démarrage (réglage « Rechercher les mises à jour au démarrage »,
@@ -9,8 +9,11 @@
 // - Version trouvée : bandeau (version, notes de version, « Installer et
 //   redémarrer » / « Plus tard ») ; « Plus tard » le masque jusqu'au prochain
 //   démarrage ou à la prochaine recherche manuelle.
-// - Installation : texte en cours enregistré d'abord, téléchargement avec
-//   progression, puis l'installateur (mode passif) ferme et relance Note.
+// - Installation : éditeurs non modifiables dès le clic (`locked`, lu par
+//   `app.editLocked`), téléchargement avec progression, texte en cours
+//   enregistré **après** le téléchargement (aucune frappe perdue), puis
+//   l'installateur (mode passif) ferme et relance Note. Échec : éditeurs
+//   rendus modifiables.
 
 import { ApiError, call, commands, events } from "./api";
 import type { UpdateCheck, UpdateInfo, UpdateProgress } from "./api";
@@ -29,12 +32,14 @@ export type ManualState =
 /** Accès au backend (remplaçable dans les tests). */
 export interface UpdaterBackend {
   check(): Promise<UpdateCheck>;
+  download(): Promise<null>;
   install(): Promise<null>;
   onProgress(cb: (p: UpdateProgress) => void): Promise<() => void>;
 }
 
 const tauriBackend: UpdaterBackend = {
   check: () => call(commands.checkUpdate()),
+  download: () => call(commands.downloadUpdate()),
   install: () => call(commands.installUpdate()),
   onProgress: (cb) => events.updateProgress.listen(({ payload }) => cb(payload)),
 };
@@ -67,6 +72,9 @@ export class UpdaterStore {
   errorDetail = $state<string | null>(null);
   /** Ligne d'état de « Rechercher maintenant » (réglages). */
   manual = $state<ManualState | null>(null);
+  /** Éditeurs non modifiables : du clic sur « Installer et redémarrer » à la
+   * fermeture de l'app (ou à l'échec). */
+  locked = $state(false);
 
   #backend: UpdaterBackend;
   #beforeInstall: () => Promise<boolean> = async () => true;
@@ -77,8 +85,9 @@ export class UpdaterStore {
     this.#backend = backend;
   }
 
-  /** Avant l'installation : enregistrer le texte en cours (posé par `app.init`).
-   * `false` : quelque chose n'a pas pu être enregistré, l'installation est annulée. */
+  /** Entre le téléchargement et l'installation : enregistrer le texte en cours
+   * (posé par `app.init`). `false` : quelque chose n'a pas pu être
+   * enregistré, l'installation est annulée. */
   setBeforeInstall(f: () => Promise<boolean>): void {
     this.#beforeInstall = f;
   }
@@ -156,13 +165,17 @@ export class UpdaterStore {
     this.downloaded = 0;
     this.total = null;
     this.phase = "downloading";
+    this.locked = true;
     let unlisten: (() => void) | null = null;
     try {
+      unlisten = await this.#backend.onProgress((p) => this.#onProgress(p));
+      await this.#backend.download();
+      // Éditeurs non modifiables depuis le clic : ce qui est enregistré
+      // maintenant est tout le texte (y compris les frappes d'avant le clic).
       if (!(await this.#beforeInstall())) {
         this.#fail("Des modifications n'ont pas pu être enregistrées : mise à jour annulée. Réessayez une fois le texte enregistré.", null);
         return;
       }
-      unlisten = await this.#backend.onProgress((p) => this.#onProgress(p));
       await this.#backend.install();
       // Retour sans fermeture (autre système que Windows) : l'installateur a fini.
       this.phase = "installing";
@@ -185,6 +198,7 @@ export class UpdaterStore {
   }
 
   #fail(text: string, detail: string | null): void {
+    this.locked = false;
     this.phase = "error";
     this.error = text;
     this.errorDetail = detail;

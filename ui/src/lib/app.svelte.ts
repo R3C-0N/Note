@@ -239,6 +239,12 @@ class AppState {
   pickerOpen = $state(false);
   switching = $state(false);
 
+  /** Éditeurs non modifiables : bascule de workspace (C3) ou mise à jour en
+   * cours de téléchargement / d'installation (C4 : aucune frappe perdue). */
+  get editLocked(): boolean {
+    return this.switching || updater.locked;
+  }
+
   // ---- contenu du workspace
   tree = $state<TreeNode[]>([]);
   index = $derived(indexTree(this.tree));
@@ -1443,7 +1449,7 @@ class AppState {
   private editorImportBlock(W: string, pageId: string): EditorImportBlock | null {
     if (W !== this.W) return "wsChanged";
     if (this.isAttachment(pageId)) return "attachment";
-    if (this.switching) return "switching";
+    if (this.editLocked) return "switching";
     if (this.dropping) return "moving";
     return null;
   }
