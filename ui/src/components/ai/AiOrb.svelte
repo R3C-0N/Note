@@ -16,8 +16,8 @@
   export type OrbGlLoader = () => Promise<OrbGlModule | null>;
 
   /**
-   * Rendu affiché : `pending` disque sombre neutre (sans animation) pendant le
-   * chargement du WebGL ; `gl` orbe WebGL ; `css` secours CSS.
+   * Rendu affiché : `pending` orbe CSS en attendant le WebGL (moteur différé ou en
+   * chargement) ; `gl` orbe WebGL ; `css` secours CSS définitif.
    */
   export type OrbRenderer = "pending" | "gl" | "css";
 
@@ -26,6 +26,16 @@
   /** OrbGl monté mais jamais prêt au bout de ce délai ⇒ secours CSS (marge pour les
    *  machines sans GPU rapide). */
   export const GL_READY_TIMEOUT_MS = 6000;
+
+  /** Le moteur WebGL (three.js, chunk `engine-*.js`) n'est pas chargé avant ce délai
+   *  depuis le début de la page : il ne concurrence pas le premier affichage utile. */
+  export const GL_DEFER_MIN_MS = 1500;
+  /** Échéance de `requestIdleCallback` (au-delà, le chargement part quand même). */
+  export const GL_IDLE_TIMEOUT_MS = 1000;
+  /** Repli sans `requestIdleCallback` (WebView2 l'a, jsdom non). */
+  export const GL_IDLE_FALLBACK_MS = 200;
+  /** Fondu CSS ⇒ WebGL (aucun sous mouvement réduit). */
+  export const GL_FADE_MS = 300;
 
   /** Libellés lus par les lecteurs d'écran (role="img"). */
   export const ORB_LABELS: Record<OrbState, string> = {
@@ -92,6 +102,90 @@
   // ni la compilation ni les tests si le fichier manque.
   const glModules = import.meta.glob<OrbGlModule>("./OrbGl.svelte");
 
+  // Porte unique du chargement WebGL, partagée par toutes les orbes : un seul contexte
+  // (lib/ai/orb/hub.ts) et un seul instant de chargement. Elle s'ouvre au premier temps
+  // mort après le premier rendu (rAF, puis requestIdleCallback ou setTimeout), pas
+  // avant GL_DEFER_MIN_MS ; ou tout de suite dès qu'une orbe devient active
+  // (openGlGate : panneau IA ouvert, génération en cours).
+  let gate: Promise<void> | null = null;
+  let releaseGate: (() => void) | null = null;
+  let gateOpen = false;
+  /** Annulations des rappels en attente (rAF, minuteries, idle) de la porte courante. */
+  let cancels: (() => void)[] = [];
+
+  function cancelScheduled(): void {
+    for (const c of cancels) c();
+    cancels = [];
+  }
+
+  function later(fn: () => void, ms: number): void {
+    const id = setTimeout(fn, ms);
+    cancels.push(() => clearTimeout(id));
+  }
+
+  function scheduleGate(): void {
+    if (typeof window === "undefined") return;
+    const idle = () => {
+      if (gateOpen) return;
+      if (typeof requestIdleCallback === "function") {
+        const id = requestIdleCallback(() => openGlGate(), { timeout: GL_IDLE_TIMEOUT_MS });
+        cancels.push(() => typeof cancelIdleCallback === "function" && cancelIdleCallback(id));
+      } else {
+        later(() => openGlGate(), GL_IDLE_FALLBACK_MS);
+      }
+    };
+    const afterPaint = () => {
+      const since = typeof performance !== "undefined" ? performance.now() : GL_DEFER_MIN_MS;
+      later(idle, Math.max(0, GL_DEFER_MIN_MS - since));
+    };
+    // rAF puis tâche suivante : après la peinture de la première image.
+    if (typeof requestAnimationFrame === "function") {
+      const id = requestAnimationFrame(() => later(afterPaint, 0));
+      cancels.push(() => typeof cancelAnimationFrame === "function" && cancelAnimationFrame(id));
+    } else {
+      later(afterPaint, 0);
+    }
+  }
+
+  function createGate(): Promise<void> {
+    gate ??= new Promise<void>((r) => (releaseGate = r));
+    return gate;
+  }
+
+  /** Promesse résolue quand le moteur WebGL peut être chargé. */
+  export function glGate(): Promise<void> {
+    if (!gate) {
+      createGate();
+      scheduleGate();
+    }
+    return gate!;
+  }
+
+  /** Ouvre la porte tout de suite (orbe active), sans rien planifier. Idempotent. */
+  export function openGlGate(): void {
+    createGate();
+    gateOpen = true;
+    cancelScheduled();
+    releaseGate?.();
+  }
+
+  /** Tests : referme la porte et annule les rappels en attente (état du module partagé). */
+  export function resetGlGate(): void {
+    cancelScheduled();
+    gate = null;
+    releaseGate = null;
+    gateOpen = false;
+  }
+
+  /** États qui ouvrent la porte : l'assistant travaille (écoute, lecture, rédaction). */
+  const ACTIVE_STATES: ReadonlySet<OrbState> = new Set(["listen", "search", "write"]);
+
+  /** Orbe « active » : l'assistant travaille, ou grande orbe (panneau IA ouvert). Une
+   *  petite orbe au repos, terminée ou en erreur (assistant indisponible) ne compte pas. */
+  export function isActiveOrb(state: OrbState, size: number): boolean {
+    return ACTIVE_STATES.has(state) || clampSize(size) > 32;
+  }
+
   /** Chargeur par défaut : rien sans WebGL ni module ; tout échec ⇒ `null` (secours CSS). */
   export const defaultGlLoader: OrbGlLoader = async () => {
     if (typeof window === "undefined" || typeof WebGLRenderingContext === "undefined") return null;
@@ -134,7 +228,12 @@
   } = $props();
 
   const vars = $derived(orbVars(orbState, size));
-  const style = $derived(Object.entries(vars).map(([k, v]) => `${k}:${v}`).join(";"));
+  // --fade : durée du fondu CSS ⇒ WebGL, la même que GL_FADE_MS (une seule constante).
+  const style = $derived(
+    Object.entries({ ...vars, "--fade": `${GL_FADE_MS}ms` })
+      .map(([k, v]) => `${k}:${v}`)
+      .join(";"),
+  );
   const ariaLabel = $derived(label ?? ORB_LABELS[orbState] ?? ORB_LABELS.idle);
   // Lu au montage (le réglage change rarement) ; les règles CSS globales couvrent un
   // changement en cours de route.
@@ -144,9 +243,15 @@
   let glReady = $state(false);
   let glFailed = $state(false);
 
-  // WebGL = rendu principal : disque sombre neutre pendant le chargement, puis OrbGl
-  // à `onready`. Secours CSS si WebGL est désactivé, indisponible, en échec
-  // (`onerror` : perte de contexte…) ou jamais prêt (GL_READY_TIMEOUT_MS).
+  // Orbe active ⇒ le moteur est chargé sans attendre le temps mort.
+  $effect(() => {
+    if (gl && isActiveOrb(orbState, size)) openGlGate();
+  });
+
+  // WebGL = rendu principal, chargé après le premier affichage (glGate) : orbe CSS en
+  // attendant, puis OrbGl en fondu à `onready`. Secours CSS si WebGL est désactivé,
+  // indisponible, en échec (`onerror` : perte de contexte…) ou jamais prêt
+  // (GL_READY_TIMEOUT_MS).
   $effect(() => {
     if (!gl || glFailed) {
       GlComp = null;
@@ -156,8 +261,8 @@
     const loader = loadGl;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    Promise.resolve()
-      .then(() => loader())
+    glGate()
+      .then(() => (alive ? loader() : null))
       .then((mod) => {
         if (!alive) return;
         if (!mod?.default) {
@@ -178,6 +283,22 @@
     };
   });
 
+  // L'orbe CSS reste sous le canevas pendant son fondu (GL_FADE_MS) puis disparaît :
+  // ni flash ni disque vide au passage CSS ⇒ WebGL. Mouvement réduit : bascule directe.
+  let cssUnder = $state(true);
+  $effect(() => {
+    if (!glReady) {
+      cssUnder = true;
+      return;
+    }
+    if (still) {
+      cssUnder = false;
+      return;
+    }
+    const t = setTimeout(() => (cssUnder = false), GL_FADE_MS);
+    return () => clearTimeout(t);
+  });
+
   function onGlReady() {
     glReady = true;
   }
@@ -188,37 +309,39 @@
   }
 
   const renderer: OrbRenderer = $derived(!gl || glFailed ? "css" : GlComp && glReady ? "gl" : "pending");
+  const showCss = $derived(renderer !== "gl" || cssUnder);
+  // Orbe CSS d'attente (et sous le fondu) : animations en pause, aucun travail de
+  // composition pendant le démarrage ; elles ne tournent que pour le secours définitif.
 </script>
 
 <span
   class="ai-orb"
   class:still
+  class:paused={renderer !== "css"}
   data-state={orbState}
   data-renderer={renderer}
   role="img"
   aria-label={ariaLabel}
   {style}
 >
-  {#if renderer !== "gl"}
-    <span class="orb" class:pending={renderer === "pending"} aria-hidden="true">
-      {#if renderer === "css"}
-        <span class="petals">
-          {#each ORB_PETALS as p, i (i)}
-            <span class="pw" style="--a0:{p.a}deg;--k:{Math.abs(p.k)};--dir:{p.k < 0 ? 'reverse' : 'normal'}">
-              <span class="p" style="--pc:var({p.c});--pw:{p.w}%;--pl:{p.l}%;--pg:{p.g}"></span>
-            </span>
-          {/each}
-        </span>
-        <span class="sweep"></span>
-        <span class="core" class:breathe={ORB_STATES[orbState]?.br}></span>
-        <span class="fresnel"></span>
-        <span class="rim"></span>
-        <span class="glass"></span>
-      {/if}
+  {#if showCss}
+    <span class="orb" aria-hidden="true">
+      <span class="petals">
+        {#each ORB_PETALS as p, i (i)}
+          <span class="pw" style="--a0:{p.a}deg;--k:{Math.abs(p.k)};--dir:{p.k < 0 ? 'reverse' : 'normal'}">
+            <span class="p" style="--pc:var({p.c});--pw:{p.w}%;--pl:{p.l}%;--pg:{p.g}"></span>
+          </span>
+        {/each}
+      </span>
+      <span class="sweep"></span>
+      <span class="core" class:breathe={ORB_STATES[orbState]?.br}></span>
+      <span class="fresnel"></span>
+      <span class="rim"></span>
+      <span class="glass"></span>
     </span>
   {/if}
   {#if GlComp}
-    <span class="gl" class:shown={glReady} aria-hidden="true">
+    <span class="gl" class:shown={glReady} class:still aria-hidden="true">
       <GlComp state={orbState} size={clampSize(size)} onready={onGlReady} onerror={onGlError} />
     </span>
   {/if}
@@ -235,7 +358,8 @@
     vertical-align: middle;
   }
   /* Bille de verre sombre (corps du moteur : violet nuit en haut, teal nuit en bas,
-     bord presque noir), ombre portée, contour fin. Sert aussi de disque d'attente. */
+     bord presque noir), ombre portée, contour fin. Affichée aussi en attendant le
+     WebGL (chargement différé), puis sous le canevas pendant son fondu. */
   .orb {
     position: absolute;
     inset: 0;
@@ -248,10 +372,6 @@
     box-shadow:
       0 0 0 1px var(--ai-rim),
       var(--shadow);
-  }
-  /* Attente du WebGL : même disque, sans pétales ni animation. */
-  .orb.pending {
-    background: radial-gradient(circle at 50% 45%, var(--ai-core-1) 0%, var(--ai-core-2) 100%);
   }
 
   /* Pétales : lobes elliptiques nets partant du centre, translucides, additifs
@@ -368,10 +488,27 @@
     inset: 0;
     border-radius: 50%;
     opacity: 0;
-    transition: opacity 0.3s ease;
+    transition: opacity var(--fade) ease;
   }
   .gl.shown {
     opacity: 1;
+  }
+  /* Mouvement réduit : bascule directe, sans fondu. */
+  .gl.still,
+  :global(html[data-motion="off"]) .gl {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(html[data-motion="system"]) .gl {
+      transition: none;
+    }
+  }
+
+  /* Attente du WebGL : orbe CSS figée (pas de travail d'animation au démarrage). */
+  .paused .pw,
+  .paused .sweep,
+  .paused .core {
+    animation-play-state: paused;
   }
 
   /* Mouvement réduit : aucune rotation ni respiration, les états ne se lisent plus
