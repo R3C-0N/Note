@@ -19,6 +19,7 @@ const { browserEntry, fake } = vi.hoisted(() => ({
   fake: {
     workspaces: [] as { id: string; name: string; icon: string; active: boolean }[],
     sidebarWidth: null as number | null,
+    ws: null as { id: string; name: string; icon: string; active: boolean } | null,
   },
 }));
 vi.mock("svelte", () => browserEntry("svelte"));

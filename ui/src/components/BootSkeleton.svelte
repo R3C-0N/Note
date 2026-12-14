@@ -10,10 +10,12 @@
   import WsAvatar from "./WsAvatar.svelte";
 
   // Espace déjà ouvert d'après le registre : son nom et son avatar, sinon des barres.
-  const known = $derived(app.workspaces.find((w) => w.active) ?? null);
+  const known = $derived(app.ws ?? app.workspaces.find((w) => w.active) ?? null);
 </script>
 
 <div class="shell" aria-busy="true" data-testid="boot-skeleton">
+  <!-- Annoncé aux lecteurs d'écran (les barres, elles, sont décoratives). -->
+  <span class="sr" role="status">Ouverture de l'espace…</span>
   <div class="nav" style:flex-basis="{sidebarWidthOf(app.sidebarWidth)}px" aria-hidden="true">
     <div class="ws">
       {#if known}
@@ -111,6 +113,14 @@
     flex: 1;
     background: var(--surface);
     border-radius: 14px;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .caps {
     position: absolute;

@@ -246,6 +246,10 @@ class AppState {
   treeLoading = $state(false);
   /** Session de l'espace en cours de restauration (zones : squelette, `aria-busy`). */
   restoring = $state(false);
+  /** Session de l'espace pas encore lue (démarrage : squelette gardé, pas de saut de la barre latérale). */
+  sessionPending = $state(false);
+  /** Une modification de session a été mise de côté pendant la restauration. */
+  private sessionDirty = false;
   workspaces = $state<WorkspaceInfo[]>([]);
   ws = $state<WorkspaceInfo | null>(null);
   pickerOpen = $state(false);
@@ -621,7 +625,10 @@ class AppState {
     try {
       // Le backend rouvre le dernier workspace au démarrage : le demander.
       const ws = await activeP;
-      if (ws) await this.loadWorkspace(ws, true);
+      // Déjà chargé (ou en cours) par `workspaceChanged` reçu entre-temps : pas de
+      // second chargement, on attend celui en cours.
+      if (ws && this.W !== ws.id) void this.loadWorkspace(ws, true);
+      await this.settleLoads();
     } catch (e) {
       this.toast("error", errorText(e));
     }
@@ -733,6 +740,8 @@ class AppState {
     this.recent = [];
     this.treeLoading = false;
     this.restoring = false;
+    this.sessionPending = false;
+    this.sessionDirty = false;
     this.layout = L.emptyLayout();
     this.commentsGroup = null;
     this.navForced = false;
@@ -750,8 +759,34 @@ class AppState {
     this.abandoned = new Set();
   }
 
-  /** Charge l'état d'un workspace devenu actif (sans réécrire sa session). */
-  async loadWorkspace(ws: WorkspaceInfo, restoreSession: boolean) {
+  /**
+   * Charge l'état d'un workspace devenu actif (sans réécrire sa session).
+   * Chargements concurrents (événement `workspaceChanged` pendant le démarrage,
+   * bascules rapprochées) : seul le dernier modifie l'état (`loadGen`).
+   */
+  loadWorkspace(ws: WorkspaceInfo, restoreSession: boolean): Promise<void> {
+    const p = this.loadWorkspaceNow(ws, restoreSession);
+    this.currentLoad = p;
+    return p;
+  }
+
+  /** Numéro du dernier chargement d'espace lancé. */
+  private loadGen = 0;
+  /** Dernier chargement d'espace lancé (attendu par `init`). */
+  private currentLoad: Promise<void> | null = null;
+
+  /** Attend la fin du dernier chargement d'espace, y compris ceux lancés pendant l'attente. */
+  private async settleLoads() {
+    let p: Promise<void> | null;
+    do {
+      p = this.currentLoad;
+      await p?.catch(() => {});
+    } while (p !== this.currentLoad);
+  }
+
+  private async loadWorkspaceNow(ws: WorkspaceInfo, restoreSession: boolean) {
+    const gen = ++this.loadGen;
+    const mine = () => gen === this.loadGen && this.W === ws.id;
     this.unloadWorkspace();
     this.ws = ws;
     ai.setWorkspace(ws.id);
@@ -759,31 +794,47 @@ class AppState {
     // Arbre et session demandés en parallèle. La barre latérale (repli, largeur)
     // est restaurée dès la session lue ; onglets et dépliages une fois l'arbre
     // connu (pages disparues élaguées).
+    this.restoring = restoreSession;
+    this.sessionPending = restoreSession;
+    this.treeLoading = true;
     const session = restoreSession ? call(commands.getSession(ws.id)) : null;
     session
       ?.then((s) => {
-        if (this.W !== ws.id) return;
+        if (!mine()) return;
         this.sidebarCollapsedOverride = s.sidebarCollapsed;
         this.sidebarWidth = s.sidebarWidth;
       })
-      .catch(() => {});
-    this.restoring = restoreSession;
-    this.treeLoading = true;
+      .catch(() => {})
+      .finally(() => mine() && (this.sessionPending = false));
     try {
       await this.refreshTree();
     } finally {
-      if (this.W === ws.id) this.treeLoading = false;
+      if (mine()) this.treeLoading = false;
     }
     if (!session) return;
     try {
       const s = await session;
-      if (this.W !== ws.id) return;
-      this.layout = L.prune(L.fromSession(s), (id) => this.index.has(id));
-      this.expanded = s.expandedNodes.filter((id) => this.index.has(id));
+      if (!mine()) return;
+      // Onglets ouverts par l'utilisateur pendant la restauration (la coquille est
+      // inerte, mais rien ne doit être perdu) : rouverts par-dessus la session.
+      const opened = L.allTabs(this.layout).map((t) => t.pageId);
+      const unfolded = this.expanded;
+      let layout = L.prune(L.fromSession(s), (id) => this.index.has(id));
+      for (const id of opened) if (this.index.has(id)) layout = L.openPage(layout, id);
+      this.layout = layout;
+      this.expanded = [...new Set([...s.expandedNodes.filter((id) => this.index.has(id)), ...unfolded])];
+      if (opened.length) this.sessionDirty = true;
     } catch (e) {
       if (!isKind(e, "workspaceChanged")) this.toast("error", errorText(e));
     } finally {
-      if (this.W === ws.id) this.restoring = false;
+      if (mine()) {
+        this.restoring = false;
+        // Session mise de côté pendant la restauration : enregistrée maintenant, complète.
+        if (this.sessionDirty) {
+          this.sessionDirty = false;
+          this.scheduleSession();
+        }
+      }
     }
   }
 
@@ -2158,6 +2209,14 @@ class AppState {
 
   async saveSessionNow() {
     if (!this.sessionTimer) return;
+    // Restauration en cours : la session de l'espace n'est pas encore appliquée ;
+    // l'enregistrer maintenant l'écraserait par un état partiel. Reportée à la fin.
+    if (this.restoring) {
+      clearTimeout(this.sessionTimer);
+      this.sessionTimer = null;
+      this.sessionDirty = true;
+      return;
+    }
     clearTimeout(this.sessionTimer);
     this.sessionTimer = null;
     const W = this.W;

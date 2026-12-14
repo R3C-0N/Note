@@ -90,6 +90,9 @@
   });
   // Sélecteur décidé une fois le démarrage terminé (espace actif ouvert ou absent).
   const showPicker = $derived(app.booted && !app.loading && (!app.ws || app.pickerOpen));
+  // Démarrage ou restauration de session en cours : coquille inerte (clics, glisser,
+  // raccourcis) pour qu'aucune action ne se perde sous la session restaurée.
+  const busy = $derived(app.loading || app.restoring);
 
   // ---------------------------------------------------------------- animations
   // Maquette « Panneaux — stacked panes ». Toutes coupées si motionReduced()
@@ -194,9 +197,9 @@
 
   function keydown(e: KeyboardEvent) {
     // Ctrl+J d'abord : toujours neutralisé (téléchargements de WebView2), même sans espace.
-    // Démarrage en cours (espace pas encore prêt) : raccourcis neutralisés, sans effet.
-    if (aiShortcut(e, !app.ws || app.loading || showPicker || modalOpen())) return;
-    if (!app.ws || app.loading || showPicker) return;
+    // Démarrage ou restauration de session en cours : la coquille est inerte (`busy`).
+    if (aiShortcut(e, !app.ws || busy || showPicker || modalOpen())) return;
+    if (!app.ws || busy || showPicker) return;
     // Ctrl+Alt+→ / Ctrl+\ (touche physique) / Ctrl+1…8 ; rien sous un dialogue modal.
     if (app.zoneKey(e)) return;
     const k = e.key.toLowerCase();
@@ -235,9 +238,9 @@
   <div class="boot" aria-busy="true"></div>
 {:else if showPicker}
   <WorkspacePicker />
-{:else if app.ws}
-  <div class="shell" bind:this={shellEl}>
-    <div class="navbox" class:moving={navMoving} class:clip={navMoving || !navOpen} style:flex-basis="{navBasis}px">
+{:else if app.ws && !(app.loading && app.sessionPending)}
+  <div class="shell" class:busy bind:this={shellEl}>
+    <div class="navbox" class:moving={navMoving} class:clip={navMoving || !navOpen} inert={busy} style:flex-basis="{navBasis}px">
       {#if navOpen || navLeaving}
         <div class="navlayer" class:leave={!navOpen} class:enter={navOpen && navEntering} class:dim={navOpen && resize.collapsing} inert={!navOpen} use:singleFade>
           <Sidebar width={sideWidth} resizing={resize.active} />
@@ -276,7 +279,7 @@
       {/if}
     </div>
 
-    <div class="work" class:multi={groups.length > 1} bind:this={workEl}>
+    <div class="work" class:multi={groups.length > 1} inert={busy} aria-busy={busy} bind:this={workEl}>
       {#each groups as g, i (g.id)}
         {#if i > 0}<Splitter sep={i - 1} total={zonesWidth} />{/if}
         <EditorGroup group={g} index={i} caps={!aiOpen && i === groups.length - 1} multi={groups.length > 1} />
@@ -302,6 +305,10 @@
   .boot {
     height: 100%;
     background: var(--bg);
+  }
+  /* Chargement : curseur d'attente discret sur la coquille inerte. */
+  .shell.busy {
+    cursor: progress;
   }
   .shell {
     position: relative;
