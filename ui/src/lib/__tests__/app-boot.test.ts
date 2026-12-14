@@ -2,7 +2,8 @@
 // Démarrage progressif (`app.init`) : réglages, registre et espace actif demandés
 // en parallèle ; structure affichée (`booted`) dès les réglages lus, pendant
 // l'ouverture de l'espace (`loading`) ; arbre et session demandés en parallèle ;
-// `data-ready="1"` (signal des E2E) seulement une fois tout chargé. Commandes simulées.
+// `data-ready="1"` (signal des E2E) seulement une fois tout chargé ; état de
+// Claude Code (`ai_status`) jamais lu pendant le démarrage. Commandes simulées.
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -74,8 +75,10 @@ const flush = async () => {
 };
 
 describe("démarrage progressif", () => {
-  it("structure affichée dès les réglages ; espace, arbre et session ensuite", async () => {
+  it("structure affichée dès les réglages ; espace, arbre et session ensuite ; ai_status différé", async () => {
     const { app } = await import("../app.svelte");
+    const { ai } = await import("../ai/service.svelte");
+    const schedule = vi.spyOn(ai, "scheduleStatusCheck").mockImplementation(() => {});
     delete document.documentElement.dataset.ready;
 
     const done = app.init();
@@ -122,6 +125,10 @@ describe("démarrage progressif", () => {
     expect(app.layout.groups[0].tabs.map((t) => t.pageId)).toEqual([PAGE]);
     expect(app.focusedGroup.active).toBe(0);
     expect(document.documentElement.dataset.ready).toBe("1");
+    // Claude Code : jamais vérifié pendant le démarrage, lecture programmée après.
+    expect(ipc.calls).not.toContain("aiStatus");
+    expect(schedule).toHaveBeenCalledTimes(1);
+    schedule.mockRestore();
   }, 30_000); // import du store (et de ses dépendances) lent sous jsdom
 });
 

@@ -594,6 +594,7 @@ class AppState {
     activeP.catch(() => {});
     // Assistant IA : écrivain de ses réglages (ce store, seul écrivain de
     // `settings.json`), puis écoute de `ai-stream` (échec sans effet sur le reste de l'app).
+    // L'état de Claude Code (`ai_status`) n'est lu que plus tard (`scheduleStatusCheck`).
     ai.setWriter((patch) => this.updateSettings(patch));
     try {
       void ai.init().catch(() => {});
@@ -629,6 +630,9 @@ class AppState {
     await tick();
     this.loading = false;
     document.documentElement.dataset.ready = "1";
+    // État de Claude Code lu quelques secondes après le premier affichage complet
+    // (ou plus tôt, à la première ouverture d'une fonction IA).
+    ai.scheduleStatusCheck();
     // Mise à jour : texte en cours et session enregistrés avant l'installation
     // (l'installateur ferme l'app sans passer par onCloseRequested) ; recherche
     // silencieuse au démarrage si le réglage est activé (défaut).

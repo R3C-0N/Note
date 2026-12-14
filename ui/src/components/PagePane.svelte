@@ -284,7 +284,12 @@
     ensureConsent: () => ai.ensureConsent(),
     run: (req, handlers) => ai.run(req, handlers),
     onNotice: (kind, message) => app.toast(kind, message),
-    enabled: () => aiEnabled(),
+    // Menu « / » tapé : première ouverture d'une fonction IA ⇒ état du CLI lu sans
+    // attendre le délai du démarrage (`ai.ensureStatus`, sans effet une fois connu).
+    enabled: () => {
+      if (ai.cli === "unknown") ai.ensureStatus();
+      return aiEnabled();
+    },
     // Graphique en image SVG (lot 10c) : assaini et écrit par Rust à côté de
     // la note ; jeton d'annulation rattaché au lien comme un collage.
     saveChartSvg: async (svg) => {

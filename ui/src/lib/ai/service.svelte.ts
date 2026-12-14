@@ -193,6 +193,8 @@ export const HISTORY_MAX_TURNS = 6;
 export const HISTORY_MAX_CHARS = 16_000;
 /** Seuil d'alerte de quota (plan §8). */
 export const QUOTA_ALERT = 0.9;
+/** Délai (ms) entre le premier affichage complet et la lecture de l'état de Claude Code (`ai_status`). */
+export const STATUS_CHECK_DELAY_MS = 4000;
 
 /** Ancien emplacement du consentement (avant le lot 11) : repris une fois dans les réglages. */
 export const LEGACY_CONSENT_KEY = "note.ai.consent";
@@ -297,7 +299,9 @@ export class AiService {
   /**
    * Outils IA « en ligne » affichables : assistant activé **et** CLI trouvé
    * (`ok`, ou `notLoggedIn` : le CLI est là, l'erreur dira de se connecter).
-   * Faux tant que l'état du CLI est inconnu (`ai_status` lu au démarrage par
+   * Faux tant que l'état du CLI est inconnu (`ai_status` lu quelques secondes
+   * après le démarrage, ou à la première ouverture d'une fonction IA :
+   * `scheduleStatusCheck` / `ensureStatus`, pas par
    * `init`) : bouton IA et suggestion de la pilule, menu « / », orbe « Écrire
    * avec l'IA » et « Suggérer » des emojis n'apparaissent pas puis
    * disparaissent. Le panneau, lui, suit `enabled` (il explique l'installation).
@@ -338,6 +342,12 @@ export class AiService {
   /** Génération des pièces jointes (invalidée quand elles sont vidées : préparations en cours ignorées). */
   #attachGen = 0;
   #codec: ImageCodec | undefined;
+  /** Lecture différée de `ai_status` programmée (`scheduleStatusCheck`). */
+  #statusTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Lecture de l'état du CLI demandée (délai écoulé ou fonction IA ouverte). */
+  #statusDue = false;
+  /** Lectures `ai_status` en cours (une lecture différée n'en relance pas une autre). */
+  #statusReading = 0;
 
   constructor(opts: { schedule?: FrameScheduler; consent?: ConsentStore; writeSettings?: AiSettingsWriter; codec?: ImageCodec } = {}) {
     this.#schedule = opts.schedule ?? defaultScheduler;
@@ -485,11 +495,11 @@ export class AiService {
 
   /** Écoute `ai-stream` (une seule fois). À appeler au démarrage de l'app. */
   init(): Promise<void> {
-    // État du CLI connu sans action de l'utilisateur (`inlineAvailable`) :
-    // lecture en cache côté Rust, aucun appel à l'IA. Après les réglages
-    // (désactivé ⇒ rien à chercher).
+    // Réglages de l'assistant. L'état du CLI (`ai_status`, qui lance
+    // `claude --version`) n'est PAS lu ici : il ralentirait le démarrage ;
+    // voir `scheduleStatusCheck` / `ensureStatus`.
     void this.loadPrefs().then(() => {
-      if (this.enabled && this.cli === "unknown") void this.refreshStatus();
+      if (this.#statusDue) this.ensureStatus();
     });
     if (!this.#listening) {
       const gen = ++this.#gen;
@@ -512,6 +522,8 @@ export class AiService {
 
   /** Arrête l'écoute, annule tout et clôt les attentes de consentement (tests, fermeture). */
   dispose(): void {
+    if (this.#statusTimer !== null) clearTimeout(this.#statusTimer);
+    this.#statusTimer = null;
     this.#gen++;
     this.cancelAll();
     this.clearAttachments();
@@ -536,10 +548,46 @@ export class AiService {
     // Le quota concerne le compte, pas l'espace : l'alerte est gardée.
   }
 
+  /**
+   * Lecture différée de l'état du CLI au démarrage : `delayMs` après le premier
+   * affichage complet (appelé par `app.init`), ou plus tôt à la première
+   * ouverture d'une fonction IA (`ensureStatus`), selon le premier des deux.
+   * Tant que l'état est inconnu, les outils IA en ligne restent masqués
+   * (`inlineAvailable`). Une seule lecture : les suivantes sont sans effet.
+   */
+  scheduleStatusCheck(delayMs = STATUS_CHECK_DELAY_MS): void {
+    if (this.#statusTimer !== null || this.#statusDue) return;
+    this.#statusTimer = setTimeout(() => {
+      this.#statusTimer = null;
+      this.ensureStatus();
+    }, delayMs);
+  }
+
+  /**
+   * Lit l'état du CLI s'il est encore inconnu (première ouverture d'une fonction
+   * IA, ou délai du démarrage écoulé). Réglages pas encore lus : lu dès qu'ils
+   * le sont. Désactivé : rien à chercher.
+   */
+  ensureStatus(): void {
+    this.#statusDue = true;
+    if (this.#statusTimer !== null) {
+      clearTimeout(this.#statusTimer);
+      this.#statusTimer = null;
+    }
+    if (!this.prefsLoaded || !this.enabled || this.cli !== "unknown" || this.#statusReading > 0) return;
+    void this.refreshStatus();
+  }
+
   /** Relit l'état du CLI (aucun appel à l'IA). */
   async refreshStatus(): Promise<AiStatus | null> {
+    this.#statusReading++;
     try {
-      const s = await call(commands.aiStatus());
+      let s: AiStatus;
+      try {
+        s = await call(commands.aiStatus());
+      } finally {
+        this.#statusReading--;
+      }
       this.status = s;
       const p = s.problem;
       if (p?.code === "cliMissing") this.setCli("missing", p.message);
@@ -561,6 +609,10 @@ export class AiService {
   openPanel(): void {
     if (!this.enabled) return;
     this.open = true;
+    // Première ouverture : la lecture différée du démarrage n'a plus lieu d'attendre.
+    this.#statusDue = true;
+    if (this.#statusTimer !== null) clearTimeout(this.#statusTimer);
+    this.#statusTimer = null;
     void this.refreshStatus();
   }
 
