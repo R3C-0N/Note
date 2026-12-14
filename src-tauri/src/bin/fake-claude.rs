@@ -3,6 +3,9 @@
 //!
 //! - `--version` : écrit `2.1.339 (Claude Code)` ;
 //! - `--fake-hang` : ne finit jamais (petit-enfant de `#child`) ;
+//! - `auth status --json`, `auth login`, `auth logout`, `update` : connexion
+//!   simulée (`FAKE_CLAUDE_AUTH_FILE`, `FAKE_CLAUDE_AUTH`, `FAKE_CLAUDE_LOGIN`),
+//!   voir `auth_state` ;
 //! - sinon : lit toute l'entrée standard ; avec `--input-format stream-json`
 //!   (comme le vrai CLI), elle doit être faite de lignes JSON `user`
 //!   (`{"type":"user","message":{"role":"user","content":[…]}}`), sinon
@@ -92,11 +95,114 @@ fn hang() -> ! {
     }
 }
 
+/// État de connexion simulé : fichier `FAKE_CLAUDE_AUTH_FILE` (modifié par
+/// `auth login` / `auth logout`), sinon `FAKE_CLAUDE_AUTH`, sinon
+/// `subscription`. Valeurs : `subscription`, `console`, `loggedOut`, `fail`
+/// (erreur sans JSON), `garbage` (sortie illisible), `hang`.
+fn auth_state() -> String {
+    std::env::var_os("FAKE_CLAUDE_AUTH_FILE")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .or_else(|| std::env::var("FAKE_CLAUDE_AUTH").ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "subscription".into())
+}
+
+fn set_auth_state(v: &str) {
+    if let Some(p) = std::env::var_os("FAKE_CLAUDE_AUTH_FILE") {
+        let _ = std::fs::write(p, v);
+    }
+}
+
+/// Rapport minimal d'une commande sans entrée standard (`auth`, `update`).
+fn write_report(args: &[String]) {
+    let Some(path) = std::env::var_os("FAKE_CLAUDE_REPORT") else {
+        return;
+    };
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let env: serde_json::Map<String, serde_json::Value> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned().into(),
+            )
+        })
+        .collect();
+    let report =
+        serde_json::json!({ "pid": std::process::id(), "args": args, "cwd": cwd, "env": env });
+    let _ = std::fs::write(path, report.to_string());
+}
+
+/// `auth status|login|logout` et `update` (jamais de réseau).
+fn account(args: &[String]) -> i32 {
+    write_report(args);
+    let sub: Vec<&str> = args.iter().map(String::as_str).collect();
+    match sub.as_slice() {
+        ["auth", "status", ..] => match auth_state().as_str() {
+            "loggedOut" => {
+                println!(r#"{{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}}"#);
+                1
+            }
+            "console" => {
+                println!(
+                    r#"{{"loggedIn":true,"authMethod":"console","apiProvider":"firstParty","email":"x@example.com"}}"#
+                );
+                0
+            }
+            "fail" => {
+                eprintln!("Error: impossible de lire la connexion");
+                1
+            }
+            "garbage" => {
+                println!("Logged in, probably");
+                0
+            }
+            "hang" => hang(),
+            _ => {
+                println!(
+                    r#"{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"x@example.com","orgName":"Org","subscriptionType":"pro"}}"#
+                );
+                0
+            }
+        },
+        ["auth", "login", rest @ ..] => {
+            if std::env::var("FAKE_CLAUDE_LOGIN").is_ok_and(|v| v == "fail") {
+                eprintln!("Login failed");
+                return 1;
+            }
+            let console = rest.contains(&"--console");
+            set_auth_state(if console { "console" } else { "subscription" });
+            println!("Login successful.");
+            0
+        }
+        ["auth", "logout", ..] => {
+            set_auth_state("loggedOut");
+            println!("Successfully logged out.");
+            0
+        }
+        ["update", ..] => {
+            println!("Claude Code is up to date (2.1.339)");
+            0
+        }
+        _ => {
+            eprintln!("commande inconnue");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
         println!("2.1.339 (Claude Code)");
         return;
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("auth") | Some("update")
+    ) {
+        std::process::exit(account(&args));
     }
     if args.iter().any(|a| a == "--fake-hang") {
         hang();

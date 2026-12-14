@@ -392,7 +392,7 @@ describe("demandes en ligne (pilule, slash)", () => {
 
 describe("statut, quota, consentement", () => {
   it("ai_status : CLI absent / disponible", async () => {
-    const base: AiStatus = { enabled: true, available: false, cliFound: false, version: null, versionOk: false, loggedIn: null, problem: { code: "cliMissing", message: "Introuvable." }, models: { panel: "sonnet", inline: "haiku" } };
+    const base: AiStatus = { enabled: true, available: false, cliFound: false, version: null, versionOk: false, loggedIn: null, authMode: null, setup: null, problem: { code: "cliMissing", message: "Introuvable." }, models: { panel: "sonnet", inline: "haiku" } };
     ipc.status = base;
     await svc.refreshStatus();
     expect(svc.cli).toBe("missing");
@@ -405,7 +405,7 @@ describe("statut, quota, consentement", () => {
   });
 
   it("inlineAvailable : CLI lu après le délai du démarrage, faux tant qu'inconnu, faux si absent ou désactivé", async () => {
-    const base: AiStatus = { enabled: true, available: false, cliFound: false, version: null, versionOk: false, loggedIn: null, problem: { code: "cliMissing", message: "Introuvable." }, models: { panel: "sonnet", inline: "haiku" } };
+    const base: AiStatus = { enabled: true, available: false, cliFound: false, version: null, versionOk: false, loggedIn: null, authMode: null, setup: null, problem: { code: "cliMissing", message: "Introuvable." }, models: { panel: "sonnet", inline: "haiku" } };
     const settle = () => new Promise((r) => setTimeout(r, 0));
     // CLI absent : lu sans action de l'utilisateur, mais pas par init (démarrage).
     ipc.status = base;
@@ -441,7 +441,7 @@ describe("statut, quota, consentement", () => {
   });
 
   describe("ai_status différé au démarrage", () => {
-    const ok: AiStatus = { enabled: true, available: true, cliFound: true, version: "2.1.339", versionOk: true, loggedIn: null, problem: null, models: { panel: "sonnet", inline: "haiku" } };
+    const ok: AiStatus = { enabled: true, available: true, cliFound: true, version: "2.1.339", versionOk: true, loggedIn: null, authMode: null, setup: null, problem: null, models: { panel: "sonnet", inline: "haiku" } };
     afterEach(() => vi.useRealTimers());
 
     it("lu une seule fois, après le délai (défaut STATUS_CHECK_DELAY_MS), pas avant", async () => {
@@ -967,7 +967,7 @@ describe("réglages de l'assistant (lot 11)", () => {
 
   it("updatePrefs : seuls les champs `ai*` modifiés sont écrits, statut relu", async () => {
     const { s, w } = prodService();
-    ipc.status = { enabled: true, available: true, cliFound: true, version: "2.1.339", versionOk: true, loggedIn: null, problem: null, models: { panel: "opus", inline: "haiku" } };
+    ipc.status = { enabled: true, available: true, cliFound: true, version: "2.1.339", versionOk: true, loggedIn: null, authMode: null, setup: null, problem: null, models: { panel: "opus", inline: "haiku" } };
     await s.updatePrefs({ panelModel: "opus" });
     await tick();
     expect(w.writes).toEqual([{ aiPanelModel: "opus" }]);

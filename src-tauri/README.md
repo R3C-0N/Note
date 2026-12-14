@@ -999,6 +999,21 @@ sections 11 et 12). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/component
   (5 s, sans fenêtre, en cache tant que le fichier ne change pas). Version
   attendue `2.1.339` (`EXPECTED_CLAUDE_VERSION`) : une autre donne
   l'avertissement `cliVersion`, sans bloquer.
+- **Installation et connexion** (`ai/account.rs`, commande `ai_setup`,
+  événement `ai-setup-done`) : le front n'envoie qu'une intention (`install`,
+  `login`, `loginSso`, `logout`, `update`, `openHelp`) ; tout le reste est
+  constant côté Rust. Installation : installateur officiel
+  `irm https://claude.ai/install.ps1 | iex` dans une console PowerShell
+  visible (`INSTALL_SCRIPT`), puis `claude.exe` recherché ; échec ⇒ lien vers
+  `https://code.claude.com/docs/en/setup`. Connexion : `claude auth login
+  --claudeai` (ou `--sso`) dans une console visible (le CLI peut demander de
+  coller un code), puis `claude auth status --json` relu. Déconnexion : `claude
+  auth logout` sans fenêtre ; mise à jour : `claude update` en console. Une
+  opération à la fois ; jamais de donnée de l'utilisateur sur une ligne de
+  commande. État de connexion dans `ai_status` (`loggedIn`, `authMode`) : `auth
+  status` sans fenêtre, 8 s au plus, en cache (« non connecté » 30 s) ;
+  `authMode` `console` (clé API) ⇒ `apiKeyBilling`. Panneau : carte
+  « Installer Claude Code » ou « Se connecter à Claude », un bouton chacune.
 - **Ligne de commande** (`ai/spawn.rs`, `build_args`) : `-p --output-format
   stream-json --verbose --include-partial-messages --input-format stream-json
   --model <haiku|sonnet|opus> --system-prompt <constante> --tools ""
@@ -1081,7 +1096,12 @@ sections 11 et 12). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/component
   seulement (interdit en release par `compile_error!`) :
   `NOTEAPP_FAKE_AI=<dossier ou fichier>` (`<action>.jsonl`, `default.jsonl`,
   fichier `cliMissing`) et `NOTEAPP_CLAUDE_PATH=<exe>` (variables
-  `FAKE_CLAUDE_*` transmises). Aucun vrai appel IA en test.
+  `FAKE_CLAUDE_*` transmises). Aucun vrai appel IA en test. Le faux CLI
+  répond aussi à `auth status|login|logout` et `update`
+  (`FAKE_CLAUDE_AUTH_FILE`, `FAKE_CLAUDE_AUTH`, `FAKE_CLAUDE_LOGIN`) ; les
+  opérations `ai_setup` passent par `account::testing::RecordingLauncher`
+  (aucun vrai installateur, aucune vraie connexion). Dossier `NOTEAPP_FAKE_AI` :
+  fichiers `notLoggedIn` / `apiKey` pour simuler la connexion.
 - **Limites connues** : voir les sections 11 et 12 des décisions (dépendance
   à Claude Code et à sa version, démarrage ~5 s par demande, injection de
   prompt par une note ou le contenu d'une image, marque « écrit par l'IA »

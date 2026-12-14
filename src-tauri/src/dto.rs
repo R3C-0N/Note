@@ -1023,13 +1023,13 @@ impl AiErrorCode {
     pub fn default_message(self) -> &'static str {
         match self {
             Self::CliMissing => {
-                "Claude Code est introuvable. Installez-le, connectez-vous en lançant « claude » dans un terminal, puis relancez Note."
+                "Claude Code n'est pas installé sur ce poste : installez-le depuis le panneau Assistant."
             }
             Self::CliVersion => {
                 "Cette version de Claude Code n'a pas été vérifiée avec Note : l'assistant peut mal fonctionner."
             }
             Self::NotLoggedIn => {
-                "Claude Code n'est pas connecté. Lancez « claude » dans un terminal et connectez-vous (/login), puis réessayez."
+                "Claude Code n'est pas connecté à votre compte Claude : connectez-vous depuis le panneau Assistant."
             }
             Self::RateLimited => {
                 "La limite d'utilisation de votre abonnement Claude est atteinte. Réessayez plus tard."
@@ -1047,7 +1047,7 @@ impl AiErrorCode {
             Self::Busy => "Trop de demandes en cours : attendez la fin de l'une d'elles.",
             Self::Disabled => "L'assistant est désactivé dans les réglages.",
             Self::ApiKeyBilling => {
-                "Claude Code est connecté avec une clé API (facturation à l'usage) : l'assistant n'utilise que l'abonnement."
+                "Claude Code est connecté avec une clé API (facturation à l'usage) : l'assistant n'utilise que l'abonnement. Connectez-vous avec votre abonnement Claude."
             }
             Self::ConsentRequired => {
                 "Acceptez l'envoi des données à Anthropic pour utiliser l'assistant."
@@ -1101,15 +1101,63 @@ pub struct AiStatus {
     pub version: Option<String>,
     /// `false` : version inattendue (avertissement, l'assistant reste utilisable).
     pub version_ok: bool,
-    /// Claude Code connecté à un compte, appris à la dernière demande
-    /// terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ; `null` :
-    /// pas encore de demande depuis le lancement de Note.
+    /// Claude Code connecté à un compte : lu par `claude auth status` (en
+    /// cache, relu après une connexion ou une déconnexion) ; à défaut, appris
+    /// à la dernière demande terminée (`true` : réponse reçue ; `false` :
+    /// `notLoggedIn`) ; `null` : inconnu.
     pub logged_in: Option<bool>,
-    /// Problème à afficher (`cliMissing`, `cliVersion`, `disabled`), sinon `null`.
-    /// « Non connecté » n'est connu qu'à la première demande (`notLoggedIn`).
+    /// Mode de connexion lu par `claude auth status` (`null` : inconnu ou non
+    /// connecté). `console` (clé API, facturation à l'usage) : assistant
+    /// inutilisable, `problem` = `apiKeyBilling`.
+    pub auth_mode: Option<AiAuthMode>,
+    /// Problème à afficher (`cliMissing`, `notLoggedIn`, `apiKeyBilling`,
+    /// `cliVersion`, `disabled`), sinon `null`.
     pub problem: Option<AiError>,
+    /// Opération d'installation ou de connexion en cours (`ai_setup`), sinon `null`.
+    pub setup: Option<AiSetupAction>,
     /// Modèles retenus (réglages).
     pub models: AiModels,
+}
+
+/// Mode de connexion de Claude Code (champ `authMethod` de `claude auth status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiAuthMode {
+    /// Abonnement Claude (`claude.ai`, SSO d'entreprise compris).
+    Subscription,
+    /// Console Anthropic : clé API, facturation à l'usage (refusée, décision Q1).
+    Console,
+    /// Autre fournisseur ou valeur inconnue.
+    Other,
+}
+
+/// Intention envoyée par l'interface à `ai_setup` : la commande lancée est
+/// une constante du code Rust (aucune chaîne venue du front).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiSetupAction {
+    /// Installateur officiel d'Anthropic (`https://claude.ai/install.ps1`)
+    /// dans une console PowerShell visible.
+    Install,
+    /// `claude auth login --claudeai` (abonnement), console visible.
+    Login,
+    /// `claude auth login --sso` (connexion d'entreprise), console visible.
+    LoginSso,
+    /// `claude auth logout`, sans fenêtre.
+    Logout,
+    /// `claude update`, console visible.
+    Update,
+    /// Ouvre la page d'installation officielle dans le navigateur.
+    OpenHelp,
+}
+
+/// Réponse de `ai_setup` : l'opération est lancée (sa fin arrive par
+/// l'événement `ai-setup-done`), ou refusée sans rien lancer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum AiSetupStart {
+    Started,
+    Refused { message: String },
 }
 
 /// Étape d'une demande en cours.

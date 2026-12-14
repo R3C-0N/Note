@@ -19,6 +19,7 @@
 //! Le front n'envoie qu'une [`AiAction`] et des paramètres bornés
 //! ([`AiRequest`]) : il ne peut jamais fabriquer de consigne.
 
+pub mod account;
 pub mod attach;
 pub mod context;
 pub mod journal;
@@ -36,14 +37,14 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use uuid::Uuid;
 
-use crate::dto::{AiStart, AiStatus};
+use crate::dto::{AiSetupStart, AiStart, AiStatus};
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::events::{AppEvent, EventSink};
+use crate::events::{AiSetupDone, AppEvent, EventSink};
 
 pub use crate::dto::{
     AiAction, AiAttachment, AiAttachmentKind, AiAttachmentPick, AiAttachmentRef,
-    AiAttachmentRefusal, AiError, AiErrorCode, AiLanguage, AiModel, AiModels, AiPhase, AiQuota,
-    AiQuotaWindow, AiRequest, AiRole, AiScope, AiSource, AiTurn,
+    AiAttachmentRefusal, AiAuthMode, AiError, AiErrorCode, AiLanguage, AiModel, AiModels, AiPhase,
+    AiQuota, AiQuotaWindow, AiRequest, AiRole, AiScope, AiSetupAction, AiSource, AiTurn,
 };
 pub use crate::events::{AiStream, AiStreamEvent};
 
@@ -254,6 +255,17 @@ pub trait Provider: Send + Sync {
     fn limits(&self) -> run::Limits {
         run::Limits::default()
     }
+    /// État de connexion (`claude auth status`, en cache) ; `None` : inconnu.
+    fn auth(&self, _info: &locate::CliInfo) -> Option<account::AuthState> {
+        None
+    }
+    /// Oublie l'état de connexion en cache (connexion, déconnexion…).
+    fn forget_auth(&self) {}
+    /// Variables ajoutées à l'environnement des commandes `claude.exe`
+    /// (faux CLI des tests de bout en bout seulement ; vide en production).
+    fn extra_env(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        Vec::new()
+    }
 }
 
 /// Aucun CLI (défaut d'[`AiService::new`] : rien ne se lance tant que
@@ -289,6 +301,7 @@ impl Provider for NoCli {
 #[derive(Debug, Default)]
 pub struct SystemCli {
     cache: locate::CliCache,
+    auth: account::AuthCache,
     /// Variables ajoutées à l'environnement du CLI (faux CLI des tests de
     /// bout en bout : `FAKE_CLAUDE_*`). **Tests seulement.**
     #[cfg(any(test, feature = "test-hooks"))]
@@ -317,6 +330,21 @@ impl Provider for SystemCli {
         }
         Arc::new(run::CliBackend::new(info.path.clone()))
     }
+    fn auth(&self, info: &locate::CliInfo) -> Option<account::AuthState> {
+        let extra = self.extra_env();
+        self.auth.get_with(&info.path, |exe| {
+            account::read_auth_status(exe, &extra, account::AUTH_TIMEOUT)
+        })
+    }
+    fn forget_auth(&self) {
+        self.auth.forget();
+    }
+    fn extra_env(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.extra_env.clone();
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        Vec::new()
+    }
 }
 
 /// Doublure **sans processus** ([`testing::ScriptedBackend`]) : scénario fixe,
@@ -334,6 +362,10 @@ pub struct ScriptedCli {
     pub sent: Arc<Mutex<Vec<String>>>,
     /// Attente simulée dans le lancement (course annulation / lancement).
     pub start_delay: std::time::Duration,
+    /// État de connexion simulé (`None` : inconnu). Dossier de scénarios :
+    /// fichiers `notLoggedIn` (non connecté) ou `apiKey` (console), sinon
+    /// connecté avec l'abonnement.
+    pub auth: Arc<Mutex<Option<account::AuthState>>>,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -359,6 +391,7 @@ impl ScriptedCli {
             limits: run::Limits::default(),
             sent: Arc::default(),
             start_delay: std::time::Duration::ZERO,
+            auth: Arc::default(),
         }
     }
 
@@ -407,6 +440,20 @@ impl Provider for ScriptedCli {
     }
     fn limits(&self) -> run::Limits {
         self.limits
+    }
+    fn auth(&self, _info: &locate::CliInfo) -> Option<account::AuthState> {
+        if let ScriptSource::Path(p) = &self.source
+            && p.is_dir()
+        {
+            if p.join("notLoggedIn").exists() {
+                return Some(account::AuthState::LOGGED_OUT);
+            }
+            if p.join("apiKey").exists() {
+                return Some(account::AuthState::CONSOLE);
+            }
+            return Some(lock(&self.auth).unwrap_or(account::AuthState::SUBSCRIPTION));
+        }
+        *lock(&self.auth)
     }
 }
 
@@ -558,6 +605,31 @@ pub struct AiService {
     /// `Some(true)` réponse reçue, `Some(false)` `notLoggedIn`, `None` inconnu.
     logged_in: Arc<Mutex<Option<bool>>>,
     inflight: InflightMap,
+    /// Opération `ai_setup` en cours (une seule à la fois).
+    setup: Arc<Mutex<Option<AiSetupAction>>>,
+    setup_launcher: RwLock<Arc<dyn account::SetupLauncher>>,
+    setup_timing: Mutex<SetupTiming>,
+}
+
+/// Délais des opérations `ai_setup` (raccourcis par les tests).
+#[derive(Debug, Clone, Copy)]
+pub struct SetupTiming {
+    /// Intervalle des attentes et de la scrutation de `claude.exe`.
+    pub poll: std::time::Duration,
+    /// Après la fin de l'installateur : recherche de `claude.exe` au plus.
+    pub install_settle: std::time::Duration,
+    /// Attente maximale du processus (sinon : celle de la commande).
+    pub wait_limit: Option<std::time::Duration>,
+}
+
+impl Default for SetupTiming {
+    fn default() -> Self {
+        Self {
+            poll: std::time::Duration::from_secs(1),
+            install_settle: std::time::Duration::from_secs(30),
+            wait_limit: None,
+        }
+    }
 }
 
 /// Ce qui part au journal en plus du bilan du superviseur.
@@ -584,7 +656,25 @@ impl AiService {
             consented: std::sync::atomic::AtomicBool::new(false),
             logged_in: Arc::new(Mutex::new(None)),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            setup: Arc::new(Mutex::new(None)),
+            setup_launcher: RwLock::new(Arc::new(account::SystemSetupLauncher)),
+            setup_timing: Mutex::new(SetupTiming::default()),
         }
+    }
+
+    /// Lanceur des opérations `ai_setup` (doublure en test).
+    pub fn set_setup_launcher(&self, launcher: Arc<dyn account::SetupLauncher>) {
+        *write_lock(&self.setup_launcher) = launcher;
+    }
+
+    pub fn set_setup_timing(&self, timing: SetupTiming) {
+        *lock(&self.setup_timing) = timing;
+    }
+
+    /// Oublie l'état de connexion en cache (bouton « Vérifier » des réglages :
+    /// l'utilisateur a pu se connecter dans un terminal).
+    pub fn forget_auth(&self) {
+        self.provider().forget_auth();
     }
 
     pub fn set_provider(&self, provider: Arc<dyn Provider>) {
@@ -665,9 +755,16 @@ impl AiService {
 
     /// État sur ce poste (aucun appel à l'IA).
     /// Désactivé : `disabled`, sans chercher le CLI (aucun processus lancé).
+    ///
+    /// Connexion : `claude auth status` (en cache) ; une demande terminée en
+    /// `notLoggedIn` depuis la dernière lecture la fait relire. Lecture
+    /// impossible : ce qu'a appris la dernière demande. Non connecté :
+    /// `problem` = `notLoggedIn` ; clé API (console) : `apiKeyBilling` ; dans
+    /// les deux cas `available` est faux.
     pub fn status(&self) -> AiStatus {
         let models = self.models();
-        let logged_in = *lock(&self.logged_in);
+        let setup = *lock(&self.setup);
+        let learned = *lock(&self.logged_in);
         if !self.enabled() {
             return AiStatus {
                 enabled: false,
@@ -675,33 +772,171 @@ impl AiService {
                 cli_found: false,
                 version: None,
                 version_ok: false,
-                logged_in,
+                logged_in: learned,
+                auth_mode: None,
                 problem: Some(AiError::new(AiErrorCode::Disabled)),
+                setup,
                 models,
             };
         }
         match self.detect() {
-            Ok(info) => AiStatus {
-                enabled: true,
-                available: true,
-                cli_found: true,
-                problem: (!info.version_ok).then(|| AiError::new(AiErrorCode::CliVersion)),
-                version: info.version,
-                version_ok: info.version_ok,
-                logged_in,
-                models,
-            },
+            Ok(info) => {
+                let provider = self.provider();
+                if learned == Some(false) {
+                    // Une demande vient d'échouer en `notLoggedIn` : relire.
+                    provider.forget_auth();
+                    *lock(&self.logged_in) = None;
+                }
+                let auth = provider.auth(&info);
+                let logged_in = auth.map(|a| a.logged_in).or(learned);
+                let auth_mode = auth.and_then(|a| a.mode);
+                let problem = if logged_in == Some(false) {
+                    Some(AiError::new(AiErrorCode::NotLoggedIn))
+                } else if auth.is_some_and(|a| !a.usable()) {
+                    Some(AiError::new(AiErrorCode::ApiKeyBilling))
+                } else if !info.version_ok {
+                    Some(AiError::new(AiErrorCode::CliVersion))
+                } else {
+                    None
+                };
+                AiStatus {
+                    enabled: true,
+                    available: !problem
+                        .as_ref()
+                        .is_some_and(|p| p.code != AiErrorCode::CliVersion),
+                    cli_found: true,
+                    problem,
+                    version: info.version,
+                    version_ok: info.version_ok,
+                    logged_in,
+                    auth_mode,
+                    setup,
+                    models,
+                }
+            }
             Err(_) => AiStatus {
                 enabled: true,
                 available: false,
                 cli_found: false,
                 version: None,
                 version_ok: false,
-                logged_in,
+                logged_in: learned,
+                auth_mode: None,
                 problem: Some(AiError::new(AiErrorCode::CliMissing)),
+                setup,
                 models,
             },
         }
+    }
+
+    // ------------------------------------------------ installation, connexion
+
+    /// Lance une opération sur Claude Code ([`AiSetupAction`] : le front
+    /// n'envoie qu'une intention ; programme et arguments sont des constantes
+    /// d'[`account`]). Refus (rien n'est lancé) : assistant désactivé, autre
+    /// opération en cours, CLI absent (sauf installation), lancement
+    /// impossible. Lancée : un fil attend la fin du processus, relit l'état
+    /// (installation : `claude.exe` cherché quelques secondes ; connexion :
+    /// `auth status` relu) puis émet `ai-setup-done`. `openHelp` ouvre la page
+    /// d'installation officielle, sans événement.
+    pub fn setup(&self, action: AiSetupAction) -> AiSetupStart {
+        let refuse = |m: &str| AiSetupStart::Refused {
+            message: m.to_string(),
+        };
+        if !self.enabled() {
+            return refuse(AiErrorCode::Disabled.default_message());
+        }
+        let launcher = read_lock(&self.setup_launcher).clone();
+        let Some(command) = account::SetupCommand::from_action(action) else {
+            return match launcher.open_url(account::INSTALL_HELP_URL) {
+                Ok(()) => AiSetupStart::Started,
+                Err(_) => refuse(&format!(
+                    "Impossible d'ouvrir le navigateur. Page d'installation : {}",
+                    account::INSTALL_HELP_URL
+                )),
+            };
+        };
+        {
+            // Place réservée tout de suite (verrou relâché avant la recherche
+            // du CLI, qui peut durer : `ai_status` n'attend pas), rendue en cas de refus.
+            let mut slot = lock(&self.setup);
+            if slot.is_some() {
+                return refuse("Une opération sur Claude Code est déjà en cours.");
+            }
+            *slot = Some(action);
+        }
+        let release = || *lock(&self.setup) = None;
+        let refuse = |m: &str| {
+            release();
+            refuse(m)
+        };
+        let provider = self.provider();
+        let Ok(cwd) = run::make_work_dir(&run::default_temp_root()) else {
+            return refuse("Impossible de préparer le dossier de travail temporaire.");
+        };
+        let spec = match command {
+            account::SetupCommand::Install => account::install_spec(
+                std::env::vars_os().collect(),
+                std::env::var_os("SystemRoot"),
+                cwd.clone(),
+            ),
+            _ => match provider.detect() {
+                Ok(info) => account::cli_spec(
+                    command,
+                    &info.path,
+                    std::env::vars_os().collect(),
+                    &provider.extra_env(),
+                    cwd.clone(),
+                ),
+                Err(_) => {
+                    run::remove_work_dir(&cwd);
+                    return refuse(AiErrorCode::CliMissing.default_message());
+                }
+            },
+        };
+        let mut process = match launcher.launch(&spec) {
+            Ok(p) => p,
+            Err(_) => {
+                run::remove_work_dir(&cwd);
+                return refuse(&launch_failed_message(command));
+            }
+        };
+        let timing = *lock(&self.setup_timing);
+        let sink = self.sink.clone();
+        let slot = self.setup.clone();
+        let logged_in = self.logged_in.clone();
+        std::thread::spawn(move || {
+            let limit = timing.wait_limit.unwrap_or(command.wait_limit());
+            let until = std::time::Instant::now() + limit;
+            let code = loop {
+                if let Some(c) = process.wait(timing.poll) {
+                    break Some(c);
+                }
+                if std::time::Instant::now() >= until {
+                    // Installateur : jamais interrompu (seulement signalé).
+                    if command != account::SetupCommand::Install {
+                        process.kill();
+                    }
+                    break None;
+                }
+            };
+            drop(process);
+            run::remove_work_dir(&cwd);
+            let (ok, message) = setup_outcome(command, code, provider.as_ref(), timing);
+            if matches!(
+                command,
+                account::SetupCommand::Login { .. } | account::SetupCommand::Logout
+            ) {
+                *lock(&logged_in) = None;
+            }
+            *lock(&slot) = None;
+            sink.emit(AppEvent::AiSetupDone(AiSetupDone {
+                action,
+                ok,
+                message,
+            }));
+        });
+        AiSetupStart::Started
     }
 
     /// Nombre de demandes en vol.
@@ -928,6 +1163,93 @@ impl AiService {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+}
+
+/// Message d'un lancement impossible (stratégie de groupe, programme
+/// bloqué…) ; le détail système n'est pas montré.
+fn launch_failed_message(command: account::SetupCommand) -> String {
+    match command {
+        account::SetupCommand::Install => format!(
+            "Impossible de lancer l'installation (PowerShell est peut-être bloqué sur ce poste géré). Installez Claude Code depuis la page officielle : {}",
+            account::INSTALL_HELP_URL
+        ),
+        _ => "Impossible de lancer Claude Code sur ce poste.".to_string(),
+    }
+}
+
+/// Bilan d'une opération `ai_setup` une fois le processus fini (`code` :
+/// `None` si délai dépassé) : `(réussite, message en cas d'échec)`.
+fn setup_outcome(
+    command: account::SetupCommand,
+    code: Option<i32>,
+    provider: &dyn Provider,
+    timing: SetupTiming,
+) -> (bool, Option<String>) {
+    use account::SetupCommand as C;
+    let fail = |m: String| (false, Some(m));
+    match command {
+        C::Install => {
+            // `claude.exe` cherché (le fichier peut apparaître un peu après la
+            // fin de la console) ; un CLI trouvé vaut réussite.
+            let settle = if code == Some(0) {
+                timing.install_settle
+            } else {
+                std::time::Duration::ZERO
+            };
+            let until = std::time::Instant::now() + settle;
+            loop {
+                if provider.detect().is_ok() {
+                    return (true, None);
+                }
+                if std::time::Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(timing.poll);
+            }
+            let why = match code {
+                None => "L'installation de Claude Code prend trop de temps.".to_string(),
+                Some(0) => {
+                    "L'installation s'est terminée, mais Claude Code reste introuvable.".to_string()
+                }
+                Some(c) => format!(
+                    "L'installation de Claude Code a échoué (code {c}) : poste géré par votre organisation, réseau ou installation refusée."
+                ),
+            };
+            fail(format!(
+                "{why} Installez-le depuis la page officielle : {}",
+                account::INSTALL_HELP_URL
+            ))
+        }
+        C::Login { .. } => {
+            provider.forget_auth();
+            let auth = provider.detect().ok().and_then(|i| provider.auth(&i));
+            match auth {
+                Some(a) if a.usable() => (true, None),
+                Some(a) if a.logged_in => fail(AiErrorCode::ApiKeyBilling.default_message().into()),
+                _ if code.is_none() => {
+                    fail("La connexion a pris trop de temps : réessayez.".into())
+                }
+                _ => fail(
+                    "La connexion à Claude n'a pas abouti (fenêtre fermée ou connexion refusée) : réessayez."
+                        .into(),
+                ),
+            }
+        }
+        C::Logout => {
+            provider.forget_auth();
+            match code {
+                Some(0) => (true, None),
+                _ => fail("La déconnexion de Claude Code a échoué.".into()),
+            }
+        }
+        C::Update => match code {
+            Some(0) => (true, None),
+            None => fail("La mise à jour de Claude Code prend trop de temps.".into()),
+            Some(c) => fail(format!(
+                "La mise à jour de Claude Code a échoué (code {c})."
+            )),
+        },
     }
 }
 
