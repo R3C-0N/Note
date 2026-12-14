@@ -110,52 +110,80 @@
   let gate: Promise<void> | null = null;
   let releaseGate: (() => void) | null = null;
   let gateOpen = false;
+  /** Annulations des rappels en attente (rAF, minuteries, idle) de la porte courante. */
+  let cancels: (() => void)[] = [];
+
+  function cancelScheduled(): void {
+    for (const c of cancels) c();
+    cancels = [];
+  }
+
+  function later(fn: () => void, ms: number): void {
+    const id = setTimeout(fn, ms);
+    cancels.push(() => clearTimeout(id));
+  }
 
   function scheduleGate(): void {
     if (typeof window === "undefined") return;
     const idle = () => {
       if (gateOpen) return;
       if (typeof requestIdleCallback === "function") {
-        requestIdleCallback(() => openGlGate(), { timeout: GL_IDLE_TIMEOUT_MS });
+        const id = requestIdleCallback(() => openGlGate(), { timeout: GL_IDLE_TIMEOUT_MS });
+        cancels.push(() => typeof cancelIdleCallback === "function" && cancelIdleCallback(id));
       } else {
-        setTimeout(() => openGlGate(), GL_IDLE_FALLBACK_MS);
+        later(() => openGlGate(), GL_IDLE_FALLBACK_MS);
       }
     };
     const afterPaint = () => {
       const since = typeof performance !== "undefined" ? performance.now() : GL_DEFER_MIN_MS;
-      setTimeout(idle, Math.max(0, GL_DEFER_MIN_MS - since));
+      later(idle, Math.max(0, GL_DEFER_MIN_MS - since));
     };
     // rAF puis tâche suivante : après la peinture de la première image.
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => setTimeout(afterPaint, 0));
-    else setTimeout(afterPaint, 0);
+    if (typeof requestAnimationFrame === "function") {
+      const id = requestAnimationFrame(() => later(afterPaint, 0));
+      cancels.push(() => typeof cancelAnimationFrame === "function" && cancelAnimationFrame(id));
+    } else {
+      later(afterPaint, 0);
+    }
+  }
+
+  function createGate(): Promise<void> {
+    gate ??= new Promise<void>((r) => (releaseGate = r));
+    return gate;
   }
 
   /** Promesse résolue quand le moteur WebGL peut être chargé. */
   export function glGate(): Promise<void> {
     if (!gate) {
-      gate = new Promise<void>((r) => (releaseGate = r));
+      createGate();
       scheduleGate();
     }
-    return gate;
+    return gate!;
   }
 
-  /** Ouvre la porte tout de suite (orbe active). Idempotent. */
+  /** Ouvre la porte tout de suite (orbe active), sans rien planifier. Idempotent. */
   export function openGlGate(): void {
-    glGate();
+    createGate();
     gateOpen = true;
+    cancelScheduled();
     releaseGate?.();
   }
 
-  /** Tests : referme la porte (l'état du module est partagé entre les tests). */
+  /** Tests : referme la porte et annule les rappels en attente (état du module partagé). */
   export function resetGlGate(): void {
+    cancelScheduled();
     gate = null;
     releaseGate = null;
     gateOpen = false;
   }
 
-  /** Orbe « active » : génération, écoute, erreur… ou grande orbe du panneau IA. */
+  /** États qui ouvrent la porte : l'assistant travaille (écoute, lecture, rédaction). */
+  const ACTIVE_STATES: ReadonlySet<OrbState> = new Set(["listen", "search", "write"]);
+
+  /** Orbe « active » : l'assistant travaille, ou grande orbe (panneau IA ouvert). Une
+   *  petite orbe au repos, terminée ou en erreur (assistant indisponible) ne compte pas. */
   export function isActiveOrb(state: OrbState, size: number): boolean {
-    return state !== "idle" || clampSize(size) > 32;
+    return ACTIVE_STATES.has(state) || clampSize(size) > 32;
   }
 
   /** Chargeur par défaut : rien sans WebGL ni module ; tout échec ⇒ `null` (secours CSS). */
@@ -200,7 +228,12 @@
   } = $props();
 
   const vars = $derived(orbVars(orbState, size));
-  const style = $derived(Object.entries(vars).map(([k, v]) => `${k}:${v}`).join(";"));
+  // --fade : durée du fondu CSS ⇒ WebGL, la même que GL_FADE_MS (une seule constante).
+  const style = $derived(
+    Object.entries({ ...vars, "--fade": `${GL_FADE_MS}ms` })
+      .map(([k, v]) => `${k}:${v}`)
+      .join(";"),
+  );
   const ariaLabel = $derived(label ?? ORB_LABELS[orbState] ?? ORB_LABELS.idle);
   // Lu au montage (le réglage change rarement) ; les règles CSS globales couvrent un
   // changement en cours de route.
@@ -277,11 +310,14 @@
 
   const renderer: OrbRenderer = $derived(!gl || glFailed ? "css" : GlComp && glReady ? "gl" : "pending");
   const showCss = $derived(renderer !== "gl" || cssUnder);
+  // Orbe CSS d'attente (et sous le fondu) : animations en pause, aucun travail de
+  // composition pendant le démarrage ; elles ne tournent que pour le secours définitif.
 </script>
 
 <span
   class="ai-orb"
   class:still
+  class:paused={renderer !== "css"}
   data-state={orbState}
   data-renderer={renderer}
   role="img"
@@ -452,7 +488,7 @@
     inset: 0;
     border-radius: 50%;
     opacity: 0;
-    transition: opacity 0.3s ease;
+    transition: opacity var(--fade) ease;
   }
   .gl.shown {
     opacity: 1;
@@ -466,6 +502,13 @@
     :global(html[data-motion="system"]) .gl {
       transition: none;
     }
+  }
+
+  /* Attente du WebGL : orbe CSS figée (pas de travail d'animation au démarrage). */
+  .paused .pw,
+  .paused .sweep,
+  .paused .core {
+    animation-play-state: paused;
   }
 
   /* Mouvement réduit : aucune rotation ni respiration, les états ne se lisent plus

@@ -12,6 +12,7 @@ import AiOrb, {
   GL_FADE_MS,
   GL_IDLE_FALLBACK_MS,
   GL_READY_TIMEOUT_MS,
+  glGate,
   isActiveOrb,
   openGlGate,
   resetGlGate,
@@ -354,25 +355,79 @@ describe("moteur WebGL chargé après le premier affichage", () => {
     vi.advanceTimersByTime(ms);
     await tick();
   }
-
-  it("orbe au repos : pas d'import avant le temps mort ; orbe CSS en attendant", async () => {
+  /** Horloge déterministe : page ouverte à t = 0, image toutes les 16 ms. */
+  function fakeClock() {
     vi.useFakeTimers();
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 16));
+    vi.stubGlobal("cancelAnimationFrame", (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+  }
+
+  it("orbe au repos : pas d'import avant GL_DEFER_MIN_MS ; orbe CSS figée en attendant", async () => {
+    fakeClock();
     const loadGl = vi.fn<OrbGlLoader>(async () => ({ default: FakeOrbGl }));
     setup({ state: "idle", size: 24, loadGl });
     await tick();
     expect(loadGl).not.toHaveBeenCalled();
     expect(orb().dataset.renderer).toBe("pending");
     expect(orb().querySelectorAll(".p")).toHaveLength(ORB_PETALS.length);
-    // rAF (simulé par les minuteries) + délai minimal + repli sans requestIdleCallback.
-    await advance(16 + GL_DEFER_MIN_MS);
+    expect(orb().classList.contains("paused")).toBe(true);
+    // Image (16 ms) + tâche suivante, puis délai minimal compté depuis t = 0.
+    await advance(16);
+    await advance(GL_DEFER_MIN_MS - 100);
     expect(loadGl).not.toHaveBeenCalled();
-    await advance(GL_IDLE_FALLBACK_MS);
+    await advance(100);
+    expect(loadGl).not.toHaveBeenCalled();
+    // Temps mort (repli sans requestIdleCallback).
+    // (les minuteries simulées comptent ~1 ms pour chaque setTimeout(…, 0) enchaîné).
+    await advance(GL_IDLE_FALLBACK_MS - 10);
+    expect(loadGl).not.toHaveBeenCalled();
+    await advance(20);
     expect(loadGl).toHaveBeenCalledTimes(1);
     expect(document.querySelector(".fake-gl")).not.toBeNull();
   });
 
+  it("orbe CSS animée seulement en secours définitif", async () => {
+    setup({ state: "write", size: 64, gl: false });
+    expect(orb().classList.contains("paused")).toBe(false);
+    expect(src).toMatch(/\.paused \.pw,\s*\.paused \.sweep,\s*\.paused \.core \{\s*animation-play-state: paused;/);
+  });
+
+  it("orbe en erreur ou terminée de 24 px (assistant indisponible) n'ouvre pas la porte", async () => {
+    fakeClock();
+    const loadGl = vi.fn<OrbGlLoader>(async () => ({ default: FakeOrbGl }));
+    setup({ state: "error", size: 24, loadGl });
+    setup({ state: "done", size: 24, loadGl });
+    await tick();
+    await advance(16 + GL_DEFER_MIN_MS - 100);
+    expect(loadGl).not.toHaveBeenCalled();
+  });
+
+  it("resetGlGate annule les rappels en attente ; openGlGate ne planifie rien", async () => {
+    fakeClock();
+    const loadGl = vi.fn<OrbGlLoader>(async () => ({ default: FakeOrbGl }));
+    setup({ state: "idle", size: 24, loadGl });
+    await tick();
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    reset();
+    resetGlGate();
+    expect(vi.getTimerCount()).toBe(0);
+    // Ouverture directe : aucune minuterie, aucune image demandée.
+    openGlGate();
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(glGate()).resolves.toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("une seule durée de fondu : --fade (CSS) = GL_FADE_MS (JS)", () => {
+    setup({ state: "idle", size: 24, gl: false });
+    expect(orb().style.getPropertyValue("--fade")).toBe(`${GL_FADE_MS}ms`);
+    expect(src).toMatch(/transition: opacity var\(--fade\) ease;/);
+    expect(src).not.toMatch(/transition: opacity 0\.3s/);
+  });
+
   it("requestIdleCallback utilisé quand il existe", async () => {
-    vi.useFakeTimers();
+    fakeClock();
     let idleCb: (() => void) | null = null;
     const ric = vi.fn((cb: () => void) => {
       idleCb = cb;
@@ -425,11 +480,12 @@ describe("moteur WebGL chargé après le premier affichage", () => {
     expect(loadGl).toHaveBeenCalledTimes(1);
   });
 
-  it("isActiveOrb : tout état hors repos, ou orbe plus grande que 32 px", () => {
+  it("isActiveOrb : écoute / lecture / rédaction, ou orbe plus grande que 32 px", () => {
     expect(isActiveOrb("idle", 24)).toBe(false);
     expect(isActiveOrb("idle", 32)).toBe(false);
     expect(isActiveOrb("idle", 64)).toBe(true);
-    for (const s of STATES.filter((x) => x !== "idle")) expect(isActiveOrb(s, 16)).toBe(true);
+    expect(isActiveOrb("error", 64)).toBe(true);
+    for (const s of STATES) expect(isActiveOrb(s, 24), s).toBe(s === "listen" || s === "search" || s === "write");
   });
 
   it("gl=false : la porte ne s'ouvre pas pour une orbe active", async () => {
