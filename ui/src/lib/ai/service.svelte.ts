@@ -346,8 +346,10 @@ export class AiService {
   #statusTimer: ReturnType<typeof setTimeout> | null = null;
   /** Lecture de l'état du CLI demandée (délai écoulé ou fonction IA ouverte). */
   #statusDue = false;
-  /** Lectures `ai_status` en cours (une lecture différée n'en relance pas une autre). */
-  #statusReading = 0;
+  /** Lecture `ai_status` en cours (une ouverture ou une lecture différée n'en relance pas une autre). */
+  #statusRead: Promise<AiStatus | null> | null = null;
+  /** Lecture automatique déjà tentée (délai ou « / ») : pas de nouvel essai hors panneau. */
+  #statusTried = false;
 
   constructor(opts: { schedule?: FrameScheduler; consent?: ConsentStore; writeSettings?: AiSettingsWriter; codec?: ImageCodec } = {}) {
     this.#schedule = opts.schedule ?? defaultScheduler;
@@ -375,11 +377,11 @@ export class AiService {
    * en échec : défauts (activé, sans consentement) pour ne pas masquer
    * l'assistant pour toujours.
    */
-  loadPrefs(force = false): Promise<void> {
+  loadPrefs(force = false, from?: Promise<Partial<Settings>>): Promise<void> {
     if (!this.#loadingPrefs || force) {
       this.#loadingPrefs = (async () => {
         try {
-          const s = await call(commands.getSettings());
+          const s = await (from ?? call(commands.getSettings()));
           this.applySettings(s);
         } catch {
           if (!this.prefsLoaded) this.applySettings(null);
@@ -494,12 +496,12 @@ export class AiService {
   // ------------------------------------------------------------ cycle de vie
 
   /** Écoute `ai-stream` (une seule fois). À appeler au démarrage de l'app. */
-  init(): Promise<void> {
+  init(settings?: Promise<Partial<Settings>>): Promise<void> {
     // Réglages de l'assistant. L'état du CLI (`ai_status`, qui lance
     // `claude --version`) n'est PAS lu ici : il ralentirait le démarrage ;
     // voir `scheduleStatusCheck` / `ensureStatus`.
-    void this.loadPrefs().then(() => {
-      if (this.#statusDue) this.ensureStatus();
+    void this.loadPrefs(false, settings).then(() => {
+      if (this.#statusDue) void this.ensureStatus();
     });
     if (!this.#listening) {
       const gen = ++this.#gen;
@@ -551,52 +553,62 @@ export class AiService {
   /**
    * Lecture différée de l'état du CLI au démarrage : `delayMs` après le premier
    * affichage complet (appelé par `app.init`), ou plus tôt à la première
-   * ouverture d'une fonction IA (`ensureStatus`), selon le premier des deux.
-   * Tant que l'état est inconnu, les outils IA en ligne restent masqués
-   * (`inlineAvailable`). Une seule lecture : les suivantes sont sans effet.
+   * ouverture d'une fonction IA (`ensureStatus`, `openPanel`), selon le premier
+   * des deux. Tant que l'état est inconnu, les outils IA en ligne restent
+   * masqués (`inlineAvailable`).
    */
   scheduleStatusCheck(delayMs = STATUS_CHECK_DELAY_MS): void {
     if (this.#statusTimer !== null || this.#statusDue) return;
     this.#statusTimer = setTimeout(() => {
       this.#statusTimer = null;
-      this.ensureStatus();
+      void this.ensureStatus();
     }, delayMs);
+  }
+
+  /** Lecture demandée : le délai du démarrage n'a plus lieu d'attendre. */
+  #statusAsked(): void {
+    this.#statusDue = true;
+    if (this.#statusTimer !== null) clearTimeout(this.#statusTimer);
+    this.#statusTimer = null;
   }
 
   /**
    * Lit l'état du CLI s'il est encore inconnu (première ouverture d'une fonction
-   * IA, ou délai du démarrage écoulé). Réglages pas encore lus : lu dès qu'ils
-   * le sont. Désactivé : rien à chercher.
+   * IA, ou délai du démarrage écoulé). Renvoie la lecture à attendre, ou `null`
+   * s'il n'y a rien à attendre : état connu, assistant désactivé, ou lecture
+   * déjà tentée sans résultat (une seule tentative automatique ; le panneau,
+   * lui, relit à chaque ouverture). Lecture en cours : la même est renvoyée.
+   * Réglages pas encore lus : lu dès qu'ils le sont.
    */
-  ensureStatus(): void {
-    this.#statusDue = true;
-    if (this.#statusTimer !== null) {
-      clearTimeout(this.#statusTimer);
-      this.#statusTimer = null;
-    }
-    if (!this.prefsLoaded || !this.enabled || this.cli !== "unknown" || this.#statusReading > 0) return;
-    void this.refreshStatus();
+  ensureStatus(): Promise<void> | null {
+    this.#statusAsked();
+    if (this.#statusRead) return this.#statusRead.then(() => {});
+    if (!this.prefsLoaded) return this.loadPrefs().then(() => this.ensureStatus() ?? undefined);
+    if (!this.enabled || this.cli !== "unknown" || this.#statusTried) return null;
+    this.#statusTried = true;
+    return this.refreshStatus().then(() => {});
   }
 
   /** Relit l'état du CLI (aucun appel à l'IA). */
-  async refreshStatus(): Promise<AiStatus | null> {
-    this.#statusReading++;
-    try {
-      let s: AiStatus;
+  refreshStatus(): Promise<AiStatus | null> {
+    const read = (async () => {
       try {
-        s = await call(commands.aiStatus());
-      } finally {
-        this.#statusReading--;
+        const s = await call(commands.aiStatus());
+        this.status = s;
+        const p = s.problem;
+        if (p?.code === "cliMissing") this.setCli("missing", p.message);
+        else if (p?.code === "disabled" || !this.enabled) this.setCli("disabled", p?.message ?? DISABLED.message);
+        else if (this.cli !== "notLoggedIn") this.setCli(s.available ? "ok" : "unknown", s.available ? null : (p?.message ?? null));
+        return s;
+      } catch {
+        return null;
       }
-      this.status = s;
-      const p = s.problem;
-      if (p?.code === "cliMissing") this.setCli("missing", p.message);
-      else if (p?.code === "disabled" || !this.enabled) this.setCli("disabled", p?.message ?? DISABLED.message);
-      else if (this.cli !== "notLoggedIn") this.setCli(s.available ? "ok" : "unknown", s.available ? null : (p?.message ?? null));
-      return s;
-    } catch {
-      return null;
-    }
+    })();
+    this.#statusRead = read;
+    void read.finally(() => {
+      if (this.#statusRead === read) this.#statusRead = null;
+    });
+    return read;
   }
 
   private setCli(state: AiCliState, message: string | null) {
@@ -609,11 +621,11 @@ export class AiService {
   openPanel(): void {
     if (!this.enabled) return;
     this.open = true;
-    // Première ouverture : la lecture différée du démarrage n'a plus lieu d'attendre.
-    this.#statusDue = true;
-    if (this.#statusTimer !== null) clearTimeout(this.#statusTimer);
-    this.#statusTimer = null;
-    void this.refreshStatus();
+    // Ouverture : la lecture différée du démarrage n'a plus lieu d'attendre ;
+    // nouvel essai à chaque ouverture, sauf si une lecture est déjà en cours.
+    this.#statusAsked();
+    this.#statusTried = true;
+    if (!this.#statusRead) void this.refreshStatus();
   }
 
   /** Ferme le panneau : la demande du panneau en cours est annulée. */

@@ -601,7 +601,7 @@ class AppState {
     // L'état de Claude Code (`ai_status`) n'est lu que plus tard (`scheduleStatusCheck`).
     ai.setWriter((patch) => this.updateSettings(patch));
     try {
-      void ai.init().catch(() => {});
+      void ai.init(settingsP).catch(() => {});
     } catch {
       /* événement absent (tests) */
     }

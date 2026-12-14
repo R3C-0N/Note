@@ -284,12 +284,11 @@
     ensureConsent: () => ai.ensureConsent(),
     run: (req, handlers) => ai.run(req, handlers),
     onNotice: (kind, message) => app.toast(kind, message),
-    // Menu « / » tapé : première ouverture d'une fonction IA ⇒ état du CLI lu sans
-    // attendre le délai du démarrage (`ai.ensureStatus`, sans effet une fois connu).
-    enabled: () => {
-      if (ai.cli === "unknown") ai.ensureStatus();
-      return aiEnabled();
-    },
+    enabled: () => aiEnabled(),
+    // « / » tapé avant que l'état du CLI soit connu : première ouverture d'une
+    // fonction IA ⇒ lecture sans attendre le délai du démarrage ; le menu s'ouvre
+    // à la fin si l'assistant est disponible. Une seule tentative (le panneau relit).
+    whenAvailable: () => (ai.enabled && ai.cli === "unknown" ? ai.ensureStatus() : null),
     // Graphique en image SVG (lot 10c) : assaini et écrit par Rust à côté de
     // la note ; jeton d'annulation rattaché au lien comme un collage.
     saveChartSvg: async (svg) => {

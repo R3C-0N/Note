@@ -33,7 +33,7 @@
 import { isolateHistory } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { type EditorState, type Extension, Facet, Prec, StateEffect, StateField, type Transaction } from "@codemirror/state";
-import { Decoration, type DecorationSet, EditorView, type Tooltip, type TooltipView, WidgetType, keymap, showTooltip } from "@codemirror/view";
+import { Decoration, type DecorationSet, EditorView, type Tooltip, type TooltipView, type ViewUpdate, WidgetType, keymap, showTooltip } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 import { guardEdit, renderedBlocks } from "./atomicBlocks";
 import { pasteCreated } from "./pasteUndo";
@@ -102,6 +102,13 @@ export const SLASH_AFTER_CHARS = 4_000;
 export interface AiSlashHostExtras {
   /** Assistant activé (réglage du lot 11) ; absent : activé. */
   enabled?(): boolean;
+  /**
+   * Disponibilité de l'assistant pas encore connue (état du CLI pas encore lu) :
+   * lecture à attendre, puis `enabled` relu. `null` / absent : rien à attendre.
+   * Un « / » tapé avant la fin de la lecture ouvre le menu une fois l'assistant
+   * disponible, s'il est toujours là.
+   */
+  whenAvailable?(): Promise<void> | null;
   /** Monte le bloc d'aperçu (AiSlashBlock.svelte) ; renvoie son démontage. Absent : rendu texte minimal. */
   mountSlashBlock?(target: HTMLElement, model: SlashBlockModel): () => void;
   /**
@@ -143,6 +150,8 @@ export interface SlashMenu {
 }
 
 const closeMenu = StateEffect.define<null>();
+/** Rouvre le menu sur un « / » déjà tapé (position du « / ») : disponibilité connue après coup. */
+const reopenMenu = StateEffect.define<number>();
 const moveMenu = StateEffect.define<number>();
 
 /** Nœuds où un « / » ne propose jamais l'assistant. */
@@ -180,8 +189,8 @@ function blockedNode(state: EditorState, pos: number): boolean {
  * Début de ligne ou après un blanc ; ni lecture seule, ni code, tableau,
  * lien, HTML, diagramme ; ni pendant une action de la pilule ou un bloc ouvert.
  */
-export function slashAllowedAt(state: EditorState, pos: number): boolean {
-  if (!state.facet(slashOn) || state.readOnly || !state.facet(slashAvailable)()) return false;
+export function slashAllowedAt(state: EditorState, pos: number, ignoreAvailability = false): boolean {
+  if (!state.facet(slashOn) || state.readOnly || (!ignoreAvailability && !state.facet(slashAvailable)())) return false;
   if (aiSession(state) || state.field(slashSessionField, false)) return false;
   const line = state.doc.lineAt(pos);
   if (pos > line.from && !/\s/.test(state.doc.sliceString(pos - 1, pos))) return false;
@@ -207,7 +216,13 @@ export const slashMenuField = StateField.define<SlashMenu | null>({
     if (tr.effects.some((e) => e.is(closeMenu))) return null;
     let from: number;
     let prev: SlashMenu | null = m;
-    if (!m) {
+    const reopen = m ? undefined : tr.effects.find((e) => e.is(reopenMenu));
+    if (reopen) {
+      // « / » déjà dans le document : mêmes conditions qu'à la frappe (caractère d'avant, nœud).
+      from = reopen.value;
+      if (!slashAllowedAt(tr.startState, from)) return null;
+      prev = null;
+    } else if (!m) {
       const at = typedSlash(tr);
       if (at === null || !slashAllowedAt(tr.startState, at)) return null;
       from = tr.changes.mapPos(at, -1);
@@ -749,12 +764,41 @@ export class AiSlashController {
       }),
       EditorView.updateListener.of((u) => {
         this.view = u.view;
+        this.awaitAvailability(u);
         if (u.transactions.some(slashSessionLost)) this.lost();
         const s = slashSession(u.state);
         if (s && (s !== slashSession(u.startState) || u.startState.readOnly !== u.state.readOnly)) s.model.set(this.viewOf(s, u.state));
         if (this.deferred && !u.view.composing) this.queueFlush();
       }),
     ];
+  }
+
+  /**
+   * « / » tapé alors que la disponibilité de l'assistant n'est pas encore connue
+   * (état du CLI lu en différé au démarrage) : le menu s'ouvre à la fin de la
+   * lecture si l'assistant est disponible et que le « / » est toujours là (texte
+   * d'avant inchangé, curseur après lui : vérifié par `slashMenuField`).
+   */
+  private awaitAvailability(u: ViewUpdate): void {
+    if (slashMenu(u.state)) return;
+    let at: number | null = null;
+    for (const tr of u.transactions) {
+      if (at !== null) at = tr.changes.mapPos(at, 1);
+      const typed = typedSlash(tr);
+      if (typed !== null && slashAllowedAt(tr.startState, typed, true)) at = tr.changes.mapPos(typed, -1);
+    }
+    if (at === null) return;
+    const wait = this.getHost()?.whenAvailable?.();
+    if (!wait) return;
+    const view = u.view;
+    const doc = u.state.doc;
+    const pos = at;
+    void wait.then(() => {
+      if (!view.dom.isConnected || slashMenu(view.state) || slashSession(view.state)) return;
+      // Texte modifié avant le « / » : position périmée, pas de menu.
+      if (view.state.doc.sliceString(0, pos + 1) !== doc.sliceString(0, pos + 1)) return;
+      view.dispatch({ effects: reopenMenu.of(pos) });
+    });
   }
 
   /** Extension du mode riche : le menu « / » ne s'ouvre que là. */

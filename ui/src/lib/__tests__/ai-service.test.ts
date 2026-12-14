@@ -28,6 +28,8 @@ const ipc = vi.hoisted(() => ({
   status: null as unknown,
   /** Nombre de lectures `ai_status`. */
   statusCalls: 0,
+  /** Nombre de lectures `get_settings`. */
+  settingsCalls: 0,
   /** Réponse de `get_settings` (null : erreur). */
   settings: null as unknown,
 }));
@@ -42,7 +44,7 @@ vi.mock("../api", async (importOriginal) => {
         ipc.statusCalls++;
         return Promise.resolve({ status: "ok", data: ipc.status });
       },
-      getSettings: () => Promise.resolve(ipc.settings ? { status: "ok", data: ipc.settings } : { status: "error", error: { kind: "io", message: "x" } }),
+      getSettings: () => (ipc.settingsCalls++, Promise.resolve(ipc.settings ? { status: "ok", data: ipc.settings } : { status: "error", error: { kind: "io", message: "x" } })),
       aiStart: (w: string, request: Record<string, unknown>) => {
         ipc.starts.push({ W: w, request });
         const res = ipc.startRes ?? { status: "ok", data: { status: "started" } };
@@ -494,6 +496,60 @@ describe("statut, quota, consentement", () => {
       expect(ipc.statusCalls).toBe(1);
       await vi.advanceTimersByTimeAsync(STATUS_CHECK_DELAY_MS * 2);
       expect(ipc.statusCalls).toBe(1);
+      s.dispose();
+    });
+
+    it("lecture en échec : pas de nouvel essai à chaque « / » ; le panneau, lui, réessaie", async () => {
+      vi.useFakeTimers();
+      ipc.status = null; // ai_status illisible
+      ipc.statusCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+      await s.init();
+      const first = s.ensureStatus();
+      expect(first).not.toBeNull();
+      await first;
+      expect(ipc.statusCalls).toBe(1);
+      expect(s.cli).toBe("unknown");
+      // « / » suivants : rien à attendre, aucune relecture.
+      expect(s.ensureStatus()).toBeNull();
+      expect(s.ensureStatus()).toBeNull();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(1);
+      // Ouverture du panneau : nouvel essai.
+      ipc.status = ok;
+      s.openPanel();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(2);
+      expect(s.cli).toBe("ok");
+      s.dispose();
+    });
+
+    it("panneau ouvert pendant une lecture en cours : pas de seconde lecture ; « / » attend la même", async () => {
+      vi.useFakeTimers();
+      ipc.status = ok;
+      ipc.statusCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+      await s.init();
+      const read = s.ensureStatus();
+      s.openPanel();
+      s.closePanel();
+      s.openPanel();
+      const again = s.ensureStatus(); // lecture en cours : la même est attendue
+      expect(again).not.toBeNull();
+      await Promise.all([read, again]);
+      expect(ipc.statusCalls).toBe(1);
+      expect(s.inlineAvailable).toBe(true);
+      s.dispose();
+    });
+
+    it("init avec les réglages déjà lus par l'app : pas de second get_settings", async () => {
+      ipc.settingsCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn) });
+      await s.init(Promise.resolve({ aiEnabled: false } as Partial<Settings>));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(ipc.settingsCalls).toBe(0);
+      expect(s.prefsLoaded).toBe(true);
+      expect(s.enabled).toBe(false);
       s.dispose();
     });
 

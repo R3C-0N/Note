@@ -460,3 +460,86 @@ describe("utilitaires", () => {
     expect(extractMermaid("Pas de données chiffrées.")).toBeNull();
   });
 });
+
+describe("menu « / » : disponibilité connue après la frappe (état du CLI lu en différé)", () => {
+  /** Hôte dont la disponibilité n'est connue qu'à la fin d'une lecture simulée. */
+  function pendingHost() {
+    let available = false;
+    let resolve: () => void = () => {};
+    let waits = 0;
+    let read: Promise<void> | null = new Promise<void>((r) => (resolve = r));
+    const { host } = fakeHost();
+    host.enabled = () => available;
+    host.whenAvailable = () => {
+      waits++;
+      return read;
+    };
+    return {
+      host,
+      waits: () => waits,
+      finish(ok: boolean) {
+        available = ok;
+        read = null;
+        resolve();
+      },
+    };
+  }
+
+  it("« / » tapé avant la fin de la lecture : menu ouvert à la fin si l'assistant est disponible", async () => {
+    const p = pendingHost();
+    const { ed } = make("Titre\n\n", p.host);
+    cursorAt(ed, 7);
+    type(ed, "/");
+    expect(slashMenu(ed.view.state)).toBeNull();
+    expect(p.waits()).toBe(1);
+    type(ed, "rés"); // la requête tapée entre-temps filtre le menu rouvert
+    p.finish(true);
+    await tick();
+    expect(slashMenu(ed.view.state)?.items.map((i) => i.kind)).toEqual(["summarize"]);
+  });
+
+  it("assistant indisponible à la fin de la lecture : pas de menu", async () => {
+    const p = pendingHost();
+    const { ed } = make("Titre\n\n", p.host);
+    cursorAt(ed, 7);
+    type(ed, "/");
+    p.finish(false);
+    await tick();
+    expect(slashMenu(ed.view.state)).toBeNull();
+  });
+
+  it("« / » effacé ou texte modifié avant lui pendant la lecture : pas de menu", async () => {
+    const p = pendingHost();
+    const { ed } = make("Titre\n\n", p.host);
+    cursorAt(ed, 7);
+    type(ed, "/");
+    ed.view.dispatch({ changes: { from: 7, to: 8 } }); // « / » effacé
+    p.finish(true);
+    await tick();
+    expect(slashMenu(ed.view.state)).toBeNull();
+
+    const q = pendingHost();
+    const { ed: ed2 } = make("Titre\n\n", q.host);
+    cursorAt(ed2, 7);
+    type(ed2, "/");
+    ed2.view.dispatch({ changes: { from: 0, insert: "Un " } }); // texte inséré avant
+    q.finish(true);
+    await tick();
+    expect(slashMenu(ed2.view.state)).toBeNull();
+  });
+
+  it("rien à attendre (`whenAvailable` → null) : pas de nouvelle attente, rien ne s'ouvre", async () => {
+    const { host } = fakeHost({ enabled: false });
+    let waits = 0;
+    host.whenAvailable = () => {
+      waits++;
+      return null;
+    };
+    const { ed } = make("Titre\n\n", host);
+    cursorAt(ed, 7);
+    type(ed, "/");
+    await tick();
+    expect(waits).toBe(1);
+    expect(slashMenu(ed.view.state)).toBeNull();
+  });
+});
