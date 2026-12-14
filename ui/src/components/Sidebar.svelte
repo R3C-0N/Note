@@ -218,6 +218,7 @@
     <section
       class="sec list tree"
       aria-label="Arborescence des notes"
+      aria-busy={app.treeLoading}
       bind:this={treeEl}
       onpointermove={hover}
       onpointerleave={unhover}
@@ -231,7 +232,12 @@
       {#each app.tree as n (n.id)}
         <TreeItem node={n} depth={0} {activeId} onMenu={nodeMenu} {drag} />
       {/each}
-      {#if !app.tree.length}
+      {#if app.treeLoading && !app.tree.length}
+        <!-- Arbre en cours de lecture (démarrage, changement d'espace) : squelette discret. -->
+        <div class="skelrows" aria-hidden="true" data-testid="tree-skeleton">
+          {#each [62, 48, 70, 40, 56] as w, i (i)}<span class="skel" style:width="{w}%"></span>{/each}
+        </div>
+      {:else if !app.tree.length}
         <div class="empty">Aucune note. Créez la première avec « Nouvelle note ».</div>
       {/if}
     </section>
@@ -474,6 +480,12 @@
     font-weight: 500;
     color: var(--text);
     white-space: nowrap;
+  }
+  .skelrows {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 6px 10px;
   }
   .empty {
     padding: 6px 10px;

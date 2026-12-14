@@ -3,7 +3,7 @@
 // `ai-stream` simulés (aucun IPC, aucun appel à l'IA).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiStart, AiStatus, AiStream, AiStreamEvent, Settings } from "$bindings";
-import { AI_PREFS_DEFAULT, AiService, type AiSettingsPatch, type ConsentStore, LEGACY_CONSENT_KEY, prefsFromSettings, quotaText } from "../ai/service.svelte";
+import { AI_PREFS_DEFAULT, AiService, type AiSettingsPatch, type ConsentStore, LEGACY_CONSENT_KEY, STATUS_CHECK_DELAY_MS, prefsFromSettings, quotaText } from "../ai/service.svelte";
 import { lastLanguage, resetLanguageMemory } from "../ai/actions";
 
 const W = "11111111-1111-4111-8111-111111111111";
@@ -26,6 +26,10 @@ const ipc = vi.hoisted(() => ({
   /** Réponse de `ai_start` en attente (résolue à la main). */
   hold: null as null | { resolve: () => void },
   status: null as unknown,
+  /** Nombre de lectures `ai_status`. */
+  statusCalls: 0,
+  /** Nombre de lectures `get_settings`. */
+  settingsCalls: 0,
   /** Réponse de `get_settings` (null : erreur). */
   settings: null as unknown,
 }));
@@ -36,8 +40,11 @@ vi.mock("../api", async (importOriginal) => {
     ...real,
     commands: {
       ...real.commands,
-      aiStatus: () => Promise.resolve({ status: "ok", data: ipc.status }),
-      getSettings: () => Promise.resolve(ipc.settings ? { status: "ok", data: ipc.settings } : { status: "error", error: { kind: "io", message: "x" } }),
+      aiStatus: () => {
+        ipc.statusCalls++;
+        return Promise.resolve({ status: "ok", data: ipc.status });
+      },
+      getSettings: () => (ipc.settingsCalls++, Promise.resolve(ipc.settings ? { status: "ok", data: ipc.settings } : { status: "error", error: { kind: "io", message: "x" } })),
       aiStart: (w: string, request: Record<string, unknown>) => {
         ipc.starts.push({ W: w, request });
         const res = ipc.startRes ?? { status: "ok", data: { status: "started" } };
@@ -397,23 +404,32 @@ describe("statut, quota, consentement", () => {
     expect(svc.status?.version).toBe("2.1.339");
   });
 
-  it("inlineAvailable : CLI lu par init, faux tant qu'inconnu, faux si absent ou désactivé", async () => {
+  it("inlineAvailable : CLI lu après le délai du démarrage, faux tant qu'inconnu, faux si absent ou désactivé", async () => {
     const base: AiStatus = { enabled: true, available: false, cliFound: false, version: null, versionOk: false, loggedIn: null, problem: { code: "cliMissing", message: "Introuvable." }, models: { panel: "sonnet", inline: "haiku" } };
     const settle = () => new Promise((r) => setTimeout(r, 0));
-    // CLI absent : lu au démarrage (init), sans action de l'utilisateur.
+    // CLI absent : lu sans action de l'utilisateur, mais pas par init (démarrage).
     ipc.status = base;
+    ipc.statusCalls = 0;
     const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
     expect(s.enabled).toBe(true);
     expect(s.cli).toBe("unknown");
     expect(s.inlineAvailable).toBe(false); // inconnu : rien d'affiché
     await s.init();
     await settle();
+    expect(ipc.statusCalls).toBe(0);
+    expect(s.cli).toBe("unknown");
+    s.scheduleStatusCheck(0);
+    await settle();
+    await settle();
+    expect(ipc.statusCalls).toBe(1);
     expect(s.cli).toBe("missing");
     expect(s.inlineAvailable).toBe(false);
     // CLI présent (ou présent mais pas connecté) : outils affichés.
     ipc.status = { ...base, available: true, cliFound: true, version: "2.1.339", versionOk: true, problem: null };
     const s2 = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
     await s2.init();
+    s2.scheduleStatusCheck(0);
+    await settle();
     await settle();
     expect(s2.cli).toBe("ok");
     expect(s2.inlineAvailable).toBe(true);
@@ -422,6 +438,143 @@ describe("statut, quota, consentement", () => {
     expect(s2.inlineAvailable).toBe(false);
     s.dispose();
     s2.dispose();
+  });
+
+  describe("ai_status différé au démarrage", () => {
+    const ok: AiStatus = { enabled: true, available: true, cliFound: true, version: "2.1.339", versionOk: true, loggedIn: null, problem: null, models: { panel: "sonnet", inline: "haiku" } };
+    afterEach(() => vi.useRealTimers());
+
+    it("lu une seule fois, après le délai (défaut STATUS_CHECK_DELAY_MS), pas avant", async () => {
+      vi.useFakeTimers();
+      ipc.status = ok;
+      ipc.statusCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+      await s.init();
+      s.scheduleStatusCheck();
+      s.scheduleStatusCheck(); // doublon sans effet
+      await vi.advanceTimersByTimeAsync(STATUS_CHECK_DELAY_MS - 1);
+      expect(ipc.statusCalls).toBe(0);
+      expect(s.inlineAvailable).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ipc.statusCalls).toBe(1);
+      expect(s.cli).toBe("ok");
+      await vi.advanceTimersByTimeAsync(STATUS_CHECK_DELAY_MS * 2);
+      expect(ipc.statusCalls).toBe(1);
+      s.dispose();
+    });
+
+    it("première ouverture d'une fonction IA avant le délai : lu aussitôt, délai annulé", async () => {
+      vi.useFakeTimers();
+      ipc.status = ok;
+      ipc.statusCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+      await s.init();
+      s.scheduleStatusCheck();
+      await vi.advanceTimersByTimeAsync(500);
+      s.ensureStatus(); // menu « / » tapé
+      s.ensureStatus(); // lecture déjà en cours : pas de seconde
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(1);
+      expect(s.inlineAvailable).toBe(true);
+      await vi.advanceTimersByTimeAsync(STATUS_CHECK_DELAY_MS * 2);
+      expect(ipc.statusCalls).toBe(1); // le délai ne relit pas
+      s.ensureStatus(); // état connu : rien
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(1);
+      s.dispose();
+    });
+
+    it("panneau ouvert avant le délai : lu à l'ouverture, délai annulé", async () => {
+      vi.useFakeTimers();
+      ipc.status = ok;
+      ipc.statusCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+      await s.init();
+      s.scheduleStatusCheck();
+      s.openPanel();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(STATUS_CHECK_DELAY_MS * 2);
+      expect(ipc.statusCalls).toBe(1);
+      s.dispose();
+    });
+
+    it("lecture en échec : pas de nouvel essai à chaque « / » ; le panneau, lui, réessaie", async () => {
+      vi.useFakeTimers();
+      ipc.status = null; // ai_status illisible
+      ipc.statusCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+      await s.init();
+      const first = s.ensureStatus();
+      expect(first).not.toBeNull();
+      await first;
+      expect(ipc.statusCalls).toBe(1);
+      expect(s.cli).toBe("unknown");
+      // « / » suivants : rien à attendre, aucune relecture.
+      expect(s.ensureStatus()).toBeNull();
+      expect(s.ensureStatus()).toBeNull();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(1);
+      // Ouverture du panneau : nouvel essai.
+      ipc.status = ok;
+      s.openPanel();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(2);
+      expect(s.cli).toBe("ok");
+      s.dispose();
+    });
+
+    it("panneau ouvert pendant une lecture en cours : pas de seconde lecture ; « / » attend la même", async () => {
+      vi.useFakeTimers();
+      ipc.status = ok;
+      ipc.statusCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn), consent: memoryConsent(true) });
+      await s.init();
+      const read = s.ensureStatus();
+      s.openPanel();
+      s.closePanel();
+      s.openPanel();
+      const again = s.ensureStatus(); // lecture en cours : la même est attendue
+      expect(again).not.toBeNull();
+      await Promise.all([read, again]);
+      expect(ipc.statusCalls).toBe(1);
+      expect(s.inlineAvailable).toBe(true);
+      s.dispose();
+    });
+
+    it("init avec les réglages déjà lus par l'app : pas de second get_settings", async () => {
+      ipc.settingsCalls = 0;
+      const s = new AiService({ schedule: (fn) => frames.push(fn) });
+      await s.init(Promise.resolve({ aiEnabled: false } as Partial<Settings>));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(ipc.settingsCalls).toBe(0);
+      expect(s.prefsLoaded).toBe(true);
+      expect(s.enabled).toBe(false);
+      s.dispose();
+    });
+
+    it("désactivé : rien à chercher ; réglages pas encore lus : lu dès qu'ils le sont", async () => {
+      vi.useFakeTimers();
+      ipc.status = ok;
+      ipc.statusCalls = 0;
+      // Sans consentement injecté : réglages lus par init (get_settings simulé).
+      ipc.settings = { aiEnabled: false };
+      const off = new AiService({ schedule: (fn) => frames.push(fn) });
+      await off.init();
+      await vi.advanceTimersByTimeAsync(0);
+      off.ensureStatus();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(0);
+      off.dispose();
+      ipc.settings = { aiEnabled: true };
+      const later = new AiService({ schedule: (fn) => frames.push(fn) });
+      later.ensureStatus(); // avant toute lecture des réglages
+      expect(ipc.statusCalls).toBe(0);
+      await later.init();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ipc.statusCalls).toBe(1);
+      later.dispose();
+    });
   });
 
   it("alerte de quota ≥ 90 %, effaçable ; rateLimited ⇒ limite atteinte", async () => {

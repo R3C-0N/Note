@@ -211,7 +211,11 @@
     {#if app.commentsPage && app.commentsHost === group.id}
       {#key app.commentsPage}<CommentsPanel pageId={app.commentsPage} />{/key}
     {/if}
-    {#if !cols.length && app.ws}
+    {#if !cols.length && app.ws && (app.restoring || app.loading)}
+      <!-- Session en cours de restauration : zone de note vide (pas l'invitation à
+           créer une note, qui disparaîtrait aussitôt les onglets rouverts). -->
+      <div class="emptystate" role="status" aria-busy="true" aria-label="Restauration des onglets" data-testid="zone-loading"></div>
+    {:else if !cols.length && app.ws}
       <div class="emptystate fadein">
         <div class="ecard">
           <h1>{app.ws.name}</h1>

@@ -1062,3 +1062,27 @@ html[data-motion="off"] *::after {
 .cm-mode-rich .cm-mermaid-status.on {
   opacity: 1;
 }
+/* Squelettes du démarrage progressif (App, Sidebar, EditorGroup) : barres discrètes
+   qui ne « respirent » qu'après 0,4 s (un chargement rapide ne clignote pas). Sans
+   animation sous mouvement réduit (une animation infinie raccourcie à 0,01 ms par
+   les règles ci-dessus clignoterait). */
+.skel {
+  display: block;
+  height: 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  animation: skel 1.6s ease-in-out 0.4s infinite;
+}
+@keyframes skel {
+  50% {
+    opacity: 0.45;
+  }
+}
+html[data-motion="off"] .skel {
+  animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-motion="system"] .skel {
+    animation: none !important;
+  }
+}

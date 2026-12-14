@@ -73,8 +73,8 @@ describe("app.updateSettings", () => {
 describe("app.init et l'assistant", () => {
   it("écrivain posé avant `ai.init` ; reprise de l'ancien consentement après le chargement des réglages", () => {
     const init = appStoreSrc.slice(appStoreSrc.indexOf("ai.setWriter("));
-    expect(init.indexOf("ai.setWriter(")).toBeLessThan(init.indexOf("ai.init()"));
-    const load = init.indexOf("this.settings = await call(commands.getSettings())");
+    expect(init.indexOf("ai.setWriter(")).toBeLessThan(init.indexOf("ai.init(settingsP)"));
+    const load = init.indexOf("this.settings = settings.value");
     const migrate = init.indexOf("ai.applySettings(this.settings, { migrate: true })");
     expect(load).toBeGreaterThan(0);
     expect(migrate).toBeGreaterThan(load);

@@ -2,6 +2,7 @@
 // événements du backend. Règles d'intégration (src-tauri/README.md) :
 // getActiveWorkspace() au chargement, expectedWorkspaceId partout, événements
 // filtrés par workspace, autosave débouncé + flush avant bascule/fermeture.
+import { tick } from "svelte";
 import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ApiError, call, commands, errorText, events, isKind } from "./api";
@@ -233,7 +234,22 @@ function loadMode(): EditorMode {
 
 class AppState {
   // ---- workspaces
+  /** Réglages connus (thème, mise en page) : la structure de l'app s'affiche. */
   booted = $state(false);
+  /**
+   * Démarrage en cours : espace actif pas encore ouvert, ou arbre et session pas
+   * encore chargés. Structure affichée avec des squelettes, raccourcis neutralisés,
+   * sélecteur d'espace pas encore décidé. Repasse à faux quand `data-ready="1"` est posé.
+   */
+  loading = $state(false);
+  /** Arbre de l'espace en cours de chargement (barre latérale : squelette, `aria-busy`). */
+  treeLoading = $state(false);
+  /** Session de l'espace en cours de restauration (zones : squelette, `aria-busy`). */
+  restoring = $state(false);
+  /** Session de l'espace pas encore lue (démarrage : squelette gardé, pas de saut de la barre latérale). */
+  sessionPending = $state(false);
+  /** Une modification de session a été mise de côté pendant la restauration. */
+  private sessionDirty = false;
   workspaces = $state<WorkspaceInfo[]>([]);
   ws = $state<WorkspaceInfo | null>(null);
   pickerOpen = $state(false);
@@ -568,12 +584,24 @@ class AppState {
     } catch {
       /* pas de matchMedia */
     }
+    this.loading = true;
+    // Réglages et registre des espaces demandés tout de suite, en parallèle de
+    // l'abonnement aux événements (indépendants).
+    const settingsP = call(commands.getSettings());
+    const listP = call(commands.listWorkspaces());
+    settingsP.catch(() => {});
+    listP.catch(() => {});
     await this.listen();
+    // Espace actif (son ouverture côté Rust est l'étape la plus longue) : demandé
+    // dès les écouteurs posés (aucun événement de l'espace manqué), sans attendre les réglages.
+    const activeP = call(commands.getActiveWorkspace());
+    activeP.catch(() => {});
     // Assistant IA : écrivain de ses réglages (ce store, seul écrivain de
     // `settings.json`), puis écoute de `ai-stream` (échec sans effet sur le reste de l'app).
+    // L'état de Claude Code (`ai_status`) n'est lu que plus tard (`scheduleStatusCheck`).
     ai.setWriter((patch) => this.updateSettings(patch));
     try {
-      void ai.init().catch(() => {});
+      void ai.init(settingsP).catch(() => {});
     } catch {
       /* événement absent (tests) */
     }
@@ -582,24 +610,36 @@ class AppState {
     homeDir()
       .then((h) => (this.home = h))
       .catch(() => (this.home = null));
-    try {
-      this.settings = await call(commands.getSettings());
+    const [settings, list] = await Promise.allSettled([settingsP, listP]);
+    if (settings.status === "fulfilled") {
+      this.settings = settings.value;
       // Réglages chargés : l'assistant peut reprendre l'ancien consentement
       // du localStorage (écriture sûre : `this.settings` est le vrai fichier).
       ai.applySettings(this.settings, { migrate: true });
-    } catch (e) {
-      this.toast("error", errorText(e));
-    }
-    try {
-      this.workspaces = await call(commands.listWorkspaces());
-      // Le backend rouvre le dernier workspace au démarrage : le demander.
-      const ws = await call(commands.getActiveWorkspace());
-      if (ws) await this.loadWorkspace(ws, true);
-    } catch (e) {
-      this.toast("error", errorText(e));
-    }
+    } else this.toast("error", errorText(settings.reason));
+    if (list.status === "fulfilled") this.workspaces = list.value;
+    else this.toast("error", errorText(list.reason));
+    // Thème et mise en page connus : structure affichée (squelettes) pendant
+    // l'ouverture de l'espace, puis arbre, récents et session au fur et à mesure.
     this.booted = true;
+    try {
+      // Le backend rouvre le dernier workspace au démarrage : le demander.
+      const ws = await activeP;
+      // Déjà chargé (ou en cours) par `workspaceChanged` reçu entre-temps : pas de
+      // second chargement, on attend celui en cours.
+      if (ws && this.W !== ws.id) void this.loadWorkspace(ws, true);
+      await this.settleLoads();
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
+    // Session appliquée et rendue avant la fin du chargement : repli de la
+    // navigation restauré tel quel, sans animation (App.svelte).
+    await tick();
+    this.loading = false;
     document.documentElement.dataset.ready = "1";
+    // État de Claude Code lu quelques secondes après le premier affichage complet
+    // (ou plus tôt, à la première ouverture d'une fonction IA).
+    ai.scheduleStatusCheck();
     // Mise à jour : texte en cours et session enregistrés avant l'installation
     // (l'installateur ferme l'app sans passer par onCloseRequested) ; recherche
     // silencieuse au démarrage si le réglage est activé (défaut).
@@ -698,6 +738,10 @@ class AppState {
     this.tree = [];
     this.favorites = [];
     this.recent = [];
+    this.treeLoading = false;
+    this.restoring = false;
+    this.sessionPending = false;
+    this.sessionDirty = false;
     this.layout = L.emptyLayout();
     this.commentsGroup = null;
     this.navForced = false;
@@ -715,23 +759,81 @@ class AppState {
     this.abandoned = new Set();
   }
 
-  /** Charge l'état d'un workspace devenu actif (sans réécrire sa session). */
-  async loadWorkspace(ws: WorkspaceInfo, restoreSession: boolean) {
+  /**
+   * Charge l'état d'un workspace devenu actif (sans réécrire sa session).
+   * Chargements concurrents (événement `workspaceChanged` pendant le démarrage,
+   * bascules rapprochées) : seul le dernier modifie l'état (`loadGen`).
+   */
+  loadWorkspace(ws: WorkspaceInfo, restoreSession: boolean): Promise<void> {
+    const p = this.loadWorkspaceNow(ws, restoreSession);
+    this.currentLoad = p;
+    return p;
+  }
+
+  /** Numéro du dernier chargement d'espace lancé. */
+  private loadGen = 0;
+  /** Dernier chargement d'espace lancé (attendu par `init`). */
+  private currentLoad: Promise<void> | null = null;
+
+  /** Attend la fin du dernier chargement d'espace, y compris ceux lancés pendant l'attente. */
+  private async settleLoads() {
+    let p: Promise<void> | null;
+    do {
+      p = this.currentLoad;
+      await p?.catch(() => {});
+    } while (p !== this.currentLoad);
+  }
+
+  private async loadWorkspaceNow(ws: WorkspaceInfo, restoreSession: boolean) {
+    const gen = ++this.loadGen;
+    const mine = () => gen === this.loadGen && this.W === ws.id;
     this.unloadWorkspace();
     this.ws = ws;
     ai.setWorkspace(ws.id);
     this.pickerOpen = false;
-    await this.refreshTree();
-    if (restoreSession) {
-      try {
-        const s = await call(commands.getSession(ws.id));
-        if (this.W !== ws.id) return;
-        this.layout = L.prune(L.fromSession(s), (id) => this.index.has(id));
-        this.expanded = s.expandedNodes.filter((id) => this.index.has(id));
+    // Arbre et session demandés en parallèle. La barre latérale (repli, largeur)
+    // est restaurée dès la session lue ; onglets et dépliages une fois l'arbre
+    // connu (pages disparues élaguées).
+    this.restoring = restoreSession;
+    this.sessionPending = restoreSession;
+    this.treeLoading = true;
+    const session = restoreSession ? call(commands.getSession(ws.id)) : null;
+    session
+      ?.then((s) => {
+        if (!mine()) return;
         this.sidebarCollapsedOverride = s.sidebarCollapsed;
         this.sidebarWidth = s.sidebarWidth;
-      } catch (e) {
-        if (!isKind(e, "workspaceChanged")) this.toast("error", errorText(e));
+      })
+      .catch(() => {})
+      .finally(() => mine() && (this.sessionPending = false));
+    try {
+      await this.refreshTree();
+    } finally {
+      if (mine()) this.treeLoading = false;
+    }
+    if (!session) return;
+    try {
+      const s = await session;
+      if (!mine()) return;
+      // Onglets ouverts par l'utilisateur pendant la restauration (la coquille est
+      // inerte, mais rien ne doit être perdu) : rouverts par-dessus la session.
+      const opened = L.allTabs(this.layout).map((t) => t.pageId);
+      const unfolded = this.expanded;
+      let layout = L.prune(L.fromSession(s), (id) => this.index.has(id));
+      for (const id of opened) if (this.index.has(id)) layout = L.openPage(layout, id);
+      this.layout = layout;
+      this.expanded = [...new Set([...s.expandedNodes.filter((id) => this.index.has(id)), ...unfolded])];
+      if (opened.length) this.sessionDirty = true;
+    } catch (e) {
+      if (!isKind(e, "workspaceChanged")) this.toast("error", errorText(e));
+    } finally {
+      if (mine()) {
+        this.restoring = false;
+        // Session mise de côté pendant la restauration : enregistrée maintenant, complète.
+        if (this.sessionDirty) {
+          this.sessionDirty = false;
+          this.scheduleSession();
+        }
       }
     }
   }
@@ -2107,6 +2209,14 @@ class AppState {
 
   async saveSessionNow() {
     if (!this.sessionTimer) return;
+    // Restauration en cours : la session de l'espace n'est pas encore appliquée ;
+    // l'enregistrer maintenant l'écraserait par un état partiel. Reportée à la fin.
+    if (this.restoring) {
+      clearTimeout(this.sessionTimer);
+      this.sessionTimer = null;
+      this.sessionDirty = true;
+      return;
+    }
     clearTimeout(this.sessionTimer);
     this.sessionTimer = null;
     const W = this.W;
