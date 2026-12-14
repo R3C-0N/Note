@@ -16,7 +16,7 @@
 use std::sync::{Arc, Mutex};
 
 use tauri::window::Color;
-use tauri::{Runtime, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Manager, Runtime, WebviewWindow, WindowEvent};
 
 use crate::config::{Settings, Theme};
 
@@ -41,11 +41,13 @@ pub fn background(dark: bool) -> Color {
 
 /// Script d'initialisation : `data-theme` posé sur `<html>` dès sa création
 /// (avant la feuille de style et le script du front) et retenu dans
-/// `window.__NOTE_BOOT_THEME__` pour le front.
+/// `window.__NOTE_BOOT_THEME__` pour le front. Cadre principal seulement
+/// (sous Windows, Tauri injecte aussi ces scripts dans les sous-cadres).
 pub fn boot_script(dark: bool) -> String {
     let theme = if dark { "dark" } else { "light" };
     format!(
         r#"(function () {{
+  if (window.top !== window) return;
   var t = "{theme}";
   window.__NOTE_BOOT_THEME__ = t;
   function apply() {{
@@ -100,28 +102,112 @@ pub fn system_dark() -> bool {
     false
 }
 
-/// Suit les changements de thème pour la fenêtre `window` : réglage modifié
+/// Essaie `styled` (fenêtre au thème), puis une fois `plain` (fenêtre nue)
+/// s'il échoue ; `Err` : les deux erreurs.
+pub fn with_fallback<T, E>(
+    styled: impl FnOnce() -> Result<T, E>,
+    plain: impl FnOnce() -> Result<T, E>,
+) -> Result<T, (E, E)> {
+    match styled() {
+        Ok(v) => Ok(v),
+        Err(first) => plain().map_err(|second| (first, second)),
+    }
+}
+
+/// Crée la fenêtre principale (configuration `main` de `tauri.conf.json`)
+/// à la couleur du thème ; en cas d'échec, la recrée une fois sans couleur
+/// ni script (démarrage intact, éclair blanc compris).
+pub fn create_main_window<R: Runtime>(
+    app: &AppHandle<R>,
+    dark: bool,
+) -> Result<WebviewWindow<R>, String> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == MAIN)
+        .cloned()
+        .ok_or_else(|| "fenêtre « main » absente de tauri.conf.json".to_string())?;
+    with_fallback(
+        || {
+            tauri::WebviewWindowBuilder::from_config(app, &config)?
+                .background_color(background(dark))
+                .initialization_script(boot_script(dark))
+                .build()
+        },
+        || {
+            // Une fenêtre à moitié créée par le premier essai garderait le libellé.
+            if let Some(w) = app.get_webview_window(MAIN) {
+                let _ = w.destroy();
+            }
+            tauri::WebviewWindowBuilder::from_config(app, &config)?.build()
+        },
+    )
+    .map_err(|(first, second)| {
+        format!(
+            "création de la fenêtre impossible : {first} ; nouvel essai sans couleur : {second}"
+        )
+    })
+}
+
+/// Fenêtre impossible à créer : message natif (et sur stderr), puis sortie.
+pub fn fatal(message: &str) -> ! {
+    eprintln!("note-app: {message}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let text = wide(&format!(
+            "Note n'a pas pu ouvrir sa fenêtre.\n\n{message}\n\nVérifiez que Microsoft Edge WebView2 est installé, puis relancez Note."
+        ));
+        let title = wide("Note");
+        // SAFETY : chaînes UTF-16 terminées par zéro, vivantes pendant l'appel ;
+        // aucune fenêtre parente.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            )
+        };
+    }
+    std::process::exit(1)
+}
+
+/// Libellé de la fenêtre principale.
+pub const MAIN: &str = "main";
+
+/// Suit les changements de thème de la fenêtre principale : réglage modifié
 /// dans l'app ([`ThemeSync::apply_settings`]) ou thème de Windows changé
-/// alors que le réglage est « Système ».
+/// alors que le réglage est « Système ». Retrouve la fenêtre par son libellé
+/// (aucune référence de la fenêtre vers elle-même dans ses écouteurs).
 pub struct ThemeSync<R: Runtime> {
-    window: WebviewWindow<R>,
+    app: AppHandle<R>,
     theme: Arc<Mutex<Theme>>,
 }
 
 impl<R: Runtime> ThemeSync<R> {
     /// Branche le suivi du thème de Windows ; `theme` : réglage courant.
-    pub fn install(window: WebviewWindow<R>, theme: Theme) -> Self {
+    pub fn install(window: &WebviewWindow<R>, theme: Theme) -> Self {
         let current = Arc::new(Mutex::new(theme));
-        let (w, cur) = (window.clone(), Arc::clone(&current));
+        let (app, cur) = (window.app_handle().clone(), Arc::clone(&current));
         window.on_window_event(move |event| {
             if let WindowEvent::ThemeChanged(t) = event {
                 let setting = *cur.lock().unwrap_or_else(|e| e.into_inner());
                 let dark = is_dark(setting, matches!(t, tauri::Theme::Dark));
-                let _ = w.set_background_color(Some(background(dark)));
+                if let Some(w) = app.get_webview_window(MAIN) {
+                    let _ = w.set_background_color(Some(background(dark)));
+                }
             }
         });
         Self {
-            window,
+            app: window.app_handle().clone(),
             theme: current,
         }
     }
@@ -129,13 +215,15 @@ impl<R: Runtime> ThemeSync<R> {
     /// Réglages enregistrés : couleur de fond de la fenêtre mise à jour.
     pub fn apply_settings(&self, settings: &Settings) {
         *self.theme.lock().unwrap_or_else(|e| e.into_inner()) = settings.theme;
-        let system = self
-            .window
+        let Some(window) = self.app.get_webview_window(MAIN) else {
+            return;
+        };
+        let system = window
             .theme()
             .map(|t| matches!(t, tauri::Theme::Dark))
             .unwrap_or_else(|_| system_dark());
         let dark = is_dark(settings.theme, system);
-        let _ = self.window.set_background_color(Some(background(dark)));
+        let _ = window.set_background_color(Some(background(dark)));
     }
 }
 
@@ -157,30 +245,57 @@ mod tests {
         format!("--bg: #{:02x}{:02x}{:02x};", c.0, c.1, c.2)
     }
 
-    /// Les couleurs restent celles de `--bg` dans `app.css` (clair, puis sombre).
+    /// Bloc `selector {…}` de `css` (de l'accolade ouvrante à la fermante).
+    fn block<'a>(css: &'a str, selector: &str) -> &'a str {
+        let start = css
+            .find(&format!("{selector} {{"))
+            .unwrap_or_else(|| panic!("bloc {selector} absent"));
+        let body = &css[start..];
+        &body[..body.find('}').expect("fin de bloc")]
+    }
+
+    /// Les couleurs restent celles de `--bg` dans `app.css`, chacune dans son bloc.
     #[test]
     fn colors_match_app_css() {
         let css = include_str!("../../ui/src/app.css");
-        let dark_at = css
-            .find(r#":root[data-theme="dark"]"#)
-            .expect("bloc sombre");
-        let (light, dark) = css.split_at(dark_at);
+        let light = block(css, ":root");
+        let dark = block(css, r#":root[data-theme="dark"]"#);
+        assert!(light.starts_with(":root {"), "bloc clair mal isolé");
         assert!(
             light.contains(&hex(LIGHT_BG)),
             "{} absent de :root",
             hex(LIGHT_BG)
         );
-        let dark_block = &dark[..dark.find('}').expect("fin du bloc sombre")];
+        assert!(!light.contains(&hex(DARK_BG)));
         assert!(
-            dark_block.contains(&hex(DARK_BG)),
+            dark.contains(&hex(DARK_BG)),
             "{} absent du bloc sombre",
             hex(DARK_BG)
         );
+        assert!(!dark.contains(&hex(LIGHT_BG)));
     }
 
     #[test]
-    fn boot_script_sets_theme() {
+    fn boot_script_sets_theme_in_main_frame_only() {
         assert!(boot_script(true).contains(r#"var t = "dark";"#));
         assert!(boot_script(false).contains(r#"var t = "light";"#));
+        assert!(boot_script(true).contains("window.top !== window"));
+    }
+
+    #[test]
+    fn fallback_retries_once_then_reports_both_errors() {
+        let calls = std::cell::Cell::new(0);
+        let ok: Result<u8, (&str, &str)> = with_fallback(|| Ok(1), || unreachable!());
+        assert_eq!(ok, Ok(1));
+        let retried = with_fallback(
+            || Err("couleur"),
+            || {
+                calls.set(calls.get() + 1);
+                Ok::<u8, &str>(2)
+            },
+        );
+        assert_eq!((retried, calls.get()), (Ok(2), 1));
+        let failed = with_fallback(|| Err::<u8, _>("couleur"), || Err("nue"));
+        assert_eq!(failed, Err(("couleur", "nue")));
     }
 }

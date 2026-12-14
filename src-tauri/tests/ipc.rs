@@ -756,3 +756,60 @@ fn ai_start_streams_ai_stream_events_through_ipc() {
     );
     core.shutdown();
 }
+
+/// `set_settings` passe les réglages **enregistrés** (normalisés) au crochet
+/// installé par `with_settings_hook` (couleur de la fenêtre, `window_theme.rs`) ;
+/// un enregistrement refusé ne l'appelle pas.
+#[test]
+fn set_settings_calls_settings_hook_with_saved_settings() {
+    use note_app_lib::config::{Settings, Theme};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let app = mock_builder()
+        .invoke_handler(note_app_lib::specta_builder::<MockRuntime>().invoke_handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let core = Arc::new(AppCore::new(tmp.path().join("config"), Arc::new(NoopSink)));
+    let (runner, _) = recording_runner(&tmp.path().join("exec"));
+    let (tx, rx) = std::sync::mpsc::channel::<Settings>();
+    let tx = Mutex::new(tx);
+    app.manage(
+        AppState::new(
+            Arc::clone(&core),
+            Arc::new(|| None),
+            Arc::new(RecordingOpener::default()),
+            Arc::new(runner),
+        )
+        .with_settings_hook(Arc::new(move |s| {
+            tx.lock().unwrap().send(s.clone()).unwrap()
+        })),
+    );
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+
+    // Langue vide : normalisée par Rust ; le crochet reçoit la valeur enregistrée.
+    let sent = json!({
+        "theme": "dark",
+        "spellcheckEnabled": true,
+        "spellcheckLanguage": "  ",
+        "sidebarCollapsed": false
+    });
+    let saved = invoke(&webview, "set_settings", json!({ "settings": sent })).unwrap();
+    let hooked = rx.try_recv().expect("crochet appelé");
+    assert_eq!(hooked.theme, Theme::Dark);
+    assert_eq!(hooked.spellcheck_language, "en-US");
+    assert_eq!(serde_json::to_value(&hooked).unwrap(), saved);
+    assert!(rx.try_recv().is_err(), "un seul appel");
+
+    // Réglages invalides : refus de désérialisation, crochet non appelé.
+    assert!(
+        invoke(
+            &webview,
+            "set_settings",
+            json!({ "settings": { "theme": 3 } })
+        )
+        .is_err()
+    );
+    assert!(rx.try_recv().is_err(), "aucun appel sur refus");
+}
