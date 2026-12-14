@@ -37,6 +37,10 @@ pub type FolderPicker = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 /// test). Vide = annulée.
 pub type FilesPicker = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 
+/// Appelé avec les réglages enregistrés par `set_settings` (en production :
+/// couleur de fond de la fenêtre suivant le thème, voir `window_theme.rs`).
+pub type SettingsHook = Arc<dyn Fn(&Settings) + Send + Sync>;
+
 /// État géré par Tauri.
 #[derive(Clone)]
 pub struct AppState {
@@ -54,6 +58,9 @@ pub struct AppState {
     /// Mises à jour de l'app ; par défaut désactivées (voir
     /// [`AppState::with_updater`]).
     pub updater: Arc<Updater>,
+    /// Action après chaque enregistrement des réglages ; par défaut aucune
+    /// (voir [`AppState::with_settings_hook`]).
+    pub settings_hook: SettingsHook,
 }
 
 impl AppState {
@@ -70,6 +77,7 @@ impl AppState {
             runner,
             files_picker: Arc::new(Vec::new),
             updater: Arc::new(Updater::disabled(env!("CARGO_PKG_VERSION"))),
+            settings_hook: Arc::new(|_| {}),
         }
     }
 
@@ -82,6 +90,12 @@ impl AppState {
     /// Installe le gestionnaire des mises à jour.
     pub fn with_updater(mut self, updater: Arc<Updater>) -> Self {
         self.updater = updater;
+        self
+    }
+
+    /// Installe l'action lancée après chaque enregistrement des réglages.
+    pub fn with_settings_hook(mut self, hook: SettingsHook) -> Self {
+        self.settings_hook = hook;
         self
     }
 }
@@ -844,7 +858,9 @@ pub async fn get_settings(state: State<'_, AppState>) -> AppResult<Settings> {
 #[tauri::command]
 #[specta::specta]
 pub async fn set_settings(state: State<'_, AppState>, settings: Settings) -> AppResult<Settings> {
-    blocking(&state, move |c| c.set_settings(settings)).await
+    let saved = blocking(&state, move |c| c.set_settings(settings)).await?;
+    (state.settings_hook)(&saved);
+    Ok(saved)
 }
 
 // ------------------------------------------------------------------ mises à jour
