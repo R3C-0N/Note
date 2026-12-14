@@ -19,8 +19,11 @@
   onMount(() => void app.init());
 
   // Thème appliqué à la racine (réglage, ou celui de Windows pour « Système »).
+  // Avant le chargement des réglages : celui que Rust a lu au lancement
+  // (window_theme.rs), comme la couleur de la fenêtre, sans éclair d'un autre thème.
+  const bootTheme = (window as { __NOTE_BOOT_THEME__?: "light" | "dark" }).__NOTE_BOOT_THEME__;
   $effect(() => {
-    document.documentElement.dataset.theme = app.theme;
+    document.documentElement.dataset.theme = app.booted || !bootTheme ? app.theme : bootTheme;
   });
 
   // Nombre de brouillons non enregistrés gardés (observable par les tests E2E).

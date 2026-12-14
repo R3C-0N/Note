@@ -237,6 +237,15 @@ d'enregistrement), `e7317ce` / `daa049e` / `cf30b96` / `884ddd0` / `11ad619` /
   (envoi des modifications en attente, confirmation) ; drapeau « fermeture en
   cours » : un 2e `close()` ou Alt+F4 pendant l'envoi ou la confirmation est
   ignoré.
+- Couleur de fond au thème dès l'ouverture (`window_theme.rs`) : la fenêtre
+  `main` a `"create": false` et est créée dans `setup` avec la couleur `--bg`
+  du thème retenu (réglage `theme`, « Système » : `AppsUseLightTheme` de
+  Windows), pour la fenêtre native et la vue WebView2 ; un script
+  d'initialisation pose `data-theme` sur `<html>` et le front le garde jusqu'à
+  `app.booted`. Plus d'éclair blanc pendant le démarrage de WebView2 (~0,7 à
+  1,3 s). La couleur suit le réglage (`set_settings`) et le thème de Windows
+  (`ThemeChanged`, réglage « Système »). Le thème natif de la fenêtre n'est pas
+  forcé : il fixerait aussi `prefers-color-scheme`, dont dépend « Système ».
 
 **Onglets** (`TabBar.svelte`, `data-testid="tabbar"` ; `8bd434d`, `604c87d`, `ab66cb2`)
 

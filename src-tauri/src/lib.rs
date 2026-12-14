@@ -25,6 +25,7 @@ pub mod state;
 pub mod updater;
 #[cfg(windows)]
 mod webview_drop;
+pub mod window_theme;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -280,6 +281,24 @@ pub fn run() {
                 config_dir,
                 Arc::new(TauriSink::new(app.handle().clone())),
             ));
+            // Fenêtre principale (`create: false` dans tauri.conf.json) créée
+            // tout de suite, à la couleur du thème : aucun éclair blanc (ou
+            // sombre) pendant le démarrage de WebView2.
+            let theme = core.get_settings().map(|s| s.theme).unwrap_or_default();
+            let dark = window_theme::is_dark(theme, window_theme::system_dark());
+            let main_config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .cloned()
+                .ok_or("fenêtre « main » absente de tauri.conf.json")?;
+            let window = tauri::WebviewWindowBuilder::from_config(app.handle(), &main_config)?
+                .background_color(window_theme::background(dark))
+                .initialization_script(window_theme::boot_script(dark))
+                .build()?;
+            let theme_sync = Arc::new(window_theme::ThemeSync::install(window, theme));
             let handle = app.handle().clone();
             let picker: commands::FolderPicker = Arc::new(move || {
                 use tauri_plugin_dialog::DialogExt;
@@ -332,7 +351,8 @@ pub fn run() {
                     runner,
                 )
                 .with_files_picker(files_picker)
-                .with_updater(updater),
+                .with_updater(updater)
+                .with_settings_hook(Arc::new(move |s| theme_sync.apply_settings(s))),
             );
             // Dossiers temporaires d'exécution de plus de 24 h : purgés au démarrage (au mieux).
             std::thread::spawn(move || run::purge_old(&temp_root, std::time::SystemTime::now()));
