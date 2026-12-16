@@ -45,7 +45,8 @@
     if (!st) return { text: "Vérification…", detail: null, bad: false };
     if (!st.cliFound) return { text: "Introuvable", detail: st.problem?.message ?? null, bad: true };
     const version = st.version ? `Version ${st.version}` : "Version inconnue";
-    const parts = [st.versionOk ? version : `${version} (non vérifiée avec Note)`];
+    // Version égale ou plus récente que celle vérifiée avec Note : rien à signaler.
+    const parts = [st.versionOk || !st.version ? version : `${version} (plus ancienne que celle vérifiée avec Note)`];
     const notLogged = st.loggedIn === false || ai.cli === "notLoggedIn";
     const apiKey = ai.cli === "apiKey" || st.authMode === "console";
     if (notLogged) parts.push("non connecté");
@@ -66,8 +67,8 @@
     if (st.loggedIn === true) return "logout" as const;
     return null;
   });
-  /** Version de Claude Code différente de celle vérifiée avec Note : mise à jour proposée. */
-  const canUpdate = $derived(!!ai.status?.cliFound && ai.status.versionOk === false);
+  /** Version de Claude Code plus ancienne que celle vérifiée avec Note : mise à jour proposée (jamais pour une version plus récente). */
+  const canUpdate = $derived(!!ai.status?.cliFound && !!ai.status.version && ai.status.versionOk === false);
   /** Déconnexion : un second clic confirme (aucune fenêtre de plus). */
   let confirmLogout = $state(false);
   let logoutBtn = $state<HTMLButtonElement | null>(null);
@@ -194,7 +195,7 @@
               {:else if account === "logout"}
                 <button type="button" class="u btn" bind:this={accountBtn} disabled={ai.setupBusy !== null} onclick={askLogout} data-testid="ai-logout">Se déconnecter</button>
               {/if}
-              <button type="button" class="u btn" onclick={() => ai.refreshStatus()} data-testid="ai-cli-refresh">Vérifier</button>
+              <button type="button" class="u btn" onclick={() => ai.refreshStatus(true)} data-testid="ai-cli-refresh">Vérifier</button>
             {/if}
           </div>
         </div>
@@ -207,7 +208,7 @@
         {/if}
         {#if canUpdate}
           <div class="row">
-            <div class="lbl"><span>Mise à jour de Claude Code</span><small>Version installée différente de celle vérifiée avec Note. Une fenêtre s'ouvre pendant la mise à jour.</small></div>
+            <div class="lbl"><span>Mise à jour de Claude Code</span><small>Version installée plus ancienne que celle vérifiée avec Note. Une fenêtre s'ouvre pendant la mise à jour.</small></div>
             <button type="button" class="u btn" disabled={ai.setupBusy !== null} onclick={() => void ai.runSetup("update")} data-testid="ai-update">Mettre à jour Claude Code</button>
           </div>
         {/if}

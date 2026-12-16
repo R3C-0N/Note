@@ -27,6 +27,7 @@ vi.mock("svelte", () => browserEntry("svelte"));
 
 const ipc = vi.hoisted(() => ({
   status: null as unknown,
+  statusCalls: [] as string[],
   setups: [] as string[],
   refuse: null as string | null,
   done: [] as ((e: { payload: unknown }) => void)[],
@@ -38,7 +39,14 @@ vi.mock("../api", async (importOriginal) => {
     ...real,
     commands: {
       ...real.commands,
-      aiStatus: () => Promise.resolve({ status: "ok", data: ipc.status }),
+      aiStatus: () => {
+        ipc.statusCalls.push("status");
+        return Promise.resolve({ status: "ok", data: ipc.status });
+      },
+      aiRecheck: () => {
+        ipc.statusCalls.push("recheck");
+        return Promise.resolve({ status: "ok", data: ipc.status });
+      },
       aiSetup: (action: string) => {
         ipc.setups.push(action);
         return Promise.resolve({ status: "ok", data: ipc.refuse ? { status: "refused", message: ipc.refuse } : { status: "started" } });
@@ -105,6 +113,7 @@ async function openPanel(status: AiStatus) {
 
 beforeEach(async () => {
   ipc.setups = [];
+  ipc.statusCalls = [];
   ipc.refuse = null;
   ipc.done = [];
   ai.dispose();
@@ -249,6 +258,20 @@ describe("enchaînement : installation ⇒ connexion ⇒ focus du champ", () => 
     expect(byTest("ai-setup-primary")!.textContent?.trim()).toBe("Réessayer");
   });
 
+  it("connexion expirée : un « non connecté » relu l'emporte sur l'état « connecté » d'avant, la carte reste", async () => {
+    await openPanel(BASE);
+    expect(byTest("ai-setup")).toBeNull();
+    expect(ai.cli).toBe("ok");
+    // Demande terminée en notLoggedIn : Rust répond ensuite notLoggedIn même si
+    // auth status disait « connecté » (échec récent prioritaire).
+    ipc.status = LOGGED_OUT;
+    await ai.refreshStatus();
+    await settle();
+    expect(ai.cli).toBe("notLoggedIn");
+    expect(byTest("ai-setup")!.dataset.kind).toBe("login");
+    expect(byTest<HTMLTextAreaElement>("ai-input")!.disabled).toBe(true);
+  });
+
   it("opération déjà en cours (panneau rouvert) : suivie depuis ai_status", async () => {
     await openPanel({ ...MISSING, setup: "install" });
     expect(ai.setupBusy).toBe("install");
@@ -257,6 +280,10 @@ describe("enchaînement : installation ⇒ connexion ⇒ focus du champ", () => 
 });
 
 describe("réglages : compte Claude Code", () => {
+  function unmountAll() {
+    cleanup.forEach((f) => f());
+    cleanup = [];
+  }
   async function settings(status: AiStatus) {
     ipc.status = status;
     const dlg = mount(SettingsDialog, { target: document.body });
@@ -296,8 +323,10 @@ describe("réglages : compte Claude Code", () => {
     expect(byTest("ai-setup-state")!.textContent).toContain("PowerShell");
   });
 
-  it("version différente de celle vérifiée : « Mettre à jour Claude Code »", async () => {
-    await settings({ ...BASE, version: "2.2.0", versionOk: false, problem: { code: "cliVersion", message: "Version non vérifiée." } });
+  it("version plus ancienne que celle vérifiée : avertissement et « Mettre à jour Claude Code »", async () => {
+    await settings({ ...BASE, version: "2.1.300", versionOk: false, problem: { code: "cliVersion", message: "Version plus ancienne." } });
+    expect(byTest("ai-cli-state")!.textContent).toContain("2.1.300 (plus ancienne que celle vérifiée avec Note)");
+    expect(byTest("ai-cli-detail")!.textContent).toBe("Version plus ancienne.");
     byTest("ai-update")!.click();
     await settle();
     expect(ipc.setups).toEqual(["update"]);
@@ -305,8 +334,45 @@ describe("réglages : compte Claude Code", () => {
     expect(byTest("ai-setup-error")!.textContent).toContain("code 1");
   });
 
-  it("version vérifiée : pas de bouton de mise à jour", async () => {
+  it("version vérifiée ou plus récente : ni avertissement ni bouton de mise à jour", async () => {
     await settings(BASE);
     expect(byTest("ai-update")).toBeNull();
+    unmountAll();
+    // Rust compare les numéros : 2.1.345 ≥ 2.1.339 ⇒ versionOk.
+    await settings({ ...BASE, version: "2.1.345", versionOk: true });
+    expect(byTest("ai-update")).toBeNull();
+    expect(byTest("ai-cli-state")!.textContent).not.toContain("plus ancienne");
+    expect(byTest("ai-cli-detail")).toBeNull();
+  });
+
+  it("version illisible : pas de bouton de mise à jour", async () => {
+    await settings({ ...BASE, version: null, versionOk: false, problem: { code: "cliVersion", message: "Version illisible." } });
+    expect(byTest("ai-update")).toBeNull();
+    expect(byTest("ai-cli-state")!.textContent).toContain("Version inconnue");
+  });
+
+  it("« Vérifier » relit la connexion sans cache (ai_recheck)", async () => {
+    await settings(BASE);
+    expect(ipc.statusCalls).toEqual(["status"]);
+    // Déconnecté dans un terminal.
+    ipc.status = LOGGED_OUT;
+    byTest("ai-cli-refresh")!.click();
+    await settle();
+    expect(ipc.statusCalls).toEqual(["status", "recheck"]);
+    expect(byTest("ai-cli-state")!.textContent).toContain("non connecté");
+    expect(byTest("ai-login")).not.toBeNull();
+  });
+
+  it("déconnexion refusée pendant une demande : message clair", async () => {
+    await settings(BASE);
+    ipc.refuse = "Une demande à l'assistant est en cours : attendez sa fin (ou arrêtez-la) avant de vous déconnecter.";
+    byTest("ai-logout")!.click();
+    await settle();
+    byTest("ai-logout-confirm")!.click();
+    await settle();
+    expect(ai.setupBusy).toBeNull();
+    const err = byTest("ai-setup-error")!;
+    expect(err.getAttribute("role")).toBe("alert");
+    expect(err.textContent).toContain("demande à l'assistant est en cours");
   });
 });

@@ -30,6 +30,8 @@ vi.mock("../api", async (importOriginal) => {
     commands: {
       ...real.commands,
       aiStatus: () => Promise.resolve({ status: "ok", data: ipc.status }),
+      // « Vérifier » : lecture sans cache de la connexion.
+      aiRecheck: () => Promise.resolve({ status: "ok", data: ipc.status }),
       aiCancel: () => Promise.resolve({ status: "ok", data: true }),
       getSettings: () => Promise.resolve({ status: "ok", data: { theme: "system", spellcheckEnabled: true, spellcheckLanguage: "fr-FR", sidebarCollapsed: false, aiConsent: true } }),
     },

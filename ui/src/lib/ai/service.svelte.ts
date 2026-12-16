@@ -622,11 +622,15 @@ export class AiService {
     return this.refreshStatus().then(() => {});
   }
 
-  /** Relit l'état du CLI (aucun appel à l'IA). */
-  refreshStatus(): Promise<AiStatus | null> {
+  /**
+   * Relit l'état du CLI (aucun appel à l'IA). `force` : bouton « Vérifier »
+   * des réglages, l'état de connexion est relu sans cache (`ai_recheck`) ;
+   * sinon Rust le garde quelques minutes (relu à l'ouverture du panneau s'il date).
+   */
+  refreshStatus(force = false): Promise<AiStatus | null> {
     const read = (async () => {
       try {
-        const s = await call(commands.aiStatus());
+        const s = await call(force ? commands.aiRecheck() : commands.aiStatus());
         this.status = s;
         const p = s.problem;
         if (p?.code === "cliMissing") this.setCli("missing", p.message);
