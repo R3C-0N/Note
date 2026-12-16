@@ -1026,7 +1026,7 @@ impl AiErrorCode {
                 "Claude Code n'est pas installé sur ce poste : installez-le depuis le panneau Assistant."
             }
             Self::CliVersion => {
-                "Cette version de Claude Code n'a pas été vérifiée avec Note : l'assistant peut mal fonctionner."
+                "Cette version de Claude Code est plus ancienne que celle vérifiée avec Note : mettez-la à jour depuis les réglages (l'assistant peut mal fonctionner)."
             }
             Self::NotLoggedIn => {
                 "Claude Code n'est pas connecté à votre compte Claude : connectez-vous depuis le panneau Assistant."
@@ -1099,12 +1099,16 @@ pub struct AiStatus {
     pub cli_found: bool,
     /// Sortie de `claude --version` (ex. `2.1.339`), si lue.
     pub version: Option<String>,
-    /// `false` : version inattendue (avertissement, l'assistant reste utilisable).
+    /// `true` : version au moins égale à celle vérifiée avec Note (plus récente
+    /// comprise). `false` : plus ancienne ou illisible (avertissement `cliVersion`
+    /// et mise à jour proposée ; l'assistant reste utilisable).
     pub version_ok: bool,
     /// Claude Code connecté à un compte : lu par `claude auth status` (en
-    /// cache, relu après une connexion ou une déconnexion) ; à défaut, appris
-    /// à la dernière demande terminée (`true` : réponse reçue ; `false` :
-    /// `notLoggedIn`) ; `null` : inconnu.
+    /// cache 5 min, relu après une connexion, une déconnexion ou par
+    /// `ai_recheck`) ; une demande terminée en `notLoggedIn` depuis moins de
+    /// 5 min l'emporte (`false`) ; lecture impossible : appris à la dernière
+    /// demande terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ;
+    /// `null` : inconnu.
     pub logged_in: Option<bool>,
     /// Mode de connexion lu par `claude auth status` (`null` : inconnu ou non
     /// connecté). `console` (clé API, facturation à l'usage) : assistant

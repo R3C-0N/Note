@@ -2077,6 +2077,13 @@ impl AppCore {
         Ok(self.ai.status())
     }
 
+    /// Bouton « Vérifier » : état relu sans cache de connexion
+    /// (`AiService::recheck`).
+    pub fn ai_recheck(&self) -> AppResult<AiStatus> {
+        self.ensure_running()?;
+        Ok(self.ai.recheck())
+    }
+
     /// Installation, connexion, déconnexion ou mise à jour de Claude Code
     /// (`AiService::setup`) ; la fin arrive par l'événement `ai-setup-done`.
     pub fn ai_setup(&self, action: AiSetupAction) -> AppResult<AiSetupStart> {

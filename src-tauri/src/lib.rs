@@ -101,6 +101,7 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::get_session,
             commands::set_session,
             commands::ai_status,
+            commands::ai_recheck,
             commands::ai_setup,
             commands::ai_start,
             commands::ai_cancel,

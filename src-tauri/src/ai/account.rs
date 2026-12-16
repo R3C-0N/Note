@@ -3,8 +3,10 @@
 //! - **État de connexion** : `claude auth status --json` (sans fenêtre,
 //!   environnement en liste blanche, dossier de travail temporaire vide, délai
 //!   [`AUTH_TIMEOUT`]), lu tolérant ([`parse_auth_status`]) et mis en cache
-//!   ([`AuthCache`]) jusqu'à une connexion, une déconnexion ou un changement
-//!   du fichier `claude.exe`.
+//!   ([`AuthCache`]) : « connecté » [`LOGGED_IN_TTL`], « non connecté »
+//!   [`LOGGED_OUT_TTL`], lecture en échec [`READ_FAILURE_TTL`] ; oublié à une
+//!   connexion, une déconnexion, au bouton « Vérifier » ou si `claude.exe`
+//!   change.
 //! - **Opérations** ([`SetupCommand`]) : le front n'envoie qu'une intention
 //!   (`AiSetupAction`) ; programme, arguments et adresse sont des
 //!   **constantes** de ce fichier. Installation : installateur officiel
@@ -33,6 +35,15 @@ pub const AUTH_TIMEOUT: Duration = Duration::from_secs(8);
 /// Durée de validité d'un résultat « non connecté » en cache : l'utilisateur
 /// peut se connecter hors de Note (terminal).
 pub const LOGGED_OUT_TTL: Duration = Duration::from_secs(30);
+
+/// Durée de validité d'un résultat « connecté » en cache : connexion expirée,
+/// révoquée ou fermée dans un terminal, vue au plus tard après ce délai
+/// (relecture à l'ouverture du panneau ou des réglages).
+pub const LOGGED_IN_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// Durée de validité d'une lecture en échec (délai dépassé, sortie
+/// illisible) : pas de nouveau processus de 8 s à chaque `ai_status`.
+pub const READ_FAILURE_TTL: Duration = Duration::from_secs(30);
 
 /// Installateur officiel (documentation d'Anthropic, « Install Claude Code »,
 /// Windows PowerShell : `irm https://claude.ai/install.ps1 | iex`).
@@ -64,8 +75,9 @@ pub const INSTALL_SCRIPT: &str = concat!(
 
 /// Variables ajoutées à la liste blanche de `spawn::ENV_ALLOW` pour la
 /// console d'installation (PowerShell et l'installateur en ont besoin).
+/// Jamais `PSModulePath` : celui de PowerShell 7 ferait charger à Windows
+/// PowerShell 5.1 des modules d'une autre version (il recalcule le sien).
 pub const INSTALL_ENV_EXTRA: &[&str] = &[
-    "PSModulePath",
     "USERNAME",
     "USERDOMAIN",
     "COMPUTERNAME",
@@ -100,30 +112,68 @@ impl AuthState {
     pub fn usable(self) -> bool {
         self.logged_in && self.mode != Some(AiAuthMode::Console)
     }
+
+    /// Connecté avec l'abonnement Claude (`authMethod` = `claude.ai`).
+    pub fn subscription(self) -> bool {
+        self.logged_in && self.mode == Some(AiAuthMode::Subscription)
+    }
 }
 
-/// Mode d'après `authMethod` (`claude.ai` vérifié avec le CLI 2.1.345).
+/// Mode d'après `authMethod`, comparé à des valeurs **exactes** (celles du
+/// CLI 2.1.345, `/login`) : `claude.ai` (abonnement, connexion SSO
+/// d'entreprise comprise : elle passe par claude.ai) et `console` (Console
+/// Anthropic, clé API). Toute autre valeur : `Other`, non bloquant (le
+/// garde-fou principal est `apiKeySource` / `apiProvider`, lus avant).
 pub fn auth_mode(method: &str) -> AiAuthMode {
-    let m = method.to_ascii_lowercase();
-    if m.contains("claude") || m.contains("oauth") || m.contains("sso") {
-        AiAuthMode::Subscription
-    } else if m.contains("console") || m.contains("api") || m.contains("key") {
-        AiAuthMode::Console
-    } else {
-        AiAuthMode::Other
+    match method {
+        "claude.ai" => AiAuthMode::Subscription,
+        "console" => AiAuthMode::Console,
+        _ => AiAuthMode::Other,
+    }
+}
+
+/// Instant d'expiration lu dans `loginExpiresAt` : nombre (millisecondes
+/// depuis 1970, ou secondes s'il est petit) ou date RFC 3339. `None` :
+/// absent ou illisible (ignoré).
+fn expires_at(v: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone as _;
+    let from_num = |n: f64| {
+        let ms = if n.abs() < 1e11 { n * 1000.0 } else { n };
+        chrono::Utc.timestamp_millis_opt(ms as i64).single()
+    };
+    match v {
+        serde_json::Value::Number(n) => from_num(n.as_f64()?),
+        serde_json::Value::String(s) => match s.trim().parse::<f64>() {
+            Ok(n) => from_num(n),
+            Err(_) => chrono::DateTime::parse_from_rfc3339(s.trim())
+                .ok()
+                .map(|d| d.with_timezone(&chrono::Utc)),
+        },
+        _ => None,
     }
 }
 
 /// Lit la sortie de `claude auth status --json` (objet JSON avec `loggedIn`,
 /// `authMethod`…). `None` : sortie illisible (pas de JSON, pas de `loggedIn`).
-/// Seuls `loggedIn`, `authMethod`, `apiKeySource` et `apiProvider` sont lus :
-/// adresse, organisation et autres champs sont ignorés (jamais gardés).
+/// Seuls `loggedIn`, `loginExpiresAt`, `authMethod`, `apiKeySource` et
+/// `apiProvider` sont lus : adresse, organisation et autres champs sont
+/// ignorés (jamais gardés). Connexion expirée (`loginExpiresAt` passé) : non
+/// connecté.
 pub fn parse_auth_status(out: &str) -> Option<AuthState> {
+    parse_auth_status_at(out, chrono::Utc::now())
+}
+
+/// [`parse_auth_status`] à l'instant `now` (tests).
+pub fn parse_auth_status_at(out: &str, now: chrono::DateTime<chrono::Utc>) -> Option<AuthState> {
     let start = out.find('{')?;
     let end = out.rfind('}')?;
     let v: serde_json::Value = serde_json::from_str(out.get(start..=end)?).ok()?;
     let logged_in = v.get("loggedIn")?.as_bool()?;
-    if !logged_in {
+    let expired = v
+        .get("loginExpiresAt")
+        .and_then(expires_at)
+        .is_some_and(|t| t <= now);
+    if !logged_in || expired {
         return Some(AuthState::LOGGED_OUT);
     }
     let api_key = v
@@ -221,10 +271,11 @@ pub fn read_auth_status(
 }
 
 /// Cache de l'état de connexion : par chemin et empreinte de `claude.exe`.
-/// « Connecté » reste en cache jusqu'à [`Self::forget`] (connexion,
-/// déconnexion, demande en `notLoggedIn`) ; « non connecté » au plus
-/// [`LOGGED_OUT_TTL`]. Une lecture en échec n'est pas mise en cache. Le verrou
-/// n'est jamais tenu pendant la lecture.
+/// « Connecté » au plus [`LOGGED_IN_TTL`], « non connecté » au plus
+/// [`LOGGED_OUT_TTL`], lecture en échec (`None`) au plus
+/// [`READ_FAILURE_TTL`] ; tout est oublié par [`Self::forget`] (connexion,
+/// déconnexion, « Vérifier », demande en `notLoggedIn`). Le verrou n'est
+/// jamais tenu pendant la lecture.
 #[derive(Debug, Default)]
 pub struct AuthCache {
     entry: Mutex<Option<CachedAuth>>,
@@ -234,8 +285,19 @@ pub struct AuthCache {
 struct CachedAuth {
     path: PathBuf,
     stamp: Option<FileStamp>,
-    state: AuthState,
+    /// `None` : lecture en échec.
+    state: Option<AuthState>,
     at: Instant,
+}
+
+impl CachedAuth {
+    fn ttl(&self) -> Duration {
+        match self.state {
+            Some(s) if s.logged_in => LOGGED_IN_TTL,
+            Some(_) => LOGGED_OUT_TTL,
+            None => READ_FAILURE_TTL,
+        }
+    }
 }
 
 impl AuthCache {
@@ -253,18 +315,18 @@ impl AuthCache {
         if let Some(c) = self.lock().as_ref()
             && c.path == exe
             && c.stamp == stamp
-            && (c.state.logged_in || c.at.elapsed() < LOGGED_OUT_TTL)
+            && c.at.elapsed() < c.ttl()
         {
-            return Some(c.state);
+            return c.state;
         }
-        let state = read(exe)?;
+        let state = read(exe);
         *self.lock() = Some(CachedAuth {
             path: exe.to_path_buf(),
             stamp,
             state,
             at: Instant::now(),
         });
-        Some(state)
+        state
     }
 
     /// Oublie l'état (connexion, déconnexion, `notLoggedIn`).
@@ -609,6 +671,8 @@ pub mod testing {
         Exit(i32),
         /// Ne finit jamais (délai dépassé).
         Hang,
+        /// Finit quand le test y range un code (console fermée plus tard).
+        Wait(Arc<Mutex<Option<i32>>>),
         /// Lancement refusé (stratégie de groupe, fichier bloqué…).
         Refuse(String),
         /// Lance réellement `spec` sans fenêtre (faux CLI des tests).
@@ -652,10 +716,16 @@ pub mod testing {
     struct Scripted {
         code: Option<i32>,
         killed: Arc<Mutex<usize>>,
+        gate: Option<Arc<Mutex<Option<i32>>>>,
     }
 
     impl SetupProcess for Scripted {
         fn wait(&mut self, timeout: Duration) -> Option<i32> {
+            if self.code.is_none()
+                && let Some(g) = &self.gate
+            {
+                self.code = *g.lock().unwrap();
+            }
             if self.code.is_none() {
                 std::thread::sleep(timeout.min(Duration::from_millis(20)));
             }
@@ -681,8 +751,18 @@ pub mod testing {
                 ScriptedStep::Exit(c) => Ok(Box::new(Scripted {
                     code: Some(*c),
                     killed,
+                    gate: None,
                 })),
-                ScriptedStep::Hang => Ok(Box::new(Scripted { code: None, killed })),
+                ScriptedStep::Hang => Ok(Box::new(Scripted {
+                    code: None,
+                    killed,
+                    gate: None,
+                })),
+                ScriptedStep::Wait(g) => Ok(Box::new(Scripted {
+                    code: None,
+                    killed,
+                    gate: Some(g.clone()),
+                })),
                 ScriptedStep::Hidden => super::hidden(spec),
                 ScriptedStep::Refuse(_) => unreachable!(),
             }
@@ -731,12 +811,130 @@ mod tests {
     }
 
     #[test]
-    fn auth_cache_keeps_logged_in_and_rereads_after_forget() {
+    fn auth_method_values_are_matched_exactly() {
+        assert_eq!(auth_mode("claude.ai"), AiAuthMode::Subscription);
+        assert_eq!(auth_mode("console"), AiAuthMode::Console);
+        // Valeurs voisines ou inconnues : « autre », jamais un abonnement.
+        for m in [
+            "Claude.ai",
+            "claude.ai.evil",
+            "oauth",
+            "sso",
+            "apiKey",
+            "",
+            "none",
+        ] {
+            assert_eq!(auth_mode(m), AiAuthMode::Other, "{m}");
+        }
+        // Garde-fou principal : clé API ou fournisseur tiers, quel que soit authMethod.
+        let key =
+            r#"{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"/login managed key"}"#;
+        assert_eq!(parse_auth_status(key), Some(AuthState::CONSOLE));
+        let none_key = r#"{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none"}"#;
+        assert_eq!(parse_auth_status(none_key), Some(AuthState::SUBSCRIPTION));
+        let vertex = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"vertex"}"#;
+        assert_eq!(
+            parse_auth_status(vertex).unwrap().mode,
+            Some(AiAuthMode::Other)
+        );
+        // Mode inconnu : utilisable (non bloquant), mais pas « abonnement ».
+        let other = parse_auth_status(r#"{"loggedIn":true,"authMethod":"oauth_token"}"#).unwrap();
+        assert!(other.usable() && !other.subscription());
+        assert!(AuthState::SUBSCRIPTION.subscription());
+    }
+
+    #[test]
+    fn expired_login_counts_as_logged_out() {
+        use chrono::TimeZone as _;
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+            .unwrap();
+        let at = |exp: &str| {
+            parse_auth_status_at(
+                &format!(r#"{{"loggedIn":true,"authMethod":"claude.ai","loginExpiresAt":{exp}}}"#),
+                now,
+            )
+        };
+        let past_ms = (now.timestamp_millis() - 1000).to_string();
+        let future_ms = (now.timestamp_millis() + 60_000).to_string();
+        assert_eq!(at(&past_ms), Some(AuthState::LOGGED_OUT));
+        assert_eq!(at(&future_ms), Some(AuthState::SUBSCRIPTION));
+        assert_eq!(
+            at(&(now.timestamp() - 1).to_string()),
+            Some(AuthState::LOGGED_OUT)
+        );
+        assert_eq!(at(r#""2026-12-15T11:00:00Z""#), Some(AuthState::LOGGED_OUT));
+        assert_eq!(
+            at(r#""2026-12-15T13:00:00+00:00""#),
+            Some(AuthState::SUBSCRIPTION)
+        );
+        assert_eq!(at(&format!(r#""{past_ms}""#)), Some(AuthState::LOGGED_OUT));
+        // Illisible ou nul : ignoré.
+        assert_eq!(at(r#""bientôt""#), Some(AuthState::SUBSCRIPTION));
+        assert_eq!(at("null"), Some(AuthState::SUBSCRIPTION));
+    }
+
+    /// Vieillit l'entrée du cache de `by` (au lieu d'attendre).
+    fn age(c: &AuthCache, by: Duration) {
+        if let Some(e) = c.lock().as_mut() {
+            e.at = e.at.checked_sub(by).expect("horloge monotone trop jeune");
+        }
+    }
+
+    #[test]
+    fn auth_cache_lifetimes() {
         let d = tempfile::tempdir().unwrap();
         let exe = d.path().join("claude.exe");
         std::fs::write(&exe, "v1").unwrap();
         let c = AuthCache::default();
+        // Connecté : gardé jusqu'à LOGGED_IN_TTL, relu après.
+        assert_eq!(
+            c.get_with(&exe, |_| Some(AuthState::SUBSCRIPTION)),
+            Some(AuthState::SUBSCRIPTION)
+        );
+        age(&c, LOGGED_IN_TTL - Duration::from_secs(5));
+        assert_eq!(
+            c.get_with(&exe, |_| panic!("en cache")),
+            Some(AuthState::SUBSCRIPTION)
+        );
+        age(&c, Duration::from_secs(6));
+        assert_eq!(
+            c.get_with(&exe, |_| Some(AuthState::LOGGED_OUT)),
+            Some(AuthState::LOGGED_OUT)
+        );
+        // Non connecté : LOGGED_OUT_TTL.
+        assert_eq!(
+            c.get_with(&exe, |_| panic!("en cache")),
+            Some(AuthState::LOGGED_OUT)
+        );
+        age(&c, LOGGED_OUT_TTL);
+        // Lecture en échec : mise en cache READ_FAILURE_TTL (pas de processus
+        // de 8 s à chaque `ai_status`), relue ensuite.
+        let mut reads = 0;
+        assert_eq!(
+            c.get_with(&exe, |_| {
+                reads += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            c.get_with(&exe, |_| {
+                reads += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(reads, 1);
+        age(&c, READ_FAILURE_TTL);
+        assert_eq!(
+            c.get_with(&exe, |_| Some(AuthState::SUBSCRIPTION)),
+            Some(AuthState::SUBSCRIPTION)
+        );
+        // « Vérifier » (forget) : relu tout de suite, échec compris.
+        c.forget();
         assert_eq!(c.get_with(&exe, |_| None), None);
+        c.forget();
         assert_eq!(
             c.get_with(&exe, |_| Some(AuthState::SUBSCRIPTION)),
             Some(AuthState::SUBSCRIPTION)
@@ -826,7 +1024,9 @@ mod tests {
             .iter()
             .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
-        assert!(names.contains(&"PATH".into()) && names.contains(&"PSModulePath".into()));
+        assert!(names.contains(&"PATH".into()));
+        // PSModulePath (celui de PowerShell 7) jamais transmis à PowerShell 5.1.
+        assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("PSModulePath")));
         assert!(
             !names
                 .iter()

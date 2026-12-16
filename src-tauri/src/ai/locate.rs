@@ -18,8 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::{run, spawn};
 
-/// Version de `claude.exe` validée au lot 0. Une autre version donne un
-/// avertissement (format NDJSON susceptible d'avoir changé), sans bloquer.
+/// Version de `claude.exe` validée avec Note. Une version égale ou plus
+/// récente est acceptée sans avertissement (`claude update` ne fait
+/// qu'avancer) ; une version plus ancienne, ou illisible, donne un
+/// avertissement et la mise à jour est proposée, sans bloquer.
 pub const EXPECTED_CLAUDE_VERSION: &str = "2.1.339";
 
 /// Délai de `claude.exe --version`.
@@ -113,6 +115,22 @@ pub fn parse_version(out: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// `version` ≥ `min`, numéro par numéro (`2.1.345` ≥ `2.1.339`, `2.10.0` ≥
+/// `2.9.9`, `2.1` = `2.1.0`). Faux si l'un des deux n'est pas une suite de
+/// nombres séparés par des points.
+pub fn version_at_least(version: &str, min: &str) -> bool {
+    fn nums(v: &str) -> Option<Vec<u64>> {
+        v.split('.').map(|p| p.parse::<u64>().ok()).collect()
+    }
+    let (Some(mut a), Some(mut b)) = (nums(version), nums(min)) else {
+        return false;
+    };
+    let n = a.len().max(b.len());
+    a.resize(n, 0);
+    b.resize(n, 0);
+    a >= b
+}
+
 /// Lance `exe --version` (dossier courant : dossier temporaire vide dédié
 /// `%TEMP%\NoteApp-ai\<uuid>`, supprimé après ; environnement filtré ; dans
 /// un Job) ; `None` si échec ou délai dépassé.
@@ -161,7 +179,7 @@ pub struct CliInfo {
     pub path: PathBuf,
     /// Version lue (`None` : illisible).
     pub version: Option<String>,
-    /// Version égale à [`EXPECTED_CLAUDE_VERSION`].
+    /// Version lue et au moins égale à [`EXPECTED_CLAUDE_VERSION`].
     pub version_ok: bool,
 }
 
@@ -286,7 +304,9 @@ impl CliCache {
         let guard = ProbeGuard(self);
         let v = version(&path);
         let info = CliInfo {
-            version_ok: v.as_deref() == Some(EXPECTED_CLAUDE_VERSION),
+            version_ok: v
+                .as_deref()
+                .is_some_and(|v| version_at_least(v, EXPECTED_CLAUDE_VERSION)),
             version: v,
             path: path.clone(),
         };
@@ -480,7 +500,35 @@ mod tests {
             .detect_with(|| Ok(exe.clone()), |_| Some("2.2.0".into()))
             .unwrap();
         assert_eq!(b.version.as_deref(), Some("2.2.0"));
-        assert!(!b.version_ok);
+        assert!(
+            b.version_ok,
+            "plus récente que la version vérifiée : acceptée"
+        );
+        std::fs::write(&exe, "version 1 bis").unwrap();
+        let old = c
+            .detect_with(|| Ok(exe.clone()), |_| Some("2.1.300".into()))
+            .unwrap();
+        assert!(!old.version_ok, "plus ancienne : avertissement");
+    }
+
+    #[test]
+    fn versions_compare_by_number() {
+        let min = EXPECTED_CLAUDE_VERSION;
+        assert!(version_at_least(min, min));
+        assert!(version_at_least("2.1.345", min));
+        assert!(version_at_least("2.2.0", min));
+        assert!(version_at_least("3.0", min));
+        assert!(
+            version_at_least("2.10.0", "2.9.9"),
+            "numérique, pas lexical"
+        );
+        assert!(version_at_least("2.1", "2.1.0"));
+        assert!(!version_at_least("2.1.338", min));
+        assert!(!version_at_least("2.1.34", min), "34 < 339");
+        assert!(!version_at_least("2.0.999", min));
+        assert!(!version_at_least("1.9", min));
+        assert!(!version_at_least("2.x.1", min));
+        assert!(!version_at_least("", min));
     }
 
     #[test]
@@ -517,7 +565,7 @@ mod tests {
         assert_eq!(again, info);
         assert_eq!(probes, 1);
         let other = c
-            .detect_with(|| Ok("C:\\b\\claude.exe".into()), |_| Some("9.9.9".into()))
+            .detect_with(|| Ok("C:\\b\\claude.exe".into()), |_| Some("2.0.9".into()))
             .unwrap();
         assert!(!other.version_ok);
         assert!(c.detect_with(|| Err(vec!["x".into()]), |_| None).is_err());

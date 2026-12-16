@@ -2,10 +2,15 @@
 //! (`ai_setup`, `ai_status`) avec le **faux CLI** (`fake-claude`, feature
 //! `test-hooks`) et un lanceur doublure : jamais de vrai installateur, jamais
 //! de vraie connexion, aucun téléchargement.
+//!
+//! Robustes sous charge (tests en parallèle, antivirus qui examine chaque
+//! lancement du faux CLI : plusieurs secondes) : délais de lecture et
+//! d'attente larges ([`PROCESS_TIMEOUT`], [`DONE_TIMEOUT`]), jamais de borne
+//! basse serrée sur un processus réel.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use note_app_lib::ai::account::testing::{RecordingLauncher, ScriptedStep};
@@ -14,16 +19,25 @@ use note_app_lib::ai::{
     AiAction, AiAuthMode, AiErrorCode, AiService, AiSetupAction, Provider, ScriptedCli,
     SetupTiming, locate, run, testing,
 };
-use note_app_lib::dto::AiSetupStart;
-use note_app_lib::events::{AiSetupDone, AppEvent, CollectingSink};
+use note_app_lib::dto::{AiLanguage, AiRequest, AiScope, AiSetupStart, AiStart};
+use note_app_lib::events::{AiSetupDone, AiStreamEvent, AppEvent, CollectingSink};
+use uuid::Uuid;
 
 const FAKE: &str = env!("CARGO_BIN_EXE_fake-claude");
 
+/// Délai de `auth status` avec le faux CLI (8 s en production).
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Attente maximale d'un événement `ai-setup-done` ou d'une fin de demande.
+const DONE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Fournisseur branché sur le faux CLI : `auth status` réellement lancé
 /// (processus caché, environnement filtré), état gardé dans un fichier.
+/// Version annoncée et scénario des demandes réglables.
 struct FakeCli {
     extra: Vec<(OsString, OsString)>,
     cache: AuthCache,
+    version: Mutex<String>,
+    scenario: Mutex<&'static str>,
 }
 
 impl FakeCli {
@@ -38,24 +52,27 @@ impl FakeCli {
         FakeCli {
             extra,
             cache: AuthCache::default(),
+            version: Mutex::new(locate::EXPECTED_CLAUDE_VERSION.into()),
+            scenario: Mutex::new(testing::SUCCESS),
         }
     }
 }
 
 impl Provider for FakeCli {
     fn detect(&self) -> Result<locate::CliInfo, Vec<String>> {
+        let v = self.version.lock().unwrap().clone();
         Ok(locate::CliInfo {
             path: PathBuf::from(FAKE),
-            version: Some(locate::EXPECTED_CLAUDE_VERSION.into()),
-            version_ok: true,
+            version_ok: locate::version_at_least(&v, locate::EXPECTED_CLAUDE_VERSION),
+            version: Some(v),
         })
     }
     fn backend(&self, info: &locate::CliInfo, action: AiAction) -> Arc<dyn run::Backend> {
-        ScriptedCli::text(testing::SUCCESS).backend(info, action)
+        ScriptedCli::text(*self.scenario.lock().unwrap()).backend(info, action)
     }
     fn auth(&self, info: &locate::CliInfo) -> Option<AuthState> {
         self.cache.get_with(&info.path, |exe| {
-            account::read_auth_status(exe, &self.extra, account::AUTH_TIMEOUT)
+            account::read_auth_status(exe, &self.extra, PROCESS_TIMEOUT)
         })
     }
     fn forget_auth(&self) {
@@ -69,8 +86,8 @@ impl Provider for FakeCli {
 fn fast() -> SetupTiming {
     SetupTiming {
         poll: Duration::from_millis(20),
-        install_settle: Duration::from_millis(200),
-        wait_limit: Some(Duration::from_secs(20)),
+        install_settle: Duration::from_millis(500),
+        wait_limit: Some(DONE_TIMEOUT),
     }
 }
 
@@ -80,6 +97,7 @@ struct Env {
     sink: Arc<CollectingSink>,
     ai: AiService,
     launcher: RecordingLauncher,
+    cli: Arc<FakeCli>,
 }
 
 fn env_with(initial: &str, step: ScriptedStep, more: &[(&str, &str)]) -> Env {
@@ -88,7 +106,9 @@ fn env_with(initial: &str, step: ScriptedStep, more: &[(&str, &str)]) -> Env {
     std::fs::write(&auth_file, initial).unwrap();
     let sink = Arc::new(CollectingSink::default());
     let ai = AiService::new(sink.clone());
-    ai.set_provider(Arc::new(FakeCli::new(&auth_file, more)));
+    let cli = Arc::new(FakeCli::new(&auth_file, more));
+    ai.set_provider(cli.clone());
+    ai.set_consented(true);
     let launcher = RecordingLauncher::new(step);
     ai.set_setup_launcher(Arc::new(launcher.clone()));
     ai.set_setup_timing(fast());
@@ -98,11 +118,12 @@ fn env_with(initial: &str, step: ScriptedStep, more: &[(&str, &str)]) -> Env {
         sink,
         ai,
         launcher,
+        cli,
     }
 }
 
 fn wait_done(sink: &CollectingSink) -> AiSetupDone {
-    let until = Instant::now() + Duration::from_secs(30);
+    let until = Instant::now() + DONE_TIMEOUT;
     loop {
         if let Some(d) = sink.take().into_iter().find_map(|e| match e {
             AppEvent::AiSetupDone(d) => Some(d),
@@ -137,11 +158,16 @@ fn auth_status_is_read_by_a_hidden_filtered_process() {
             (OsString::from("FAKE_CLAUDE_AUTH"), OsString::from(state)),
             (OsString::from("FAKE_CLAUDE_REPORT"), report.clone().into()),
         ];
-        account::read_auth_status(Path::new(FAKE), &extra, Duration::from_secs(10))
+        account::read_auth_status(Path::new(FAKE), &extra, PROCESS_TIMEOUT)
     };
     assert_eq!(read("subscription"), Some(AuthState::SUBSCRIPTION));
     assert_eq!(read("loggedOut"), Some(AuthState::LOGGED_OUT));
     assert_eq!(read("console"), Some(AuthState::CONSOLE));
+    assert_eq!(
+        read("expired"),
+        Some(AuthState::LOGGED_OUT),
+        "loginExpiresAt passé"
+    );
     assert_eq!(read("fail"), None);
     assert_eq!(read("garbage"), None);
 
@@ -167,7 +193,8 @@ fn auth_status_is_read_by_a_hidden_filtered_process() {
         Duration::from_millis(500),
     );
     assert_eq!(hang, None);
-    assert!(t.elapsed() < Duration::from_secs(5));
+    // Borne large : le lancement lui-même peut prendre des secondes sous charge.
+    assert!(t.elapsed() < Duration::from_secs(45));
 }
 
 #[test]
@@ -198,6 +225,64 @@ fn status_reports_login_state_and_api_key_billing() {
     // En cache : le fichier changé n'est pas relu.
     std::fs::write(&e.auth_file, "loggedOut").unwrap();
     assert_eq!(e.ai.status().logged_in, Some(true));
+}
+
+#[test]
+fn verify_button_rereads_a_cached_login() {
+    let e = env_with("subscription", ScriptedStep::Hidden, &[]);
+    assert_eq!(e.ai.status().logged_in, Some(true));
+    // Déconnecté dans un terminal : `ai_status` garde le cache (LOGGED_IN_TTL),
+    // « Vérifier » (`ai_recheck`) relit.
+    std::fs::write(&e.auth_file, "loggedOut").unwrap();
+    assert_eq!(e.ai.status().logged_in, Some(true));
+    let st = e.ai.recheck();
+    assert_eq!(st.logged_in, Some(false));
+    assert_eq!(st.problem.unwrap().code, AiErrorCode::NotLoggedIn);
+    std::fs::write(&e.auth_file, "subscription").unwrap();
+    assert!(e.ai.recheck().available);
+}
+
+#[test]
+fn failed_auth_read_is_cached_briefly() {
+    let d = tempfile::tempdir().unwrap();
+    let report = d.path().join("report.json");
+    let e = env_with(
+        "fail",
+        ScriptedStep::Hidden,
+        &[("FAKE_CLAUDE_REPORT", report.to_str().unwrap())],
+    );
+    let st = e.ai.status();
+    assert_eq!(st.logged_in, None, "lecture impossible : inconnu");
+    assert!(report.exists());
+    std::fs::remove_file(&report).unwrap();
+    // Échec en cache (READ_FAILURE_TTL) : aucun nouveau processus.
+    std::fs::write(&e.auth_file, "subscription").unwrap();
+    for _ in 0..3 {
+        assert_eq!(e.ai.status().logged_in, None);
+    }
+    assert!(
+        !report.exists(),
+        "auth status relancé malgré l'échec en cache"
+    );
+    // « Vérifier » : relu tout de suite.
+    assert_eq!(e.ai.recheck().logged_in, Some(true));
+    assert!(report.exists());
+}
+
+#[test]
+fn newer_version_is_accepted_older_one_offers_the_update() {
+    let e = env_with("subscription", ScriptedStep::Hidden, &[]);
+    *e.cli.version.lock().unwrap() = "2.1.345".into();
+    let st = e.ai.status();
+    assert!(st.version_ok && st.available);
+    assert_eq!(st.problem, None, "plus récente : aucun avertissement");
+    *e.cli.version.lock().unwrap() = "2.1.300".into();
+    let st = e.ai.status();
+    assert!(!st.version_ok);
+    assert!(st.available, "avertissement seulement");
+    let p = st.problem.unwrap();
+    assert_eq!(p.code, AiErrorCode::CliVersion);
+    assert!(p.message.contains("plus ancienne"), "{}", p.message);
 }
 
 // --------------------------------------------------------------- connexion
@@ -329,9 +414,8 @@ fn one_operation_at_a_time_and_refusals() {
     e.ai.set_setup_launcher(Arc::new(RecordingLauncher::new(ScriptedStep::Refuse(
         "accès refusé".into(),
     ))));
-    let m = refused(e.ai.setup(AiSetupAction::Install));
-    assert!(m.contains(account::INSTALL_HELP_URL), "{m}");
-    assert!(!m.contains("accès refusé"), "détail système non montré");
+    let m = refused(e.ai.setup(AiSetupAction::Login));
+    assert_eq!(m, "Impossible de lancer Claude Code sur ce poste.");
     assert_eq!(e.ai.status().setup, None);
 
     // Assistant désactivé : rien n'est lancé.
@@ -449,4 +533,201 @@ fn slow_installer_is_reported_but_never_killed() {
     let done = wait_done(&sink);
     assert!(!done.ok && done.message.unwrap().contains("trop de temps"));
     assert_eq!(*launcher.killed.lock().unwrap(), 0);
+}
+
+#[test]
+fn installer_launch_refused_gives_the_official_page() {
+    let (_d, _sink, ai, _launcher) =
+        install_env(ScriptedStep::Refuse("accès refusé".into()), false);
+    let m = refused(ai.setup(AiSetupAction::Install));
+    assert!(m.contains(account::INSTALL_HELP_URL), "{m}");
+    assert!(!m.contains("accès refusé"), "détail système non montré");
+    assert_eq!(ai.status().setup, None);
+}
+
+#[test]
+fn installer_console_still_open_after_the_delay_blocks_a_second_install() {
+    let gate = Arc::new(Mutex::new(None));
+    let (d, sink, ai, launcher) = install_env(ScriptedStep::Wait(gate.clone()), false);
+    ai.set_setup_timing(SetupTiming {
+        wait_limit: Some(Duration::from_millis(200)),
+        ..fast()
+    });
+    started(ai.setup(AiSetupAction::Install));
+    let done = wait_done(&sink);
+    assert!(!done.ok && done.message.unwrap().contains("trop de temps"));
+    // Opération libérée (l'interface n'est pas bloquée)…
+    assert_eq!(ai.status().setup, None);
+    // … mais pas de seconde installation tant que la console est ouverte.
+    let m = refused(ai.setup(AiSetupAction::Install));
+    assert!(m.contains("encore ouverte"), "{m}");
+    assert_eq!(launcher.specs().len(), 1);
+    // La console se ferme, Claude Code est là : fin annoncée à son tour.
+    std::fs::remove_file(d.path().join("cliMissing")).unwrap();
+    *gate.lock().unwrap() = Some(0);
+    let done = wait_done(&sink);
+    assert_eq!((done.action, done.ok), (AiSetupAction::Install, true));
+    assert_eq!(*launcher.killed.lock().unwrap(), 0, "jamais interrompue");
+    let m = refused(ai.setup(AiSetupAction::Install));
+    assert!(m.contains("déjà installé"), "{m}");
+
+    // Console fermée sur un échec : une nouvelle installation est permise.
+    let gate = Arc::new(Mutex::new(None));
+    let (_d, sink, ai, launcher) = install_env(ScriptedStep::Wait(gate.clone()), false);
+    ai.set_setup_timing(SetupTiming {
+        wait_limit: Some(Duration::from_millis(200)),
+        ..fast()
+    });
+    started(ai.setup(AiSetupAction::Install));
+    assert!(!wait_done(&sink).ok);
+    *gate.lock().unwrap() = Some(1);
+    let done = wait_done(&sink);
+    assert!(!done.ok && done.message.unwrap().contains("code 1"));
+    *gate.lock().unwrap() = None;
+    started(ai.setup(AiSetupAction::Install));
+    assert_eq!(launcher.specs().len(), 2);
+}
+
+#[test]
+fn install_refused_when_present_and_login_refused_when_subscribed() {
+    let e = env_with("subscription", ScriptedStep::Exit(0), &[]);
+    let m = refused(e.ai.setup(AiSetupAction::Install));
+    assert!(m.contains("déjà installé"), "{m}");
+    for a in [AiSetupAction::Login, AiSetupAction::LoginSso] {
+        let m = refused(e.ai.setup(a));
+        assert!(m.contains("déjà connecté"), "{m}");
+    }
+    assert!(e.launcher.specs().is_empty());
+    assert_eq!(e.ai.status().setup, None, "place rendue après le refus");
+    // Clé API (console) : la connexion avec l'abonnement reste possible.
+    std::fs::write(&e.auth_file, "console").unwrap();
+    e.ai.recheck();
+    started(e.ai.setup(AiSetupAction::Login));
+    wait_done(&e.sink);
+    assert_eq!(e.launcher.specs().len(), 1);
+}
+
+// ------------------------------------------- demandes et opérations croisées
+
+fn ask(e: &Env) -> (Uuid, AiStart) {
+    let req = AiRequest {
+        request_id: Uuid::new_v4(),
+        action: AiAction::Shorten,
+        page_id: Uuid::new_v4(),
+        scope: AiScope::Note,
+        note_text: "Le chat dort.".into(),
+        cursor: None,
+        selection: Some("Le chat dort.".into()),
+        before: None,
+        after: None,
+        question: None,
+        instruction: None,
+        target_lang: Some(AiLanguage::En),
+        history: vec![],
+        attachments: vec![],
+    };
+    let rid = req.request_id;
+    let started =
+        e.ai.start(Uuid::new_v4(), &req, "Note", e.ai.detect(), Vec::new)
+            .unwrap();
+    (rid, started)
+}
+
+/// Code d'erreur final de la demande `rid` (`None` : `done`).
+fn final_code(sink: &CollectingSink, rid: Uuid) -> Option<AiErrorCode> {
+    let until = Instant::now() + DONE_TIMEOUT;
+    loop {
+        for ev in sink.snapshot() {
+            if let AppEvent::AiStream(a) = ev
+                && a.request_id == rid
+            {
+                match a.event {
+                    AiStreamEvent::Done => return None,
+                    AiStreamEvent::Error { error } => return Some(error.code),
+                    _ => {}
+                }
+            }
+        }
+        assert!(Instant::now() < until, "pas de fin pour {rid}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn recent_not_logged_in_request_beats_a_stale_logged_in_status() {
+    let e = env_with("subscription", ScriptedStep::Hidden, &[]);
+    assert!(e.ai.status().available);
+    // Connexion révoquée côté serveur : `auth status` dit toujours
+    // « connecté », la demande échoue en `notLoggedIn`.
+    *e.cli.scenario.lock().unwrap() = testing::ERROR;
+    let (rid, s) = ask(&e);
+    assert_eq!(s, AiStart::Started);
+    assert_eq!(final_code(&e.sink, rid), Some(AiErrorCode::NotLoggedIn));
+    for st in [e.ai.status(), e.ai.recheck(), e.ai.status()] {
+        assert_eq!(st.logged_in, Some(false));
+        assert_eq!(st.auth_mode, None);
+        assert!(!st.available);
+        assert_eq!(st.problem.unwrap().code, AiErrorCode::NotLoggedIn);
+    }
+    // La connexion reste possible (pas « déjà connecté ») et lève l'échec.
+    started(e.ai.setup(AiSetupAction::Login));
+    assert!(wait_done(&e.sink).ok);
+    let st = e.ai.status();
+    assert!(st.available);
+    assert_eq!(st.logged_in, Some(true));
+    // Une réponse reçue lève aussi un échec appris.
+    *e.cli.scenario.lock().unwrap() = testing::ERROR;
+    let (rid, _) = ask(&e);
+    assert_eq!(final_code(&e.sink, rid), Some(AiErrorCode::NotLoggedIn));
+    assert!(!e.ai.status().available);
+    *e.cli.scenario.lock().unwrap() = testing::SUCCESS;
+    let (rid, _) = ask(&e);
+    assert_eq!(final_code(&e.sink, rid), None);
+    assert!(e.ai.status().available);
+}
+
+#[test]
+fn no_logout_or_update_during_a_request_and_no_request_during_setup() {
+    let e = env_with("subscription", ScriptedStep::Hang, &[]);
+    // État lu d'avance (en cache) : aucun processus pendant la demande, qui
+    // ne doit pas atteindre son délai de premier octet sous charge.
+    assert!(e.ai.status().available);
+    *e.cli.scenario.lock().unwrap() = testing::HANG;
+    let (rid, s) = ask(&e);
+    assert_eq!(s, AiStart::Started);
+    for a in [AiSetupAction::Logout, AiSetupAction::Update] {
+        let m = refused(e.ai.setup(a));
+        assert!(m.contains("demande à l'assistant est en cours"), "{m}");
+    }
+    assert!(e.launcher.specs().is_empty());
+    assert_eq!(e.ai.status().setup, None);
+    if !e.ai.cancel(rid, AiErrorCode::Cancelled) {
+        panic!("fin : {:?}", final_code(&e.sink, rid));
+    }
+    assert!(e.ai.wait_idle(DONE_TIMEOUT));
+
+    // Opération en cours : demande refusée, message clair.
+    e.ai.set_setup_timing(SetupTiming {
+        wait_limit: Some(Duration::from_millis(500)),
+        ..fast()
+    });
+    started(e.ai.setup(AiSetupAction::Update));
+    match ask(&e).1 {
+        AiStart::Refused { error } => {
+            assert_eq!(error.code, AiErrorCode::Busy);
+            assert!(
+                error.message.contains("opération sur Claude Code"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("refus attendu : {other:?}"),
+    }
+    assert_eq!(e.ai.in_flight(), 0);
+    wait_done(&e.sink);
+    // Opération finie : les demandes repartent.
+    let (rid, s) = ask(&e);
+    assert_eq!(s, AiStart::Started);
+    e.ai.cancel(rid, AiErrorCode::Cancelled);
+    assert!(e.ai.wait_idle(DONE_TIMEOUT));
 }

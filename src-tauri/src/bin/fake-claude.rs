@@ -97,7 +97,8 @@ fn hang() -> ! {
 
 /// État de connexion simulé : fichier `FAKE_CLAUDE_AUTH_FILE` (modifié par
 /// `auth login` / `auth logout`), sinon `FAKE_CLAUDE_AUTH`, sinon
-/// `subscription`. Valeurs : `subscription`, `console`, `loggedOut`, `fail`
+/// `subscription`. Valeurs : `subscription`, `console`, `loggedOut`, `expired`
+/// (`loginExpiresAt` passé), `fail`
 /// (erreur sans JSON), `garbage` (sortie illisible), `hang`.
 fn auth_state() -> String {
     std::env::var_os("FAKE_CLAUDE_AUTH_FILE")
@@ -147,6 +148,13 @@ fn account(args: &[String]) -> i32 {
             "console" => {
                 println!(
                     r#"{{"loggedIn":true,"authMethod":"console","apiProvider":"firstParty","email":"x@example.com"}}"#
+                );
+                0
+            }
+            "expired" => {
+                // Connexion expirée que le CLI croit encore valide.
+                println!(
+                    r#"{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","loginExpiresAt":1000}}"#
                 );
                 0
             }

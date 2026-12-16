@@ -934,6 +934,14 @@ pub async fn ai_status(state: State<'_, AppState>) -> AppResult<AiStatus> {
     blocking(&state, |c| c.ai_status()).await
 }
 
+/// Comme `ai_status`, mais l'état de connexion est relu sans cache (`claude
+/// auth status`, 8 s au plus) : bouton « Vérifier » des réglages.
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_recheck(state: State<'_, AppState>) -> AppResult<AiStatus> {
+    blocking(&state, |c| c.ai_recheck()).await
+}
+
 /// Installation et connexion de Claude Code : le front n'envoie qu'une
 /// intention (`install`, `login`, `loginSso`, `logout`, `update`, `openHelp`) ;
 /// la commande lancée est une constante du code Rust (installateur officiel

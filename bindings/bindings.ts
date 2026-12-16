@@ -204,6 +204,11 @@ export const commands = {
 	 */
 	aiStatus: (options?: InvokeOptions) => typedError<AiStatus, AppError>(__TAURI_INVOKE("ai_status", undefined, options)),
 	/**
+	 *  Comme `ai_status`, mais l'état de connexion est relu sans cache (`claude
+	 *  auth status`, 8 s au plus) : bouton « Vérifier » des réglages.
+	 */
+	aiRecheck: (options?: InvokeOptions) => typedError<AiStatus, AppError>(__TAURI_INVOKE("ai_recheck", undefined, options)),
+	/**
 	 *  Installation et connexion de Claude Code : le front n'envoie qu'une
 	 *  intention (`install`, `login`, `loginSso`, `logout`, `update`, `openHelp`) ;
 	 *  la commande lancée est une constante du code Rust (installateur officiel
@@ -594,13 +599,19 @@ export type AiStatus = {
 	cliFound: boolean,
 	/**  Sortie de `claude --version` (ex. `2.1.339`), si lue. */
 	version: string | null,
-	/**  `false` : version inattendue (avertissement, l'assistant reste utilisable). */
+	/**
+	 *  `true` : version au moins égale à celle vérifiée avec Note (plus récente
+	 *  comprise). `false` : plus ancienne ou illisible (avertissement `cliVersion`
+	 *  et mise à jour proposée ; l'assistant reste utilisable).
+	 */
 	versionOk: boolean,
 	/**
 	 *  Claude Code connecté à un compte : lu par `claude auth status` (en
-	 *  cache, relu après une connexion ou une déconnexion) ; à défaut, appris
-	 *  à la dernière demande terminée (`true` : réponse reçue ; `false` :
-	 *  `notLoggedIn`) ; `null` : inconnu.
+	 *  cache 5 min, relu après une connexion, une déconnexion ou par
+	 *  `ai_recheck`) ; une demande terminée en `notLoggedIn` depuis moins de
+	 *  5 min l'emporte (`false`) ; lecture impossible : appris à la dernière
+	 *  demande terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ;
+	 *  `null` : inconnu.
 	 */
 	loggedIn: boolean | null,
 	/**
