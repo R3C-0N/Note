@@ -629,7 +629,7 @@ struct Learned {
 /// Après une demande terminée en `notLoggedIn`, durée pendant laquelle
 /// « non connecté » l'emporte sur un `auth status` qui dit « connecté » (jeton
 /// expiré ou révoqué que le CLI croit encore valide) ; fin plus tôt : réponse
-/// reçue, connexion ou déconnexion par Note.
+/// reçue, connexion ou déconnexion par Note, bouton « Vérifier » (`recheck`).
 pub const NOT_LOGGED_IN_WINDOW: std::time::Duration = account::LOGGED_IN_TTL;
 
 /// Refus d'une demande pendant une opération `ai_setup`.
@@ -703,8 +703,12 @@ impl AiService {
 
     /// Bouton « Vérifier » des réglages : état relu **sans cache** de
     /// connexion (l'utilisateur a pu se connecter ou se déconnecter dans un
-    /// terminal). Un `notLoggedIn` récent d'une demande l'emporte toujours.
+    /// terminal). Un `notLoggedIn` récent appris d'une demande est levé : la
+    /// relecture de `auth status` fait foi (`loginExpiresAt` passé vaut
+    /// toujours « non connecté »). S'il dit « connecté » à tort, la prochaine
+    /// demande échouera de nouveau en `notLoggedIn`.
     pub fn recheck(&self) -> AiStatus {
+        *lock(&self.learned) = Learned::default();
         self.forget_auth();
         self.status()
     }

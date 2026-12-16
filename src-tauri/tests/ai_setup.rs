@@ -663,7 +663,7 @@ fn recent_not_logged_in_request_beats_a_stale_logged_in_status() {
     let (rid, s) = ask(&e);
     assert_eq!(s, AiStart::Started);
     assert_eq!(final_code(&e.sink, rid), Some(AiErrorCode::NotLoggedIn));
-    for st in [e.ai.status(), e.ai.recheck(), e.ai.status()] {
+    for st in [e.ai.status(), e.ai.status()] {
         assert_eq!(st.logged_in, Some(false));
         assert_eq!(st.auth_mode, None);
         assert!(!st.available);
@@ -684,6 +684,31 @@ fn recent_not_logged_in_request_beats_a_stale_logged_in_status() {
     let (rid, _) = ask(&e);
     assert_eq!(final_code(&e.sink, rid), None);
     assert!(e.ai.status().available);
+}
+
+#[test]
+fn verify_lifts_a_recent_not_logged_in_and_trusts_the_reread() {
+    let e = env_with("subscription", ScriptedStep::Hidden, &[]);
+    *e.cli.scenario.lock().unwrap() = testing::ERROR;
+    let (rid, _) = ask(&e);
+    assert_eq!(final_code(&e.sink, rid), Some(AiErrorCode::NotLoggedIn));
+    assert_eq!(e.ai.status().logged_in, Some(false));
+    // Reconnecté dans un terminal : « Vérifier » affiche « connecté » tout de suite.
+    let st = e.ai.recheck();
+    assert_eq!(st.logged_in, Some(true));
+    assert_eq!(st.auth_mode, Some(AiAuthMode::Subscription));
+    assert!(st.available);
+    assert_eq!(st.problem, None);
+    assert!(e.ai.status().available, "échec levé, pas seulement masqué");
+    // « connecté » à tort : la prochaine demande échoue, la carte revient.
+    let (rid, _) = ask(&e);
+    assert_eq!(final_code(&e.sink, rid), Some(AiErrorCode::NotLoggedIn));
+    assert_eq!(e.ai.status().logged_in, Some(false));
+    // Expiration passée : « Vérifier » dit toujours « non connecté ».
+    std::fs::write(&e.auth_file, "expired").unwrap();
+    let st = e.ai.recheck();
+    assert_eq!(st.logged_in, Some(false));
+    assert_eq!(st.problem.unwrap().code, AiErrorCode::NotLoggedIn);
 }
 
 #[test]

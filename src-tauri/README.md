@@ -1022,7 +1022,9 @@ sections 11 et 12). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/component
   lecture en échec 30 s) ; `ai_recheck` (bouton « Vérifier ») relit sans
   cache. `loginExpiresAt` passé ⇒ non connecté. Une demande terminée en
   `notLoggedIn` l'emporte 5 min sur un `auth status` « connecté » (jeton
-  révoqué), jusqu'à une connexion par Note ou une réponse reçue.
+  révoqué), jusqu'à une connexion par Note, une réponse reçue ou
+  « Vérifier », qui lève l'échec et se fie à la relecture (connecté à tort :
+  la prochaine demande échoue de nouveau et la carte revient).
   `authMethod` comparé à des valeurs exactes (`claude.ai` ⇒ abonnement,
   `console` ⇒ clé API, le reste « autre », non bloquant) ; garde-fou
   principal : `apiKeySource` (clé API) et `apiProvider` (fournisseur tiers).

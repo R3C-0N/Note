@@ -1106,7 +1106,7 @@ pub struct AiStatus {
     /// Claude Code connecté à un compte : lu par `claude auth status` (en
     /// cache 5 min, relu après une connexion, une déconnexion ou par
     /// `ai_recheck`) ; une demande terminée en `notLoggedIn` depuis moins de
-    /// 5 min l'emporte (`false`) ; lecture impossible : appris à la dernière
+    /// 5 min l'emporte (`false`), sauf après `ai_recheck` qui la lève ; lecture impossible : appris à la dernière
     /// demande terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ;
     /// `null` : inconnu.
     pub logged_in: Option<bool>,

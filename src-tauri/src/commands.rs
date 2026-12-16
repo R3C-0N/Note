@@ -935,7 +935,8 @@ pub async fn ai_status(state: State<'_, AppState>) -> AppResult<AiStatus> {
 }
 
 /// Comme `ai_status`, mais l'état de connexion est relu sans cache (`claude
-/// auth status`, 8 s au plus) : bouton « Vérifier » des réglages.
+/// auth status`, 8 s au plus) : bouton « Vérifier » des réglages. Un
+/// `notLoggedIn` récent appris d'une demande est levé : la relecture fait foi.
 #[tauri::command]
 #[specta::specta]
 pub async fn ai_recheck(state: State<'_, AppState>) -> AppResult<AiStatus> {

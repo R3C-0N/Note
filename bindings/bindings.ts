@@ -205,7 +205,8 @@ export const commands = {
 	aiStatus: (options?: InvokeOptions) => typedError<AiStatus, AppError>(__TAURI_INVOKE("ai_status", undefined, options)),
 	/**
 	 *  Comme `ai_status`, mais l'état de connexion est relu sans cache (`claude
-	 *  auth status`, 8 s au plus) : bouton « Vérifier » des réglages.
+	 *  auth status`, 8 s au plus) : bouton « Vérifier » des réglages. Un
+	 *  `notLoggedIn` récent appris d'une demande est levé : la relecture fait foi.
 	 */
 	aiRecheck: (options?: InvokeOptions) => typedError<AiStatus, AppError>(__TAURI_INVOKE("ai_recheck", undefined, options)),
 	/**
@@ -609,7 +610,7 @@ export type AiStatus = {
 	 *  Claude Code connecté à un compte : lu par `claude auth status` (en
 	 *  cache 5 min, relu après une connexion, une déconnexion ou par
 	 *  `ai_recheck`) ; une demande terminée en `notLoggedIn` depuis moins de
-	 *  5 min l'emporte (`false`) ; lecture impossible : appris à la dernière
+	 *  5 min l'emporte (`false`), sauf après `ai_recheck` qui la lève ; lecture impossible : appris à la dernière
 	 *  demande terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ;
 	 *  `null` : inconnu.
 	 */
