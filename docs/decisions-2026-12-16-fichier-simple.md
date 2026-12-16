@@ -5,15 +5,15 @@ Décisions prises avec l'utilisateur avant réalisation. Chaque point est suivi 
 Objectif : clic droit sur un `.md` ou un `.txt` dans l'Explorateur, « Ouvrir avec » > Note. Le fichier s'ouvre vite, sans espace de travail et sans écrire d'entête, et se comporte comme dans un éditeur de texte, avec les outils de Note (éditeur Markdown, assistant).
 
 ## 1. Ouverture depuis l'Explorateur
-- Note est proposé dans « Ouvrir avec » pour `.md` et `.txt`, avec le rôle Editor, **sans devenir le programme par défaut**.
+- Note est proposé dans « Ouvrir avec » pour `.md`, `.markdown` et `.txt`, avec le rôle Editor, **sans devenir le programme par défaut**.
 - Ce que génère `bundle.fileAssociations` de Tauri 2.12 (modèles lus dans le CLI 2.12.6) :
   - NSIS : la macro `APP_ASSOCIATE` écrit `Software\Classes\.md` (valeur par défaut) = classe de Note, après en avoir gardé l'ancienne valeur dans `<classe>_backup`. Note devient donc l'application par défaut des `.md` et `.txt` qui n'ont pas de choix explicite de l'utilisateur (`UserChoice`). `APP_UNASSOCIATE` remet la valeur gardée et supprime la classe à la désinstallation.
   - MSI (WiX) : `<ProgId Advertise="yes"><Extension Advertise="yes">` enregistre aussi l'extension vers la classe de Note (programme par défaut).
   - Le champ `role` n'est pas utilisé par ces modèles sous Windows.
 - Conséquence : **`bundle.fileAssociations` n'est pas utilisé**. L'entrée « Ouvrir avec » est écrite à la main, sans toucher à la valeur par défaut des extensions :
-  - classes `Note.md` et `Note.txt` (`Software\Classes\Note.<ext>` : description, icône, `shell\open\command` = `"<exe>" "%1"`) ;
+  - classes `Note.md`, `Note.markdown` et `Note.txt` (`Software\Classes\Note.<ext>` : description, icône, `shell\open\command` = `"<exe>" "%1"`) ;
   - `Software\Classes\.<ext>\OpenWithProgids` : valeur `Note.<ext>` (liste « Ouvrir avec ») ;
-  - `Software\Classes\Applications\<exe>` : `FriendlyAppName`, `SupportedTypes` (`.md`, `.txt`) et commande d'ouverture.
+  - `Software\Classes\Applications\<exe>` : `FriendlyAppName`, `SupportedTypes` (`.md`, `.markdown`, `.txt`) et commande d'ouverture.
   - NSIS : crochets `NSIS_HOOK_POSTINSTALL` et `NSIS_HOOK_POSTUNINSTALL` de `src-tauri/nsis-hooks.nsh` (contexte `SHCTX`, donc `HKCU` en installation par utilisateur), suivis d'un `SHChangeNotify`. À la désinstallation (hors mise à jour), seules ces clés et la valeur `OpenWithProgids\Note.<ext>` sont retirées.
   - MSI : fragment WiX `src-tauri/wix/open-with.wxs` (composant de valeurs de registre, retirées par Windows Installer à la désinstallation), référencé par `bundle.windows.wix.fragmentPaths` et `componentRefs`.
 - Arguments : tout argument qui n'est pas une option (`-…`) et qui désigne un fichier existant est un fichier à ouvrir (chemin relatif résolu depuis le dossier de lancement).
@@ -23,8 +23,9 @@ Objectif : clic droit sur un `.md` ou un `.txt` dans l'Explorateur, « Ouvrir av
 - Note déjà lancé : `tauri-plugin-single-instance` reçoit les arguments ; chaque chemin est ouvert dans la fenêtre Fichiers (créée si besoin), qui passe au premier plan. Lancement sans chemin : la fenêtre principale revient au premier plan (créée si Note ne tournait qu'en mode fichier).
 - Fichier déjà ouvert (même chemin, casse ignorée sous Windows) : son onglet est activé, rien n'est relu.
 - Lancement à froid avec un chemin : seule la fenêtre Fichiers est créée. Aucun espace n'est ouvert (ni le dernier actif, ni l'index tantivy, ni le watcher).
-- La fenêtre Fichiers charge le même front que la fenêtre principale ; un script d'initialisation pose `window.__NOTE_WINDOW__ = "files"` et `main.ts` monte alors `FilesApp` au lieu d'`App` (deux modules chargés à la demande).
+- La fenêtre Fichiers charge le même front que la fenêtre principale ; un script d'initialisation pose `window.__NOTE_WINDOW__ = "files"` et `main.ts` monte alors `FilesApp` (`components/files/`, module chargé à la demande) au lieu d'`App`, dont le chargement ne change pas.
 - Fermer la fenêtre Fichiers vide la liste des fichiers ouverts côté Rust. Fermer la dernière fenêtre quitte Note.
+- Fermer le dernier onglet, ou l'envoyer dans un espace, ferme aussi la fenêtre Fichiers (Ctrl+O ou « Ouvrir… » ouvrent un autre fichier tant qu'elle est là).
 
 ## 3. Interface épurée
 - Barre de titre : nom du fichier et chemin complet du dossier (zone de déplacement de la fenêtre), boutons de fenêtre.
@@ -70,7 +71,7 @@ Objectif : clic droit sur un `.md` ou un `.txt` dans l'Explorateur, « Ouvrir av
 - Ctrl+Z retire le lien, pas le fichier.
 
 ## 10. Assistant IA
-- Au démarrage de la fenêtre, après l'affichage du texte, `ai_status` dit si le CLI est accessible : sinon, ni bouton ni panneau.
+- Au démarrage de la fenêtre, après l'affichage du texte, `ai_status` dit si le CLI est accessible : sinon, ni bouton ni panneau. « Accessible » : CLI trouvé (état `ok`, ou `notLoggedIn`, que le panneau explique) et assistant activé dans les réglages.
 - Panneau de l'assistant (Ctrl+J ou bouton) avec le texte du fichier comme contexte ; portée « Cette note » seulement (le choix « Tout l'espace » est masqué, et Rust ramène toute demande à la portée de la note).
 - Commande `file_ai_start` : la demande porte l'id du fichier (`pageId`), le titre est le nom du fichier ; les événements `ai-stream` portent l'id fixe `FILES_AI_WORKSPACE`, que la fenêtre principale ignore.
 - La pilule et le menu « / » ne sont pas branchés dans ce mode.
@@ -98,3 +99,10 @@ Objectif : clic droit sur un `.md` ou un `.txt` dans l'Explorateur, « Ouvrir av
 - Rust (`src-tauri/tests/files.rs`) : ouverture, enregistrement, fins de ligne, BOM, lecture seule non UTF-8, refus d'un id non ouvert, conflit et suppression externes, passerelle copier / déplacer (avec `<nom>.assets/`), collage d'image.
 - vitest : store du mode fichier (enregistrement différé, Ctrl+S, conflit, rechargement), éditeur texte, extension d'entête.
 - E2E : étape dans `src-tauri/e2e` écrite mais non lancée sans l'accord de l'utilisateur.
+
+## 15. Réalisé (16/12/2026)
+- Rust : `src-tauri/src/files.rs` (sessions de fichiers, décodage, écriture, surveillance, collage, passerelle), commandes `file_*` et `take_open_request` (`commands.rs`), fenêtre `files` (`window_theme.rs`, `lib.rs`), capacité `default` étendue à la fenêtre `files`. Tests : `src-tauri/tests/files.rs`.
+- Front : `components/files/FilesApp.svelte` et `FileEditor.svelte`, `lib/files/` (store, éditeur texte, transport du collage), extension `markdown/frontmatter.ts`, lanceur remplaçable du service IA (`AiService.setStarter`), panneau sans choix de portée (`AiPanel` `noteOnly`). La fenêtre principale ouvre la page envoyée par la passerelle (`app.consumeOpenRequest`). Tests : `lib/__tests__/files-mode.test.ts`.
+- Installateurs : `src-tauri/nsis-hooks.nsh` et `src-tauri/wix/open-with.wxs`. Ni installateur produit ni registre modifié pendant la réalisation : l'entrée « Ouvrir avec » et son retrait restent à vérifier sur une machine de test.
+- E2E : `src-tauri/e2e/run-files-e2e.mjs` (démarrage à froid, fidélité, instance unique, rechargement, lecture seule), écrit mais pas lancé.
+- Écarts : confirmation des fermetures et des grosses images par `window.confirm` (pas de dialogue de l'app dans cette fenêtre) ; les liens collés depuis le web et les fichiers autres qu'images ne sont pas collés (message).

@@ -817,6 +817,7 @@ outils communs dans `e2e/lib.mjs`.
 ```sh
 node src-tauri/e2e/run-e2e.mjs      # backend par l'IPC ; options : --skip-build, --keep, --port 9333
 node src-tauri/e2e/run-ui-e2e.mjs   # interface (souris, clavier) + captures ; --skip-build, --keep, --port 9343, --shots <dossier>
+node src-tauri/e2e/run-files-e2e.mjs   # mode fichier simple (fichiers en argument, instance unique) ; --skip-build, --keep, --port 9353
 node src-tauri/e2e/guard-selftest.mjs   # auto-test de la sauvegarde/restauration de config (dossiers temporaires)
 ```
 
