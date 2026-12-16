@@ -46,7 +46,9 @@
         "displayLanguageSelector": false
       },
       "wix": {
-        "language": "fr-FR"
+        "language": "fr-FR",
+        "fragmentPaths": ["./wix/open-with.wxs"],
+        "componentRefs": ["NoteOpenWith"]
       }
     },
     "icon": [

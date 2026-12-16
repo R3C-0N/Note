@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  « Ouvrir avec » pour .md, .markdown et .txt (mode fichier simple,
+  docs/decisions-2026-12-16-fichier-simple.md § 1), sans devenir le programme
+  par défaut : classes propres à Note, une valeur dans .<ext>\OpenWithProgids
+  et Applications\<exe>. La valeur par défaut des extensions n'est jamais
+  écrite (contrairement à bundle.fileAssociations). Windows Installer retire
+  ces valeurs à la désinstallation.
+
+  Référencé par tauri.conf.json : bundle.windows.wix.fragmentPaths et
+  componentRefs. [#Path] : fichier du binaire principal dans le modèle WiX de
+  Tauri (File Id="Path"). MSI par machine : HKCR = HKLM\Software\Classes.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="NoteOpenWith" Guid="75a49eeb-1672-427a-ba4b-1d2af34fe860">
+        <RegistryValue Root="HKCR" Key="Applications\note-app.exe" Name="FriendlyAppName" Value="Note" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKCR" Key="Applications\note-app.exe\shell\open\command" Value="&quot;[#Path]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCR" Key="Applications\note-app.exe\SupportedTypes" Name=".md" Value="Note" Type="string" />
+        <RegistryValue Root="HKCR" Key="Applications\note-app.exe\SupportedTypes" Name=".markdown" Value="Note" Type="string" />
+        <RegistryValue Root="HKCR" Key="Applications\note-app.exe\SupportedTypes" Name=".txt" Value="Note" Type="string" />
+
+        <RegistryValue Root="HKCR" Key="Note.md" Value="Document Markdown" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.md\DefaultIcon" Value="[#Path],0" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.md\shell\open\command" Value="&quot;[#Path]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCR" Key=".md\OpenWithProgids" Name="Note.md" Value="Note" Type="string" />
+
+        <RegistryValue Root="HKCR" Key="Note.markdown" Value="Document Markdown" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.markdown\DefaultIcon" Value="[#Path],0" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.markdown\shell\open\command" Value="&quot;[#Path]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCR" Key=".markdown\OpenWithProgids" Name="Note.markdown" Value="Note" Type="string" />
+
+        <RegistryValue Root="HKCR" Key="Note.txt" Value="Document texte" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.txt\DefaultIcon" Value="[#Path],0" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.txt\shell\open\command" Value="&quot;[#Path]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCR" Key=".txt\OpenWithProgids" Name="Note.txt" Value="Note" Type="string" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>
