@@ -8,8 +8,12 @@
   ces valeurs à la désinstallation.
 
   Référencé par tauri.conf.json : bundle.windows.wix.fragmentPaths et
-  componentRefs. [#Path] : fichier du binaire principal dans le modèle WiX de
-  Tauri (File Id="Path"). MSI par machine : HKCR = HKLM\Software\Classes.
+  componentRefs. MSI par machine : HKCR = HKLM\Software\Classes.
+
+  Chemin de l'exe : [INSTALLDIR]note-app.exe, pas [#Path]. Le composant de
+  ce fragment est rangé par Tauri dans la feature « External », le fichier
+  Path dans « MainProgram » : light.exe refuse [#Path] (ICE69, composants
+  dans des features différentes).
 
   « note-app.exe » est écrit en dur : un fragment est compilé à part du modèle
   main.wxs de Tauri, sans ses variables ({{main_binary_name}}, Win64). À
@@ -22,24 +26,24 @@
     <DirectoryRef Id="INSTALLDIR">
       <Component Id="NoteOpenWith" Guid="75a49eeb-1672-427a-ba4b-1d2af34fe860">
         <RegistryValue Root="HKCR" Key="Applications\note-app.exe" Name="FriendlyAppName" Value="Note" Type="string" KeyPath="yes" />
-        <RegistryValue Root="HKCR" Key="Applications\note-app.exe\shell\open\command" Value="&quot;[#Path]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCR" Key="Applications\note-app.exe\shell\open\command" Value="&quot;[INSTALLDIR]note-app.exe&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKCR" Key="Applications\note-app.exe\SupportedTypes" Name=".md" Value="Note" Type="string" />
         <RegistryValue Root="HKCR" Key="Applications\note-app.exe\SupportedTypes" Name=".markdown" Value="Note" Type="string" />
         <RegistryValue Root="HKCR" Key="Applications\note-app.exe\SupportedTypes" Name=".txt" Value="Note" Type="string" />
 
         <RegistryValue Root="HKCR" Key="Note.md" Value="Document Markdown" Type="string" />
-        <RegistryValue Root="HKCR" Key="Note.md\DefaultIcon" Value="[#Path],0" Type="string" />
-        <RegistryValue Root="HKCR" Key="Note.md\shell\open\command" Value="&quot;[#Path]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.md\DefaultIcon" Value="[INSTALLDIR]note-app.exe,0" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.md\shell\open\command" Value="&quot;[INSTALLDIR]note-app.exe&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKCR" Key=".md\OpenWithProgids" Name="Note.md" Value="Note" Type="string" />
 
         <RegistryValue Root="HKCR" Key="Note.markdown" Value="Document Markdown" Type="string" />
-        <RegistryValue Root="HKCR" Key="Note.markdown\DefaultIcon" Value="[#Path],0" Type="string" />
-        <RegistryValue Root="HKCR" Key="Note.markdown\shell\open\command" Value="&quot;[#Path]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.markdown\DefaultIcon" Value="[INSTALLDIR]note-app.exe,0" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.markdown\shell\open\command" Value="&quot;[INSTALLDIR]note-app.exe&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKCR" Key=".markdown\OpenWithProgids" Name="Note.markdown" Value="Note" Type="string" />
 
         <RegistryValue Root="HKCR" Key="Note.txt" Value="Document texte" Type="string" />
-        <RegistryValue Root="HKCR" Key="Note.txt\DefaultIcon" Value="[#Path],0" Type="string" />
-        <RegistryValue Root="HKCR" Key="Note.txt\shell\open\command" Value="&quot;[#Path]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.txt\DefaultIcon" Value="[INSTALLDIR]note-app.exe,0" Type="string" />
+        <RegistryValue Root="HKCR" Key="Note.txt\shell\open\command" Value="&quot;[INSTALLDIR]note-app.exe&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKCR" Key=".txt\OpenWithProgids" Name="Note.txt" Value="Note" Type="string" />
       </Component>
     </DirectoryRef>
