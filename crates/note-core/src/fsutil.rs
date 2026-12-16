@@ -404,6 +404,22 @@ pub(crate) fn atomic_write_to(
     Err(last_err.expect("au moins une tentative")).at(path)
 }
 
+/// Remplace (ou recrée) le fichier `path` d'un coup, hors de tout workspace
+/// (mode fichier simple, décisions du 16/12/2026 § 6) : même mécanisme que
+/// [`atomic_write`] (temporaire voisin, `rename`, nouvelles tentatives), mais
+/// le dossier parent doit exister : il n'est jamais recréé (erreur « disparu »,
+/// voir [`is_vanished_error`]).
+pub fn replace_file(path: &Path, data: &[u8]) -> Result<()> {
+    let tracker = SelfWriteTracker::new(Duration::ZERO);
+    atomic_write_to(path, data, &tracker, Target::Existing { file: false })
+}
+
+/// `true` pour l'erreur d'une écriture refusée parce que sa cible (ou son
+/// dossier) a disparu.
+pub fn is_vanished_error(e: &CoreError) -> bool {
+    is_vanished(e)
+}
+
 /// Renomme un fichier ou dossier en marquant source et destination.
 pub(crate) fn rename_path(from: &Path, to: &Path, tracker: &SelfWriteTracker) -> Result<()> {
     tracker.mark(from);

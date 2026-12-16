@@ -55,17 +55,19 @@ use crate::download::{
 };
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
-    AiAttachmentPick, AiErrorCode, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta,
-    Backlink, ChartSvgReport, CommentAnchor, CommentMessage, CommentThread, DeletePreview,
-    DownloadFailCode, DownloadFailure, DownloadedImage, ImportMode, ImportReport, LinkKind, Page,
-    PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage,
-    SearchHit, TreeNode, WorkspaceInfo, path_string,
+    AiAttachmentPick, AiErrorCode, AiRequest, AiScope, AiStart, AiStatus, AttachReport,
+    AttachmentMeta, Backlink, ChartSvgReport, CommentAnchor, CommentMessage, CommentThread,
+    DeletePreview, DownloadFailCode, DownloadFailure, DownloadedImage, FileTransferMode,
+    FileTransferReport, ImportMode, ImportReport, LinkKind, OpenPageRequest, Page, PageLink,
+    PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit,
+    TreeNode, WorkspaceInfo, path_string,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::events::{
-    AppEvent, EventSink, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TreeChanged,
-    WorkspaceChanged, WorkspaceUpdated,
+    AppEvent, EventSink, ImportProgress, OpenPageRequested, PageChanged, PagesRewritten,
+    StoreWarning, TreeChanged, WorkspaceChanged, WorkspaceUpdated,
 };
+use crate::files::{self, FILES_AI_WORKSPACE, FileSessions};
 use crate::indexer::{ErrorCallback, TantivyIndexer, open_index};
 use crate::paste::{Discard, PasteEntry, PasteRegistry, begin_busy, default_discard};
 use crate::paths::{PathPolicy, is_within, normalize};
@@ -283,6 +285,12 @@ pub struct AppCore {
     /// l'actif et à la fermeture), CLI, journal. Ne prend aucun verrou
     /// d'`AppCore`.
     ai: AiService,
+    /// Mode fichier simple : fichiers ouverts hors espace (`files.rs`). Ne
+    /// prend aucun verrou d'`AppCore`.
+    files: FileSessions,
+    /// Feuille : page à ouvrir dans la fenêtre principale après « Ajouter à
+    /// un espace » (fichier simple, § 11).
+    open_request: Mutex<Option<OpenPageRequest>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -447,6 +455,8 @@ impl AppCore {
             discard: Mutex::new(default_discard()),
             download_policy: Mutex::new(DownloadPolicy::default()),
             ai: AiService::new(Arc::clone(&sink)),
+            files: FileSessions::new(Arc::clone(&sink)),
+            open_request: Mutex::new(None),
         };
         core.apply_ai_settings(&settings);
         core
@@ -474,6 +484,11 @@ impl AppCore {
         } else {
             Ok(())
         }
+    }
+
+    /// `shutdown` a eu lieu (fil de relecture des fichiers ouverts : arrêt).
+    pub fn is_shut_down(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     pub fn config(&self) -> &ConfigStore {
@@ -1872,12 +1887,14 @@ impl AppCore {
             let guard = read(&self.active);
             guard
                 .as_ref()
-                .filter(|a| a.id == ws)?
-                .store
-                .root()
-                .to_path_buf()
+                .filter(|a| a.id == ws)
+                .map(|a| a.store.root().to_path_buf())
         };
-        read_preview(&root, &segments)
+        match root {
+            Some(root) => read_preview(&root, &segments),
+            // Mode fichier simple (§ 8) : id d'un fichier ouvert, racine = son dossier.
+            None => self.files.preview(ws, &segments),
+        }
     }
 
     pub fn favorites(&self, ws: Uuid) -> AppResult<Vec<PageMeta>> {
@@ -2175,6 +2192,82 @@ impl AppCore {
     /// vol. Ne prend **aucun** verrou du workspace.
     pub fn ai_cancel(&self, request_id: Uuid) -> AppResult<bool> {
         Ok(self.ai.cancel(request_id, AiErrorCode::Cancelled))
+    }
+
+    // ------------------------------------------- mode fichier simple (16/12)
+
+    /// Fichiers ouverts hors espace (fenêtre « Fichiers »).
+    pub fn files(&self) -> &FileSessions {
+        &self.files
+    }
+
+    /// Demande à l'assistant depuis la fenêtre « Fichiers » (fichier simple,
+    /// § 10) : `request.pageId` est l'id d'un fichier ouvert, dont le nom sert
+    /// de titre ; portée ramenée à la note ; événements `ai-stream` sous
+    /// [`FILES_AI_WORKSPACE`]. Aucun espace n'est lu.
+    pub fn file_ai_start(&self, request: AiRequest) -> AppResult<AiStart> {
+        self.ensure_running()?;
+        if let Some(error) = self.ai.gate() {
+            return Ok(AiStart::Refused { error });
+        }
+        let file = self.files.get(request.page_id)?;
+        let mut request = request;
+        request.scope = AiScope::Note;
+        let cli = self.ai.detect();
+        self.ai
+            .start(FILES_AI_WORKSPACE, &request, &file.name, cli, Vec::new)
+    }
+
+    /// « Ajouter à un espace » (fichier simple, § 11) : importe le fichier
+    /// ouvert `file` à la racine de l'espace `ws` (son store s'il est l'actif,
+    /// sinon un store ouvert le temps de l'import, sous `open_lock`), ferme
+    /// l'onglet, puis garde la page à ouvrir (`take_open_request`) et émet
+    /// `open-page-requested`.
+    pub fn file_add_to_workspace(
+        &self,
+        file: Uuid,
+        ws: Uuid,
+        mode: FileTransferMode,
+    ) -> AppResult<FileTransferReport> {
+        self.ensure_running()?;
+        let source = self.files.transfer_source(file)?;
+        let entry = self.entry(ws)?;
+        require_dir(&entry.root)?;
+        let imported = {
+            let _open = lock(&self.open_lock);
+            self.ensure_running()?;
+            if self.open_id() == Some(ws) {
+                self.with_active(ws, |a| {
+                    let res = files::import_into(&a.store, &source, mode);
+                    self.after_mutation(a, res.is_ok());
+                    res
+                })?
+            } else {
+                let store = FsPageStore::open(&entry.root)?;
+                files::import_into(&store, &source, mode)?
+            }
+        };
+        self.files.close(source.id);
+        let request = OpenPageRequest {
+            workspace_id: ws,
+            page_id: imported.page_id,
+        };
+        *lock(&self.open_request) = Some(request);
+        self.emit(AppEvent::OpenPageRequested(OpenPageRequested {
+            workspace_id: ws,
+            page_id: imported.page_id,
+        }));
+        Ok(FileTransferReport {
+            workspace_id: ws,
+            page_id: imported.page_id,
+            title: imported.title,
+            warnings: imported.warnings,
+        })
+    }
+
+    /// Page en attente d'ouverture dans la fenêtre principale (consommée).
+    pub fn take_open_request(&self) -> Option<OpenPageRequest> {
+        lock(&self.open_request).take()
     }
 
     // ------------------------------------------------------ réglages / session

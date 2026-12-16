@@ -17,8 +17,9 @@ use crate::config::{SessionState, Settings};
 use crate::dto::{
     AiAttachmentPick, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink,
     ChartSvgReport, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage,
-    ImportMode, ImportReport, Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage,
-    SearchHit, TreeNode, WorkspaceInfo,
+    FilePasteReport, FileSaveStatus, FileSession, FileTransferMode, FileTransferReport, FileView,
+    ImportMode, ImportReport, OpenPageRequest, Page, PageLink, PageMeta, PasteReport,
+    PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::paste::{
@@ -36,6 +37,22 @@ pub type FolderPicker = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 /// l'assistant (injectée : plugin dialog en production, réponse fixe en
 /// test). Vide = annulée.
 pub type FilesPicker = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+
+/// Boîte de dialogue « Ouvrir… » de la fenêtre « Fichiers » (`.md`, `.txt` ;
+/// injectée : plugin dialog en production, réponse fixe en test). Vide = annulée.
+pub type OpenFilesPicker = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+
+/// Fenêtre à montrer (mode fichier simple, décisions du 16/12/2026 § 2 et 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRequest {
+    /// Fenêtre principale au premier plan, créée si besoin ; `workspace` :
+    /// espace à rendre actif avant de la créer.
+    ShowMain { workspace: Option<Uuid> },
+}
+
+/// Création et mise au premier plan des fenêtres (injectée par `lib.rs` ;
+/// aucune en test).
+pub type WindowHook = Arc<dyn Fn(WindowRequest) + Send + Sync>;
 
 /// Appelé avec les réglages enregistrés par `set_settings` (en production :
 /// couleur de fond de la fenêtre suivant le thème, voir `window_theme.rs`).
@@ -61,6 +78,10 @@ pub struct AppState {
     /// Action après chaque enregistrement des réglages ; par défaut aucune
     /// (voir [`AppState::with_settings_hook`]).
     pub settings_hook: SettingsHook,
+    /// « Ouvrir… » de la fenêtre « Fichiers » ; par défaut aucun fichier.
+    pub open_files_picker: OpenFilesPicker,
+    /// Fenêtres à montrer ; par défaut rien.
+    pub window_hook: WindowHook,
 }
 
 impl AppState {
@@ -78,7 +99,21 @@ impl AppState {
             files_picker: Arc::new(Vec::new),
             updater: Arc::new(Updater::disabled(env!("CARGO_PKG_VERSION"))),
             settings_hook: Arc::new(|_| {}),
+            open_files_picker: Arc::new(Vec::new),
+            window_hook: Arc::new(|_| {}),
         }
+    }
+
+    /// Installe la boîte « Ouvrir… » de la fenêtre « Fichiers ».
+    pub fn with_open_files_picker(mut self, picker: OpenFilesPicker) -> Self {
+        self.open_files_picker = picker;
+        self
+    }
+
+    /// Installe la création des fenêtres.
+    pub fn with_window_hook(mut self, hook: WindowHook) -> Self {
+        self.window_hook = hook;
+        self
     }
 
     /// Installe la boîte de dialogue de choix des fichiers à joindre.
@@ -1012,4 +1047,154 @@ pub async fn ai_save_chart_svg(
         c.ai_save_chart_svg(expected_workspace_id, page_id, &svg, at)
     })
     .await
+}
+
+// ------------------------------------------------------ mode fichier simple
+// Décisions du 16/12/2026 (`docs/decisions-2026-12-16-fichier-simple.md`).
+// Aucune commande ne reçoit de chemin : seulement l'id d'un fichier ouvert
+// par Rust (§ 8).
+
+/// Fichiers ouverts (ordre des onglets) et messages en attente (consommés).
+#[tauri::command]
+#[specta::specta]
+pub async fn file_session(state: State<'_, AppState>) -> AppResult<FileSession> {
+    blocking(&state, |c| Ok(c.files().session())).await
+}
+
+/// État du fichier ouvert `fileId` (texte connu compris).
+#[tauri::command]
+#[specta::specta]
+pub async fn file_get(state: State<'_, AppState>, file_id: Uuid) -> AppResult<FileView> {
+    blocking(&state, move |c| c.files().get(file_id)).await
+}
+
+/// Enregistre le texte (LF) du fichier ouvert `fileId` (§ 5 à 7) : rien
+/// d'écrit s'il est identique au texte connu (`unchanged`), s'il a changé
+/// sur le disque (`conflict`) ou disparu (`missing`), sauf `force`. Lecture
+/// seule : `unsafeWrite`.
+#[tauri::command]
+#[specta::specta]
+pub async fn file_save(
+    state: State<'_, AppState>,
+    file_id: Uuid,
+    text: String,
+    force: bool,
+) -> AppResult<FileSaveStatus> {
+    blocking(&state, move |c| c.files().save(file_id, &text, force)).await
+}
+
+/// Relit le fichier ouvert `fileId` sur le disque.
+#[tauri::command]
+#[specta::specta]
+pub async fn file_reload(state: State<'_, AppState>, file_id: Uuid) -> AppResult<FileView> {
+    blocking(&state, move |c| c.files().reload(file_id)).await
+}
+
+/// Ferme l'onglet `fileId` (rien n'est écrit : le front vide son tampon avant).
+#[tauri::command]
+#[specta::specta]
+pub async fn file_close(state: State<'_, AppState>, file_id: Uuid) -> AppResult<()> {
+    blocking(&state, move |c| {
+        c.files().close(file_id);
+        Ok(())
+    })
+    .await
+}
+
+/// « Ouvrir… » : boîte de dialogue native (`.md`, `.txt`) ouverte par Rust ;
+/// fichiers ouverts (ou retrouvés), refus en `files-notice`. Annulée : `[]`.
+#[tauri::command]
+#[specta::specta]
+pub async fn file_open_dialog(state: State<'_, AppState>) -> AppResult<Vec<FileView>> {
+    let picker = Arc::clone(&state.open_files_picker);
+    blocking(&state, move |c| {
+        let paths = picker();
+        c.files().open_paths(&paths);
+        let wanted: Vec<String> = paths
+            .iter()
+            .filter_map(|p| dunce::canonicalize(p).ok())
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .collect();
+        Ok(c.files()
+            .list()
+            .into_iter()
+            .filter(|f| wanted.contains(&f.path.to_lowercase()))
+            .collect())
+    })
+    .await
+}
+
+/// Montre le fichier ouvert `fileId` dans l'Explorateur.
+#[tauri::command]
+#[specta::specta]
+pub async fn file_reveal(state: State<'_, AppState>, file_id: Uuid) -> AppResult<()> {
+    let opener = Arc::clone(&state.opener);
+    blocking(&state, move |c| {
+        let path = c.files().path_of(file_id)?;
+        opener
+            .reveal(&path)
+            .map_err(|e| AppError::new(ErrorKind::Io, e))
+    })
+    .await
+}
+
+/// « Ajouter à un espace » (§ 11) : copie ou déplace le fichier ouvert
+/// `fileId` à la racine de l'espace `workspaceId`, ferme son onglet, puis
+/// met la fenêtre principale au premier plan pour ouvrir la page.
+#[tauri::command]
+#[specta::specta]
+pub async fn file_add_to_workspace(
+    state: State<'_, AppState>,
+    file_id: Uuid,
+    workspace_id: Uuid,
+    mode: FileTransferMode,
+) -> AppResult<FileTransferReport> {
+    let report = blocking(&state, move |c| {
+        c.file_add_to_workspace(file_id, workspace_id, mode)
+    })
+    .await?;
+    (state.window_hook)(WindowRequest::ShowMain {
+        workspace: Some(report.workspace_id),
+    });
+    Ok(report)
+}
+
+/// Page à ouvrir dans la fenêtre principale après « Ajouter à un espace »
+/// (consommée ; `null` s'il n'y en a pas).
+#[tauri::command]
+#[specta::specta]
+pub async fn take_open_request(state: State<'_, AppState>) -> AppResult<Option<OpenPageRequest>> {
+    blocking(&state, |c| Ok(c.take_open_request())).await
+}
+
+/// Demande à l'assistant depuis la fenêtre « Fichiers » (§ 10) : `pageId` =
+/// id du fichier ouvert ; portée ramenée à la note ; flux `ai-stream` sous
+/// l'espace fictif `FILES_AI_WORKSPACE`.
+#[tauri::command]
+#[specta::specta]
+pub async fn file_ai_start(state: State<'_, AppState>, request: AiRequest) -> AppResult<AiStart> {
+    blocking(&state, move |c| c.file_ai_start(request)).await
+}
+
+/// Image collée dans le `.md` ouvert (§ 9), corps binaire, en-tête
+/// `x-note-file` ; mêmes plafonds que `paste_image`. Écrite dans
+/// `<nom>.assets/` ; renvoie le lien relatif. **Hors specta** (enveloppe TS
+/// écrite à la main : `ui/src/lib/files/transport.ts`).
+#[tauri::command]
+pub async fn file_paste_image(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> AppResult<FilePasteReport> {
+    let headers = request.headers();
+    let file = header_uuid(headers, crate::files::HEADER_FILE)?;
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err(AppError::new(
+            ErrorKind::InvalidInput,
+            "image collée : corps binaire attendu",
+        ));
+    };
+    check_paste_size(data.len() as u64, header_confirmed(headers))?;
+    let data = data.clone();
+    let at = chrono::Local::now().naive_local();
+    blocking(&state, move |c| c.files().paste_image(file, &data, at)).await
 }
