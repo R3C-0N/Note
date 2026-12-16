@@ -9,9 +9,9 @@
 //!
 //! Fidélité (§ 5, 6) : le texte reçu par le front est en LF, sans BOM ; Rust
 //! garde l'encodage, le BOM et la fin de ligne, et n'écrit jamais un texte
-//! identique au texte connu. Modifications externes (§ 7) : empreinte du
-//! fichier relue par [`FileSessions::poll`], sous le même verrou que les
-//! écritures.
+//! identique au texte connu. Modifications externes (§ 7) : fichier relu par
+//! [`FileSessions::poll`] hors du verrou, état comparé sous le verrou des
+//! écritures (compteur de génération).
 //!
 //! Aucune dépendance à Tauri : la création des fenêtres est dans `lib.rs`.
 
@@ -21,10 +21,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use note_core::filename::make_unique;
-use note_core::fsutil::{TextEncoding, decode, is_vanished_error, replace_file};
+use note_core::fsutil::{TextEncoding, decode};
+use note_core::import::check_source_dir;
 use note_core::paste::{hash_bytes, pasted_image_name, sniff_image};
 use note_core::{FsPageStore, ImportControl, ImportDest, PageStore};
 use uuid::Uuid;
@@ -70,7 +71,8 @@ pub fn kind_of(path: &Path) -> Option<FileKind> {
 }
 
 /// Chemins à ouvrir parmi les arguments de lancement (§ 1) : ni option
-/// (`-…`), ni chemin inexistant ; un chemin relatif est résolu depuis `cwd`.
+/// (`-…`), ni chemin inexistant, ni extension refusée ([`kind_of`]) ; un
+/// chemin relatif est résolu depuis `cwd`. Liste vide : démarrage normal.
 pub fn launch_paths<I, S>(args: I, cwd: Option<&Path>) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = S>,
@@ -84,7 +86,7 @@ where
             Some(dir) if p.is_relative() => dir.join(p),
             _ => p,
         })
-        .filter(|p| p.is_file())
+        .filter(|p| kind_of(p).is_some() && p.is_file())
         .collect()
 }
 
@@ -99,6 +101,9 @@ pub struct Decoded {
     pub line_ending: LineEnding,
     /// Raison de la lecture seule (pas de l'UTF-8 valide).
     pub read_only: Option<String>,
+    /// Texte décodé sans perte (UTF-8 ou UTF-16) : la passerelle peut
+    /// l'importer (§ 11) ; `false` : octets qui ne sont pas du texte reconnu.
+    pub lossless: bool,
 }
 
 /// Fin de ligne par défaut d'un fichier sans saut de ligne : celle du Bloc-notes.
@@ -142,6 +147,7 @@ pub fn decode_file(bytes: &[u8]) -> Decoded {
         bom: encoding == TextEncoding::Utf8Bom,
         line_ending,
         read_only,
+        lossless: encoding.is_writable(),
     }
 }
 
@@ -180,6 +186,17 @@ fn disk_state(path: &Path, known: Option<&Disk>) -> io::Result<Option<Disk>> {
         Err(e) => return Err(e),
     };
     let (len, modified) = (md.len(), md.modified().ok());
+    if len > MAX_FILE_BYTES {
+        // Trop gros pour être relu : empreinte tirée de la taille et de la date.
+        let stamp = modified
+            .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        return Ok(Some(Disk {
+            len,
+            modified,
+            hash: len.rotate_left(32) ^ stamp,
+        }));
+    }
     if let Some(k) = known
         && k.len == len
         && k.modified == modified
@@ -196,6 +213,125 @@ fn disk_state(path: &Path, known: Option<&Disk>) -> io::Result<Option<Disk>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Attente maximale entre deux relectures d'un fichier qui change sans cesse.
+const QUIET_MAX: Duration = Duration::from_secs(10);
+
+/// Compare l'état relu `current` à l'état connu de `f` et dit quoi signaler.
+/// - absent : `Removed`, une fois ;
+/// - même contenu que l'état connu : rien, sauf s'il avait disparu (recréé à
+///   l'identique) : `Modified`, pour que le front lève le bandeau « supprimé » ;
+/// - autre contenu : `Modified`, une fois par contenu ; à partir du 2e
+///   changement d'affilée, les relectures suivantes sont espacées.
+fn observe(f: &mut OpenFile, current: Option<Disk>, now: Instant) -> Option<FileChangeKind> {
+    match current {
+        None => {
+            f.streak = 0;
+            f.quiet_until = None;
+            (f.reported != Reported::Missing).then(|| {
+                f.reported = Reported::Missing;
+                FileChangeKind::Removed
+            })
+        }
+        Some(c) if f.disk.is_some_and(|k| k.hash == c.hash) => {
+            f.disk = Some(c);
+            f.streak = 0;
+            f.quiet_until = None;
+            let was_missing = f.reported == Reported::Missing;
+            f.reported = Reported::Nothing;
+            was_missing.then_some(FileChangeKind::Modified)
+        }
+        Some(c) => {
+            if f.reported == Reported::Changed(c.hash) {
+                return None;
+            }
+            f.reported = Reported::Changed(c.hash);
+            f.streak = f.streak.saturating_add(1);
+            if f.streak > 1 {
+                let wait = POLL_INTERVAL * 2u32.pow((f.streak - 1).min(4));
+                f.quiet_until = Some(now + wait.min(QUIET_MAX));
+            }
+            Some(FileChangeKind::Modified)
+        }
+    }
+}
+
+/// Écrit `data` à la place du fichier de l'utilisateur `path` (§ 6) :
+/// fichier temporaire voisin, écrit et vidé sur le disque, puis
+/// `ReplaceFileW` sous Windows, qui garde les attributs, les ACL, les liens
+/// physiques et les flux de données alternatifs du fichier d'origine. Fichier
+/// d'origine disparu (« Enregistrer ici ») : simple renommage du temporaire.
+/// Propre au mode fichier : les pages d'espace gardent l'écriture de `note-core`.
+fn write_user_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "dossier introuvable"))?;
+    let tmp = dir.join(format!(
+        ".{}.{}.note-tmp",
+        file_name(path),
+        Uuid::new_v4().simple()
+    ));
+    let res = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        io::Write::write_all(&mut f, data)?;
+        f.sync_all()?;
+        drop(f);
+        replace_with(path, &tmp)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+#[cfg(windows)]
+fn replace_with(target: &Path, replacement: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+    if fs::symlink_metadata(target).is_err() {
+        return fs::rename(replacement, target);
+    }
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (t, r) = (wide(target), wide(replacement));
+    // SAFETY : chaînes UTF-16 terminées par 0, vivantes pendant l'appel ;
+    // pas de copie de sauvegarde ni de paramètres réservés (pointeurs nuls).
+    let ok = unsafe {
+        ReplaceFileW(
+            t.as_ptr(),
+            r.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    // Fichier supprimé entre le contrôle et l'appel.
+    let gone = e
+        .raw_os_error()
+        .is_some_and(|c| c == ERROR_FILE_NOT_FOUND as i32 || c == ERROR_PATH_NOT_FOUND as i32);
+    if gone && fs::symlink_metadata(target).is_err() {
+        return fs::rename(replacement, target);
+    }
+    Err(e)
+}
+
+#[cfg(not(windows))]
+fn replace_with(target: &Path, replacement: &Path) -> io::Result<()> {
+    fs::rename(replacement, target)
 }
 
 /// Dernier état signalé au front (un seul événement par changement).
@@ -220,6 +356,14 @@ struct OpenFile {
     /// Empreinte du dernier contenu lu ou écrit (`None` : absent au départ).
     disk: Option<Disk>,
     reported: Reported,
+    /// Texte décodé sans perte (voir [`Decoded::lossless`]).
+    lossless: bool,
+    /// Incrémenté à chaque écriture ou relecture : une relecture faite hors
+    /// verrou n'écrase pas un état plus récent.
+    generation: u64,
+    /// Relectures espacées tant que le fichier change sans cesse (§ 7).
+    streak: u32,
+    quiet_until: Option<Instant>,
 }
 
 impl OpenFile {
@@ -370,6 +514,10 @@ impl FileSessions {
                     text: loaded.decoded.text,
                     disk: Some(loaded.disk),
                     reported: Reported::Nothing,
+                    lossless: loaded.decoded.lossless,
+                    generation: 0,
+                    streak: 0,
+                    quiet_until: None,
                 };
                 let view = f.view();
                 files.push(f);
@@ -458,8 +606,10 @@ impl FileSessions {
             return Err(AppError::new(ErrorKind::UnsafeWrite, reason.clone()));
         }
         let text = text.replace("\r\n", "\n");
-        let current = disk_state(&f.path, f.disk.as_ref()).map_err(|e| io_error(&f.path, &e))?;
         if !force {
+            // Contenu relu et haché (pas de raccourci taille + date : une
+            // modification externe de même taille dans la même seconde passerait).
+            let current = disk_state(&f.path, None).map_err(|e| io_error(&f.path, &e))?;
             match (&f.disk, &current) {
                 (_, None) => return Ok(FileSaveStatus::Missing),
                 (Some(k), Some(c)) if k.hash == c.hash => {}
@@ -470,8 +620,8 @@ impl FileSessions {
             }
         }
         let bytes = encode_file(&text, f.line_ending, f.bom);
-        replace_file(&f.path, &bytes).map_err(|e| {
-            if is_vanished_error(&e) {
+        write_user_file(&f.path, &bytes).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
                 AppError::new(
                     ErrorKind::NotFound,
                     format!(
@@ -480,7 +630,7 @@ impl FileSessions {
                     ),
                 )
             } else {
-                AppError::from(e)
+                io_error(&f.path, &e)
             }
         })?;
         let md = fs::metadata(&f.path).ok();
@@ -491,18 +641,35 @@ impl FileSessions {
         });
         f.text = text;
         f.reported = Reported::Nothing;
+        f.generation += 1;
+        f.streak = 0;
+        f.quiet_until = None;
         Ok(FileSaveStatus::Saved)
     }
 
     /// Relit le fichier sur le disque (« Recharger », rechargement automatique).
+    /// Lecture hors verrou ; une écriture faite entre-temps (génération
+    /// changée) gagne : son état, plus récent, est renvoyé tel quel.
     pub fn reload(&self, id: Uuid) -> AppResult<FileView> {
-        let path = self.path_of(id)?;
+        let (path, generation) = {
+            let files = lock(&self.files);
+            let f = files
+                .iter()
+                .find(|f| f.id == id)
+                .ok_or_else(|| not_open(id))?;
+            (f.path.clone(), f.generation)
+        };
         let loaded = load(&path)?;
         let mut files = lock(&self.files);
         let f = files
             .iter_mut()
             .find(|f| f.id == id)
             .ok_or_else(|| not_open(id))?;
+        if f.generation != generation {
+            return Ok(f.view());
+        }
+        f.generation += 1;
+        f.lossless = loaded.decoded.lossless;
         f.bom = loaded.decoded.bom;
         f.line_ending = loaded.decoded.line_ending;
         f.read_only = loaded.decoded.read_only;
@@ -525,38 +692,38 @@ impl FileSessions {
 
     /// Relit l'état des fichiers ouverts et émet `file-changed` pour chaque
     /// changement externe pas encore signalé. Renvoie les changements émis.
+    ///
+    /// Les fichiers sont relus hors du verrou commun (jusqu'à 32 Mio), puis
+    /// l'état est comparé sous le verrou : un `save` ou un `reload` fait
+    /// entre-temps (génération changée) rend la lecture caduque. Un fichier
+    /// qui change à chaque passage est relu de moins en moins souvent.
     pub fn poll(&self) -> Vec<FileChanged> {
+        let now = Instant::now();
+        let due: Vec<(Uuid, PathBuf, Option<Disk>, u64)> = lock(&self.files)
+            .iter()
+            .filter(|f| f.quiet_until.is_none_or(|t| now >= t))
+            .map(|f| (f.id, f.path.clone(), f.disk, f.generation))
+            .collect();
+        let states: Vec<_> = due
+            .into_iter()
+            .filter_map(|(id, path, known, generation)| {
+                disk_state(&path, known.as_ref())
+                    .ok()
+                    .map(|c| (id, generation, c))
+            })
+            .collect();
         let mut out = Vec::new();
         {
             let mut files = lock(&self.files);
-            for f in files.iter_mut() {
-                let Ok(current) = disk_state(&f.path, f.disk.as_ref()) else {
+            for (id, generation, current) in states {
+                let Some(f) = files.iter_mut().find(|f| f.id == id) else {
                     continue;
                 };
-                match current {
-                    None => {
-                        if f.reported != Reported::Missing {
-                            f.reported = Reported::Missing;
-                            out.push(FileChanged {
-                                file_id: f.id,
-                                kind: FileChangeKind::Removed,
-                            });
-                        }
-                    }
-                    Some(c) if f.disk.is_some_and(|k| k.hash == c.hash) => {
-                        // Même contenu (date touchée, ou retour à l'état connu).
-                        f.disk = Some(c);
-                        f.reported = Reported::Nothing;
-                    }
-                    Some(c) => {
-                        if f.reported != Reported::Changed(c.hash) {
-                            f.reported = Reported::Changed(c.hash);
-                            out.push(FileChanged {
-                                file_id: f.id,
-                                kind: FileChangeKind::Modified,
-                            });
-                        }
-                    }
+                if f.generation != generation {
+                    continue;
+                }
+                if let Some(kind) = observe(f, current, now) {
+                    out.push(FileChanged { file_id: id, kind });
                 }
             }
         }
@@ -644,8 +811,9 @@ impl FileSessions {
         read_preview(&root, segments)
     }
 
-    /// Source d'une passerelle (§ 11) : fichier ouvert, pas en lecture seule
-    /// (l'import refuserait un encodage non reconnu).
+    /// Source d'une passerelle (§ 11) : fichier ouvert et présent, au texte
+    /// décodé sans perte (UTF-8 ou UTF-16 ; l'import refuserait le reste).
+    /// Une lecture seule due au disque ne gêne pas : Copier lit seulement.
     pub fn transfer_source(&self, id: Uuid) -> AppResult<TransferSource> {
         let files = lock(&self.files);
         let f = files
@@ -658,10 +826,14 @@ impl FileSessions {
                 "le fichier a été supprimé ou déplacé : rien à ajouter",
             ));
         }
-        if let Some(reason) = &f.read_only
-            && f.kind == FileKind::Text
-        {
-            return Err(AppError::new(ErrorKind::UnsafeWrite, reason.clone()));
+        if !f.lossless {
+            return Err(AppError::new(
+                ErrorKind::UnsafeWrite,
+                format!(
+                    "« {} » n'est pas un texte reconnu (ni UTF-8 ni UTF-16) : la page perdrait des caractères",
+                    file_name(&f.path)
+                ),
+            ));
         }
         Ok(TransferSource {
             id: f.id,
@@ -748,11 +920,20 @@ pub struct Imported {
     pub warnings: Vec<String>,
 }
 
-/// Importe `src` à la racine de l'espace de `store` (§ 11), avec son dossier
-/// `<nom>.assets/` s'il existe. `.md` : [`FsPageStore::import`] (entête
-/// complété, encodage gardé, Déplacer = copie vérifiée puis suppression de
-/// la source) ; `.txt` / `.markdown` : copie temporaire `<nom>.md` importée,
-/// puis l'original supprimé (Déplacer) s'il n'a pas changé.
+/// Importe `src` à la racine de l'espace de `store` (§ 11). `.md` :
+/// [`FsPageStore::import`] (entête complété, encodage gardé, Déplacer = copie
+/// vérifiée puis suppression de la source) ; `.txt` / `.markdown` : copie
+/// temporaire `<nom>.md` importée, puis l'original supprimé (Déplacer) s'il
+/// n'a pas changé.
+///
+/// Dossier `<nom>.assets/` : repris seulement pour un Markdown dont le texte
+/// y renvoie, et jamais s'il est un lien, une jonction, ou s'il contient
+/// l'espace ou s'y trouve. Il est déplacé seulement si l'original a bien été
+/// supprimé ; sinon (original gardé : verrou, lecture seule, avertissement de
+/// l'import) il est copié, pour que le fichier gardé garde ses images.
+///
+/// Une fois la page créée, plus rien n'échoue : les incidents suivants
+/// (images, réécriture des liens, relecture) deviennent des avertissements.
 pub fn import_into(
     store: &FsPageStore,
     src: &TransferSource,
@@ -763,6 +944,10 @@ pub fn import_into(
         .path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    // Texte d'origine (avant un éventuel déplacement) : dit si les images suivent.
+    let old_dir = assets_dir_name(&src.path);
+    let wants_assets = src.kind == FileKind::Markdown
+        && fs::read(&src.path).is_ok_and(|b| references_assets(&decode(&b).0, &old_dir));
     let staging = if is_md {
         None
     } else {
@@ -816,29 +1001,24 @@ pub fn import_into(
             ));
         }
     }
-    // Images `<nom>.assets/`.
-    let old_dir = assets_dir_name(&src.path);
     let src_assets = src.path.with_file_name(&old_dir);
-    if src_assets.is_dir() {
-        let root = store.root().to_path_buf();
-        let wanted = format!(
-            "{}{ASSETS_SUFFIX}",
-            note_core::filename::file_name_to_title(&final_name)
+    if wants_assets && fs::symlink_metadata(&src_assets).is_ok() {
+        // Original encore là : il garde ses images (copie).
+        let assets_mode =
+            if mode == FileTransferMode::Move && fs::symlink_metadata(&src.path).is_err() {
+                FileTransferMode::Move
+            } else {
+                FileTransferMode::Copy
+            };
+        transfer_assets(
+            store,
+            page_id,
+            &final_name,
+            &src_assets,
+            &old_dir,
+            assets_mode,
+            &mut warnings,
         );
-        let new_dir = make_unique(&wanted, &names_in(&root), false);
-        let dst = root.join(&new_dir);
-        match transfer_dir(&src_assets, &dst, mode) {
-            Ok(w) => warnings.extend(w),
-            Err(e) => warnings.push(format!("images de « {old_dir} » non reprises : {e}")),
-        }
-        if new_dir != old_dir && dst.is_dir() {
-            let page = store.get_page(page_id)?;
-            let rewritten = rewrite_assets_links(&page.content, &old_dir, &new_dir);
-            if rewritten != page.content {
-                store.update_content(page_id, &rewritten)?;
-            }
-        }
-        store.reload()?;
     }
     warnings.extend(store.take_warnings());
     Ok(Imported {
@@ -846,6 +1026,63 @@ pub fn import_into(
         title,
         warnings,
     })
+}
+
+/// `text` renvoie-t-il au dossier `dir/` (formes de [`rewrite_assets_links`],
+/// et `%20` pour les espaces) ?
+pub fn references_assets(text: &str, dir: &str) -> bool {
+    let enc = link_segment(dir);
+    let pct = enc.replace(' ', "%20");
+    text.contains(&format!("{enc}/")) || text.contains(&format!("{pct}/"))
+}
+
+/// Reprend `src_assets` sous `<titre final>.assets` à la racine de l'espace
+/// et réécrit les liens si le nom a changé. Erreurs : avertissements.
+fn transfer_assets(
+    store: &FsPageStore,
+    page_id: Uuid,
+    final_name: &str,
+    src_assets: &Path,
+    old_dir: &str,
+    mode: FileTransferMode,
+    warnings: &mut Vec<String>,
+) {
+    let root = store.root().to_path_buf();
+    if let Err(e) = check_source_dir(src_assets, &root) {
+        warnings.push(format!("images de « {old_dir} » non reprises : {e}"));
+        return;
+    }
+    let wanted = format!(
+        "{}{ASSETS_SUFFIX}",
+        note_core::filename::file_name_to_title(final_name)
+    );
+    let new_dir = make_unique(&wanted, &names_in(&root), false);
+    let dst = root.join(&new_dir);
+    match transfer_dir(src_assets, &dst, mode) {
+        Ok(w) => warnings.extend(w),
+        Err(e) => {
+            warnings.push(format!("images de « {old_dir} » non reprises : {e}"));
+            return;
+        }
+    }
+    if new_dir != old_dir {
+        let rewritten = store.get_page(page_id).and_then(|page| {
+            let text = rewrite_assets_links(&page.content, old_dir, &new_dir);
+            if text != page.content {
+                store.update_content(page_id, &text).map(|_| ())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = rewritten {
+            warnings.push(format!(
+                "liens vers « {old_dir} » non réécrits en « {new_dir} » : {e}"
+            ));
+        }
+    }
+    if let Err(e) = store.reload() {
+        warnings.push(format!("arbre de l'espace non relu : {e}"));
+    }
 }
 
 /// Copie temporaire `<nom>.md` d'un `.txt` à importer (supprimée au `Drop`).
@@ -987,6 +1224,44 @@ mod tests {
         fs::write(dir.path().join("n.md"), "x").unwrap();
         let got = launch_paths(["--flag", "n.md", "absent.md", ""], Some(dir.path()));
         assert_eq!(got, vec![dir.path().join("n.md")]);
+    }
+
+    #[test]
+    fn launch_paths_resolve_relative_paths_and_skip_other_kinds() {
+        // Instance unique : arguments et dossier de lancement du 2e processus.
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("docs");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("a.txt"), "x").unwrap();
+        fs::write(sub.join("note-app.exe"), "MZ").unwrap();
+        fs::write(sub.join("b.pdf"), "%PDF").unwrap();
+        let got = launch_paths(
+            ["docs/a.txt", "docs/note-app.exe", "docs/b.pdf"],
+            Some(dir.path()),
+        );
+        assert_eq!(got, vec![dir.path().join("docs/a.txt")]);
+        // Rien d'ouvrable : démarrage normal.
+        assert!(launch_paths(["docs/note-app.exe"], Some(dir.path())).is_empty());
+    }
+
+    #[test]
+    fn assets_references_are_found_in_every_link_form() {
+        assert!(references_assets(
+            "![](<Ma note.assets/a.png>)",
+            "Ma note.assets"
+        ));
+        assert!(references_assets(
+            "![](Ma%20note.assets/a.png)",
+            "Ma note.assets"
+        ));
+        assert!(!references_assets(
+            "Ma note.assets sans barre",
+            "Ma note.assets"
+        ));
+        assert!(!references_assets(
+            "![](<Autre.assets/a.png>)",
+            "Ma note.assets"
+        ));
     }
 
     #[test]

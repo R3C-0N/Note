@@ -153,6 +153,22 @@ pub(crate) fn path_within(child: &Path, parent: &Path) -> bool {
     c.len() >= p.len() && c[..p.len()] == p[..]
 }
 
+/// Dossier `path` à recopier dans le workspace de racine `root` (pas
+/// forcément canonisée) : mêmes refus que [`check_top_source`] (lien
+/// symbolique ou jonction, workspace lui-même, dossier qui le contient ou
+/// déjà dedans, nom réservé), et `path` doit être un dossier. Utilisé par le
+/// mode fichier simple (dossier `<nom>.assets/` qui suit une page).
+pub fn check_source_dir(path: &Path, root: &Path) -> Result<()> {
+    let root = fs::canonicalize(root).at(root)?;
+    match check_top_source(path, &root)? {
+        SourceKind::Dir => Ok(()),
+        _ => Err(refused(format!(
+            "« {} » n'est pas un dossier",
+            source_name(path)
+        ))),
+    }
+}
+
 /// Valide une source **déposée directement** (décisions « Relecture », 25, 26) :
 /// lien symbolique ou jonction, workspace lui-même, dossier qui le contient,
 /// élément déjà dedans, nom réservé : refusés (`InvalidImport`). `root` est la

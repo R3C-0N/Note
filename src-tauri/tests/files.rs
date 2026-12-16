@@ -526,3 +526,270 @@ fn file_ai_request_uses_the_file_and_the_files_workspace() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+// ------------------------------------------------- corrections de relecture
+
+/// Avertissements de la passerelle, joints (pour les messages d'échec).
+fn joined(w: &[String]) -> String {
+    w.join(" | ")
+}
+
+#[cfg(windows)]
+#[test]
+fn move_with_the_original_kept_copies_the_assets() {
+    let e = env();
+    let (ws, root) = e.workspace("Perso");
+    e.core.set_active_workspace(ws).unwrap();
+    let p = e.file("Note.md", b"![](<Note.assets/a.png>)\n");
+    let assets = p.with_file_name("Note.assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("a.png"), png(b"a")).unwrap();
+    let id = e.open(&p);
+    // Ouvert en écriture ailleurs : l'import le lit en partage et le garde.
+    let held = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    let report = e
+        .core
+        .file_add_to_workspace(id, ws, FileTransferMode::Move)
+        .unwrap();
+    drop(held);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("original gardé")),
+        "{}",
+        joined(&report.warnings)
+    );
+    assert!(p.is_file(), "original gardé");
+    assert!(assets.join("a.png").is_file(), "ses images restent à côté");
+    assert!(
+        root.join("Note.assets").join("a.png").is_file(),
+        "et sont copiées"
+    );
+}
+
+#[test]
+fn a_text_file_never_takes_the_images_of_its_markdown_namesake() {
+    let e = env();
+    let (ws, root) = e.workspace("Perso");
+    e.core.set_active_workspace(ws).unwrap();
+    e.file("Note.md", b"![](<Note.assets/a.png>)\n");
+    let txt = e.file("Note.txt", b"Note.assets/a.png\n");
+    let assets = txt.with_file_name("Note.assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("a.png"), png(b"a")).unwrap();
+    let id = e.open(&txt);
+    e.core
+        .file_add_to_workspace(id, ws, FileTransferMode::Move)
+        .unwrap();
+    assert!(!txt.exists());
+    assert!(assets.join("a.png").is_file());
+    assert!(!root.join("Note.assets").exists());
+}
+
+#[test]
+fn a_markdown_file_without_links_to_its_assets_leaves_them() {
+    let e = env();
+    let (ws, root) = e.workspace("Perso");
+    e.core.set_active_workspace(ws).unwrap();
+    let p = e.file("Note.md", b"Aucune image.\n");
+    let assets = p.with_file_name("Note.assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("a.png"), png(b"a")).unwrap();
+    let id = e.open(&p);
+    e.core
+        .file_add_to_workspace(id, ws, FileTransferMode::Move)
+        .unwrap();
+    assert!(assets.join("a.png").is_file());
+    assert!(!root.join("Note.assets").exists());
+}
+
+#[test]
+fn assets_containing_the_workspace_are_refused_with_a_warning() {
+    let e = env();
+    let p = e.file("Note.md", b"![](<Note.assets/a.png>)\n");
+    let assets = p.with_file_name("Note.assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("a.png"), png(b"a")).unwrap();
+    // Espace rangé DANS le dossier d'images.
+    let root = assets.join("Espace");
+    let ws = e.core.create_workspace(&s(&root), "Espace").unwrap().id;
+    e.core.set_active_workspace(ws).unwrap();
+    let id = e.open(&p);
+    let report = e
+        .core
+        .file_add_to_workspace(id, ws, FileTransferMode::Move)
+        .unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("non reprises") && w.contains("contient le workspace")),
+        "{}",
+        joined(&report.warnings)
+    );
+    assert!(assets.join("a.png").is_file());
+    assert!(
+        root.join("Note.md").is_file(),
+        "la page est créée quand même"
+    );
+    assert!(
+        e.core.files().get(id).is_err(),
+        "session fermée normalement"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_assets_junction_is_never_followed() {
+    let e = env();
+    let (ws, root) = e.workspace("Perso");
+    e.core.set_active_workspace(ws).unwrap();
+    let p = e.file("Note.md", b"![](<Note.assets/a.png>)\n");
+    let target = e.tmp.path().join("ailleurs");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("a.png"), png(b"a")).unwrap();
+    let link = p.with_file_name("Note.assets");
+    let st = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    let id = e.open(&p);
+    let report = e
+        .core
+        .file_add_to_workspace(id, ws, FileTransferMode::Move)
+        .unwrap();
+    assert!(
+        report.warnings.iter().any(|w| w.contains("jonction")),
+        "{}",
+        joined(&report.warnings)
+    );
+    assert!(!root.join("Note.assets").exists());
+    assert!(target.join("a.png").is_file(), "cible intacte");
+}
+
+#[test]
+fn a_file_recreated_identical_is_reported_so_the_banner_goes_away() {
+    let e = env();
+    let p = e.file("Note.md", b"texte\n");
+    let id = e.open(&p);
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(e.core.files().poll()[0].kind, FileChangeKind::Removed);
+    std::fs::write(&p, b"texte\n").unwrap();
+    let changes = e.core.files().poll();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, FileChangeKind::Modified);
+    assert!(!e.core.files().get(id).unwrap().missing);
+    assert!(e.core.files().poll().is_empty());
+    // L'enregistrement normal reprend.
+    assert_eq!(
+        e.core.files().save(id, "suite\n", false).unwrap(),
+        FileSaveStatus::Saved
+    );
+}
+
+#[test]
+fn a_plain_save_rereads_the_content_not_only_size_and_date() {
+    let e = env();
+    let p = e.file("Note.md", b"abc\n");
+    let id = e.open(&p);
+    let modified = std::fs::metadata(&p).unwrap().modified().unwrap();
+    // Même taille, même date : seul le contenu dit le changement.
+    std::fs::write(&p, b"xyz\n").unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    f.set_modified(modified).unwrap();
+    drop(f);
+    assert_eq!(
+        e.core.files().save(id, "local\n", false).unwrap(),
+        FileSaveStatus::Conflict
+    );
+    assert_eq!(std::fs::read(&p).unwrap(), b"xyz\n");
+}
+
+#[test]
+fn a_file_that_keeps_changing_is_polled_less_often() {
+    let e = env();
+    let p = e.file("journal.txt", b"0\n");
+    e.open(&p);
+    std::fs::write(&p, b"1\n").unwrap();
+    assert_eq!(e.core.files().poll().len(), 1);
+    std::fs::write(&p, b"12\n").unwrap();
+    assert_eq!(e.core.files().poll().len(), 1);
+    // 2e changement d'affilée : relectures espacées.
+    std::fs::write(&p, b"123\n").unwrap();
+    assert!(e.core.files().poll().is_empty());
+}
+
+#[test]
+fn transfer_accepts_utf16_markdown_and_refuses_non_text() {
+    let e = env();
+    let (ws, root) = e.workspace("Perso");
+    e.core.set_active_workspace(ws).unwrap();
+    // UTF-16 LE avec BOM : lecture seule dans la fenêtre, mais importable.
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in "# Titre\r\n".encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let p16 = e.file("Seize.md", &utf16);
+    let id16 = e.open(&p16);
+    assert!(e.core.files().get(id16).unwrap().read_only.is_some());
+    e.core
+        .file_add_to_workspace(id16, ws, FileTransferMode::Copy)
+        .unwrap();
+    let page = std::fs::read(root.join("Seize.md")).unwrap();
+    assert_eq!(&page[..2], &[0xFF, 0xFE], "encodage gardé");
+    assert_eq!(std::fs::read(&p16).unwrap(), utf16, "original intact");
+    // Pas de l'UTF-8 valide : refus clair, rien d'importé.
+    let bad = e.file("latin.md", b"caf\xE9\r\n");
+    let id = e.open(&bad);
+    let err = e
+        .core
+        .file_add_to_workspace(id, ws, FileTransferMode::Move)
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::UnsafeWrite);
+    assert!(bad.is_file());
+    assert!(!root.join("latin.md").exists());
+    assert!(e.core.files().get(id).is_ok(), "onglet gardé");
+}
+
+#[cfg(windows)]
+#[test]
+fn saving_keeps_attributes_and_alternate_streams_but_detaches_hard_links() {
+    use std::os::windows::fs::MetadataExt;
+    let e = env();
+    let p = e.file("Note.md", b"un\n");
+    // Flux de données alternatif et attribut « caché ».
+    let ads = format!("{}:note-test", s(&p));
+    std::fs::write(&ads, b"flux").unwrap();
+    let st = std::process::Command::new("attrib")
+        .arg("+H")
+        .arg(&p)
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let link = p.with_file_name("lien physique.md");
+    std::fs::hard_link(&p, &link).unwrap();
+    let id = e.open(&p);
+    e.core.files().save(id, "deux\n", false).unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), b"deux\n");
+    assert_eq!(std::fs::read(&ads).unwrap(), b"flux", "flux gardé");
+    const HIDDEN: u32 = 0x2;
+    assert_ne!(
+        std::fs::metadata(&p).unwrap().file_attributes() & HIDDEN,
+        0,
+        "attribut gardé"
+    );
+    let left: Vec<_> = std::fs::read_dir(p.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".note-tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    // Limite connue (§ 6) : `ReplaceFileW` donne au nom enregistré un
+    // nouveau fichier ; un autre lien physique garde l'ancien contenu.
+    assert_eq!(std::fs::read(&link).unwrap(), b"un\n");
+}
