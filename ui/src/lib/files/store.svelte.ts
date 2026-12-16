@@ -14,6 +14,9 @@ import type { FileChangeKind, FileSaveStatus, FileSession, FileTransferMode, Fil
 
 /** Délai de l'enregistrement automatique après la dernière frappe (§ 5). */
 export const AUTOSAVE_MS = 1000;
+/** Nouvel essai après une erreur d'écriture : 2 s, doublé à chaque échec, 30 s au plus. */
+export const RETRY_MS = 2000;
+export const RETRY_MAX_MS = 30_000;
 
 export type FileBanner =
   | { kind: "conflict" }
@@ -100,6 +103,8 @@ export class FilesStore {
   readonly #timers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Enregistrement en cours par onglet (un seul à la fois, les suivants attendent). */
   readonly #inflight = new Map<string, Promise<boolean>>();
+  /** Échecs d'écriture consécutifs par onglet (délai du nouvel essai). */
+  readonly #failures = new Map<string, number>();
   #toastSeq = 0;
   #unlisten: (() => void) | null = null;
 
@@ -206,11 +211,16 @@ export class FilesStore {
     const t = this.tab(id);
     if (!t) return;
     t.text = text;
-    if (t.view.readOnly || t.banner) return;
+    if (t.view.readOnly || this.blocked(t)) return;
     this.schedule(id);
   }
 
-  private schedule(id: string): void {
+  /** Conflit ou fichier supprimé : seule une demande explicite écrit (une erreur d'écriture n'arrête rien). */
+  private blocked(t: FileTab): boolean {
+    return !!t.banner && t.banner.kind !== "error";
+  }
+
+  private schedule(id: string, delay = AUTOSAVE_MS): void {
     const prev = this.#timers.get(id);
     if (prev) clearTimeout(prev);
     this.#timers.set(
@@ -218,8 +228,16 @@ export class FilesStore {
       setTimeout(() => {
         this.#timers.delete(id);
         void this.flush(id);
-      }, AUTOSAVE_MS),
+      }, delay),
     );
+  }
+
+  /** Erreur d'écriture : bandeau gardé, nouvel essai de plus en plus espacé. */
+  private retryLater(id: string): void {
+    const n = (this.#failures.get(id) ?? 0) + 1;
+    this.#failures.set(id, n);
+    const t = this.tab(id);
+    if (t && this.dirty(t) && !t.view.readOnly) this.schedule(id, Math.min(RETRY_MS * 2 ** (n - 1), RETRY_MAX_MS));
   }
 
   private cancelTimer(id: string): void {
@@ -251,14 +269,17 @@ export class FilesStore {
     if (!this.dirty(t) && !force) return true;
     if (t.view.readOnly) return !this.dirty(t);
     // Bandeau affiché : seule une demande explicite (force) écrit.
-    if (t.banner && t.banner.kind !== "error" && !force) return false;
+    if (this.blocked(t) && !force) return false;
     const text = t.text;
     let status: FileSaveStatus;
     try {
       status = await this.#api.save(id, text, force);
     } catch (e) {
       const cur = this.tab(id);
-      if (cur) cur.banner = { kind: "error", message: errorText(e) };
+      if (cur) {
+        cur.banner = { kind: "error", message: errorText(e) };
+        this.retryLater(id);
+      }
       return false;
     }
     const cur = this.tab(id);
@@ -266,6 +287,7 @@ export class FilesStore {
     switch (status) {
       case "saved":
       case "unchanged":
+        this.#failures.delete(id);
         cur.saved = text;
         cur.banner = null;
         if (cur.view.missing) cur.view = { ...cur.view, missing: false };
@@ -308,17 +330,38 @@ export class FilesStore {
     if (pending) await pending.catch(() => false);
     const cur = this.tab(id);
     if (!cur) return;
+    if (cur.banner?.kind === "removed") {
+      // Fichier revenu (recréé, renommé en retour) : bandeau levé. Texte en
+      // attente : écriture normale, Rust répond « conflit » si le contenu
+      // revenu n'est pas celui qu'on connaissait.
+      cur.banner = null;
+      cur.view = { ...cur.view, missing: false };
+      if (this.dirty(cur)) await this.flush(id);
+      else await this.reload(id);
+      return;
+    }
     if (this.dirty(cur) || this.#timers.has(id)) cur.banner = { kind: "conflict" };
     else await this.reload(id);
   }
 
-  /** « Recharger » : le texte du disque remplace celui de l'éditeur. */
+  /**
+   * « Recharger » : le texte du disque remplace celui de l'éditeur. Frappe
+   * arrivée pendant la relecture : rien n'est écrasé, bandeau de conflit.
+   */
   async reload(id: string): Promise<void> {
     this.cancelTimer(id);
+    const before = this.tab(id)?.text;
     try {
       const view = await this.#api.reload(id);
       const t = this.tab(id);
       if (!t) return;
+      if (t.text !== before) {
+        t.view = view;
+        t.saved = view.text;
+        t.banner = { kind: "conflict" };
+        return;
+      }
+      this.#failures.delete(id);
       t.view = view;
       t.saved = view.text;
       t.text = view.text;
@@ -354,6 +397,7 @@ export class FilesStore {
   /** Retire l'onglet localement (fermé côté Rust, ou à fermer). */
   private drop(id: string): void {
     this.cancelTimer(id);
+    this.#failures.delete(id);
     const i = this.tabs.findIndex((t) => t.id === id);
     if (i < 0) return;
     this.tabs.splice(i, 1);

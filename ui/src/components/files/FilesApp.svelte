@@ -13,6 +13,7 @@
   import { call, commands, errorText } from "../../lib/api";
   import type { FileTransferMode, WorkspaceInfo } from "../../lib/api";
   import { ai } from "../../lib/ai/service.svelte";
+  import { serveFlushRequests } from "../../lib/files/flushBridge";
 
   const store = new FilesStore();
 
@@ -146,7 +147,13 @@
     ai.setWriter((patch) => store.writeSettings(patch));
     ai.setStarter((request) => commands.fileAiStart(request));
     let off: (() => void) | null = null;
+    let offFlush: (() => void) | null = null;
     let gone = false;
+    // Mise à jour installée depuis la fenêtre principale : tampon vidé avant.
+    serveFlushRequests(() => store.flushAll()).then(
+      (u) => (gone ? u() : (offFlush = u)),
+      () => {},
+    );
     void (async () => {
       await store.init();
       ai.setWorkspace(store.aiWorkspaceId);
@@ -187,6 +194,7 @@
     return () => {
       gone = true;
       off?.();
+      offFlush?.();
       store.dispose();
       ai.setStarter(null);
     };

@@ -17,6 +17,7 @@ import * as T from "./tabs";
 import { viewStates } from "./viewStates";
 import { ai } from "./ai/service.svelte";
 import { updater } from "./updater.svelte";
+import { flushFilesWindow } from "./files/flushBridge";
 import { SIDEBAR_SPINE } from "./sidebarResize.svelte";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
 import type { DropSlot, WsDropPlan } from "./dnd";
@@ -648,7 +649,9 @@ class AppState {
     updater.setBeforeInstall(async () => {
       const saved = await this.flushAll();
       await this.saveSessionNow();
-      return saved;
+      // Fenêtre « Fichiers » ouverte : son tampon aussi (fichier simple, § 5).
+      const files = await flushFilesWindow();
+      return saved && files;
     });
     updater.scheduleStartupCheck(this.settings.updateCheckEnabled !== false);
     try {

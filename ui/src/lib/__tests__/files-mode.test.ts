@@ -6,7 +6,7 @@ import { GFM, parser as base } from "@lezer/markdown";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileChangeKind, FileSaveStatus, FileTransferMode, FileView, Settings } from "../api";
 import { ApiError } from "../api";
-import { AUTOSAVE_MS, FilesStore, type FilesBackend } from "../files/store.svelte";
+import { AUTOSAVE_MS, FilesStore, RETRY_MS, type FilesBackend } from "../files/store.svelte";
 import { PlainEditor } from "../files/plainEditor";
 import { FrontMatter } from "../markdown/frontmatter";
 import { Highlight, WikiLink } from "../markdown/syntax";
@@ -223,6 +223,62 @@ describe("fenêtre « Fichiers » : store", () => {
     expect(store.toasts.some((t) => t.text.includes("renommé"))).toBe(true);
   });
 
+  it("erreur d'écriture : bandeau gardé, nouvel essai automatique, puis reprise", async () => {
+    const { b, store } = await started([view("a", "un")]);
+    store.edit("a", "deux");
+    b.failNext(new ApiError({ kind: "io", message: "disque plein" }));
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS);
+    expect(store.tab("a")!.banner?.kind).toBe("error");
+    // Frappe pendant l'erreur : toujours enregistrée (pas bloquée par le bandeau).
+    store.edit("a", "trois");
+    b.failNext(new ApiError({ kind: "io", message: "disque plein" }));
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS);
+    expect(b.saves.map((x) => x.text)).toEqual(["deux", "trois"]);
+    expect(store.tab("a")!.banner?.kind).toBe("error");
+    // Nouvel essai sans frappe, après le délai.
+    await vi.advanceTimersByTimeAsync(RETRY_MS * 2);
+    expect(b.saves.map((x) => x.text)).toEqual(["deux", "trois", "trois"]);
+    expect(store.tab("a")!.banner).toBeNull();
+    expect(store.dirty(store.tab("a")!)).toBe(false);
+    await vi.advanceTimersByTimeAsync(RETRY_MS * 10);
+    expect(b.saves).toHaveLength(3);
+  });
+
+  it("frappe pendant une relecture : rien d'écrasé, bandeau de conflit", async () => {
+    const { b, store } = await started([view("a", "un")]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const reload = b.api.reload;
+    b.api.reload = async (id) => {
+      await gate;
+      return reload(id);
+    };
+    b.disk.set("a", "disque");
+    const p = store.reload("a");
+    store.edit("a", "tapé pendant");
+    release();
+    await p;
+    const t = store.tab("a")!;
+    expect(t.text).toBe("tapé pendant");
+    expect(t.saved).toBe("disque");
+    expect(t.reloadSeq).toBe(0);
+    expect(t.banner).toEqual({ kind: "conflict" });
+  });
+
+  it("fichier recréé : bandeau « supprimé » levé et enregistrement repris", async () => {
+    const { b, store } = await started([view("a", "un")]);
+    store.edit("a", "gardé");
+    await store.onExternal("a", "removed");
+    await store.onExternal("a", "modified");
+    const t = store.tab("a")!;
+    expect(t.banner).toBeNull();
+    expect(t.view.missing).toBe(false);
+    expect(b.saves).toEqual([{ id: "a", text: "gardé", force: false }]);
+    store.edit("a", "gardé+");
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS);
+    expect(b.saves.map((x) => x.text)).toEqual(["gardé", "gardé+"]);
+  });
+
   it("passerelle refusée tant qu'un conflit attend", async () => {
     const { b, store } = await started([view("a", "un")]);
     store.edit("a", "local");
@@ -267,6 +323,13 @@ describe("frontmatter affiché tel quel (.md hors espace)", () => {
     const n = top(text);
     expect(n[0]).toBe("FrontMatter:---\ntitle: Essai\ntags: [a, b]\n---");
     expect(n.some((x) => x.startsWith("SetextHeading"))).toBe(false);
+    expect(n).toContain("ATXHeading1:# Titre");
+  });
+
+  it("entête non fermé : pas de bloc, le texte garde sa mise en forme", () => {
+    const n = top("---\ntitre: x\n# Titre\n\ntexte\n");
+    expect(n.some((x) => x.startsWith("FrontMatter"))).toBe(false);
+    expect(n[0]).toBe("HorizontalRule:---");
     expect(n).toContain("ATXHeading1:# Titre");
   });
 
