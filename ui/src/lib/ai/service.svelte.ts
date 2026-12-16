@@ -165,6 +165,9 @@ export type AiSettingsPatch = Partial<Pick<Settings, "aiEnabled" | "aiPanelModel
  */
 export type AiSettingsWriter = (patch: AiSettingsPatch) => Promise<Partial<Settings> | null>;
 
+/** Lancement d'une demande (remplace `ai_start`, voir `AiService.setStarter`). */
+export type AiStarter = (request: AiRequest) => ReturnType<typeof commands.aiStart>;
+
 /** Défauts (décisions Q2, Q15) : activé, Sonnet pour le panneau, Haiku pour le reste. */
 export const AI_PREFS_DEFAULT: Readonly<AiPrefs> = { enabled: true, panelModel: "sonnet", inlineModel: "haiku", consent: false, defaultScope: "note" };
 
@@ -330,6 +333,7 @@ export class AiService {
   /** Consentement injecté (tests) ; `null` : réglages persistés. */
   #consent: ConsentStore | null;
   #writeSettings: AiSettingsWriter | null;
+  #starter: AiStarter | null = null;
   #loadingPrefs: Promise<void> | null = null;
   /** Numéro de la dernière écriture (seule sa réponse resynchronise `prefs`). */
   #writeSeq = 0;
@@ -367,6 +371,14 @@ export class AiService {
   /** Écrivain des réglages (posé par `app.init` : `app.updateSettings`). */
   setWriter(w: AiSettingsWriter | null): void {
     this.#writeSettings = w;
+  }
+
+  /**
+   * Lanceur des demandes : `ai_start` par défaut ; fenêtre « Fichiers » (mode
+   * fichier simple, décisions du 16/12/2026 § 10) : `file_ai_start`, sans espace.
+   */
+  setStarter(s: AiStarter | null): void {
+    this.#starter = s;
   }
 
   // ---------------------------------------------------------- réglages (lot 11)
@@ -1003,7 +1015,7 @@ export class AiService {
       await this.init();
       // Annulée pendant `init` : rien n'est lancé.
       if (!this.#inflight.has(f.id)) return;
-      const r = await call(commands.aiStart(W, request));
+      const r = await call(this.#starter ? this.#starter(request) : commands.aiStart(W, request));
       if (r.status === "refused") {
         this.finish(f, r.error);
         return;

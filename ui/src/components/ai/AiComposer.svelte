@@ -29,6 +29,7 @@
     onRemove = () => {},
     onDismissNotice = () => {},
     onPick,
+    showScope = true,
   }: {
     value?: string;
     /** Une réponse arrive : le bouton devient Stop. */
@@ -63,6 +64,8 @@
      * `<input type="file">` (fichiers lus dans la page).
      */
     onPick?: () => void;
+    /** Choix « Peut lire » affiché (absent en mode fichier simple : la note seule). */
+    showScope?: boolean;
   } = $props();
 
   let picker = $state<HTMLInputElement | null>(null);
@@ -216,6 +219,7 @@
       </button>
     {/if}
   </div>
+  {#if showScope}
   <div class="canread">
     <span id="ai-canread">Peut lire</span>
     <div class="seg" role="group" aria-labelledby="ai-canread" data-testid="ai-scope">
@@ -223,6 +227,7 @@
       <button type="button" class="u segb" class:on={scope === "workspace"} aria-pressed={scope === "workspace"} onclick={() => onScope("workspace")}>Tout l'espace</button>
     </div>
   </div>
+  {/if}
 </div>
 
 <style>
