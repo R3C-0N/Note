@@ -10,6 +10,12 @@
   Référencé par tauri.conf.json : bundle.windows.wix.fragmentPaths et
   componentRefs. [#Path] : fichier du binaire principal dans le modèle WiX de
   Tauri (File Id="Path"). MSI par machine : HKCR = HKLM\Software\Classes.
+
+  « note-app.exe » est écrit en dur : un fragment est compilé à part du modèle
+  main.wxs de Tauri, sans ses variables ({{main_binary_name}}, Win64). À
+  changer avec le nom du binaire ([[bin]] de src-tauri/Cargo.toml). Les
+  valeurs de OpenWithProgids et SupportedTypes valent « Note » : seul leur nom
+  compte pour l'Explorateur.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Fragment>

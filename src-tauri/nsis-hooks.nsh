@@ -26,10 +26,34 @@
   WriteRegStr SHCTX "Software\Classes\Applications\${MAINBINARYNAME}.exe\SupportedTypes" ".${EXT}" ""
 !macroend
 
+; Supprime la clé KEY si elle n'a plus ni sous-clé, ni valeur nommée, ni
+; valeur par défaut. `DeleteRegKey /ifempty` ne regarde que les sous-clés :
+; il effacerait les valeurs d'une autre application.
+!macro NOTE_DELETE_KEY_IF_EMPTY KEY
+  ClearErrors
+  EnumRegKey $R8 SHCTX "${KEY}" 0
+  ${If} ${Errors}
+    ; clé absente : rien à faire
+  ${ElseIf} $R8 == ""
+    EnumRegValue $R8 SHCTX "${KEY}" 0
+    ${If} $R8 == ""
+      ClearErrors
+      ReadRegStr $R9 SHCTX "${KEY}" ""
+      ${If} ${Errors}
+        DeleteRegKey SHCTX "${KEY}"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+!macroend
+
 !macro NOTE_OPEN_WITH_REMOVE EXT
   DeleteRegKey SHCTX "Software\Classes\Note.${EXT}"
-  ; Seulement la valeur de Note : la clé .<ext> et ses autres valeurs restent.
+  ; La valeur de Note, puis OpenWithProgids et .<ext> s'ils sont restés vides
+  ; (créés par cet installateur) ; jamais les valeurs d'une autre application.
   DeleteRegValue SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "Note.${EXT}"
+  !insertmacro NOTE_DELETE_KEY_IF_EMPTY "Software\Classes\.${EXT}\OpenWithProgids"
+  !insertmacro NOTE_DELETE_KEY_IF_EMPTY "Software\Classes\.${EXT}"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
