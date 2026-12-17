@@ -1,13 +1,20 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Note",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "identifier": "com.noteapp.desktop",
   "build": {
     "devUrl": "http://localhost:5173",
     "frontendDist": "../ui/dist",
-    "beforeDevCommand": { "script": "npm run dev", "cwd": "../ui", "wait": false },
-    "beforeBuildCommand": { "script": "npm run build", "cwd": "../ui" }
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../ui",
+      "wait": false
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../ui"
+    }
   },
   "app": {
     "windows": [
@@ -32,23 +39,36 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis",
+      "msi"
+    ],
     "publisher": "NoteApp",
     "category": "Productivity",
     "shortDescription": "Prise de notes en Markdown, stockées comme fichiers dans un dossier",
     "longDescription": "Note : application de prise de notes. Chaque page est un fichier Markdown dans un dossier choisi (espace de travail), avec recherche plein texte, liens entre pages et favoris.",
     "windows": {
-      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
       "nsis": {
         "installMode": "currentUser",
         "installerHooks": "./nsis-hooks.nsh",
-        "languages": ["French", "English"],
+        "languages": [
+          "French",
+          "English"
+        ],
         "displayLanguageSelector": false
       },
       "wix": {
         "language": "fr-FR",
-        "fragmentPaths": ["./wix/open-with.wxs"],
-        "componentRefs": ["NoteOpenWith"]
+        "fragmentPaths": [
+          "./wix/open-with.wxs"
+        ],
+        "componentRefs": [
+          "NoteOpenWith"
+        ]
       }
     },
     "icon": [
@@ -62,9 +82,13 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI3QkFGNURFNjY3NTNBNTAKUldSUU9uVm0zdlc2dDljMklBT2p4NllvU0FVSVNnTmJMdno2elBtOWVTMXNBczFJR0phRW5XNGYK",
-      "endpoints": ["https://github.com/R3C-0N/Note/releases/latest/download/latest.json"],
+      "endpoints": [
+        "https://github.com/R3C-0N/Note/releases/latest/download/latest.json"
+      ],
       "requireSignedVersion": true,
-      "windows": { "installMode": "passive" }
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }
