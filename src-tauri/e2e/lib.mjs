@@ -55,7 +55,11 @@ export function build() {
  */
 export function launch(exe, port, logFile, cwd, { browserArgs = [], args = [] } = {}) {
   const out = fs.openSync(logFile, "a");
-  const env = { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: [`--remote-debugging-port=${port}`, ...browserArgs].join(" ") };
+  // Les deux variables : NOTEAPP_E2E_BROWSER_ARGS est lue par l'app (feature
+  // test-hooks), car WebView2 ignore WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+  // sur les runners GitHub.
+  const webviewArgs = [`--remote-debugging-port=${port}`, ...browserArgs].join(" ");
+  const env = { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: webviewArgs, NOTEAPP_E2E_BROWSER_ARGS: webviewArgs };
   if (!env.NOTEAPP_FAKE_AI && !env.NOTEAPP_CLAUDE_PATH) env.NOTEAPP_FAKE_AI = path.join(cwd, "fake-ai-absent");
   const child = spawn(exe, args, {
     cwd,
