@@ -12,7 +12,7 @@ use serde::Serialize;
 use specta::Type;
 use uuid::Uuid;
 
-use crate::dto::{AiError, AiPhase, AiQuota, AiSource, WorkspaceInfo};
+use crate::dto::{AiError, AiPhase, AiQuota, AiSetupAction, AiSource, WorkspaceInfo};
 use crate::updater::UpdateProgress;
 
 /// Le workspace actif a changé (`null` : plus de workspace actif).
@@ -104,6 +104,17 @@ pub struct AiStream {
     pub event: AiStreamEvent,
 }
 
+/// Fin d'une opération lancée par `ai_setup` (installation, connexion,
+/// déconnexion, mise à jour de Claude Code). `ok` faux : `message` (français)
+/// dit pourquoi. L'interface relit `ai_status` pour l'état à jour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSetupDone {
+    pub action: AiSetupAction,
+    pub ok: bool,
+    pub message: Option<String>,
+}
+
 /// Contenu d'un événement `ai-stream` (discriminé par `type`).
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -133,6 +144,7 @@ pub enum AppEvent {
     StoreWarning(StoreWarning),
     ImportProgress(ImportProgress),
     AiStream(AiStream),
+    AiSetupDone(AiSetupDone),
     UpdateProgress(UpdateProgress),
 }
 
@@ -200,6 +212,7 @@ impl<R: tauri::Runtime> EventSink for TauriSink<R> {
             AppEvent::StoreWarning(e) => e.emit(&self.app),
             AppEvent::ImportProgress(e) => e.emit(&self.app),
             AppEvent::AiStream(e) => e.emit(&self.app),
+            AppEvent::AiSetupDone(e) => e.emit(&self.app),
             AppEvent::UpdateProgress(e) => e.emit(&self.app),
         };
         if let Err(e) = res {

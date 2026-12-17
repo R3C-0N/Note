@@ -35,8 +35,8 @@ use tauri_specta::{Builder, ErrorHandlingMode, collect_commands, collect_events}
 
 use crate::commands::AppState;
 use crate::events::{
-    AiStream, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TauriSink, TreeChanged,
-    WorkspaceChanged, WorkspaceUpdated,
+    AiSetupDone, AiStream, ImportProgress, PageChanged, PagesRewritten, StoreWarning, TauriSink,
+    TreeChanged, WorkspaceChanged, WorkspaceUpdated,
 };
 use crate::state::AppCore;
 
@@ -101,6 +101,8 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             commands::get_session,
             commands::set_session,
             commands::ai_status,
+            commands::ai_recheck,
+            commands::ai_setup,
             commands::ai_start,
             commands::ai_cancel,
             commands::ai_save_chart_svg,
@@ -116,6 +118,7 @@ pub fn specta_builder<R: Runtime>() -> Builder<R> {
             StoreWarning,
             ImportProgress,
             AiStream,
+            AiSetupDone,
             updater::UpdateProgress
         ])
         // Promesses typées `{ status: "ok", data } | { status: "error", error: AppError }`.

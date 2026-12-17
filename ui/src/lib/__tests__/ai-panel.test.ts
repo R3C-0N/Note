@@ -498,7 +498,7 @@ describe("sources (portée « Tout l'espace »)", () => {
 });
 
 describe("états du CLI, erreurs, quota", () => {
-  it("cliMissing renvoyé par ai_start ⇒ bandeau, statut « Indisponible », envoi bloqué", async () => {
+  it("cliMissing renvoyé par ai_start ⇒ carte d'installation, statut « Indisponible », envoi bloqué", async () => {
     editor();
     panel();
     type("Q");
@@ -506,10 +506,9 @@ describe("états du CLI, erreurs, quota", () => {
     await tick();
     emit(lastRequestId(), { type: "error", error: { code: "cliMissing", message: "Claude Code est introuvable." } });
     expect(byTest("ai-error")?.dataset.code).toBe("cliMissing");
-    expect(byTest("ai-cli")?.textContent).toBe("Claude Code est introuvable.");
-    // Bandeau hors de la zone qui défile : reste visible quelle que soit la position du fil.
-    expect(byTest("ai-cli")?.closest(".scroll")).toBeNull();
-    expect(byTest("ai-cli")?.nextElementSibling?.contains(byTest("ai-input"))).toBe(true);
+    // Carte « Installer Claude Code » (un bouton) à la place d'un bandeau d'erreur.
+    expect(byTest("ai-setup")?.dataset.kind).toBe("install");
+    expect(byTest("ai-cli")).toBeNull();
     expect(byTest("ai-status")?.textContent).toBe("Indisponible");
     const ta = byTest<HTMLTextAreaElement>("ai-input")!;
     expect(ta.disabled).toBe(true);
@@ -522,19 +521,19 @@ describe("états du CLI, erreurs, quota", () => {
     expect(toggleLabel(ai.phase, ai.cli)).toBe("Assistant — Indisponible");
   });
 
-  it("non connecté ⇒ bandeau, nouvel essai possible", async () => {
+  it("non connecté ⇒ carte de connexion, champ bloqué jusqu'à la connexion", async () => {
     editor();
     panel();
     type("Q");
     click(byTest("ai-send"));
     await tick();
     emit(lastRequestId(), { type: "error", error: { code: "notLoggedIn", message: "Connectez Claude Code." } });
-    expect(byTest("ai-cli")?.dataset.cli).toBe("notLoggedIn");
-    type("Encore");
-    expect(byTest("ai-send")?.getAttribute("aria-disabled")).toBe("false");
+    expect(ai.cli).toBe("notLoggedIn");
+    expect(byTest("ai-setup")?.dataset.kind).toBe("login");
+    expect(byTest<HTMLTextAreaElement>("ai-input")!.disabled).toBe(true);
   });
 
-  it("CLI absent au statut ⇒ bandeau dès l'ouverture, pas de suggestions", async () => {
+  it("CLI absent au statut ⇒ carte d'installation dès l'ouverture, pas de suggestions", async () => {
     ipc.status = {
       available: false,
       cliFound: false,
@@ -546,7 +545,8 @@ describe("états du CLI, erreurs, quota", () => {
     ai.openPanel();
     await tick();
     panel();
-    expect(byTest("ai-cli")?.textContent).toBe("Installez Claude Code.");
+    expect(byTest("ai-setup")?.dataset.kind).toBe("install");
+    expect(byTest("ai-setup-primary")?.textContent?.trim()).toBe("Installer");
     expect(document.body.querySelectorAll(".chip")).toHaveLength(0);
     expect(orbStateOf(ai.phase, ai.cli)).toBe("error");
   });

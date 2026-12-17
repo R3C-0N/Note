@@ -997,8 +997,41 @@ sections 11 et 12). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/component
 - **Recherche** (`ai/locate.rs`) : `%USERPROFILE%\.local\bin\claude.exe`, puis
   les dossiers locaux et absolus du `PATH` ; version par `claude.exe --version`
   (5 s, sans fenêtre, en cache tant que le fichier ne change pas). Version
-  attendue `2.1.339` (`EXPECTED_CLAUDE_VERSION`) : une autre donne
-  l'avertissement `cliVersion`, sans bloquer.
+  vérifiée `2.1.339` (`EXPECTED_CLAUDE_VERSION`), comparée numéro par numéro
+  (`version_at_least`) : égale ou plus récente ⇒ aucun avertissement ; plus
+  ancienne ou illisible ⇒ avertissement `cliVersion` (sans bloquer) et, si
+  elle est lue, bouton « Mettre à jour Claude Code » dans les réglages.
+- **Installation et connexion** (`ai/account.rs`, commande `ai_setup`,
+  événement `ai-setup-done`) : le front n'envoie qu'une intention (`install`,
+  `login`, `loginSso`, `logout`, `update`, `openHelp`) ; tout le reste est
+  constant côté Rust. Installation : installateur officiel
+  `irm https://claude.ai/install.ps1 | iex` dans une console PowerShell
+  visible (`INSTALL_SCRIPT`), puis `claude.exe` recherché ; échec ⇒ lien vers
+  `https://code.claude.com/docs/en/setup`. Connexion : `claude auth login
+  --claudeai` (ou `--sso`) dans une console visible (le CLI peut demander de
+  coller un code), puis `claude auth status --json` relu. Déconnexion : `claude
+  auth logout` sans fenêtre ; mise à jour : `claude update` en console. Une
+  opération à la fois ; jamais de donnée de l'utilisateur sur une ligne de
+  commande. Refus côté Rust (défense en profondeur) : installation si Claude
+  Code est déjà là ou si la console d'une installation précédente est encore
+  ouverte (suivie au-delà du délai de 15 min) ; connexion si déjà connecté
+  avec l'abonnement ; déconnexion et mise à jour pendant une demande à
+  l'assistant ; et `ai_start` refusé (`busy`) pendant une opération. État de
+  connexion dans `ai_status` (`loggedIn`, `authMode`) : `auth status` sans
+  fenêtre, 8 s au plus, en cache (« connecté » 5 min, « non connecté » 30 s,
+  lecture en échec 30 s) ; `ai_recheck` (bouton « Vérifier ») relit sans
+  cache. `loginExpiresAt` passé ⇒ non connecté. Une demande terminée en
+  `notLoggedIn` l'emporte 5 min sur un `auth status` « connecté » (jeton
+  révoqué), jusqu'à une connexion par Note, une réponse reçue ou
+  « Vérifier », qui lève l'échec et se fie à la relecture (connecté à tort :
+  la prochaine demande échoue de nouveau et la carte revient).
+  `authMethod` comparé à des valeurs exactes (`claude.ai` ⇒ abonnement,
+  `console` ⇒ clé API, le reste « autre », non bloquant) ; garde-fou
+  principal : `apiKeySource` (clé API) et `apiProvider` (fournisseur tiers).
+  `authMode` `console` ⇒ `apiKeyBilling`. Console d'installation : jamais
+  `PSModulePath` (celui de PowerShell 7 casserait Windows PowerShell 5.1).
+  Panneau : carte « Installer Claude Code » ou « Se connecter à Claude », un
+  bouton chacune.
 - **Ligne de commande** (`ai/spawn.rs`, `build_args`) : `-p --output-format
   stream-json --verbose --include-partial-messages --input-format stream-json
   --model <haiku|sonnet|opus> --system-prompt <constante> --tools ""
@@ -1081,7 +1114,12 @@ sections 11 et 12). Code : `src/ai/` (Rust), `ui/src/lib/ai/`, `ui/src/component
   seulement (interdit en release par `compile_error!`) :
   `NOTEAPP_FAKE_AI=<dossier ou fichier>` (`<action>.jsonl`, `default.jsonl`,
   fichier `cliMissing`) et `NOTEAPP_CLAUDE_PATH=<exe>` (variables
-  `FAKE_CLAUDE_*` transmises). Aucun vrai appel IA en test.
+  `FAKE_CLAUDE_*` transmises). Aucun vrai appel IA en test. Le faux CLI
+  répond aussi à `auth status|login|logout` et `update`
+  (`FAKE_CLAUDE_AUTH_FILE`, `FAKE_CLAUDE_AUTH`, `FAKE_CLAUDE_LOGIN`) ; les
+  opérations `ai_setup` passent par `account::testing::RecordingLauncher`
+  (aucun vrai installateur, aucune vraie connexion). Dossier `NOTEAPP_FAKE_AI` :
+  fichiers `notLoggedIn` / `apiKey` pour simuler la connexion.
 - **Limites connues** : voir les sections 11 et 12 des décisions (dépendance
   à Claude Code et à sa version, démarrage ~5 s par demande, injection de
   prompt par une note ou le contenu d'une image, marque « écrit par l'IA »

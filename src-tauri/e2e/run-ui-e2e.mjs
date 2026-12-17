@@ -2642,13 +2642,13 @@ async function aiScenarios(step, ids) {
     return { ok, detail: { motion0, motionOn, write, animOn, stopped: !!stopped, sendBack, inInput, esc1: !!esc1, motionOff, animOff, inEditor, esc2: esc2 ?? (await ev(LAST_ANSWER)), stillOpen, restored } };
   });
 
-  await step("IA : CLI absente (scénario cliMissing) ⇒ bandeau « introuvable », statut « Indisponible », champ désactivé, orbe en erreur ; pilule sans bouton IA, « / » sans menu ; CLI revenue ⇒ bandeau retiré", async () => {
+  await step("IA : CLI absente (scénario cliMissing) ⇒ carte « Installer Claude Code » (un bouton), statut « Indisponible », champ désactivé, orbe en erreur ; pilule sans bouton IA, « / » sans menu ; CLI revenue ⇒ carte retirée", async () => {
     fs.writeFileSync(path.join(FAKE_AI, "cliMissing"), "");
     let detail;
     try {
       await clickAt(await edPoint(MAIN, "Trois paris"));
       await openPanel();
-      const banner = await waitFor(`${aiQ('[data-testid="ai-cli"]')}?.dataset.cli === "missing" ? ${aiQ('[data-testid="ai-cli"]')}.textContent.trim() : null`, 5000);
+      const banner = await waitFor(`${aiQ('[data-testid="ai-setup"]')}?.dataset.kind === "install" ? ${aiQ('[data-testid="ai-setup-primary"]')}.textContent.trim() : null`, 5000);
       const st = await ev(`({ status: ${aiQ('[data-testid="ai-status"]')}?.textContent.trim(), disabled: ${aiQ('[data-testid="ai-input"]')}?.disabled, orb: ${HERO_ORB}?.dataset.state,
         toggle: document.querySelector('[data-testid="ai-toggle"]')?.getAttribute("aria-label") })`);
       await ev(`(() => { const sc = ${aiQ(".scroll")}; if (sc) sc.scrollTop = 0; })()`);
@@ -2681,9 +2681,9 @@ async function aiScenarios(step, ids) {
     await closePanel();
     await clickAt(await edPoint(MAIN, "Trois paris"));
     await openPanel();
-    const back = await waitFor(`!${aiQ('[data-testid="ai-cli"]')} && ${aiQ('[data-testid="ai-input"]')}?.disabled === false`, 5000);
+    const back = await waitFor(`!${aiQ('[data-testid="ai-setup"]')} && ${aiQ('[data-testid="ai-input"]')}?.disabled === false`, 5000);
     await closePanel();
-    const ok = /introuvable/.test(detail.banner ?? "") && detail.status === "Indisponible" && detail.disabled === true && detail.orb === "error" && /Indisponible/.test(detail.toggle ?? "") && back
+    const ok = detail.banner === "Installer" && detail.status === "Indisponible" && detail.disabled === true && detail.orb === "error" && /Indisponible/.test(detail.toggle ?? "") && back
       && detail.pill && !detail.pillAiBtn && !detail.slash && detail.same;
     return { ok, detail: { ...detail, back } };
   });

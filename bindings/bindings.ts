@@ -199,9 +199,27 @@ export const commands = {
 	setSession: (workspaceId: string, session: SessionState, options?: InvokeOptions) => typedError<SessionState, AppError>(__TAURI_INVOKE("set_session", { workspaceId, session }, options)),
 	/**
 	 *  État de l'assistant sur ce poste (CLI trouvé, version, modèles) ; n'appelle
-	 *  jamais l'IA (la première fois : `claude.exe --version`, 5 s au plus).
+	 *  jamais l'IA (la première fois : `claude.exe --version`, 5 s au plus, puis
+	 *  `claude auth status`, 8 s au plus ; résultats en cache).
 	 */
 	aiStatus: (options?: InvokeOptions) => typedError<AiStatus, AppError>(__TAURI_INVOKE("ai_status", undefined, options)),
+	/**
+	 *  Comme `ai_status`, mais l'état de connexion est relu sans cache (`claude
+	 *  auth status`, 8 s au plus) : bouton « Vérifier » des réglages. Un
+	 *  `notLoggedIn` récent appris d'une demande est levé : la relecture fait foi.
+	 */
+	aiRecheck: (options?: InvokeOptions) => typedError<AiStatus, AppError>(__TAURI_INVOKE("ai_recheck", undefined, options)),
+	/**
+	 *  Installation et connexion de Claude Code : le front n'envoie qu'une
+	 *  intention (`install`, `login`, `loginSso`, `logout`, `update`, `openHelp`) ;
+	 *  la commande lancée est une constante du code Rust (installateur officiel
+	 *  d'Anthropic en HTTPS, `claude auth login --claudeai`…), dans une console
+	 *  visible sauf la déconnexion. `started` : la fin arrive par l'événement
+	 *  `ai-setup-done` (sauf `openHelp`) ; `refused` : rien n'est lancé (autre
+	 *  opération en cours, Claude Code absent, lancement impossible), `message`
+	 *  dit pourquoi.
+	 */
+	aiSetup: (action: AiSetupAction, options?: InvokeOptions) => typedError<AiSetupStart, AppError>(__TAURI_INVOKE("ai_setup", { action }, options)),
 	/**
 	 *  Lance une demande à l'assistant. Le front choisit `request.requestId` et
 	 *  écoute `ai-stream` **avant** l'appel. `started` : la suite (étapes, texte,
@@ -249,6 +267,7 @@ export const commands = {
 
 /** Events */
 export const events = {
+	aiSetupDone: makeEvent<AiSetupDone, AiSetupDone>("ai-setup-done"),
 	aiStream: makeEvent<AiStream, AiStream>("ai-stream"),
 	importProgress: makeEvent<ImportProgress, ImportProgress>("import-progress"),
 	pageChanged: makeEvent<PageChanged, PageChanged>("page-changed"),
@@ -358,6 +377,15 @@ export type AiAttachmentRefusal = {
 	/**  En français, à afficher tel quel. */
 	message: string,
 };
+
+/**  Mode de connexion de Claude Code (champ `authMethod` de `claude auth status`). */
+export type AiAuthMode = 
+/**  Abonnement Claude (`claude.ai`, SSO d'entreprise compris). */
+"subscription" | 
+/**  Console Anthropic : clé API, facturation à l'usage (refusée, décision Q1). */
+"console" | 
+/**  Autre fournisseur ou valeur inconnue. */
+"other";
 
 /**  Erreur de l'assistant. */
 export type AiError = {
@@ -503,6 +531,44 @@ export type AiScope =
  */
 "workspace";
 
+/**
+ *  Intention envoyée par l'interface à `ai_setup` : la commande lancée est
+ *  une constante du code Rust (aucune chaîne venue du front).
+ */
+export type AiSetupAction = 
+/**
+ *  Installateur officiel d'Anthropic (`https://claude.ai/install.ps1`)
+ *  dans une console PowerShell visible.
+ */
+"install" | 
+/**  `claude auth login --claudeai` (abonnement), console visible. */
+"login" | 
+/**  `claude auth login --sso` (connexion d'entreprise), console visible. */
+"loginSso" | 
+/**  `claude auth logout`, sans fenêtre. */
+"logout" | 
+/**  `claude update`, console visible. */
+"update" | 
+/**  Ouvre la page d'installation officielle dans le navigateur. */
+"openHelp";
+
+/**
+ *  Fin d'une opération lancée par `ai_setup` (installation, connexion,
+ *  déconnexion, mise à jour de Claude Code). `ok` faux : `message` (français)
+ *  dit pourquoi. L'interface relit `ai_status` pour l'état à jour.
+ */
+export type AiSetupDone = {
+	action: AiSetupAction,
+	ok: boolean,
+	message: string | null,
+};
+
+/**
+ *  Réponse de `ai_setup` : l'opération est lancée (sa fin arrive par
+ *  l'événement `ai-setup-done`), ou refusée sans rien lancer.
+ */
+export type AiSetupStart = { status: "started" } | { status: "refused"; message: string };
+
 /**  Note lue pour répondre (portée « Tout l'espace ») : `[n]` dans la réponse. */
 export type AiSource = {
 	n: number,
@@ -534,19 +600,34 @@ export type AiStatus = {
 	cliFound: boolean,
 	/**  Sortie de `claude --version` (ex. `2.1.339`), si lue. */
 	version: string | null,
-	/**  `false` : version inattendue (avertissement, l'assistant reste utilisable). */
+	/**
+	 *  `true` : version au moins égale à celle vérifiée avec Note (plus récente
+	 *  comprise). `false` : plus ancienne ou illisible (avertissement `cliVersion`
+	 *  et mise à jour proposée ; l'assistant reste utilisable).
+	 */
 	versionOk: boolean,
 	/**
-	 *  Claude Code connecté à un compte, appris à la dernière demande
-	 *  terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ; `null` :
-	 *  pas encore de demande depuis le lancement de Note.
+	 *  Claude Code connecté à un compte : lu par `claude auth status` (en
+	 *  cache 5 min, relu après une connexion, une déconnexion ou par
+	 *  `ai_recheck`) ; une demande terminée en `notLoggedIn` depuis moins de
+	 *  5 min l'emporte (`false`), sauf après `ai_recheck` qui la lève ; lecture impossible : appris à la dernière
+	 *  demande terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ;
+	 *  `null` : inconnu.
 	 */
 	loggedIn: boolean | null,
 	/**
-	 *  Problème à afficher (`cliMissing`, `cliVersion`, `disabled`), sinon `null`.
-	 *  « Non connecté » n'est connu qu'à la première demande (`notLoggedIn`).
+	 *  Mode de connexion lu par `claude auth status` (`null` : inconnu ou non
+	 *  connecté). `console` (clé API, facturation à l'usage) : assistant
+	 *  inutilisable, `problem` = `apiKeyBilling`.
+	 */
+	authMode: AiAuthMode | null,
+	/**
+	 *  Problème à afficher (`cliMissing`, `notLoggedIn`, `apiKeyBilling`,
+	 *  `cliVersion`, `disabled`), sinon `null`.
 	 */
 	problem: AiError | null,
+	/**  Opération d'installation ou de connexion en cours (`ai_setup`), sinon `null`. */
+	setup: AiSetupAction | null,
 	/**  Modèles retenus (réglages). */
 	models: AiModels,
 };

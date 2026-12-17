@@ -15,10 +15,10 @@ use uuid::Uuid;
 use crate::attachments::Opener;
 use crate::config::{SessionState, Settings};
 use crate::dto::{
-    AiAttachmentPick, AiRequest, AiStart, AiStatus, AttachReport, AttachmentMeta, Backlink,
-    ChartSvgReport, CommentAnchor, CommentMessage, CommentThread, DeletePreview, DownloadedImage,
-    ImportMode, ImportReport, Page, PageLink, PageMeta, PasteReport, PasteUndoReport, RecentPage,
-    SearchHit, TreeNode, WorkspaceInfo,
+    AiAttachmentPick, AiRequest, AiSetupAction, AiSetupStart, AiStart, AiStatus, AttachReport,
+    AttachmentMeta, Backlink, ChartSvgReport, CommentAnchor, CommentMessage, CommentThread,
+    DeletePreview, DownloadedImage, ImportMode, ImportReport, Page, PageLink, PageMeta,
+    PasteReport, PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::paste::{
@@ -926,11 +926,38 @@ pub async fn set_session(
 // l'événement `ai-stream` (`crate::ai::AiService`).
 
 /// État de l'assistant sur ce poste (CLI trouvé, version, modèles) ; n'appelle
-/// jamais l'IA (la première fois : `claude.exe --version`, 5 s au plus).
+/// jamais l'IA (la première fois : `claude.exe --version`, 5 s au plus, puis
+/// `claude auth status`, 8 s au plus ; résultats en cache).
 #[tauri::command]
 #[specta::specta]
 pub async fn ai_status(state: State<'_, AppState>) -> AppResult<AiStatus> {
     blocking(&state, |c| c.ai_status()).await
+}
+
+/// Comme `ai_status`, mais l'état de connexion est relu sans cache (`claude
+/// auth status`, 8 s au plus) : bouton « Vérifier » des réglages. Un
+/// `notLoggedIn` récent appris d'une demande est levé : la relecture fait foi.
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_recheck(state: State<'_, AppState>) -> AppResult<AiStatus> {
+    blocking(&state, |c| c.ai_recheck()).await
+}
+
+/// Installation et connexion de Claude Code : le front n'envoie qu'une
+/// intention (`install`, `login`, `loginSso`, `logout`, `update`, `openHelp`) ;
+/// la commande lancée est une constante du code Rust (installateur officiel
+/// d'Anthropic en HTTPS, `claude auth login --claudeai`…), dans une console
+/// visible sauf la déconnexion. `started` : la fin arrive par l'événement
+/// `ai-setup-done` (sauf `openHelp`) ; `refused` : rien n'est lancé (autre
+/// opération en cours, Claude Code absent, lancement impossible), `message`
+/// dit pourquoi.
+#[tauri::command]
+#[specta::specta]
+pub async fn ai_setup(
+    state: State<'_, AppState>,
+    action: AiSetupAction,
+) -> AppResult<AiSetupStart> {
+    blocking(&state, move |c| c.ai_setup(action)).await
 }
 
 /// Lance une demande à l'assistant. Le front choisit `request.requestId` et
