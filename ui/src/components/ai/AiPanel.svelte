@@ -47,7 +47,7 @@
 
   /** Orbe : la phase du panneau, ou « erreur » au repos si le CLI est indisponible. */
   export function orbStateOf(phase: AiUiPhase, cli: string): AiUiPhase {
-    if (phase === "idle" && (cli === "missing" || cli === "notLoggedIn" || cli === "disabled")) return "error";
+    if (phase === "idle" && (cli === "missing" || cli === "notLoggedIn" || cli === "apiKey" || cli === "disabled")) return "error";
     return phase;
   }
 
@@ -91,6 +91,7 @@
   import AiOrb from "./AiOrb.svelte";
   import AiMessage from "./AiMessage.svelte";
   import AiComposer from "./AiComposer.svelte";
+  import AiSetupCard, { setupCardKind } from "./AiSetupCard.svelte";
   import { hasFiles } from "../../lib/dropGuard";
 
   let {
@@ -117,8 +118,6 @@
   const suggestions = $derived(noteOnly ? PANEL_SUGGESTIONS.filter((s) => s.scope === "note") : PANEL_SUGGESTIONS);
 
   const CLI_FALLBACK: Record<string, string> = {
-    missing: "Claude Code est introuvable sur ce poste : installez-le puis rouvrez l'assistant.",
-    notLoggedIn: "Claude Code n'est pas connecté : lancez « claude » dans un terminal pour vous connecter.",
     disabled: "L'assistant est désactivé dans les réglages.",
   };
 
@@ -162,8 +161,20 @@
   const empty = $derived(messages.length === 0);
   const orbState = $derived(orbStateOf(ai.phase, ai.cli));
   const status = $derived(ai.cli === "missing" || ai.cli === "disabled" ? "Indisponible" : PHASE_LABELS[ai.phase]);
-  const blocked = $derived(ai.cli === "missing" || ai.cli === "disabled");
-  const cliProblem = $derived(ai.cli === "missing" || ai.cli === "notLoggedIn" || ai.cli === "disabled" ? (ai.cliMessage ?? CLI_FALLBACK[ai.cli]) : null);
+  /** Claude Code à installer ou à connecter : carte du panneau (un clic). */
+  const setupKind = $derived(setupCardKind(ai.cli));
+  const blocked = $derived(ai.cli === "disabled" || setupKind !== null);
+  const cliProblem = $derived(ai.cli === "disabled" ? (ai.cliMessage ?? CLI_FALLBACK.disabled) : null);
+
+  // Connexion réussie (`ai.focusTick`) : la carte a disparu, le champ est
+  // réactivé et prend le focus.
+  let seenFocusTick = ai.focusTick;
+  $effect(() => {
+    const t = ai.focusTick;
+    if (t === seenFocusTick) return;
+    seenFocusTick = t;
+    void tick().then(() => input?.focus());
+  });
 
   function send(text: string, scope: AiScope = ai.scope) {
     localError = null;
@@ -295,7 +306,9 @@
   <div class="scroll" bind:this={scroller} onscroll={onScroll}>
     <div class="hero" class:small={!empty}>
       <AiOrb state={orbState} size={empty ? 148 : 64} />
-      {#if empty}
+      {#if setupKind}
+        <AiSetupCard kind={setupKind} />
+      {:else if empty}
         <div class="intro fadein">
           <div class="it">Interrogez vos notes</div>
           <div class="is">Ou demandez-lui d'écrire pour vous. Il ne lit que ce que vous autorisez ci-dessous.</div>

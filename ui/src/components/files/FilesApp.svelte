@@ -66,9 +66,10 @@
   });
 
   // ---------------------------------------------------------------- assistant
-  // Bouton seulement si Claude Code est installé (§ 10) ; le panneau n'est
-  // chargé qu'à sa première ouverture.
-  const aiAvailable = $derived(ai.enabled && (ai.cli === "ok" || ai.cli === "notLoggedIn"));
+  // Bouton seulement si Claude Code est installé (§ 10) : non connecté ou
+  // connecté par clé API, le panneau montre la carte de connexion. Le panneau
+  // n'est chargé qu'à sa première ouverture.
+  const aiAvailable = $derived(ai.enabled && (ai.cli === "ok" || ai.cli === "notLoggedIn" || ai.cli === "apiKey"));
   const aiOpen = $derived(aiAvailable && ai.open && !!active);
   // L'assistant ne lit que le fichier ouvert : portée « note » imposée.
   $effect(() => {

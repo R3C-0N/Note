@@ -114,6 +114,7 @@ fn event_workspace(ev: &AppEvent) -> Option<Uuid> {
         AppEvent::ImportProgress(p) => Some(p.workspace_id),
         AppEvent::AiStream(a) => Some(a.workspace_id),
         AppEvent::UpdateProgress(_)
+        | AppEvent::AiSetupDone(_)
         | AppEvent::FileOpened(_)
         | AppEvent::FileChanged(_)
         | AppEvent::FilesNotice(_) => None,

@@ -76,7 +76,7 @@ Objectif : clic droit sur un `.md` ou un `.txt` dans l'Explorateur, « Ouvrir av
 - Ctrl+Z retire le lien, pas le fichier.
 
 ## 10. Assistant IA
-- Au démarrage de la fenêtre, après l'affichage du texte, `ai_status` dit si le CLI est accessible : sinon, ni bouton ni panneau. « Accessible » : CLI trouvé (état `ok`, ou `notLoggedIn`, que le panneau explique) et assistant activé dans les réglages.
+- Au démarrage de la fenêtre, après l'affichage du texte, `ai_status` dit si le CLI est accessible : sinon, ni bouton ni panneau. « Accessible » : CLI trouvé (état `ok`, ou `notLoggedIn` et `apiKey`, pour lesquels le panneau montre la carte « Se connecter à Claude ») et assistant activé dans les réglages. CLI absent (`missing`) : pas de bouton, donc pas de carte d'installation dans cette fenêtre ; l'installation se fait depuis la fenêtre principale.
 - Panneau de l'assistant (Ctrl+J ou bouton) avec le texte du fichier comme contexte ; portée « Cette note » seulement (le choix « Tout l'espace » est masqué, et Rust ramène toute demande à la portée de la note).
 - Commande `file_ai_start` : la demande porte l'id du fichier (`pageId`), le titre est le nom du fichier ; les événements `ai-stream` portent l'id fixe `FILES_AI_WORKSPACE`, que la fenêtre principale ignore.
 - La pilule et le menu « / » ne sont pas branchés dans ce mode.

@@ -55,12 +55,12 @@ use crate::download::{
 };
 use crate::drops::{DROP_TTL, DropRegistry, is_valid_drop_id};
 use crate::dto::{
-    AiAttachmentPick, AiErrorCode, AiRequest, AiScope, AiStart, AiStatus, AttachReport,
-    AttachmentMeta, Backlink, ChartSvgReport, CommentAnchor, CommentMessage, CommentThread,
-    DeletePreview, DownloadFailCode, DownloadFailure, DownloadedImage, FileTransferMode,
-    FileTransferReport, ImportMode, ImportReport, LinkKind, OpenPageRequest, Page, PageLink,
-    PageMeta, PasteKept, PasteKeptCode, PasteReport, PasteUndoReport, RecentPage, SearchHit,
-    TreeNode, WorkspaceInfo, path_string,
+    AiAttachmentPick, AiErrorCode, AiRequest, AiScope, AiSetupAction, AiSetupStart, AiStart,
+    AiStatus, AttachReport, AttachmentMeta, Backlink, ChartSvgReport, CommentAnchor,
+    CommentMessage, CommentThread, DeletePreview, DownloadFailCode, DownloadFailure,
+    DownloadedImage, FileTransferMode, FileTransferReport, ImportMode, ImportReport, LinkKind,
+    OpenPageRequest, Page, PageLink, PageMeta, PasteKept, PasteKeptCode, PasteReport,
+    PasteUndoReport, RecentPage, SearchHit, TreeNode, WorkspaceInfo, path_string,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::events::{
@@ -2092,6 +2092,20 @@ impl AppCore {
     pub fn ai_status(&self) -> AppResult<AiStatus> {
         self.ensure_running()?;
         Ok(self.ai.status())
+    }
+
+    /// Bouton « Vérifier » : état relu sans cache de connexion
+    /// (`AiService::recheck`).
+    pub fn ai_recheck(&self) -> AppResult<AiStatus> {
+        self.ensure_running()?;
+        Ok(self.ai.recheck())
+    }
+
+    /// Installation, connexion, déconnexion ou mise à jour de Claude Code
+    /// (`AiService::setup`) ; la fin arrive par l'événement `ai-setup-done`.
+    pub fn ai_setup(&self, action: AiSetupAction) -> AppResult<AiSetupStart> {
+        self.ensure_running()?;
+        Ok(self.ai.setup(action))
     }
 
     /// Lance une demande à l'assistant pour la page `request.pageId` du
