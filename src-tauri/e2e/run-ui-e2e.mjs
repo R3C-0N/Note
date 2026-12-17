@@ -947,10 +947,14 @@ async function scenario(child) {
     await shot("12-menu-workspace.png", "menu du sélecteur d'espace de travail");
     await click(byText('[data-testid="workspace-menu"] button', "Gérer les espaces"));
     const v = await waitFor(`(() => { const s = document.querySelector('[data-testid="workspace-picker"]'); return s ? [...s.querySelectorAll("[data-ws]")].map((e) => e.dataset.ws) : null; })()`);
-    // Chemins affichés : dossier personnel abrégé en « ~ » (homeDir()), le compte n'apparaît pas.
+    // Chemins affichés : dossier personnel abrégé en « ~ » (homeDir()), le compte n'apparaît pas ;
+    // hors du dossier personnel (en CI, TEMP est sur un autre lecteur), chemin complet.
     const paths = await ev(`[...document.querySelectorAll('[data-testid="workspace-picker"] .path')].map((e) => ({ shown: e.textContent, full: e.title }))`);
     const home = process.env.USERPROFILE.toLowerCase();
-    const pathsOk = paths.length === 2 && paths.every((p) => p.shown.startsWith("~\\") && p.full.toLowerCase().startsWith(home) && !p.shown.toLowerCase().includes(home));
+    const shownOk = (p) => p.full.toLowerCase().startsWith(home + "\\")
+      ? p.shown.startsWith("~\\") && !p.shown.toLowerCase().includes(home)
+      : p.shown === p.full;
+    const pathsOk = paths.length === 2 && paths.every(shownOk);
     return { ok: v && v.length === 2 && v.includes("Travail") && v.includes("Notes perso") && pathsOk, detail: { v, pathsOk, shown: paths.map((p) => p.shown.slice(0, 2)) } };
   });
   await shot("07-choix-workspace.png", "écran de choix d'espace : espaces enregistrés, ouvrir un dossier, créer un espace");

@@ -60,8 +60,24 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  # Rien n'est construit ni publié tant que toute la CI (tests, audits) et
+  # les E2E ne sont pas verts sur le commit du tag. En cas d'échec, la release
+  # reste en brouillon : aucun utilisateur ne la reçoit.
+  ci:
+    name: CI du tag
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+
+  e2e:
+    name: E2E du tag
+    uses: ./.github/workflows/e2e.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+
   windows:
     name: Installateurs Windows (NSIS + MSI)
+    needs: [ci, e2e]
     runs-on: windows-latest
     timeout-minutes: 90
     environment: release

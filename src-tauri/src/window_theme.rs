@@ -114,6 +114,27 @@ pub fn with_fallback<T, E>(
     }
 }
 
+/// Arguments WebView2 par défaut de wry, à garder quand on en ajoute.
+#[cfg(feature = "test-hooks")]
+const DEFAULT_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+
+/// Builds de test seulement (feature `test-hooks`) : ajoute aux arguments
+/// WebView2 ceux de `NOTEAPP_E2E_BROWSER_ARGS` (port de débogage des E2E,
+/// `--disable-webgl`…). La variable `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+/// n'est pas prise en compte sur les runners GitHub (WebView2 158) : l'app
+/// passe donc elle-même les arguments. Sans effet dans un build livré.
+fn with_test_browser_args<'a, R: Runtime, M: tauri::Manager<R>>(
+    b: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(extra) = std::env::var("NOTEAPP_E2E_BROWSER_ARGS")
+        && !extra.trim().is_empty()
+    {
+        return b.additional_browser_args(&format!("{DEFAULT_BROWSER_ARGS} {extra}"));
+    }
+    b
+}
+
 /// Crée la fenêtre principale (configuration `main` de `tauri.conf.json`)
 /// à la couleur du thème ; en cas d'échec, la recrée une fois sans couleur
 /// ni script (démarrage intact, éclair blanc compris).
@@ -131,7 +152,7 @@ pub fn create_main_window<R: Runtime>(
         .ok_or_else(|| "fenêtre « main » absente de tauri.conf.json".to_string())?;
     with_fallback(
         || {
-            tauri::WebviewWindowBuilder::from_config(app, &config)?
+            with_test_browser_args(tauri::WebviewWindowBuilder::from_config(app, &config)?)
                 .background_color(background(dark))
                 .initialization_script(boot_script(dark))
                 .build()
@@ -141,7 +162,7 @@ pub fn create_main_window<R: Runtime>(
             if let Some(w) = app.get_webview_window(MAIN) {
                 let _ = w.destroy();
             }
-            tauri::WebviewWindowBuilder::from_config(app, &config)?.build()
+            with_test_browser_args(tauri::WebviewWindowBuilder::from_config(app, &config)?).build()
         },
     )
     .map_err(|(first, second)| {
@@ -166,11 +187,11 @@ pub fn create_files_window<R: Runtime>(
 ) -> Result<WebviewWindow<R>, String> {
     let label = crate::files::FILES_WINDOW;
     let build = |styled: bool| {
-        let mut b = tauri::WebviewWindowBuilder::new(
+        let mut b = with_test_browser_args(tauri::WebviewWindowBuilder::new(
             app,
             label,
             tauri::WebviewUrl::App("index.html".into()),
-        )
+        ))
         .title("Note — Fichiers")
         .inner_size(1040.0, 760.0)
         .min_inner_size(480.0, 320.0)

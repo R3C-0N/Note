@@ -1,4 +1,5 @@
-# E2E dans le vrai binaire (WebView2 pilotée par CDP), sur main et à la demande.
+# E2E dans le vrai binaire (WebView2 pilotée par CDP) : sur chaque PR, sur main,
+# à la demande, et avant chaque publication (appelé par release.yml).
 # Toujours avec la fausse IA (feature test-hooks, NOTEAPP_FAKE_AI, faux CLI
 # fake-claude) : jamais d'appel réel ni de clé. Les scripts mettent de côté la
 # configuration utilisateur (%APPDATA% / %LOCALAPPDATA%\com.noteapp.desktop) :
@@ -6,16 +7,26 @@
 name: E2E
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, branche ou tag à tester (par défaut, celui de l'événement)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+# github.workflow vaut le nom de l'appelant en workflow_call : pas de
+# collision avec l'E2E lancé par le même push sur main.
 concurrency:
-  group: e2e-${{ github.ref }}
-  cancel-in-progress: true
+  group: e2e-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@eecf45b96324731e2a3f6b1c1978aed2ee5e57db # 1.94.1
@@ -55,6 +67,10 @@ jobs:
           "TEMP=$dir" >> $env:GITHUB_ENV
           "TMP=$dir" >> $env:GITHUB_ENV
 
+      - name: Écran en 1920 × 1080 (1024 × 768 par défaut)
+        shell: pwsh
+        run: ./src-tauri/e2e/ci-display.ps1
+
       - name: npm ci (ui)
         working-directory: ui
         run: npm ci --ignore-scripts
@@ -68,6 +84,9 @@ jobs:
 
       - name: E2E interface
         run: node src-tauri/e2e/run-ui-e2e.mjs --skip-build
+
+      - name: E2E mode fichier simple
+        run: node src-tauri/e2e/run-files-e2e.mjs --skip-build
 
       - name: Archive des rapports, journaux et captures
         if: failure()
