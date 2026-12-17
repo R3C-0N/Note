@@ -8,6 +8,14 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  # Appelé par release.yml avant toute publication.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, branche ou tag à tester (par défaut, celui de l'événement)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -28,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       # Toolchain figée (les lints clippy changent d'une version à l'autre) ;
@@ -74,6 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -102,6 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
