@@ -4,7 +4,8 @@
 //! Noms côté front (kebab-case dérivé du nom du type par tauri-specta) :
 //! `workspace-changed`, `workspace-updated`, `tree-changed`, `page-changed`,
 //! `pages-rewritten`, `store-warning`, `import-progress`, `ai-stream`,
-//! `update-progress` (défini dans `updater.rs`).
+//! `update-progress` (défini dans `updater.rs`) ; mode fichier simple :
+//! `file-opened`, `file-changed`, `files-notice`, `open-page-requested`.
 
 use std::sync::Mutex;
 
@@ -12,7 +13,7 @@ use serde::Serialize;
 use specta::Type;
 use uuid::Uuid;
 
-use crate::dto::{AiError, AiPhase, AiQuota, AiSource, WorkspaceInfo};
+use crate::dto::{AiError, AiPhase, AiQuota, AiSetupAction, AiSource, WorkspaceInfo};
 use crate::updater::UpdateProgress;
 
 /// Le workspace actif a changé (`null` : plus de workspace actif).
@@ -104,6 +105,17 @@ pub struct AiStream {
     pub event: AiStreamEvent,
 }
 
+/// Fin d'une opération lancée par `ai_setup` (installation, connexion,
+/// déconnexion, mise à jour de Claude Code). `ok` faux : `message` (français)
+/// dit pourquoi. L'interface relit `ai_status` pour l'état à jour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSetupDone {
+    pub action: AiSetupAction,
+    pub ok: bool,
+    pub message: Option<String>,
+}
+
 /// Contenu d'un événement `ai-stream` (discriminé par `type`).
 #[derive(Debug, Clone, PartialEq, Serialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -122,6 +134,48 @@ pub enum AiStreamEvent {
     Error { error: AiError },
 }
 
+/// Mode fichier simple : un fichier vient d'être ouvert (ou redemandé alors
+/// qu'il l'était déjà) ; la fenêtre « Fichiers » active son onglet (§ 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOpened {
+    pub file_id: Uuid,
+}
+
+/// Mode fichier simple : changement fait par un autre programme (§ 7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChanged {
+    pub file_id: Uuid,
+    pub kind: FileChangeKind,
+}
+
+/// Nature d'un changement externe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FileChangeKind {
+    /// Contenu différent du dernier lu ou écrit (fichier revenu compris).
+    Modified,
+    /// Supprimé ou déplacé.
+    Removed,
+}
+
+/// Mode fichier simple : messages à montrer (ouverture refusée…).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesNotice {
+    pub messages: Vec<String>,
+}
+
+/// Une page attend d'être ouverte dans la fenêtre principale
+/// (`take_open_request`), après « Ajouter à un espace » (§ 11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, tauri_specta::Event)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPageRequested {
+    pub workspace_id: Uuid,
+    pub page_id: Uuid,
+}
+
 /// Événement applicatif, indépendant de Tauri.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {
@@ -133,7 +187,12 @@ pub enum AppEvent {
     StoreWarning(StoreWarning),
     ImportProgress(ImportProgress),
     AiStream(AiStream),
+    AiSetupDone(AiSetupDone),
     UpdateProgress(UpdateProgress),
+    FileOpened(FileOpened),
+    FileChanged(FileChanged),
+    FilesNotice(FilesNotice),
+    OpenPageRequested(OpenPageRequested),
 }
 
 /// Destination des événements (Tauri en production, collecteur en test).
@@ -200,7 +259,12 @@ impl<R: tauri::Runtime> EventSink for TauriSink<R> {
             AppEvent::StoreWarning(e) => e.emit(&self.app),
             AppEvent::ImportProgress(e) => e.emit(&self.app),
             AppEvent::AiStream(e) => e.emit(&self.app),
+            AppEvent::AiSetupDone(e) => e.emit(&self.app),
             AppEvent::UpdateProgress(e) => e.emit(&self.app),
+            AppEvent::FileOpened(e) => e.emit(&self.app),
+            AppEvent::FileChanged(e) => e.emit(&self.app),
+            AppEvent::FilesNotice(e) => e.emit(&self.app),
+            AppEvent::OpenPageRequested(e) => e.emit(&self.app),
         };
         if let Err(e) = res {
             eprintln!("note-app: émission d'événement impossible : {e}");

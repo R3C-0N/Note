@@ -114,6 +114,27 @@ pub fn with_fallback<T, E>(
     }
 }
 
+/// Arguments WebView2 par défaut de wry, à garder quand on en ajoute.
+#[cfg(feature = "test-hooks")]
+const DEFAULT_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+
+/// Builds de test seulement (feature `test-hooks`) : ajoute aux arguments
+/// WebView2 ceux de `NOTEAPP_E2E_BROWSER_ARGS` (port de débogage des E2E,
+/// `--disable-webgl`…). La variable `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+/// n'est pas prise en compte sur les runners GitHub (WebView2 158) : l'app
+/// passe donc elle-même les arguments. Sans effet dans un build livré.
+fn with_test_browser_args<'a, R: Runtime, M: tauri::Manager<R>>(
+    b: tauri::WebviewWindowBuilder<'a, R, M>,
+) -> tauri::WebviewWindowBuilder<'a, R, M> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(extra) = std::env::var("NOTEAPP_E2E_BROWSER_ARGS")
+        && !extra.trim().is_empty()
+    {
+        return b.additional_browser_args(&format!("{DEFAULT_BROWSER_ARGS} {extra}"));
+    }
+    b
+}
+
 /// Crée la fenêtre principale (configuration `main` de `tauri.conf.json`)
 /// à la couleur du thème ; en cas d'échec, la recrée une fois sans couleur
 /// ni script (démarrage intact, éclair blanc compris).
@@ -131,7 +152,7 @@ pub fn create_main_window<R: Runtime>(
         .ok_or_else(|| "fenêtre « main » absente de tauri.conf.json".to_string())?;
     with_fallback(
         || {
-            tauri::WebviewWindowBuilder::from_config(app, &config)?
+            with_test_browser_args(tauri::WebviewWindowBuilder::from_config(app, &config)?)
                 .background_color(background(dark))
                 .initialization_script(boot_script(dark))
                 .build()
@@ -141,12 +162,63 @@ pub fn create_main_window<R: Runtime>(
             if let Some(w) = app.get_webview_window(MAIN) {
                 let _ = w.destroy();
             }
-            tauri::WebviewWindowBuilder::from_config(app, &config)?.build()
+            with_test_browser_args(tauri::WebviewWindowBuilder::from_config(app, &config)?).build()
         },
     )
     .map_err(|(first, second)| {
         format!(
             "création de la fenêtre impossible : {first} ; nouvel essai sans couleur : {second}"
+        )
+    })
+}
+
+/// Script d'initialisation de la fenêtre « Fichiers » (mode fichier simple,
+/// décisions du 16/12/2026 § 2) : `main.ts` y monte `FilesApp`.
+pub const FILES_WINDOW_SCRIPT: &str = r#"(function () {
+  if (window.top !== window) return;
+  window.__NOTE_WINDOW__ = "files";
+})();"#;
+
+/// Crée la fenêtre « Fichiers » (§ 2 et 3) à la couleur du thème, avec la
+/// même barre de titre dessinée par l'app que la fenêtre principale.
+pub fn create_files_window<R: Runtime>(
+    app: &AppHandle<R>,
+    dark: bool,
+) -> Result<WebviewWindow<R>, String> {
+    let label = crate::files::FILES_WINDOW;
+    let build = |styled: bool| {
+        let mut b = with_test_browser_args(tauri::WebviewWindowBuilder::new(
+            app,
+            label,
+            tauri::WebviewUrl::App("index.html".into()),
+        ))
+        .title("Note — Fichiers")
+        .inner_size(1040.0, 760.0)
+        .min_inner_size(480.0, 320.0)
+        .resizable(true)
+        .decorations(false)
+        .shadow(true)
+        .disable_drag_drop_handler()
+        .initialization_script(FILES_WINDOW_SCRIPT);
+        if styled {
+            b = b
+                .background_color(background(dark))
+                .initialization_script(boot_script(dark));
+        }
+        b.build()
+    };
+    with_fallback(
+        || build(true),
+        || {
+            if let Some(w) = app.get_webview_window(label) {
+                let _ = w.destroy();
+            }
+            build(false)
+        },
+    )
+    .map_err(|(first, second)| {
+        format!(
+            "création de la fenêtre « Fichiers » impossible : {first} ; nouvel essai sans couleur : {second}"
         )
     })
 }
@@ -195,8 +267,23 @@ pub struct ThemeSync<R: Runtime> {
 impl<R: Runtime> ThemeSync<R> {
     /// Branche le suivi du thème de Windows ; `theme` : réglage courant.
     pub fn install(window: &WebviewWindow<R>, theme: Theme) -> Self {
-        let current = Arc::new(Mutex::new(theme));
-        let (app, cur) = (window.app_handle().clone(), Arc::clone(&current));
+        let sync = Self::new(window.app_handle().clone(), theme);
+        sync.attach(window);
+        sync
+    }
+
+    /// Suivi sans fenêtre principale (Note lancé en mode fichier simple) :
+    /// [`Self::attach`] quand elle est créée.
+    pub fn new(app: AppHandle<R>, theme: Theme) -> Self {
+        Self {
+            app,
+            theme: Arc::new(Mutex::new(theme)),
+        }
+    }
+
+    /// Branche le suivi du thème de Windows sur la fenêtre principale.
+    pub fn attach(&self, window: &WebviewWindow<R>) {
+        let (app, cur) = (window.app_handle().clone(), Arc::clone(&self.theme));
         window.on_window_event(move |event| {
             if let WindowEvent::ThemeChanged(t) = event {
                 let setting = *cur.lock().unwrap_or_else(|e| e.into_inner());
@@ -206,10 +293,11 @@ impl<R: Runtime> ThemeSync<R> {
                 }
             }
         });
-        Self {
-            app: window.app_handle().clone(),
-            theme: current,
-        }
+    }
+
+    /// Réglage de thème courant.
+    pub fn theme(&self) -> Theme {
+        *self.theme.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Réglages enregistrés : couleur de fond de la fenêtre mise à jour.

@@ -51,17 +51,23 @@ export function build() {
  * `NOTEAPP_FAKE_AI` pointe sur un chemin absent : la doublure sans processus
  * (feature `test-hooks`) répond `testing::SUCCESS` et l'état du CLI
  * (`ai_status`, ouvert par les Réglages) ne lance pas `claude.exe --version`.
+ * `args` : arguments de la ligne de commande (fichiers à ouvrir, mode fichier simple).
  */
-export function launch(exe, port, logFile, cwd, { browserArgs = [] } = {}) {
+export function launch(exe, port, logFile, cwd, { browserArgs = [], args = [] } = {}) {
   const out = fs.openSync(logFile, "a");
-  const env = { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: [`--remote-debugging-port=${port}`, ...browserArgs].join(" ") };
+  // Les deux variables : NOTEAPP_E2E_BROWSER_ARGS est lue par l'app (feature
+  // test-hooks), car WebView2 ignore WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+  // sur les runners GitHub.
+  const webviewArgs = [`--remote-debugging-port=${port}`, ...browserArgs].join(" ");
+  const env = { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: webviewArgs, NOTEAPP_E2E_BROWSER_ARGS: webviewArgs };
   if (!env.NOTEAPP_FAKE_AI && !env.NOTEAPP_CLAUDE_PATH) env.NOTEAPP_FAKE_AI = path.join(cwd, "fake-ai-absent");
-  const child = spawn(exe, [], {
+  const child = spawn(exe, args, {
     cwd,
     env,
     stdio: ["ignore", out, out],
   });
   child.exitInfo = null;
+  child.logDir = path.dirname(logFile);
   child.on("exit", (code, signal) => (child.exitInfo = { code, signal }));
   return child;
 }
@@ -98,7 +104,33 @@ export async function findPageTarget(port, child, timeoutMs = 90000) {
     } catch { /* port pas encore ouvert */ }
     await sleep(250);
   }
-  throw new Error("cible CDP tauri.localhost introuvable ; dernière liste : " + JSON.stringify(last));
+  const diag = startupDiagnostics(child);
+  throw new Error("cible CDP tauri.localhost introuvable ; dernière liste : " + JSON.stringify(last) + "\n" + diag);
+}
+
+/**
+ * Diagnostic quand la page n'apparaît pas : version du runtime WebView2,
+ * processus WebView2 de l'app, fenêtres visibles et capture d'écran
+ * (`startup.png`, à côté du journal de l'app). Sert surtout en CI.
+ */
+function startupDiagnostics(child) {
+  const shot = path.join(child.logDir ?? process.cwd(), "startup.png").replaceAll("'", "''");
+  const ps = `
+$ErrorActionPreference = 'Continue'
+$k = 'SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+foreach ($h in 'HKLM:','HKCU:') { $v = (Get-ItemProperty "$h\\$k" -ErrorAction SilentlyContinue).pv; "WebView2 ($h) : $v" }
+"Session : $([System.Diagnostics.Process]::GetCurrentProcess().SessionId) ; interactif : $([Environment]::UserInteractive)"
+Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'msedgewebview2|note-app' } | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $($_.Name) $($_.CommandLine)" }
+Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { "fenêtre : $($_.ProcessName) « $($_.MainWindowTitle) »" }
+try {
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+  $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+  [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+  $bmp.Save('${shot}'); "capture : ${shot}"
+} catch { "capture impossible : $_" }`;
+  const r = spawnSync("powershell", ["-NoProfile", "-Command", ps], { encoding: "utf8", timeout: 30000 });
+  return "diagnostic :\n" + (r.stdout || "") + (r.stderr || "");
 }
 
 export class Cdp {

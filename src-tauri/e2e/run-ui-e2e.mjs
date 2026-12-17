@@ -947,10 +947,14 @@ async function scenario(child) {
     await shot("12-menu-workspace.png", "menu du sélecteur d'espace de travail");
     await click(byText('[data-testid="workspace-menu"] button', "Gérer les espaces"));
     const v = await waitFor(`(() => { const s = document.querySelector('[data-testid="workspace-picker"]'); return s ? [...s.querySelectorAll("[data-ws]")].map((e) => e.dataset.ws) : null; })()`);
-    // Chemins affichés : dossier personnel abrégé en « ~ » (homeDir()), le compte n'apparaît pas.
+    // Chemins affichés : dossier personnel abrégé en « ~ » (homeDir()), le compte n'apparaît pas ;
+    // hors du dossier personnel (en CI, TEMP est sur un autre lecteur), chemin complet.
     const paths = await ev(`[...document.querySelectorAll('[data-testid="workspace-picker"] .path')].map((e) => ({ shown: e.textContent, full: e.title }))`);
     const home = process.env.USERPROFILE.toLowerCase();
-    const pathsOk = paths.length === 2 && paths.every((p) => p.shown.startsWith("~\\") && p.full.toLowerCase().startsWith(home) && !p.shown.toLowerCase().includes(home));
+    const shownOk = (p) => p.full.toLowerCase().startsWith(home + "\\")
+      ? p.shown.startsWith("~\\") && !p.shown.toLowerCase().includes(home)
+      : p.shown === p.full;
+    const pathsOk = paths.length === 2 && paths.every(shownOk);
     return { ok: v && v.length === 2 && v.includes("Travail") && v.includes("Notes perso") && pathsOk, detail: { v, pathsOk, shown: paths.map((p) => p.shown.slice(0, 2)) } };
   });
   await shot("07-choix-workspace.png", "écran de choix d'espace : espaces enregistrés, ouvrir un dossier, créer un espace");
@@ -2642,13 +2646,13 @@ async function aiScenarios(step, ids) {
     return { ok, detail: { motion0, motionOn, write, animOn, stopped: !!stopped, sendBack, inInput, esc1: !!esc1, motionOff, animOff, inEditor, esc2: esc2 ?? (await ev(LAST_ANSWER)), stillOpen, restored } };
   });
 
-  await step("IA : CLI absente (scénario cliMissing) ⇒ bandeau « introuvable », statut « Indisponible », champ désactivé, orbe en erreur ; pilule sans bouton IA, « / » sans menu ; CLI revenue ⇒ bandeau retiré", async () => {
+  await step("IA : CLI absente (scénario cliMissing) ⇒ carte « Installer Claude Code » (un bouton), statut « Indisponible », champ désactivé, orbe en erreur ; pilule sans bouton IA, « / » sans menu ; CLI revenue ⇒ carte retirée", async () => {
     fs.writeFileSync(path.join(FAKE_AI, "cliMissing"), "");
     let detail;
     try {
       await clickAt(await edPoint(MAIN, "Trois paris"));
       await openPanel();
-      const banner = await waitFor(`${aiQ('[data-testid="ai-cli"]')}?.dataset.cli === "missing" ? ${aiQ('[data-testid="ai-cli"]')}.textContent.trim() : null`, 5000);
+      const banner = await waitFor(`${aiQ('[data-testid="ai-setup"]')}?.dataset.kind === "install" ? ${aiQ('[data-testid="ai-setup-primary"]')}.textContent.trim() : null`, 5000);
       const st = await ev(`({ status: ${aiQ('[data-testid="ai-status"]')}?.textContent.trim(), disabled: ${aiQ('[data-testid="ai-input"]')}?.disabled, orb: ${HERO_ORB}?.dataset.state,
         toggle: document.querySelector('[data-testid="ai-toggle"]')?.getAttribute("aria-label") })`);
       await ev(`(() => { const sc = ${aiQ(".scroll")}; if (sc) sc.scrollTop = 0; })()`);
@@ -2681,9 +2685,9 @@ async function aiScenarios(step, ids) {
     await closePanel();
     await clickAt(await edPoint(MAIN, "Trois paris"));
     await openPanel();
-    const back = await waitFor(`!${aiQ('[data-testid="ai-cli"]')} && ${aiQ('[data-testid="ai-input"]')}?.disabled === false`, 5000);
+    const back = await waitFor(`!${aiQ('[data-testid="ai-setup"]')} && ${aiQ('[data-testid="ai-input"]')}?.disabled === false`, 5000);
     await closePanel();
-    const ok = /introuvable/.test(detail.banner ?? "") && detail.status === "Indisponible" && detail.disabled === true && detail.orb === "error" && /Indisponible/.test(detail.toggle ?? "") && back
+    const ok = detail.banner === "Installer" && detail.status === "Indisponible" && detail.disabled === true && detail.orb === "error" && /Indisponible/.test(detail.toggle ?? "") && back
       && detail.pill && !detail.pillAiBtn && !detail.slash && detail.same;
     return { ok, detail: { ...detail, back } };
   });

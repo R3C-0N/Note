@@ -28,6 +28,8 @@ import type {
   AiQuota,
   AiRequest,
   AiScope,
+  AiSetupAction,
+  AiSetupDone,
   AiSource,
   AiStatus,
   AiStream,
@@ -74,7 +76,17 @@ export interface AiFrontError {
 }
 
 /** État du CLI Claude Code pour l'interface. */
-export type AiCliState = "unknown" | "ok" | "missing" | "notLoggedIn" | "disabled";
+export type AiCliState = "unknown" | "ok" | "missing" | "notLoggedIn" | "apiKey" | "disabled";
+
+/** Libellés des opérations d'installation et de connexion (annonces, réglages). */
+export const SETUP_PROGRESS: Record<AiSetupAction, string> = {
+  install: "Installation de Claude Code en cours : suivez la fenêtre PowerShell. Note détectera Claude Code tout seul.",
+  login: "Connexion en cours : terminez la connexion dans votre navigateur.",
+  loginSso: "Connexion d'entreprise en cours : terminez la connexion dans votre navigateur.",
+  logout: "Déconnexion de Claude Code…",
+  update: "Mise à jour de Claude Code en cours…",
+  openHelp: "",
+};
 
 export interface AiChatMessage {
   id: string;
@@ -164,6 +176,9 @@ export type AiSettingsPatch = Partial<Pick<Settings, "aiEnabled" | "aiPanelModel
  * signale l'échec lui-même) ; une exception vaut échec.
  */
 export type AiSettingsWriter = (patch: AiSettingsPatch) => Promise<Partial<Settings> | null>;
+
+/** Lancement d'une demande (remplace `ai_start`, voir `AiService.setStarter`). */
+export type AiStarter = (request: AiRequest) => ReturnType<typeof commands.aiStart>;
 
 /** Défauts (décisions Q2, Q15) : activé, Sonnet pour le panneau, Haiku pour le reste. */
 export const AI_PREFS_DEFAULT: Readonly<AiPrefs> = { enabled: true, panelModel: "sonnet", inlineModel: "haiku", consent: false, defaultScope: "note" };
@@ -277,6 +292,12 @@ export class AiService {
   cli = $state<AiCliState>("unknown");
   /** Message à afficher pour `cli` (null si `ok` / `unknown`). */
   cliMessage = $state<string | null>(null);
+  /** Installation / connexion / mise à jour de Claude Code en cours (`ai_setup`). */
+  setupBusy = $state<AiSetupAction | null>(null);
+  /** Échec de la dernière opération (`ai_setup` refusé ou `ai-setup-done` en échec). */
+  setupError = $state<{ action: AiSetupAction; message: string } | null>(null);
+  /** Incrémenté quand le champ de question doit prendre le focus (connexion réussie). */
+  focusTick = $state(0);
   /** Phase de la demande du panneau (orbe du panneau). */
   phase = $state<AiUiPhase>("idle");
   /** Portée du segment « Peut lire ». */
@@ -330,6 +351,7 @@ export class AiService {
   /** Consentement injecté (tests) ; `null` : réglages persistés. */
   #consent: ConsentStore | null;
   #writeSettings: AiSettingsWriter | null;
+  #starter: AiStarter | null = null;
   #loadingPrefs: Promise<void> | null = null;
   /** Numéro de la dernière écriture (seule sa réponse resynchronise `prefs`). */
   #writeSeq = 0;
@@ -337,6 +359,7 @@ export class AiService {
   #consentWaiters: ((ok: boolean) => void)[] = [];
   #unlisten: (() => void) | null = null;
   #listening: Promise<void> | null = null;
+  #unlistenSetup: (() => void) | null = null;
   /** Génération d'écoute (invalidée par `dispose`). */
   #gen = 0;
   /** Génération des pièces jointes (invalidée quand elles sont vidées : préparations en cours ignorées). */
@@ -367,6 +390,14 @@ export class AiService {
   /** Écrivain des réglages (posé par `app.init` : `app.updateSettings`). */
   setWriter(w: AiSettingsWriter | null): void {
     this.#writeSettings = w;
+  }
+
+  /**
+   * Lanceur des demandes : `ai_start` par défaut ; fenêtre « Fichiers » (mode
+   * fichier simple, décisions du 16/12/2026 § 10) : `file_ai_start`, sans espace.
+   */
+  setStarter(s: AiStarter | null): void {
+    this.#starter = s;
   }
 
   // ---------------------------------------------------------- réglages (lot 11)
@@ -505,6 +536,18 @@ export class AiService {
     });
     if (!this.#listening) {
       const gen = ++this.#gen;
+      // Fin des opérations d'installation et de connexion (`ai_setup`).
+      try {
+        void events.aiSetupDone
+          .listen(({ payload }) => void this.onSetupDone(payload))
+          .then((un) => {
+            if (gen !== this.#gen) un();
+            else this.#unlistenSetup = un;
+          })
+          .catch(() => {});
+      } catch {
+        // Pas d'IPC (tests) : rien à écouter.
+      }
       this.#listening = events.aiStream
         .listen(({ payload }) => this.onStream(payload))
         .then((un) => {
@@ -532,6 +575,8 @@ export class AiService {
     this.settleConsent(false);
     this.#unlisten?.();
     this.#unlisten = null;
+    this.#unlistenSetup?.();
+    this.#unlistenSetup = null;
     this.#listening = null;
   }
 
@@ -589,16 +634,26 @@ export class AiService {
     return this.refreshStatus().then(() => {});
   }
 
-  /** Relit l'état du CLI (aucun appel à l'IA). */
-  refreshStatus(): Promise<AiStatus | null> {
+  /**
+   * Relit l'état du CLI (aucun appel à l'IA). `force` : bouton « Vérifier »
+   * des réglages, l'état de connexion est relu sans cache (`ai_recheck`) ;
+   * sinon Rust le garde quelques minutes (relu à l'ouverture du panneau s'il date).
+   */
+  refreshStatus(force = false): Promise<AiStatus | null> {
     const read = (async () => {
       try {
-        const s = await call(commands.aiStatus());
+        const s = await call(force ? commands.aiRecheck() : commands.aiStatus());
         this.status = s;
         const p = s.problem;
         if (p?.code === "cliMissing") this.setCli("missing", p.message);
         else if (p?.code === "disabled" || !this.enabled) this.setCli("disabled", p?.message ?? DISABLED.message);
-        else if (this.cli !== "notLoggedIn") this.setCli(s.available ? "ok" : "unknown", s.available ? null : (p?.message ?? null));
+        else if (p?.code === "notLoggedIn") this.setCli("notLoggedIn", p.message);
+        else if (p?.code === "apiKeyBilling") this.setCli("apiKey", p.message);
+        // Connexion inconnue (lecture impossible) : un « non connecté » appris
+        // d'une demande est gardé.
+        else if (this.cli !== "notLoggedIn" || s.loggedIn === true) this.setCli(s.available ? "ok" : "unknown", s.available ? null : (p?.message ?? null));
+        // Opération lancée avant (panneau rouvert, autre fenêtre) : suivie ici.
+        if (s.setup && !this.setupBusy) this.setupBusy = s.setup;
         return s;
       } catch {
         return null;
@@ -614,6 +669,51 @@ export class AiService {
   private setCli(state: AiCliState, message: string | null) {
     this.cli = state;
     this.cliMessage = message;
+  }
+
+  // ------------------------------------------- installation et connexion
+
+  /**
+   * Lance une opération sur Claude Code (un clic = une action, sans autre
+   * confirmation : la carte du panneau explique ce qui va se passer). Le
+   * front n'envoie que l'intention ; Rust lance une commande constante. La fin
+   * arrive par `ai-setup-done` (`onSetupDone`). Renvoie `false` si refusée.
+   */
+  async runSetup(action: AiSetupAction): Promise<boolean> {
+    if (this.setupBusy && action !== "openHelp") return false;
+    if (action !== "openHelp") {
+      this.setupError = null;
+      this.setupBusy = action;
+    }
+    let refused: string | null = null;
+    try {
+      const r = await call(commands.aiSetup(action));
+      if (r.status === "refused") refused = r.message;
+    } catch (e) {
+      refused = errorText(e);
+    }
+    if (refused !== null) {
+      if (action !== "openHelp") this.setupBusy = null;
+      this.setupError = { action, message: refused };
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Fin d'une opération : état relu ; échec ⇒ message ; connexion réussie ⇒
+   * le champ de question prend le focus. Après une installation réussie, la
+   * relecture montre « non connecté » : le panneau propose aussitôt la connexion.
+   */
+  async onSetupDone(d: AiSetupDone): Promise<void> {
+    if (this.setupBusy === d.action) this.setupBusy = null;
+    this.setupError = d.ok ? null : { action: d.action, message: d.message ?? "L'opération a échoué." };
+    if (d.action === "login" || d.action === "loginSso" || d.action === "logout") {
+      // L'état appris d'une demande ne vaut plus.
+      if (this.cli === "notLoggedIn" || this.cli === "apiKey") this.setCli("unknown", null);
+    }
+    await this.refreshStatus();
+    if (d.ok && (d.action === "login" || d.action === "loginSso") && this.cli === "ok") this.focusTick++;
   }
 
   // ------------------------------------------------------------- panneau
@@ -1003,7 +1103,7 @@ export class AiService {
       await this.init();
       // Annulée pendant `init` : rien n'est lancé.
       if (!this.#inflight.has(f.id)) return;
-      const r = await call(commands.aiStart(W, request));
+      const r = await call(this.#starter ? this.#starter(request) : commands.aiStart(W, request));
       if (r.status === "refused") {
         this.finish(f, r.error);
         return;
@@ -1129,6 +1229,7 @@ export class AiService {
   private noteCliError(e: AiError | AiFrontError) {
     if (e.code === "cliMissing") this.setCli("missing", e.message);
     else if (e.code === "notLoggedIn") this.setCli("notLoggedIn", e.message);
+    else if (e.code === "apiKeyBilling") this.setCli("apiKey", e.message);
     else if (e.code === "disabled") this.setCli("disabled", e.message);
   }
 

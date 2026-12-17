@@ -1023,13 +1023,13 @@ impl AiErrorCode {
     pub fn default_message(self) -> &'static str {
         match self {
             Self::CliMissing => {
-                "Claude Code est introuvable. Installez-le, connectez-vous en lançant « claude » dans un terminal, puis relancez Note."
+                "Claude Code n'est pas installé sur ce poste : installez-le depuis le panneau Assistant."
             }
             Self::CliVersion => {
-                "Cette version de Claude Code n'a pas été vérifiée avec Note : l'assistant peut mal fonctionner."
+                "Cette version de Claude Code est plus ancienne que celle vérifiée avec Note : mettez-la à jour depuis les réglages (l'assistant peut mal fonctionner)."
             }
             Self::NotLoggedIn => {
-                "Claude Code n'est pas connecté. Lancez « claude » dans un terminal et connectez-vous (/login), puis réessayez."
+                "Claude Code n'est pas connecté à votre compte Claude : connectez-vous depuis le panneau Assistant."
             }
             Self::RateLimited => {
                 "La limite d'utilisation de votre abonnement Claude est atteinte. Réessayez plus tard."
@@ -1047,7 +1047,7 @@ impl AiErrorCode {
             Self::Busy => "Trop de demandes en cours : attendez la fin de l'une d'elles.",
             Self::Disabled => "L'assistant est désactivé dans les réglages.",
             Self::ApiKeyBilling => {
-                "Claude Code est connecté avec une clé API (facturation à l'usage) : l'assistant n'utilise que l'abonnement."
+                "Claude Code est connecté avec une clé API (facturation à l'usage) : l'assistant n'utilise que l'abonnement. Connectez-vous avec votre abonnement Claude."
             }
             Self::ConsentRequired => {
                 "Acceptez l'envoi des données à Anthropic pour utiliser l'assistant."
@@ -1099,17 +1099,69 @@ pub struct AiStatus {
     pub cli_found: bool,
     /// Sortie de `claude --version` (ex. `2.1.339`), si lue.
     pub version: Option<String>,
-    /// `false` : version inattendue (avertissement, l'assistant reste utilisable).
+    /// `true` : version au moins égale à celle vérifiée avec Note (plus récente
+    /// comprise). `false` : plus ancienne ou illisible (avertissement `cliVersion`
+    /// et mise à jour proposée ; l'assistant reste utilisable).
     pub version_ok: bool,
-    /// Claude Code connecté à un compte, appris à la dernière demande
-    /// terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ; `null` :
-    /// pas encore de demande depuis le lancement de Note.
+    /// Claude Code connecté à un compte : lu par `claude auth status` (en
+    /// cache 5 min, relu après une connexion, une déconnexion ou par
+    /// `ai_recheck`) ; une demande terminée en `notLoggedIn` depuis moins de
+    /// 5 min l'emporte (`false`), sauf après `ai_recheck` qui la lève ; lecture impossible : appris à la dernière
+    /// demande terminée (`true` : réponse reçue ; `false` : `notLoggedIn`) ;
+    /// `null` : inconnu.
     pub logged_in: Option<bool>,
-    /// Problème à afficher (`cliMissing`, `cliVersion`, `disabled`), sinon `null`.
-    /// « Non connecté » n'est connu qu'à la première demande (`notLoggedIn`).
+    /// Mode de connexion lu par `claude auth status` (`null` : inconnu ou non
+    /// connecté). `console` (clé API, facturation à l'usage) : assistant
+    /// inutilisable, `problem` = `apiKeyBilling`.
+    pub auth_mode: Option<AiAuthMode>,
+    /// Problème à afficher (`cliMissing`, `notLoggedIn`, `apiKeyBilling`,
+    /// `cliVersion`, `disabled`), sinon `null`.
     pub problem: Option<AiError>,
+    /// Opération d'installation ou de connexion en cours (`ai_setup`), sinon `null`.
+    pub setup: Option<AiSetupAction>,
     /// Modèles retenus (réglages).
     pub models: AiModels,
+}
+
+/// Mode de connexion de Claude Code (champ `authMethod` de `claude auth status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiAuthMode {
+    /// Abonnement Claude (`claude.ai`, SSO d'entreprise compris).
+    Subscription,
+    /// Console Anthropic : clé API, facturation à l'usage (refusée, décision Q1).
+    Console,
+    /// Autre fournisseur ou valeur inconnue.
+    Other,
+}
+
+/// Intention envoyée par l'interface à `ai_setup` : la commande lancée est
+/// une constante du code Rust (aucune chaîne venue du front).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AiSetupAction {
+    /// Installateur officiel d'Anthropic (`https://claude.ai/install.ps1`)
+    /// dans une console PowerShell visible.
+    Install,
+    /// `claude auth login --claudeai` (abonnement), console visible.
+    Login,
+    /// `claude auth login --sso` (connexion d'entreprise), console visible.
+    LoginSso,
+    /// `claude auth logout`, sans fenêtre.
+    Logout,
+    /// `claude update`, console visible.
+    Update,
+    /// Ouvre la page d'installation officielle dans le navigateur.
+    OpenHelp,
+}
+
+/// Réponse de `ai_setup` : l'opération est lancée (sa fin arrive par
+/// l'événement `ai-setup-done`), ou refusée sans rien lancer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum AiSetupStart {
+    Started,
+    Refused { message: String },
 }
 
 /// Étape d'une demande en cours.
@@ -1154,6 +1206,115 @@ pub struct AiQuota {
     pub resets_at: Option<f64>,
     /// Limite atteinte : les demandes sont refusées jusqu'à `resetsAt`.
     pub blocked: bool,
+}
+
+// ------------------------------------------------------- mode fichier simple
+// Décisions du 16/12/2026 (docs/decisions-2026-12-16-fichier-simple.md).
+
+/// Nature d'un fichier ouvert hors espace (§ 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FileKind {
+    /// `.md`, `.markdown` : éditeur Markdown.
+    Markdown,
+    /// `.txt` : texte brut, sans mise en forme.
+    Text,
+}
+
+/// Fin de ligne du fichier, remise à l'écriture (§ 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+/// Fichier ouvert dans la fenêtre « Fichiers ».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FileView {
+    /// Identifiant de session (seule clé acceptée par les commandes `file_*`).
+    pub id: Uuid,
+    /// Chemin complet, pour l'affichage.
+    pub path: String,
+    /// Nom du fichier (extension comprise).
+    pub name: String,
+    /// Dossier du fichier, pour l'affichage.
+    pub dir: String,
+    pub kind: FileKind,
+    /// Texte connu, fins de ligne en LF, sans BOM.
+    pub text: String,
+    /// Raison de la lecture seule (encodage, attribut), ou `null`.
+    pub read_only: Option<String>,
+    pub line_ending: LineEnding,
+    /// UTF-8 avec BOM.
+    pub bom: bool,
+    /// Le fichier n'est plus sur le disque (supprimé ou déplacé).
+    pub missing: bool,
+}
+
+/// Fichiers ouverts (ordre des onglets) et messages en attente (ouvertures
+/// refusées au lancement, consommés par la lecture).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSession {
+    pub files: Vec<FileView>,
+    pub notices: Vec<String>,
+    /// Espace fictif des demandes à l'assistant de la fenêtre « Fichiers »
+    /// (`workspaceId` des événements `ai-stream`, § 10).
+    pub ai_workspace_id: Uuid,
+}
+
+/// Issue d'un enregistrement (§ 5 et 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FileSaveStatus {
+    /// Écrit sur le disque.
+    Saved,
+    /// Texte identique au texte connu : rien d'écrit.
+    Unchanged,
+    /// Modifié par un autre programme depuis la dernière lecture : rien d'écrit.
+    Conflict,
+    /// Supprimé ou déplacé : rien d'écrit.
+    Missing,
+}
+
+/// Copier ou déplacer vers un espace (§ 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FileTransferMode {
+    Copy,
+    Move,
+}
+
+/// Réponse de `fileAddToWorkspace` : page créée dans l'espace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferReport {
+    pub workspace_id: Uuid,
+    pub page_id: Uuid,
+    pub title: String,
+    /// Avertissements non bloquants (original gardé, images non déplacées…).
+    pub warnings: Vec<String>,
+}
+
+/// Page à ouvrir dans la fenêtre principale (après « Ajouter à un espace »).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPageRequest {
+    pub workspace_id: Uuid,
+    pub page_id: Uuid,
+}
+
+/// Réponse de `file_paste_image` (commande à corps binaire, hors bindings
+/// générés : enveloppe écrite à la main dans `ui/src/lib/files/transport.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePasteReport {
+    /// Nom final dans `<nom>.assets/`.
+    pub name: String,
+    /// Lien relatif à insérer : `![nom](<nom.assets/…>)`.
+    pub link: String,
 }
 
 pub(crate) fn path_string(p: &Path) -> String {

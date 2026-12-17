@@ -3,7 +3,7 @@
   // mises à jour, espace de travail.
   import { onMount } from "svelte";
   import { app, type Motion } from "../lib/app.svelte";
-  import { ai } from "../lib/ai/service.svelte";
+  import { ai, SETUP_PROGRESS } from "../lib/ai/service.svelte";
   import type { AiModel, AiScope, Theme } from "../lib/api";
   import { displayPath } from "../lib/search";
   import { manualText, updater } from "../lib/updater.svelte";
@@ -45,15 +45,47 @@
     if (!st) return { text: "Vérification…", detail: null, bad: false };
     if (!st.cliFound) return { text: "Introuvable", detail: st.problem?.message ?? null, bad: true };
     const version = st.version ? `Version ${st.version}` : "Version inconnue";
-    const parts = [st.versionOk ? version : `${version} (non vérifiée avec Note)`];
+    // Version égale ou plus récente que celle vérifiée avec Note : rien à signaler.
+    const parts = [st.versionOk || !st.version ? version : `${version} (plus ancienne que celle vérifiée avec Note)`];
     const notLogged = st.loggedIn === false || ai.cli === "notLoggedIn";
+    const apiKey = ai.cli === "apiKey" || st.authMode === "console";
     if (notLogged) parts.push("non connecté");
+    else if (apiKey) parts.push("connecté avec une clé API");
     else if (st.loggedIn === true) parts.push("connecté");
-    else parts.push("connexion vérifiée à la première demande");
-    const detail = notLogged ? (ai.cliMessage ?? "Lancez « claude » dans un terminal et connectez-vous (/login).") : !st.versionOk ? (st.problem?.message ?? null) : null;
-    return { text: parts.join(" · "), detail, bad: notLogged };
+    else parts.push("connexion inconnue");
+    const detail = notLogged || apiKey ? (ai.cliMessage ?? st.problem?.message ?? null) : !st.versionOk ? (st.problem?.message ?? null) : null;
+    return { text: parts.join(" · "), detail, bad: notLogged || apiKey };
   }
   const cli = $derived(cliSummary());
+
+  /** Bouton d'action de la ligne « Claude Code » : installer, se connecter ou se déconnecter. */
+  const account = $derived.by(() => {
+    const st = ai.status;
+    if (!ai.enabled || !st) return null;
+    if (!st.cliFound) return "install" as const;
+    if (st.loggedIn === false || ai.cli === "notLoggedIn" || ai.cli === "apiKey") return "login" as const;
+    if (st.loggedIn === true) return "logout" as const;
+    return null;
+  });
+  /** Version de Claude Code plus ancienne que celle vérifiée avec Note : mise à jour proposée (jamais pour une version plus récente). */
+  const canUpdate = $derived(!!ai.status?.cliFound && !!ai.status.version && ai.status.versionOk === false);
+  /** Déconnexion : un second clic confirme (aucune fenêtre de plus). */
+  let confirmLogout = $state(false);
+  let logoutBtn = $state<HTMLButtonElement | null>(null);
+  let accountBtn = $state<HTMLButtonElement | null>(null);
+
+  function askLogout() {
+    confirmLogout = true;
+    setTimeout(() => logoutBtn?.focus(), 0);
+  }
+  function cancelLogout() {
+    confirmLogout = false;
+    setTimeout(() => accountBtn?.focus(), 0);
+  }
+  function doLogout() {
+    confirmLogout = false;
+    void ai.runSetup("logout");
+  }
 
   onMount(() => {
     void ai.loadPrefs().then(() => {
@@ -151,8 +183,35 @@
               {#if cli.detail}<small class="detail" data-testid="ai-cli-detail">{cli.detail}</small>{/if}
             </span>
           </div>
-          <button type="button" class="u btn" onclick={() => ai.refreshStatus()} data-testid="ai-cli-refresh">Vérifier</button>
+          <div class="btns">
+            {#if confirmLogout}
+              <button type="button" class="u btn danger" bind:this={logoutBtn} onclick={doLogout} data-testid="ai-logout-confirm">Confirmer la déconnexion</button>
+              <button type="button" class="u btn" onclick={cancelLogout} data-testid="ai-logout-cancel">Annuler</button>
+            {:else}
+              {#if account === "install"}
+                <button type="button" class="u btn" bind:this={accountBtn} disabled={ai.setupBusy !== null} onclick={() => void ai.runSetup("install")} data-testid="ai-install">Installer</button>
+              {:else if account === "login"}
+                <button type="button" class="u btn" bind:this={accountBtn} disabled={ai.setupBusy !== null} onclick={() => void ai.runSetup("login")} data-testid="ai-login">Se connecter</button>
+              {:else if account === "logout"}
+                <button type="button" class="u btn" bind:this={accountBtn} disabled={ai.setupBusy !== null} onclick={askLogout} data-testid="ai-logout">Se déconnecter</button>
+              {/if}
+              <button type="button" class="u btn" onclick={() => ai.refreshStatus(true)} data-testid="ai-cli-refresh">Vérifier</button>
+            {/if}
+          </div>
         </div>
+        {#if confirmLogout}
+          <p class="note" role="alert" data-testid="ai-logout-question">Se déconnecter de Claude ? L'assistant ne fonctionnera plus jusqu'à la prochaine connexion.</p>
+        {/if}
+        <p class="note" role="status" aria-live="polite" data-testid="ai-setup-state">{ai.setupBusy ? SETUP_PROGRESS[ai.setupBusy] : ""}</p>
+        {#if ai.setupError}
+          <p class="note bad" role="alert" data-testid="ai-setup-error">{ai.setupError.message}</p>
+        {/if}
+        {#if canUpdate}
+          <div class="row">
+            <div class="lbl"><span>Mise à jour de Claude Code</span><small>Version installée plus ancienne que celle vérifiée avec Note. Une fenêtre s'ouvre pendant la mise à jour.</small></div>
+            <button type="button" class="u btn" disabled={ai.setupBusy !== null} onclick={() => void ai.runSetup("update")} data-testid="ai-update">Mettre à jour Claude Code</button>
+          </div>
+        {/if}
         <label class="row">
           <div class="lbl"><span>Modèle du panneau</span><small>Questions et explications.</small></div>
           <select value={ai.prefs.panelModel} onchange={(e) => ai.updatePrefs({ panelModel: e.currentTarget.value as AiModel })} data-testid="ai-panel-model">
@@ -323,6 +382,28 @@
   }
   .lbl small.detail {
     line-height: 1.35;
+  }
+  .btns {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .note {
+    margin: 0 0 6px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-2);
+  }
+  .note:empty {
+    margin: 0;
+  }
+  .note.bad {
+    color: var(--danger);
+  }
+  .btn.danger {
+    background: var(--danger-soft);
+    color: var(--danger);
   }
   .seg {
     display: flex;

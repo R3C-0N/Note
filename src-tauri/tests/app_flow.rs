@@ -113,7 +113,12 @@ fn event_workspace(ev: &AppEvent) -> Option<Uuid> {
         AppEvent::StoreWarning(w) => w.workspace_id,
         AppEvent::ImportProgress(p) => Some(p.workspace_id),
         AppEvent::AiStream(a) => Some(a.workspace_id),
-        AppEvent::UpdateProgress(_) => None,
+        AppEvent::UpdateProgress(_)
+        | AppEvent::AiSetupDone(_)
+        | AppEvent::FileOpened(_)
+        | AppEvent::FileChanged(_)
+        | AppEvent::FilesNotice(_) => None,
+        AppEvent::OpenPageRequested(o) => Some(o.workspace_id),
     }
 }
 

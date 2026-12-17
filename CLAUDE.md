@@ -34,6 +34,7 @@ cargo run -p note-app --features export-bindings --bin export-bindings
 # E2E dans le vrai binaire (WebView2 pilotée par CDP)
 node src-tauri/e2e/run-ui-e2e.mjs                # interface ; --skip-build, --keep, --shots <dossier>
 node src-tauri/e2e/run-e2e.mjs                   # backend par l'IPC
+node src-tauri/e2e/run-files-e2e.mjs             # mode fichier simple (docs/decisions-2026-12-16-fichier-simple.md)
 node src-tauri/e2e/guard-selftest.mjs            # auto-test de la mise de côté de la config
 
 # Installateurs NSIS + MSI (écrit la version dans tauri.conf.json, Cargo.toml, ui/package*.json)
