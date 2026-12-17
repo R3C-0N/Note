@@ -288,9 +288,20 @@ struct CachedAuth {
     /// `None` : lecture en échec.
     state: Option<AuthState>,
     at: Instant,
+    /// Vieillissement ajouté par les tests : reculer `at` échoue sous Windows
+    /// quand la machine a démarré depuis moins longtemps que le recul voulu.
+    #[cfg(test)]
+    aged: Duration,
 }
 
 impl CachedAuth {
+    fn age(&self) -> Duration {
+        #[cfg(test)]
+        return self.at.elapsed() + self.aged;
+        #[cfg(not(test))]
+        self.at.elapsed()
+    }
+
     fn ttl(&self) -> Duration {
         match self.state {
             Some(s) if s.logged_in => LOGGED_IN_TTL,
@@ -315,7 +326,7 @@ impl AuthCache {
         if let Some(c) = self.lock().as_ref()
             && c.path == exe
             && c.stamp == stamp
-            && c.at.elapsed() < c.ttl()
+            && c.age() < c.ttl()
         {
             return c.state;
         }
@@ -325,6 +336,8 @@ impl AuthCache {
             stamp,
             state,
             at: Instant::now(),
+            #[cfg(test)]
+            aged: Duration::ZERO,
         });
         state
     }
@@ -877,7 +890,7 @@ mod tests {
     /// Vieillit l'entrée du cache de `by` (au lieu d'attendre).
     fn age(c: &AuthCache, by: Duration) {
         if let Some(e) = c.lock().as_mut() {
-            e.at = e.at.checked_sub(by).expect("horloge monotone trop jeune");
+            e.aged += by;
         }
     }
 
