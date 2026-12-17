@@ -1208,6 +1208,115 @@ pub struct AiQuota {
     pub blocked: bool,
 }
 
+// ------------------------------------------------------- mode fichier simple
+// Décisions du 16/12/2026 (docs/decisions-2026-12-16-fichier-simple.md).
+
+/// Nature d'un fichier ouvert hors espace (§ 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FileKind {
+    /// `.md`, `.markdown` : éditeur Markdown.
+    Markdown,
+    /// `.txt` : texte brut, sans mise en forme.
+    Text,
+}
+
+/// Fin de ligne du fichier, remise à l'écriture (§ 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+/// Fichier ouvert dans la fenêtre « Fichiers ».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FileView {
+    /// Identifiant de session (seule clé acceptée par les commandes `file_*`).
+    pub id: Uuid,
+    /// Chemin complet, pour l'affichage.
+    pub path: String,
+    /// Nom du fichier (extension comprise).
+    pub name: String,
+    /// Dossier du fichier, pour l'affichage.
+    pub dir: String,
+    pub kind: FileKind,
+    /// Texte connu, fins de ligne en LF, sans BOM.
+    pub text: String,
+    /// Raison de la lecture seule (encodage, attribut), ou `null`.
+    pub read_only: Option<String>,
+    pub line_ending: LineEnding,
+    /// UTF-8 avec BOM.
+    pub bom: bool,
+    /// Le fichier n'est plus sur le disque (supprimé ou déplacé).
+    pub missing: bool,
+}
+
+/// Fichiers ouverts (ordre des onglets) et messages en attente (ouvertures
+/// refusées au lancement, consommés par la lecture).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSession {
+    pub files: Vec<FileView>,
+    pub notices: Vec<String>,
+    /// Espace fictif des demandes à l'assistant de la fenêtre « Fichiers »
+    /// (`workspaceId` des événements `ai-stream`, § 10).
+    pub ai_workspace_id: Uuid,
+}
+
+/// Issue d'un enregistrement (§ 5 et 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FileSaveStatus {
+    /// Écrit sur le disque.
+    Saved,
+    /// Texte identique au texte connu : rien d'écrit.
+    Unchanged,
+    /// Modifié par un autre programme depuis la dernière lecture : rien d'écrit.
+    Conflict,
+    /// Supprimé ou déplacé : rien d'écrit.
+    Missing,
+}
+
+/// Copier ou déplacer vers un espace (§ 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FileTransferMode {
+    Copy,
+    Move,
+}
+
+/// Réponse de `fileAddToWorkspace` : page créée dans l'espace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferReport {
+    pub workspace_id: Uuid,
+    pub page_id: Uuid,
+    pub title: String,
+    /// Avertissements non bloquants (original gardé, images non déplacées…).
+    pub warnings: Vec<String>,
+}
+
+/// Page à ouvrir dans la fenêtre principale (après « Ajouter à un espace »).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPageRequest {
+    pub workspace_id: Uuid,
+    pub page_id: Uuid,
+}
+
+/// Réponse de `file_paste_image` (commande à corps binaire, hors bindings
+/// générés : enveloppe écrite à la main dans `ui/src/lib/files/transport.ts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePasteReport {
+    /// Nom final dans `<nom>.assets/`.
+    pub name: String,
+    /// Lien relatif à insérer : `![nom](<nom.assets/…>)`.
+    pub link: String,
+}
+
 pub(crate) fn path_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }

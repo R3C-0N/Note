@@ -6,7 +6,7 @@ import { tick } from "svelte";
 import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ApiError, call, commands, errorText, events, isKind } from "./api";
-import type { AttachmentMeta, ErrorKind, ImportProgress, ImportReport, PageMeta, RecentPage, RunLanguage, RunReport, Settings, TreeNode, WorkspaceInfo } from "./api";
+import type { AttachmentMeta, ErrorKind, ImportProgress, ImportReport, OpenPageRequest, PageMeta, RecentPage, RunLanguage, RunReport, Settings, TreeNode, WorkspaceInfo } from "./api";
 import { attachmentNameError, deleteDetails, extensionChange, extensionWarning, stemEnd } from "./attachmentName";
 import type { Autosaver } from "./autosave";
 import { coalesce, forWorkspace } from "./events";
@@ -17,6 +17,7 @@ import * as T from "./tabs";
 import { viewStates } from "./viewStates";
 import { ai } from "./ai/service.svelte";
 import { updater } from "./updater.svelte";
+import { flushFilesWindow } from "./files/flushBridge";
 import { SIDEBAR_SPINE } from "./sidebarResize.svelte";
 import { ancestorIds, indexTree, rememberMeta } from "./tree";
 import type { DropSlot, WsDropPlan } from "./dnd";
@@ -637,6 +638,8 @@ class AppState {
     await tick();
     this.loading = false;
     document.documentElement.dataset.ready = "1";
+    // Page ajoutée depuis la fenêtre « Fichiers » avant l'ouverture de celle-ci.
+    void this.consumeOpenRequest();
     // État de Claude Code lu quelques secondes après le premier affichage complet
     // (ou plus tôt, à la première ouverture d'une fonction IA).
     ai.scheduleStatusCheck();
@@ -646,7 +649,9 @@ class AppState {
     updater.setBeforeInstall(async () => {
       const saved = await this.flushAll();
       await this.saveSessionNow();
-      return saved;
+      // Fenêtre « Fichiers » ouverte : son tampon aussi (fichier simple, § 5).
+      const files = await flushFilesWindow();
+      return saved && files;
     });
     updater.scheduleStartupCheck(this.settings.updateCheckEnabled !== false);
     try {
@@ -714,11 +719,40 @@ class AppState {
       if (ws) void this.loadWorkspace(ws, true);
       else this.unloadWorkspace();
     });
+    // « Ajouter à un espace » depuis la fenêtre « Fichiers » : page à ouvrir ici.
+    await events.openPageRequested.listen(() => void this.consumeOpenRequest());
     await events.workspaceUpdated.listen(({ payload }) => {
       const ws = payload.workspace;
       this.workspaces = this.workspaces.map((w) => (w.id === ws.id ? { ...ws, active: w.active } : w));
       if (ws.id === this.W) this.ws = { ...ws, active: true };
     });
+  }
+
+  /**
+   * Page copiée ou déplacée depuis la fenêtre « Fichiers » (mode fichier
+   * simple, décisions du 16/12/2026 § 11) : demande gardée par Rust, prise une
+   * seule fois ; l'espace cible devient actif au besoin, puis la page s'ouvre.
+   */
+  async consumeOpenRequest() {
+    let req: OpenPageRequest | null;
+    try {
+      req = await call(commands.takeOpenRequest());
+    } catch {
+      return;
+    }
+    if (!req) return;
+    try {
+      if (req.workspaceId !== this.W) {
+        await this.settleLoads();
+        if (req.workspaceId !== this.W) await this.switchWorkspace(req.workspaceId);
+        await this.settleLoads();
+      }
+      if (req.workspaceId !== this.W) return;
+      await this.refreshTree();
+      this.openPage(req.pageId);
+    } catch (e) {
+      this.toast("error", errorText(e));
+    }
   }
 
   async refreshWorkspaces() {

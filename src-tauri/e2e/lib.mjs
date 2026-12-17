@@ -51,12 +51,13 @@ export function build() {
  * `NOTEAPP_FAKE_AI` pointe sur un chemin absent : la doublure sans processus
  * (feature `test-hooks`) répond `testing::SUCCESS` et l'état du CLI
  * (`ai_status`, ouvert par les Réglages) ne lance pas `claude.exe --version`.
+ * `args` : arguments de la ligne de commande (fichiers à ouvrir, mode fichier simple).
  */
-export function launch(exe, port, logFile, cwd, { browserArgs = [] } = {}) {
+export function launch(exe, port, logFile, cwd, { browserArgs = [], args = [] } = {}) {
   const out = fs.openSync(logFile, "a");
   const env = { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: [`--remote-debugging-port=${port}`, ...browserArgs].join(" ") };
   if (!env.NOTEAPP_FAKE_AI && !env.NOTEAPP_CLAUDE_PATH) env.NOTEAPP_FAKE_AI = path.join(cwd, "fake-ai-absent");
-  const child = spawn(exe, [], {
+  const child = spawn(exe, args, {
     cwd,
     env,
     stdio: ["ignore", out, out],

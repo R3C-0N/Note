@@ -99,6 +99,7 @@
     onOpenPage,
     modalOpen = () => false,
     pageTitle = () => undefined,
+    noteOnly = false,
   }: {
     width?: number;
     /** Clic sur une source : ouvrir la page. */
@@ -107,7 +108,14 @@
     pageTitle?: (pageId: string) => string | undefined;
     /** Un dialogue de l'app est ouvert : Échap lui revient. */
     modalOpen?: () => boolean;
+    /**
+     * Mode fichier simple (décisions du 16/12/2026 § 10) : l'assistant ne lit
+     * que le fichier ouvert, sans choix de portée ni suggestion sur l'espace.
+     */
+    noteOnly?: boolean;
   } = $props();
+
+  const suggestions = $derived(noteOnly ? PANEL_SUGGESTIONS.filter((s) => s.scope === "note") : PANEL_SUGGESTIONS);
 
   const CLI_FALLBACK: Record<string, string> = {
     disabled: "L'assistant est désactivé dans les réglages.",
@@ -306,7 +314,7 @@
           <div class="is">Ou demandez-lui d'écrire pour vous. Il ne lit que ce que vous autorisez ci-dessous.</div>
           {#if !blocked}
             <div class="chips">
-              {#each PANEL_SUGGESTIONS as s (s.label)}
+              {#each suggestions as s (s.label)}
                 <button type="button" class="u chip" onclick={() => suggest(s)}>{s.label}</button>
               {/each}
             </div>
@@ -347,6 +355,7 @@
     busy={ai.busy}
     disabled={blocked}
     scope={ai.scope}
+    showScope={!noteOnly}
     onSend={(t) => send(t)}
     onStop={() => ai.stop()}
     onScope={(s) => (ai.scope = s)}

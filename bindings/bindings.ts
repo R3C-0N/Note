@@ -263,13 +263,56 @@ export const commands = {
 	 *  `aiReadDroppedAttachments`. Annulée : pièce et refus vides.
 	 */
 	aiPickAttachments: (options?: InvokeOptions) => typedError<AiAttachmentPick, AppError>(__TAURI_INVOKE("ai_pick_attachments", undefined, options)),
+	/**  Fichiers ouverts (ordre des onglets) et messages en attente (consommés). */
+	fileSession: (options?: InvokeOptions) => typedError<FileSession, AppError>(__TAURI_INVOKE("file_session", undefined, options)),
+	/**  État du fichier ouvert `fileId` (texte connu compris). */
+	fileGet: (fileId: string, options?: InvokeOptions) => typedError<FileView, AppError>(__TAURI_INVOKE("file_get", { fileId }, options)),
+	/**
+	 *  Enregistre le texte (LF) du fichier ouvert `fileId` (§ 5 à 7) : rien
+	 *  d'écrit s'il est identique au texte connu (`unchanged`), s'il a changé
+	 *  sur le disque (`conflict`) ou disparu (`missing`), sauf `force`. Lecture
+	 *  seule : `unsafeWrite`.
+	 */
+	fileSave: (fileId: string, text: string, force: boolean, options?: InvokeOptions) => typedError<FileSaveStatus, AppError>(__TAURI_INVOKE("file_save", { fileId, text, force }, options)),
+	/**  Relit le fichier ouvert `fileId` sur le disque. */
+	fileReload: (fileId: string, options?: InvokeOptions) => typedError<FileView, AppError>(__TAURI_INVOKE("file_reload", { fileId }, options)),
+	/**  Ferme l'onglet `fileId` (rien n'est écrit : le front vide son tampon avant). */
+	fileClose: (fileId: string, options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("file_close", { fileId }, options)),
+	/**
+	 *  « Ouvrir… » : boîte de dialogue native (`.md`, `.txt`) ouverte par Rust ;
+	 *  fichiers ouverts (ou retrouvés), refus en `files-notice`. Annulée : `[]`.
+	 */
+	fileOpenDialog: (options?: InvokeOptions) => typedError<FileView[], AppError>(__TAURI_INVOKE("file_open_dialog", undefined, options)),
+	/**  Montre le fichier ouvert `fileId` dans l'Explorateur. */
+	fileReveal: (fileId: string, options?: InvokeOptions) => typedError<null, AppError>(__TAURI_INVOKE("file_reveal", { fileId }, options)),
+	/**
+	 *  « Ajouter à un espace » (§ 11) : copie ou déplace le fichier ouvert
+	 *  `fileId` à la racine de l'espace `workspaceId`, ferme son onglet, puis
+	 *  met la fenêtre principale au premier plan pour ouvrir la page.
+	 */
+	fileAddToWorkspace: (fileId: string, workspaceId: string, mode: FileTransferMode, options?: InvokeOptions) => typedError<FileTransferReport, AppError>(__TAURI_INVOKE("file_add_to_workspace", { fileId, workspaceId, mode }, options)),
+	/**
+	 *  Page à ouvrir dans la fenêtre principale après « Ajouter à un espace »
+	 *  (consommée ; `null` s'il n'y en a pas).
+	 */
+	takeOpenRequest: (options?: InvokeOptions) => typedError<OpenPageRequest | null, AppError>(__TAURI_INVOKE("take_open_request", undefined, options)),
+	/**
+	 *  Demande à l'assistant depuis la fenêtre « Fichiers » (§ 10) : `pageId` =
+	 *  id du fichier ouvert ; portée ramenée à la note ; flux `ai-stream` sous
+	 *  l'espace fictif `FILES_AI_WORKSPACE`.
+	 */
+	fileAiStart: (request: AiRequest, options?: InvokeOptions) => typedError<AiStart, AppError>(__TAURI_INVOKE("file_ai_start", { request }, options)),
 };
 
 /** Events */
 export const events = {
 	aiSetupDone: makeEvent<AiSetupDone, AiSetupDone>("ai-setup-done"),
 	aiStream: makeEvent<AiStream, AiStream>("ai-stream"),
+	fileChanged: makeEvent<FileChanged, FileChanged>("file-changed"),
+	fileOpened: makeEvent<FileOpened, FileOpened>("file-opened"),
+	filesNotice: makeEvent<FilesNotice, FilesNotice>("files-notice"),
 	importProgress: makeEvent<ImportProgress, ImportProgress>("import-progress"),
+	openPageRequested: makeEvent<OpenPageRequested, OpenPageRequested>("open-page-requested"),
 	pageChanged: makeEvent<PageChanged, PageChanged>("page-changed"),
 	pagesRewritten: makeEvent<PagesRewritten, PagesRewritten>("pages-rewritten"),
 	storeWarning: makeEvent<StoreWarning, StoreWarning>("store-warning"),
@@ -923,6 +966,109 @@ export type ErrorKind =
 /**  Erreur interne (tâche annulée, panique, ...). */
 "internal";
 
+/**  Nature d'un changement externe. */
+export type FileChangeKind = 
+/**  Contenu différent du dernier lu ou écrit (fichier revenu compris). */
+"modified" | 
+/**  Supprimé ou déplacé. */
+"removed";
+
+/**  Mode fichier simple : changement fait par un autre programme (§ 7). */
+export type FileChanged = {
+	fileId: string,
+	kind: FileChangeKind,
+};
+
+/**  Nature d'un fichier ouvert hors espace (§ 4). */
+export type FileKind = 
+/**  `.md`, `.markdown` : éditeur Markdown. */
+"markdown" | 
+/**  `.txt` : texte brut, sans mise en forme. */
+"text";
+
+/**
+ *  Mode fichier simple : un fichier vient d'être ouvert (ou redemandé alors
+ *  qu'il l'était déjà) ; la fenêtre « Fichiers » active son onglet (§ 2).
+ */
+export type FileOpened = {
+	fileId: string,
+};
+
+/**
+ *  Réponse de `file_paste_image` (commande à corps binaire, hors bindings
+ *  générés : enveloppe écrite à la main dans `ui/src/lib/files/transport.ts`).
+ */
+export type FilePasteReport = {
+	/**  Nom final dans `<nom>.assets/`. */
+	name: string,
+	/**  Lien relatif à insérer : `![nom](<nom.assets/…>)`. */
+	link: string,
+};
+
+/**  Issue d'un enregistrement (§ 5 et 7). */
+export type FileSaveStatus = 
+/**  Écrit sur le disque. */
+"saved" | 
+/**  Texte identique au texte connu : rien d'écrit. */
+"unchanged" | 
+/**  Modifié par un autre programme depuis la dernière lecture : rien d'écrit. */
+"conflict" | 
+/**  Supprimé ou déplacé : rien d'écrit. */
+"missing";
+
+/**
+ *  Fichiers ouverts (ordre des onglets) et messages en attente (ouvertures
+ *  refusées au lancement, consommés par la lecture).
+ */
+export type FileSession = {
+	files: FileView[],
+	notices: string[],
+	/**
+	 *  Espace fictif des demandes à l'assistant de la fenêtre « Fichiers »
+	 *  (`workspaceId` des événements `ai-stream`, § 10).
+	 */
+	aiWorkspaceId: string,
+};
+
+/**  Copier ou déplacer vers un espace (§ 11). */
+export type FileTransferMode = "copy" | "move";
+
+/**  Réponse de `fileAddToWorkspace` : page créée dans l'espace. */
+export type FileTransferReport = {
+	workspaceId: string,
+	pageId: string,
+	title: string,
+	/**  Avertissements non bloquants (original gardé, images non déplacées…). */
+	warnings: string[],
+};
+
+/**  Fichier ouvert dans la fenêtre « Fichiers ». */
+export type FileView = {
+	/**  Identifiant de session (seule clé acceptée par les commandes `file_*`). */
+	id: string,
+	/**  Chemin complet, pour l'affichage. */
+	path: string,
+	/**  Nom du fichier (extension comprise). */
+	name: string,
+	/**  Dossier du fichier, pour l'affichage. */
+	dir: string,
+	kind: FileKind,
+	/**  Texte connu, fins de ligne en LF, sans BOM. */
+	text: string,
+	/**  Raison de la lecture seule (encodage, attribut), ou `null`. */
+	readOnly: string | null,
+	lineEnding: LineEnding,
+	/**  UTF-8 avec BOM. */
+	bom: boolean,
+	/**  Le fichier n'est plus sur le disque (supprimé ou déplacé). */
+	missing: boolean,
+};
+
+/**  Mode fichier simple : messages à montrer (ouverture refusée…). */
+export type FilesNotice = {
+	messages: string[],
+};
+
 /**  Plage à surligner, en unités UTF-16. */
 export type Highlight = {
 	start: number,
@@ -984,6 +1130,9 @@ export type ImportedItem = {
 /**  Nature d'un élément importé. */
 export type ImportedKind = "page" | "attachment" | "folder";
 
+/**  Fin de ligne du fichier, remise à l'écriture (§ 6). */
+export type LineEnding = "lf" | "crlf";
+
 /**  Type de lien interne. */
 export type LinkKind = 
 /**  `[[Titre]]`, `[[Titre#ancre|alias]]`. */
@@ -995,6 +1144,21 @@ export type LinkKind =
  *  id de la pièce jointe, qui change quand son chemin change).
  */
 "attachment";
+
+/**  Page à ouvrir dans la fenêtre principale (après « Ajouter à un espace »). */
+export type OpenPageRequest = {
+	workspaceId: string,
+	pageId: string,
+};
+
+/**
+ *  Une page attend d'être ouverte dans la fenêtre principale
+ *  (`take_open_request`), après « Ajouter à un espace » (§ 11).
+ */
+export type OpenPageRequested = {
+	workspaceId: string,
+	pageId: string,
+};
 
 /**  Page complète : métadonnées + Markdown brut. */
 export type Page = {

@@ -40,6 +40,7 @@ import { OVER_CAPS_NOTICE, type PasteTarget, clipboardGrid, pasteTarget, tablePa
 import { closeWindows as closeMermaidWindows } from "./mermaid/registry";
 import { richEditing } from "./richEdit";
 import { Highlight, WikiLink } from "./syntax";
+import { FrontMatter } from "./frontmatter";
 import { genericHighlightPlugin } from "./code/genericHighlight";
 import { codeToolbar } from "./code/toolbar";
 import { codeHighlight } from "./code/highlight";
@@ -224,6 +225,12 @@ export interface EditorOptions {
    * modification reçue de l'extérieur (options courantes).
    */
   noteKey?: string | null;
+  /**
+   * Fichier ouvert hors espace (mode fichier simple, décisions du 16/12/2026
+   * § 12) : un entête `---` … `---` en tête du texte est un bloc brut, jamais
+   * interprété. Lu à la création seulement.
+   */
+  frontmatter?: boolean;
 }
 
 /**
@@ -384,7 +391,7 @@ export class MarkdownEditor {
       // Entrée dans un bloc ``` : indentation recopiée, préfixe de citation gardé (avant le clavier de markdown()).
       codeEnter,
       // Blocs avec langage : arbre du langage monté dans le bloc, chargé à la demande (code/languages.ts).
-      markdown({ base: markdownLanguage, extensions: [WikiLink, Highlight], codeLanguages }),
+      markdown({ base: markdownLanguage, extensions: opts.frontmatter ? [FrontMatter, WikiLink, Highlight] : [WikiLink, Highlight], codeLanguages }),
       syntaxHighlighting(mdHighlight),
       codeHighlight,
       highlightSpecialChars({ specialChars: SPECIAL_CHARS }),
