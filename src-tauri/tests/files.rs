@@ -714,12 +714,14 @@ fn a_file_that_keeps_changing_is_polled_less_often() {
     let e = env();
     let p = e.file("journal.txt", b"0\n");
     e.open(&p);
-    std::fs::write(&p, b"1\n").unwrap();
+    // Tailles toutes différentes : `poll` se fie à taille + date, et sur une
+    // machine rapide la date peut ne pas avoir bougé entre deux écritures.
+    std::fs::write(&p, b"01\n").unwrap();
     assert_eq!(e.core.files().poll().len(), 1);
-    std::fs::write(&p, b"12\n").unwrap();
+    std::fs::write(&p, b"012\n").unwrap();
     assert_eq!(e.core.files().poll().len(), 1);
     // 2e changement d'affilée : relectures espacées.
-    std::fs::write(&p, b"123\n").unwrap();
+    std::fs::write(&p, b"0123\n").unwrap();
     assert!(e.core.files().poll().is_empty());
 }
 
